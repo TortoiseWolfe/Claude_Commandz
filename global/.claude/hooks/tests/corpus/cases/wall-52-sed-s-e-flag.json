@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-s-e-flag", "source": "issue 52, 21 Dec 2026", "tool": "Bash", "tool_input": {"command": "sed 's/^/echo /e' in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "The e flag of s/// runs the result as a shell command.", "issue": 52}

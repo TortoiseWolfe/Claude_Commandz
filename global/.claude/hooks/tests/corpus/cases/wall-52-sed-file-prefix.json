@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-file-prefix", "source": "issue 52, 21 Dec 2026", "tool": "Bash", "tool_input": {"command": "echo p | sed --fi=/dev/stdin in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "--fi is a prefix of --file: the same script-from-stdin read.", "issue": 52}

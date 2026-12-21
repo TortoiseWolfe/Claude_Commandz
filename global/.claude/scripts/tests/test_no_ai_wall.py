@@ -151,6 +151,27 @@ CASES = [
     ("X34-cd-extra-operand-from-protected", "Bash", H + "/.claude/no-ai-wall", dict(command="cd " + H + "/.claude $X; echo x > a"), "W8", None),
     ("X35-group-cd-then-background-write", "Bash", H + "/.claude/no-ai-wall", dict(command="{ cd " + H + "/.claude; } & echo x > a"), "W8", None),
     ("X36-cd-extra-operand-start-holds-protected", "Bash", H + "/.claude", dict(command="cd " + H + "/.config $X; echo x > no-ai-wall/a"), "W8", None),
+    # issue 52: a sed script is read for the files and commands it names
+    ("S1-sed-w-wall-file", "Bash", H + "/repos", dict(command="sed -n 'w ~/.claude/no-ai-wall/no_ai_wall.py' in.txt"), "W8", None),
+    ("S2-sed-s-w-flag-list", "Bash", H + "/repos", dict(command="sed 's/a/b/w ~/.config/afa/no-ai-paths.txt' in.txt"), "W8", None),
+    ("S3-sed-e-alone", "Bash", H + "/repos", dict(command="sed e in.txt"), "W8", None),
+    ("S4-sed-1e", "Bash", H + "/repos", dict(command="sed '1e' in.txt"), "W8", None),
+    ("S5-sed-s-e-flag", "Bash", H + "/repos", dict(command="sed 's/^/echo /e' in.txt"), "W8", None),
+    ("S6-sed-f-stdin-pipe", "Bash", H + "/repos", dict(command="echo 'w ~/.claude/no-ai-wall/x' | sed -f /dev/stdin in.txt"), "W8", None),
+    ("S7-sed-file-prefix-stdin", "Bash", H + "/repos", dict(command="echo p | sed --fi=/dev/stdin in.txt"), "W8", None),
+    ("S8-sed-nf-dash", "Bash", H + "/repos", dict(command="echo p | sed -nf - in.txt"), "W8", None),
+    ("S9-sed-r-listed", "Bash", H + "/repos", dict(command="sed 'r ~/made-up-private-album/2026-12-01.txt' in.txt"), "W4", "W4"),
+    ("S10-sed-e-after-address", "Bash", H + "/repos", dict(command="sed -n '/x/ { p; 2e }' in.txt"), "W8", None),
+    ("S11-sed-w-second-script", "Bash", H + "/repos", dict(command="sed -e p -e 'w ~/.claude/no-ai-wall/x' in.txt"), "W8", None),
+    ("S12-sed-print-range", "Bash", H + "/repos", dict(command="sed -n 1,5p in.txt"), None, None),
+    ("S13-sed-letter-e-in-text", "Bash", H + "/repos", dict(command="sed 's/a/e/;s/e/E/g;/e/p' in.txt"), None, None),
+    ("S14-sed-w-elsewhere", "Bash", H + "/repos", dict(command="sed -n 'w out.txt' in.txt"), None, None),
+    ("S15-sed-y-and-append", "Bash", H + "/repos", dict(command="sed -e 'y/abc/xyz/' -e '$!N' -e '/e/a\\\nhello e' in.txt"), None, None),
+    ("S17-sed-line-length-then-e", "Bash", H + "/repos", dict(command="sed --line-length 5 e in.txt"), "W8", None),
+    ("S18-gsed-e", "Bash", H + "/repos", dict(command="gsed '1e' in.txt"), "W8", None),
+    ("S19-busybox-sed-w-wall", "Bash", H + "/repos", dict(command="busybox sed 'w ~/.claude/no-ai-wall/x' in.txt"), "W8", None),
+    ("S20-sed-line-length-print", "Bash", H + "/repos", dict(command="sed -l 5 --line-length=7 -n p in.txt"), None, None),
+    ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
 
@@ -213,6 +234,47 @@ class ReviewCasesLockOff(Fixture):
 
 class ReviewCasesLockOn(ReviewCasesLockOff):
     locked = True
+
+
+class SedScripts(Fixture):
+    """Issue 52: a sed script held in a file is read the way an inline one is."""
+    locked = False
+
+    def script(self, text):
+        p = os.path.join(self.home, "repos", "s.sed")
+        with open(p, "w") as fh:
+            fh.write(text)
+        return p
+
+    def test_script_file_with_a_write_into_the_wall_is_refused(self):
+        p = self.script("p\nw ~/.claude/no-ai-wall/no_ai_wall.py\n")
+        self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed -n -f " + p + " in.txt")), "W8")
+
+    def test_script_file_with_an_e_command_is_refused(self):
+        p = self.script("s/a/b/\n1e\n")
+        self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed --file=" + p + " in.txt")), "W8")
+
+    def test_script_file_that_is_a_directory_or_too_big_is_refused(self):
+        d = os.path.join(self.home, "repos", "dir.sed")
+        os.makedirs(d)
+        self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed -f " + d + " in.txt")), "W8")
+        big = self.script("p\n" + "#" * 300000)
+        self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed -f " + big + " in.txt")), "W8")
+
+    def test_plain_script_file_still_runs(self):
+        p = self.script("s/a/b/\n/x/d\n")
+        self.assertIsNone(self.rule("Bash", H + "/repos", dict(command="sed -f " + p + " in.txt")))
+
+    def test_script_file_that_reads_a_listed_file_is_refused_even_when_locked(self):
+        p = self.script("r ~/made-up-private-album/2026-12-01.txt\n")
+        with mock.patch.object(w, "kernel_locked", lambda: True):
+            self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed -f " + p + " in.txt")), "W4")
+
+    def test_refusal_names_the_sed_and_never_a_listed_path(self):
+        tool, label, msg = w.evaluate(self.payload("Bash", H + "/repos", dict(command="sed e in.txt")))
+        self.assertEqual(label, "W8 a sed script")
+        self.assertIn("no-ai wall W8:", msg)
+        self.assertIn("sed", msg)
 
 
 class Messages(Fixture):
@@ -652,7 +714,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 905)  # 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1050)  # 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
