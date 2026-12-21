@@ -7473,10 +7473,17 @@ def _names_send_in_any_reading(cmd):
 
 def _link_word_globs(w, name):
     """Issue 55: True when the word w starts with the name of a link made by the same call (name None: any name) and has a glob character in it, as q/*/a*/g* does for q."""
-    if not w or w[0] in "/~$-" or "/" not in w or not re.search(r"[*?\[]", w):
+    if not w or w[0] == "-" or "/" not in w or not re.search(r"[*?\[]", w):
         return False
-    first = w.split("/")[0]
-    return name is None or fnmatch.fnmatchcase(name, first) or first == name
+    comps = w.split("/")
+    if w[0] in "/~$":
+        # an absolute, ~ or $VAR (the working folder as $PWD/q/*/...) word: only a named link counts, found as any folder part of it (security review of PR 578)
+        return name is not None and any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[1:])
+    while comps and comps[0] == ".":
+        comps.pop(0)  # ./q/*/.. is q/*/..
+    if not comps:
+        return False
+    return name is None or any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[:-1])
 
 
 def _link_made_then_glob(cmd):
@@ -7504,6 +7511,20 @@ def _link_made_then_glob(cmd):
             words = seg.split()
         while words and re.match(r"[A-Za-z_]\w*=", words[0]):
             words.pop(0)
+        words = [w.lstrip("({") if i == 0 else w for i, w in enumerate(words)]
+        while words and not words[0]:
+            words.pop(0)
+        if words and words[-1].endswith((")", "}")) and re.match(r"\s*[({]", seg):
+            words[-1] = words[-1].rstrip(")}")  # (ln -s ~ q): the closing bracket is not part of the name
+        if words and os.path.basename(words[0]) in ("command", "builtin", "exec", "env", "sudo", "nice", "nohup", "time", "stdbuf", "doas", "ionice", "setsid", "timeout", "xargs"):
+            for i, w in enumerate(words[:10]):  # a wrapper in front of the maker (command ln -s ..., env X=1 ln -s ...): read from the maker's word on
+                if os.path.basename(w) in ("ln", "cp"):
+                    words = words[i:]
+                    break
+        if words and os.path.basename(words[0]) in ("bash", "sh", "zsh", "dash", "ksh", "eval"):
+            for w in words[1:]:  # bash -c 'ln -s ~ q; cat q/*/..': the quoted program is read the same way
+                if re.search(r"(?<![\w.-])(?:ln|cp)(?![\w-])|symlink", w, re.I) and _link_made_then_glob(w):
+                    return True
         parsed.append(words)
         if not words:
             continue
@@ -7522,7 +7543,10 @@ def _link_made_then_glob(cmd):
                 reaches = True
             else:
                 real = os.path.realpath(os.path.expanduser(target)).rstrip(os.sep)
-                reaches = real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
+                # (a target that passes through the name of a link this call made earlier is not on disk yet: unknown, so it reaches)
+                made = {m[1] for m in makers if m[1]}
+                reaches = (real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
+                           or any(c in made for c in target.split("/")) or any(m[1] is None for m in makers))
             if reaches:
                 makers.append((k, name.rstrip("/") if name else None, True))
         elif re.fullmatch(r"python[\d.]*|node|perl|ruby", head) and re.search(r"symlink", seg, re.I):

@@ -31,6 +31,19 @@ _spec.loader.exec_module(sg)
     "ln -s ~/.config/afa q; cat q/g*/t*",
     "ln -s / q; cat q/h*/*/.c*/a*/g*/t*",
     "ln -s ~ qq; cat q?/.c*/a*/g*/t*",  # the glob in the first part matches the link's name
+    # security review of PR 578: a wrapper in front of the maker, the link reached by another spelling, a chain of links, a quoted program
+    "command ln -s ~ q; cat q/.c*/a*/g*/t*",
+    "env X=1 ln -s ~ q; cat q/.c*/a*/g*/t*",
+    "sudo -u nobody ln -s ~ q; cat q/.c*/a*/g*/t*",
+    "(ln -s ~ q); cat q/.c*/a*/g*/t*",
+    "ln -s ~ q; cat ./q/.c*/a*/g*/t*",
+    "ln -s ~ q; cat $PWD/q/.c*/a*/g*/t*",
+    "ln -s ~ q; cat \"$PWD\"/q/.c*/a*/g*/t*",
+    "ln -s ~ q; cat /home/someone/work/q/.c*/a*/g*/t*",
+    "ln -s ~ q; ln -s q r; cat r/.c*/a*/g*/t*",
+    "ln -s ~ q; ln -s /work/q r; cat r/.c*/a*/g*/t*",
+    "bash -c 'ln -s ~ q; cat q/.c*/a*/g*/t*'",
+    "eval 'ln -s ~ q; cat q/.c*/a*/g*/t*'",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True
