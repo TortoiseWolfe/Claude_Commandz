@@ -407,7 +407,7 @@ def _single_cd_target(text):
     # subprocess list, an os.system text) counts as a command word.
     if re.search(r"(^|[\s;|&(`])(sh|bash|zsh|dash|ksh|busybox|eval|xargs|find|env)(?=[\s;|&)`]|$)", text):
         return None
-    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+(?:-\S+[ \t]+(?:[\w.-]+[ \t]+)?)*)*(?:\\|/?(?:[\w.-]+/)*)?(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
+    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+(?:-\S+[ \t]+(?:[\w.][\w.-]*[ \t]+)?)*)*(?:\\|/?(?:[\w.-]+/)*)?(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
         return None
     m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
     resolved = _resolved_word(m.group(1)) if m else None

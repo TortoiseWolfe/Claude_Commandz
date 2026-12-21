@@ -9789,6 +9789,10 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
         for cmd in ("cd /tmp && /bin/ln -s ~/.claude l; diff -r l x", "cd /tmp && \\ln -s ~/.claude l; diff -r l x", "cd /tmp && sudo -u root ln -s ~/.claude l; diff -r l x",
                     "cd /tmp && /usr/bin/cp -rs ~/.claude l; diff -r l x", "cd /tmp && python3 -c \"import pathlib; pathlib.Path('l').hardlink_to('/h/.claude')\"; diff -r l x"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # a long run of option words must not make the word check backtrack (security review of 99b60b72)
+        started = time.time()
+        sg._single_cd_target("cd /tmp && sudo " + " ".join("-a%d" % i for i in range(300)) + " x; diff a b")
+        self.assertLess(time.time() - started, 2.0)
         self.assertEqual(sg.sensitive_in("git diff ~/.claude/settings.json /tmp/x"), ".claude/settings.json")
         # a function, alias or trap beside the loop keeps the loop from being expanded
         for pre in ("diff() { command diff -r ~/.claude \"$@\"; }; ", "alias diff='diff -r'; ", "trap 'f=..' DEBUG; "):
