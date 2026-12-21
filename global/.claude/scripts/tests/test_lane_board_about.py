@@ -210,6 +210,18 @@ class RefusalTest(unittest.TestCase):
         self.build("tidy")
         self.assertEqual(self.copied(), ["tidy/report.md"])
 
+    def test_scratch_file_is_copied_only_from_the_lanes_own_session_folder(self):
+        lane = ("tidy", "11111111-mine")
+        gate_row = ["2026-12-09", lane[0], str(self.root / "repos" / "demo"), "sonnet", "-", str(self.lanes / "2026-12-09-tidy" / "prompt.md"),
+                    str(self.lanes / "2026-12-09-tidy" / "report.md"), lane[1]]
+        self.lane("tidy", "demo")
+        (self.lanes / "index.tsv").write_text("\t".join(gate_row) + "\n")
+        gate = a.Gate(self.root)
+        repo = gate_row[2]
+        self.assertTrue(gate.may_copy(self.root / "scratch" / lane[1] / "shot.png", "tidy", repo))
+        self.assertFalse(gate.may_copy(self.root / "scratch" / "22222222-theirs" / "shot.png", "tidy", repo))
+        self.assertFalse(gate.may_copy(self.root / "scratch" / "shot.png", "tidy", repo))
+
     def test_unreadable_list_copies_nothing(self):
         self.lane("tidy", "demo", self.plain())
         for bad in ("not an absolute path\n", None):

@@ -28,7 +28,7 @@ The copied report.md goes through secret_scrubber first and is not copied at all
 against a made-up home.
 Nothing is copied (issue 550) when the source, or what it resolves to, is on the no-AI list (read with the wall's own reader); when the lane
 that names it, or the lane folder or repository it lives in, is a co-op or client one (blocked_lanes.is_client, and anything under
-~/repos/CD); or when the list or a lane's kind cannot be read. Copies made earlier are neither updated nor removed for such a lane.
+~/repos/CD); when it is a scratch file outside the naming lane's own session folder; or when the list or a lane's kind cannot be read. Copies made earlier are neither updated nor removed for such a lane.
 A listed lane file is not read for the cards either.
 """
 import importlib.util
@@ -306,11 +306,13 @@ class Gate:
             self.paths = None
         self.marker = client_marker()
         self.folders = {}   # lane folder -> (lane name, repo), from every row of the lane index
+        self.sessions = {}  # lane name -> its session id, the last row winning
         for line in read(Path(root) / ".claude" / "state" / "lanes" / "index.tsv", 4 * 1024 * 1024).splitlines():
             p = line.split("\t")
             folder = lane_folder(p) if len(p) > 6 and p[1] else ""
             if folder:
                 self.folders[os.path.realpath(folder)] = (p[1], p[2])
+                self.sessions[p[1]] = p[7] if len(p) > 7 and len(p[7]) >= 8 else ""
 
     def listed(self, path):
         """True when path is on the no-AI list, or the list is there but cannot be read."""
@@ -345,7 +347,11 @@ class Gate:
             return bool(owner) and self.lane_may_copy(*owner)
         if self.base / "repos" in real.parents:
             return not self._repo_is_client(real.parent)
-        return True
+        if Path(os.path.realpath(repo)) in real.parents:
+            return True
+        # anywhere else is the shared scratch folder, where a path does not say whose it is: only this lane's own session folder
+        session = self.sessions.get(name, "")
+        return bool(session) and session in real.parts
 
 
 # ---- the copies served read-only ----
