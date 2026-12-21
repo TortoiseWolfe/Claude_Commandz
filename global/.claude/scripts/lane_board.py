@@ -972,9 +972,15 @@ def _ledger_mtime():
 
 def _console(path, now_ts):
     try:
-        line = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-1].strip()
-    except (OSError, IndexError):
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
         return None
+    # Since 18 Dec 2026 console_probe_watch.py writes the cost key's line after the worker key's, so the last line is not the worker key's.
+    # The cost key's lines say "cost key" or "cost-key"; this gauge reads the newest line that does not.
+    worker = [l.strip() for l in lines if l.strip() and not re.search(r"cost[ -]key", l, re.I)]
+    if not worker:
+        return None
+    line = worker[-1]
     cells = line.split()
     if len(cells) < 4:
         return None
