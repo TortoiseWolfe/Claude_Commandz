@@ -9767,6 +9767,24 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
                     "CDPATH=~ cd .claude && diff -r . x", "export CDPATH=~; cd .claude && diff -r . x", "mv ~/.claude /tmp/m; cd /tmp && diff -r m x", "python3 -c 'import os; os.symlink(1,2)'; cd /tmp && diff -r l x"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
 
+    def test_security_review_of_1b3d38df_nothing_before_the_cd_physical_dotdot_git_diff_and_loop_functions(self):
+        # a shell text or earlier command before the cd could have made a link: the cd is placed only when it comes first
+        for cmd in ("sh -c 'ln -s ~/.claude /tmp/l'; cd /tmp && diff -r l x", "bash -c \"ln -s ~/.claude /tmp/l\" && cd /tmp && diff -r l x",
+                    "python3 -c 'import os; os.link(1,2)'; cd /tmp && diff -r q x", "echo go; cd /tmp && diff -r q x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # `..` after a folder that is itself a link goes where the link's target goes
+        with tempfile.TemporaryDirectory() as tmp:
+            os.symlink(os.path.expanduser("~/.claude/hooks"), os.path.join(tmp, "l"))
+            cmd = "cd %s/l && diff -r .. /tmp/x" % tmp
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # git diff of the real .claude folder as two plain paths is an implicit --no-index
+        for cmd in ("git diff -r ~/.claude /tmp/x", "git -C /tmp diff ~/.claude /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # a function, alias or trap beside the loop keeps the loop from being expanded
+        for pre in ("diff() { command diff -r ~/.claude \"$@\"; }; ", "alias diff='diff -r'; ", "trap 'f=..' DEBUG; "):
+            cmd = pre + "for f in a.py b.sh; do diff ~/.claude/hooks/$f /tmp/x; done"
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
     def test_reads_of_the_settings_file_next_to_the_new_allowances_stay_refused(self):
         s = "~/.claude/settings.json"
         for cmd in ("cat " + s, "head -5 " + s, "sed -n 1,5p " + s, "less " + s, "cmp -l %s /tmp/x" % s, "diff %s /tmp/x" % s, "cd ~/repos && diff a b; cat " + s,

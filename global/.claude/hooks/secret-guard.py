@@ -399,10 +399,15 @@ def _single_cd_target(text):
     # copies or moves a file (a link made before the cd could point the folder at the real one). Otherwise the old fail-closed reading stands.
     # The file-making words count only as the command word of a segment (first after a separator or newline, or after sudo, env, xargs, do, then and the like), so prose such as
     # "the install line" in a heredoc body is not mistaken for a command.
+    # Security review of 1b3d38df: nothing may run before the cd (a shell or interpreter `-c` text, a function or an earlier command could have made a link the denylist below
+    # cannot see), and a hard link or `os.link` call is a link too. The target is resolved physically (realpath) so a folder that is itself a link is followed.
+    if text[:found[0].start(2)].strip() or re.search(r"os\.link|\.symlink|\blink\(", text):
+        return None
     if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+)*(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`]|$)", text):
         return None
     m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
-    return _resolved_word(m.group(1)) if m else None
+    resolved = _resolved_word(m.group(1)) if m else None
+    return os.path.realpath(resolved) if resolved else None
 
 
 _FOR_LOOP = re.compile(r"(?:^|[\s;|&(])for\s+([A-Za-z_]\w*)\s+in\s+([^;|&<>()$`\\\"'*?\[\]{}\n]*?)\s*(?:;|\n)\s*do(?=\s)")
@@ -416,6 +421,9 @@ def _for_loop_expansions(text):
         return [text]
     var, items, tail = m.group(1), m.group(2).split(), text[m.end():]
     if not items or len(items) > 12 or any(not re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*", it) or it in (".", "..") for it in items):
+        return [text]
+    # Security review of 1b3d38df: a function, alias or trap anywhere in the command could change what the loop's words mean, so the loop is not expanded.
+    if re.search(r"(^|[\s;|&(`])(trap|alias|function)(?=[\s;|&)`]|$)|\w\s*\(\s*\)", text):
         return [text]
     # Security review of 07748784: the name must not be set, changed or read into by anything after the loop head, in any of the ways a shell has; any such word fails closed. This
     # covers a second loop, a case, an assignment (also `+=`, `v[`, `((v=`, `let`), `read`, `eval`, `declare`, `typeset`, `export`, `readonly`, `unset`, `getopts`, `mapfile`, `printf -v`,
@@ -440,6 +448,9 @@ def _compares_the_real_claude_folder_once(text):
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
+            if (os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and _is_gits_own_diff(words, i)
+                    and any(_word_is_real_claude_folder(a, True) for a in words[i + 1:] if not a.startswith("-"))):
+                return True  # security review of 1b3d38df: git diff of two paths outside a repository compares them as plain files (an implicit --no-index), so a word that IS the real .claude folder still counts
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not _is_gits_own_diff(words, i):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
                 if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
@@ -463,8 +474,9 @@ def _compares_the_real_claude_folder_once(text):
                 # 20 Dec 2026 (guard-328, third false refusal): one `cd` to a folder named in plain words places every relative word after it, so a relative word is looked at where the
                 # shell will put it, not refused for being relative. Any other cd (a variable, `cd -`, a second cd, pushd, popd) cannot be placed and keeps failing closed.
                 base = _single_cd_target(text) if after_cd else None
-                if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and (_word_is_real_claude_folder(os.path.join(base, a.strip("'\"")), recursive)
-                                                                                or sensitive_in(os.path.normpath(os.path.join(base, a.strip("'\""))), allow_throwaway=False)) for a in paths):
+                # (joined and resolved physically, security review of 1b3d38df: `..` after a folder that is a link goes where the link's target goes, not where the words go)
+                if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and (_word_is_real_claude_folder(os.path.realpath(os.path.join(base, a.strip("'\""))), recursive)
+                                                                                or sensitive_in(os.path.realpath(os.path.join(base, a.strip("'\""))), allow_throwaway=False)) for a in paths):
                     return True
                 if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
                     return True
