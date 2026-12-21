@@ -2264,6 +2264,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                 return True
             if GMAIL_GLOB.search(w) and glob_inside(w):  # issue 257: cd ~/.?onfig/a?a/g?ail goes into the folder
                 return True
+            if _cd_target_var_under_config(w):  # issue 48: a variable inside a cd path under the config folder can name the token folder or a parent
+                return True
             if not w.startswith(("/", "~", "$")) and from_bases(w):  # a relative target starts wherever an earlier cd left the shell: try it from the folders that matter
                 return True
             if "$" not in w and "~" not in w and "`" not in w:
@@ -5216,6 +5218,34 @@ _CD_VAR_SUBPATH = r"(?:/[\w@%+=,.-]+)*"  # notes-brass, 2 Dec 2026: cd $L/work. 
 _CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+" + _CD_VAR_SUBPATH + r"|\$\{\w+\}" + _CD_VAR_SUBPATH + r")(?=\s*(?:;|&&|\|\||\n|\)|$))")
 
 
+def _cd_target_var_under_config(target):
+    """Issue 48: True when the cd target word has a $ after a literal start of ~/.config/, $HOME/.config/ or ${HOME}/.config/ whose text before the first $ is nothing,
+    a start of afa/, or afa/ and more (~/.config/$a/gmail, ~/.config/a$b, ~/.config/afa/$g). The variable can name afa or the mail folder, so the cd may end in the
+    token folder or in a folder above it: it is refused like a cd written out into ~/.config or ~/.config/afa (GMAIL_CD_CONFIG). _CD_TARGET takes no $ in the middle
+    of a path, so such a cd was never placed, and a bare word after it was judged only from the payload's own folder. A $ that starts the target (cd $d), or follows
+    another literal start (cd ~/repos/$p), is not read this way."""
+    if "$" not in target:
+        return False
+    home = os.path.expanduser("~").rstrip("/")
+    # the literal part up to the first $, with the home spellings written out (a security review of this change: a doubled slash, a . part or a .. part in front of the
+    # config folder must not hide it, so the part is normalized first and a .. part under home is read as possibly naming it)
+    literal = target.split("$")[0] if not target.startswith(("$HOME", "${HOME}")) else re.sub(r"^\$(?:HOME|\{HOME\})", home, target).split("$")[0]
+    if literal == "~" or literal.startswith("~/"):
+        literal = home + literal[1:]
+    if not literal.startswith(home + "/") and literal != home:
+        return False
+    if ".." in literal.split("/"):
+        return True
+    config = os.path.realpath(home + "/.config")
+    directory, partial = (literal, "") if literal.endswith("/") else os.path.split(literal)
+    directory = os.path.realpath(directory)
+    if directory == config:
+        return "afa".startswith(partial)  # ~/.config/$a, ~/.config/a$b: the variable can complete afa
+    if directory == os.path.join(config, "afa"):
+        return "gmail".startswith(partial)  # ~/.config/afa/$g, ~/.config/afa/g$x
+    return False
+
+
 def _in_quotes(text, pos):
     """True when position pos of text stands inside a single- or double-quoted string, or inside a heredoc text (any << makes it True: not read), or the quotes
     do not balance up to it. A backslash outside single quotes escapes the next character."""
@@ -5845,7 +5875,7 @@ def _blank_data_args(cmd, arith=False):
                 i += 1
             elif ch in ";&|\n":
                 end_word()
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == "(":
@@ -5853,7 +5883,7 @@ def _blank_data_args(cmd, arith=False):
                 end_word()
                 depth += 1
                 groups.append(plain_group)
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == ")":
@@ -5865,7 +5895,7 @@ def _blank_data_args(cmd, arith=False):
                     return None
                 depth -= 1
                 groups.pop()
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == "#" and not in_word:
