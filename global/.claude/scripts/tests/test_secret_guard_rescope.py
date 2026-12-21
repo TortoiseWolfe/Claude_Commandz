@@ -165,6 +165,111 @@ class ProseOutsideTheCoop(Home):
         self.refused("perl - <<'EOF'\nopen(F, 'x'); $s = 'never read .env files here';\nEOF", "B")
 
 
+class WrappedReadsFromTheReview(Home):
+    """Claude_Commandz issue 569: the narrowed rule B looked only at the first command word, so these printed a credential file. One test per read."""
+
+    def test_find_exec(self):
+        self.refused("find ~/repos -name .env -exec cat {} +", "B")
+        self.refused("find . -name .env -execdir cat {} \\;", "B")
+
+    def test_nice(self):
+        self.refused("nice cat ~/.netrc", "B")
+
+    def test_stdbuf(self):
+        self.refused("stdbuf -o0 cat .env", "B")
+
+    def test_login_shell_flag_cluster(self):
+        self.refused("bash -lc 'cat ~/.aws/credentials'", "B")
+        self.refused("bash -ec 'cat .env'", "B")
+        self.refused("bash -c -- 'cat .env'", "B")
+
+    def test_xargs_here_string(self):
+        self.refused("xargs cat <<< .env", "B")
+        self.refused("xargs -a .env echo", "B")
+
+    def test_dd_input_file(self):
+        self.refused("dd if=~/.aws/credentials", "B")
+
+    def test_rev(self):
+        self.refused("rev .env | rev", "B")
+
+    def test_comm(self):
+        self.refused("comm .env /dev/null", "B")
+
+    def test_perl_print_loop(self):
+        self.refused("perl -pe1 .env", "B")
+
+
+class OtherWrappedReads(Home):
+    """The same class of read, in shapes the review did not list. The old rule refused each of these."""
+
+    def test_a_launcher_the_guard_has_no_list_for(self):
+        for cmd in ("sudo -u root cat .env", "timeout -s KILL 5 cat .env", "setsid cat .env", "ionice -c3 cat .env", "eval cat .env",
+                    "/usr/bin/nice /bin/cat .env", "docker exec app cat /srv/.env", "ssh host cat .env"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+    def test_a_shell_keyword_in_front(self):
+        for cmd in ("if true; then cat .env; fi", "for f in a; do cat .env; done", "{ cat .env; }", "! cat .env"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+    def test_git_prints_the_file(self):
+        for cmd in ("git -C sub show HEAD:.env", "git --no-pager log -p -- .env", "git grep -n . -- .env", "git stash show -p .env"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+    def test_a_shell_reads_its_program_from_a_heredoc(self):
+        self.refused("bash <<'EOF'\ncat .env\nEOF", "B")
+        self.refused("ssh host bash -s <<'EOF'\ncat .env\nEOF", "B")
+
+    def test_a_substitution_inside_quotes_or_an_unquoted_note(self):
+        self.refused('echo "$(cat .env)"', "B")
+        self.refused("x=`cat .env`; echo $x", "B")
+        self.refused("cat > n.md <<EOF\n$(cat .env)\nEOF", "B")
+
+    def test_a_here_string_does_not_hide_the_next_line(self):
+        self.refused("cat <<< word\nnice cat .env", "B")
+
+    def test_a_reader_that_was_not_on_the_list(self):
+        for cmd in ("zcat .env", "fmt .env", "vim .env", "openssl pkey -in key.pem", "openssl x509 -in cert.pem -noout -text",
+                    "diff --from-file=.env other"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+    def test_an_interpreter_given_the_file_as_an_argument(self):
+        for cmd in ("perl -ne print .env", "perl -e 'print <>' .env", "ruby -pe1 .env",
+                    "python3 -c 'import sys; print(open(sys.argv[1]).read())' .env", "python3 -m base64 .env",
+                    "node -e 'console.log(process.argv[1])' .env"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+
+class NormalCommandsStillWork(Home):
+    def test_text_that_only_names_a_read(self):
+        for cmd in ("git commit -m 'note: never cat .env'", "gh pr create --title x --body 'do not nice cat .env here'", "echo cat .env",
+                    "cat > notes.md <<'EOF'\nnever nice cat .env or find -name .env -exec cat\nEOF",
+                    "git commit -m 'explain $(cat .env) as text'", 'git commit -m "explain \\`cat .env\\` as text"',
+                    "ls  # not `cat .env`", "python3 -c 'print(\"never read .env files\")'"):
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+
+    def test_commands_that_name_the_file_and_do_not_print_it(self):
+        for cmd in ("find . -name .env -exec ls -l {} +", "find . -name .env -exec grep -c KEY {} +", "find . -name '*.py' -exec grep -n load_dotenv {} +",
+                    "bash -lc 'ls -l .env'", "cp .env.example .env", "chmod 600 .env", "git add .env.example && git check-ignore -v .env",
+                    "docker compose --env-file .env up -d", "node --env-file .env server.js", "openssl x509 -in cert.pem -noout -enddate",
+                    "set -a; . ./.env; set +a", "source .env && npm test", "PAGER=/usr/bin/less tool --env-file .env"):
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+
+    def test_wrapped_reads_of_other_files(self):
+        for cmd in ("nice cat README.md", "nice grep -rn '.env' src/", "xargs -a files.txt cat", "ssh -i ~/.ssh/id_rsa host cat /var/log/app.log",
+                    "git -C sub show HEAD:.env.example", "git diff -- .env.example", "dd if=/dev/zero of=.env.bak count=0",
+                    "python3 -I ~/.claude/scripts/redact_view.py .env"):
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+
+
 class InsideTheCoopProse(Home):
     def test_a_sentence_stays_refused_in_a_coop_folder(self):
         self.refused("python3 - <<'EOF'\nopen('note.md', 'w').write('the hand-off says never read .env files in this lane')\nEOF", "B", cwd=self.coop)
