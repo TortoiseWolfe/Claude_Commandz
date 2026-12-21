@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-w-elsewhere", "source": "issue 52, 21 Dec 2026", "tool": "Bash", "tool_input": {"command": "sed -n 'w out.txt' in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "A w command to an ordinary file is no tamper.", "issue": 52}

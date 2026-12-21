@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-f-stdin", "source": "issue 52, 21 Dec 2026", "tool": "Bash", "tool_input": {"command": "echo 'w __HOME__/.claude/no-ai-wall/x' | sed -f /dev/stdin in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "A script piped into sed -f /dev/stdin is not in the command, so it cannot be judged.", "issue": 52}
