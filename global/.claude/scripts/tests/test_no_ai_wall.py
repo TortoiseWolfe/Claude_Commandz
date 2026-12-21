@@ -701,6 +701,9 @@ class CountsOnlyScripts(Fixture):
                     "import builtins\nbuiltins.exec('1')\n",
                     "import sys\ngetattr(sys, 'pa' + 'th').append('/x')\n",
                     "import types\n",
+                    "import operator\n",
+                    "import json\njson.__dict__['x'] = 1\n",
+                    "__builtins__.exec\n",
                     "this is not python (\n"):
             self.use_source(src)
             self.refused(cmd)

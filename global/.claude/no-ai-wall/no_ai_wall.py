@@ -408,7 +408,7 @@ def _sha256(path):
         return None
 
 
-LOADERS = {"importlib", "runpy", "imp", "pkgutil", "zipimport", "zipapp", "builtins", "site", "ctypes", "marshal", "types", "code", "codeop"}
+LOADERS = {"importlib", "runpy", "imp", "pkgutil", "zipimport", "zipapp", "builtins", "site", "ctypes", "marshal", "types", "code", "codeop", "operator", "pickle", "shelve"}
 
 
 def _stdlib_only(path):
@@ -431,9 +431,9 @@ def _stdlib_only(path):
         elif isinstance(n, ast.ImportFrom):
             if n.level or not n.module or bad(n.module.split(".")[0]) or (n.module == "sys" and any(a.name in IMPORT_STATE for a in n.names)):
                 return False
-        elif isinstance(n, ast.Name) and n.id in BUILTIN_LOADERS:
+        elif isinstance(n, ast.Name) and (n.id in BUILTIN_LOADERS or n.id == "__builtins__"):
             return False
-        elif isinstance(n, ast.Attribute) and (n.attr in BUILTIN_LOADERS or n.attr in IMPORT_STATE[1:]
+        elif isinstance(n, ast.Attribute) and (n.attr in BUILTIN_LOADERS or n.attr.startswith("__") or n.attr in IMPORT_STATE[1:]
                                                or (n.attr == "path" and not (isinstance(n.value, ast.Name) and n.value.id == "os"))):
             return False  # any base: `x = sys; x.path`, `builtins.exec`; only os.path is a path attribute a script may use
     return True
