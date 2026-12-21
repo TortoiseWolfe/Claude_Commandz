@@ -589,8 +589,13 @@ class Shell:
             return None
         stack = []
         self.alone = self.depth == 0 and len(parts) == 1 and not isinstance(parts[0], str)  # the whole text is one simple command: no ; && | ( ) around it
+        start = self.cwd  # where the current list began: a lone & runs the list before it in a background subshell, so a cd in it does not move this shell
         for part in parts:
             if isinstance(part, str):
+                if "&" in part.replace("&&", ""):
+                    self.cwd = start
+                elif any(c in part for c in ";\n"):
+                    start = self.cwd
                 for ch in part:
                     if ch == "(":
                         stack.append((self.cwd, dict(self.vars)))
@@ -638,6 +643,10 @@ class Shell:
             return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
+            if len(ops) > 1:  # a second operand: bash fails the cd (or an empty expansion lets it work), so the shell may stay where it was; only a folder the wall guards is taken as entered
+                if self.risky(ops[0], False):
+                    self.cwd = self.path(ops[0])
+                return None
             self.cwd = home() if not ops else (None if ops[0] == "-" else self.path(ops[0]))
             return None
         if prog == "popd":

@@ -138,6 +138,14 @@ CASES = [
     ("L22-if-read-listed", "Bash", H + "/repos", dict(command="if read -r x < ~/made-up-private-album/2026-12-01.txt; then echo \"$x\"; fi"), "W4", "W4"),
     ("L23-plain-read-listed", "Bash", H + "/repos", dict(command="read -r x < ~/made-up-private-album/2026-12-01.txt"), "W4", "W4"),
     ("X12-do-rg-listed", "Bash", H + "/repos", dict(command="for d in a; do grep -rn Smith ~/repos/hub; done"), "W7", None),
+    # issue 45: a lone & runs the cd in a background subshell, so the next command stays in the start folder; a second cd operand may leave the shell where it was
+    ("X25-background-cd-write", "Bash", H + "/.claude/no-ai-wall", dict(command="cd /tmp & echo x > a"), "W8", None),
+    ("X26-cd-extra-operand-write", "Bash", H + "/.claude/no-ai-wall", dict(command="cd /tmp $X; echo x > a"), "W8", None),
+    ("X27-cd-extra-operand-protected", "Bash", H + "/repos", dict(command="cd " + H + "/.claude/no-ai-wall $X; echo x > a"), "W8", None),
+    ("X28-and-cd-write-elsewhere", "Bash", H + "/.claude/no-ai-wall", dict(command="cd /tmp && echo x > a"), None, None),
+    ("X29-semicolon-cd-write-elsewhere", "Bash", H + "/.claude/no-ai-wall", dict(command="cd /tmp; echo x > a"), None, None),
+    ("X30-background-then-cd-write-elsewhere", "Bash", H + "/.claude/no-ai-wall", dict(command="sleep 1 & cd /tmp && echo x > a"), None, None),
+    ("X31-same-list-cd-before-background-write", "Bash", H + "/repos", dict(command="cd " + H + "/.claude/no-ai-wall && echo x > a &"), "W8", None),
 ]
 
 
@@ -639,7 +647,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 890)  # 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 900)  # 890 until issue 45 (a background & and a second cd operand) took 9 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
