@@ -356,12 +356,106 @@ def _separators_are_bare(text):
     return not q
 
 
+_GIT_OPTIONS_WITH_A_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env")
+_GIT_OPTIONS_PLAIN = ("--no-pager", "-P", "--paginate", "-p", "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+                      "--icase-pathspecs", "--no-optional-locks", "--no-advice")
+
+
+def _is_gits_own_diff(words, i):
+    """True when words[i] is the `diff` of `git [options] diff`: a `git` word before it with only options (and the values of -C, -c, --git-dir and the like) between.
+    `git -C ~/repos diff --stat f` is git's own diff exactly as `git diff --stat f` is. Not so with --no-index (or an abbreviation git takes for it), which makes git compare
+    two plain folders and print their files, so that one is read as the comparing tool."""
+    if any(a.startswith("--no-i") and "--no-index".startswith(a) for a in words[i + 1:]):
+        return False
+    if i and words[i - 1] == "git":
+        return True  # the old reading, kept as it was
+    # Security review of 07748784: with options between, `git` must be the command word of its segment (first, or after do, then, else, !, time, {), and every word between it and
+    # `diff` must be a known git global option or the value of one: an arbitrary dash word (`-exec`, `-o`) or another command's word does not make it git's own.
+    j = 0
+    while j < i and words[j] in ("do", "then", "else", "!", "time", "{"):
+        j += 1
+    if j >= i or os.path.basename(words[j].strip("'\"")) != "git":
+        return False
+    j += 1
+    while j < i:
+        w = words[j]
+        if w in _GIT_OPTIONS_WITH_A_VALUE:
+            j += 2  # the option and its value
+        elif w.partition("=")[0] in _GIT_OPTIONS_WITH_A_VALUE or w in _GIT_OPTIONS_PLAIN:
+            j += 1
+        else:
+            return False
+    return j == i
+
+
+def _single_cd_target(text):
+    """The absolute folder the one `cd` of text goes to, when it is named in plain words (no variable, glob, `-` or option), else None. A second cd, a pushd or a popd gives None."""
+    found = list(re.finditer(r"(^|[\s;|&(])(cd|pushd|popd)(?=[\s;|&)]|$)", text))
+    if len(found) != 1 or found[0].group(2) != "cd":
+        return None
+    if re.search(r"[({`|]", text[:found[0].start(2)]) or text[found[0].end():].lstrip(" \t").startswith(")"):
+        return None  # a cd inside a subshell, a group, a substitution or a pipe does not move the shell the compare runs in
+    # Security review of 07748784: the target is placed only when it is written absolutely (a leading / or ~), no CDPATH is in the command, and nothing in the command makes a link or
+    # copies or moves a file (a link made before the cd could point the folder at the real one). Otherwise the old fail-closed reading stands.
+    # The file-making words count only as the command word of a segment (first after a separator or newline, or after sudo, env, xargs, do, then and the like), so prose such as
+    # "the install line" in a heredoc body is not mistaken for a command.
+    # Security review of 1b3d38df: nothing may run before the cd (a shell or interpreter `-c` text, a function or an earlier command could have made a link the denylist below
+    # cannot see), and a hard link or `os.link` call is a link too. The target is resolved physically (realpath) so a folder that is itself a link is followed.
+    if text[:found[0].start(2)].strip() or re.search(r"os\.link|\.symlink|\blink\(|hardlink|/(?:ln|link|cp|mv|install|rsync|ditto|bindfs)(?=[\s;|&)`'\"]|$)", text):
+        return None
+    # Security review of 39b57953: a shell, eval, xargs, find or env anywhere can run a link-making text the words below cannot see, and a quoted file-making word (a python
+    # subprocess list, an os.system text) counts as a command word.
+    if re.search(r"(^|[\s;|&(`])(sh|bash|zsh|dash|ksh|busybox|eval|xargs|find|env)(?=[\s;|&)`]|$)", text):
+        return None
+    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+(?:-\S+[ \t]+(?:[\w.][\w.-]*[ \t]+)?)*)*(?:\\|/?(?:[\w.-]+/)*)?(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
+        return None
+    m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
+    resolved = _resolved_word(m.group(1)) if m else None
+    return os.path.realpath(resolved) if resolved else None
+
+
+_FOR_LOOP = re.compile(r"(?:^|[\s;|&(])for\s+([A-Za-z_]\w*)\s+in\s+([^;|&<>()$`\\\"'*?\[\]{}\n]*?)\s*(?:;|\n)\s*do(?=\s)")
+
+
+def _for_loop_expansions(text):
+    """Texts to look at in place of a `for f in a b; do ... $f ...` loop: the loop with $f and ${f} replaced by each listed name in turn, when every listed name is a plain file
+    name (letters, digits, . _ + -, not . or ..) and the rest of the command never sets or reads f again. Otherwise just [text]: a variable nobody placed keeps failing closed."""
+    m = _FOR_LOOP.search(text)
+    if not m:
+        return [text]
+    var, items, tail = m.group(1), m.group(2).split(), text[m.end():]
+    if not items or len(items) > 12 or any(not re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*", it) or it in (".", "..") for it in items):
+        return [text]
+    # Security review of 1b3d38df: a function, alias or trap anywhere in the command could change what the loop's words mean, so the loop is not expanded.
+    if re.search(r"(^|[\s;|&(`])(trap|alias|function)(?=[\s;|&)`]|$)|\w\s*\(\s*\)", text):
+        return [text]
+    # Security review of 07748784: the name must not be set, changed or read into by anything after the loop head, in any of the ways a shell has; any such word fails closed. This
+    # covers a second loop, a case, an assignment (also `+=`, `v[`, `((v=`, `let`), `read`, `eval`, `declare`, `typeset`, `export`, `readonly`, `unset`, `getopts`, `mapfile`, `printf -v`,
+    # and any `${v` form other than the bare `${v}` (which is the one form replaced below).
+    v = re.escape(var)
+    if (re.search(r"\b" + v + r"\s*(\+|\[|=)", tail) or re.search(r"\$\{" + v + r"[^}]", tail)
+            or re.search(r"(^|[\s;|&(`])(for|select|case|read|eval|declare|typeset|local|export|readonly|unset|getopts|let|mapfile|readarray|printf\s+-v|source|\.)(?=[\s;|&)`]|$)", tail)):
+        return [text]
+    return [text[:m.start()] + " ; " + re.sub(r"\$\{" + v + r"\}|\$" + v + r"(?!\w)", it, tail) for it in items]
+
+
 def _compares_the_real_claude_folder(text):
+    expansions = _for_loop_expansions(text)
+    if expansions != [text]:
+        # each listed name is also looked at as a name: a compare of ~/.claude/$f with f a credential file name is a read of that file
+        return any(_compares_the_real_claude_folder_once(t) or sensitive_in(t, allow_throwaway=False) for t in expansions)
+    return _compares_the_real_claude_folder_once(text)
+
+
+def _compares_the_real_claude_folder_once(text):
     bare = _separators_are_bare(text)
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
-            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
+            if (os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and _is_gits_own_diff(words, i)
+                    and any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in words[i + 1:] if not a.startswith("-"))):
+                return True  # security review of 1b3d38df: git diff of two paths outside a repository compares them as plain files (an implicit --no-index), so a word that IS the real .claude folder still counts
+            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not _is_gits_own_diff(words, i):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
                 if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
                         and bare and all(p in ("do", "then", "else", "!", "time", "{") for p in words[:i])  # cmp is the command, not an argument word (`cat cmp "$S"` reads $S; hub review of 74865b62)
@@ -381,7 +475,14 @@ def _compares_the_real_claude_folder(text):
                 # fail closed for any compare whose folder we cannot place: a word holding a variable, a glob or a ~user form, a command substitution,
                 # or a relative word after a cd, pushd or popd (a compare of FILE and DIR reads DIR/<name of FILE>, so this is not only for recursive ones)
                 after_cd = re.search(r"(^|[\s;|&(])(cd|pushd|popd)(?=[\s;|&)]|$)", text) is not None
-                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
+                # 20 Dec 2026 (guard-328, third false refusal): one `cd` to a folder named in plain words places every relative word after it, so a relative word is looked at where the
+                # shell will put it, not refused for being relative. Any other cd (a variable, `cd -`, a second cd, pushd, popd) cannot be placed and keeps failing closed.
+                base = _single_cd_target(text) if after_cd else None
+                # (joined and resolved physically, security review of 1b3d38df: `..` after a folder that is a link goes where the link's target goes, not where the words go)
+                if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and any(_word_is_real_claude_folder(j, recursive) or sensitive_in(j, allow_throwaway=False)
+                                                                                    for j in (os.path.normpath(os.path.join(base, a.strip("'\""))), os.path.realpath(os.path.join(base, a.strip("'\""))))) for a in paths):
+                    return True
+                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
                     return True
                 break
     return False
