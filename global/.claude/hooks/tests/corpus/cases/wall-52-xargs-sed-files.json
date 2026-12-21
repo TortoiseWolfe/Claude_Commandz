@@ -1,0 +1,1 @@
+{"id": "wall-52-xargs-sed-files", "source": "issue 52, 21 Dec 2026 (third round)", "tool": "Bash", "tool_input": {"command": "ls | xargs sed -i 's/a/b/'"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "xargs handing sed only file names, with the script given, stays allowed.", "issue": 52}

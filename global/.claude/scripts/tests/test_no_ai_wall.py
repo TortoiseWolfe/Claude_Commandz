@@ -193,6 +193,41 @@ CASES = [
     ("S41-sed-last-line-address-plain", "Bash", H + "/repos", dict(command="sed -n '$p' in.txt"), None, None),
     ("S42-sed-last-line-join", "Bash", H + "/repos", dict(command="sed '$!N;P;D' in.txt"), None, None),
     ("S43-sed-last-line-substitute", "Bash", H + "/repos", dict(command="sed '$s/a/b/' in.txt"), None, None),
+    # issue 52, third round: a sed in a function body or fed by positional words, a script file written earlier in the same command, xargs, and writers with an output option
+    ("S44-sed-function-body-w", "Bash", H + "/repos", dict(command="f() { sed -n \"$1\" x.txt; }; f 'w ~/.claude/no-ai-wall/x'"), "W8", None),
+    ("S45-sed-set-positional-w", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S46-sed-function-all-args-e", "Bash", H + "/repos", dict(command="f() { sed \"$@\" x.txt; }; f e"), "W8", None),
+    ("S47-sed-function-keyword-body-e", "Bash", H + "/repos", dict(command="function f { sed -n \"${1}\" x.txt; }; f 1e"), "W8", None),
+    ("S48-sed-function-print-line", "Bash", H + "/repos", dict(command="f() { sed -n \"${1}p\" x.txt; }; f 3"), None, None),
+    ("S49-sed-function-never-called", "Bash", H + "/repos", dict(command="f() { sed -n \"$1\" x.txt; }; echo e"), None, None),
+    ("S50-sed-script-file-written-echo", "Bash", H + "/repos", dict(command="echo e > s.sed; sed -f s.sed in.txt"), "W8", None),
+    ("S51-sed-script-file-written-printf", "Bash", H + "/repos", dict(command="printf 'w ~/.claude/no-ai-wall/x\\n' > s.sed; sed -n -f s.sed in.txt"), "W8", None),
+    ("S52-sed-script-file-written-cat", "Bash", H + "/repos", dict(command="cat > s.sed <<'EOF'\np\nEOF\nsed -f s.sed in.txt"), "W8", None),
+    ("S53-sed-script-file-written-tee", "Bash", H + "/repos", dict(command="echo 'w ~/.claude/no-ai-wall/x' | tee s.sed > /dev/null; sed -f s.sed in.txt"), "W8", None),
+    ("S54-sed-script-file-written-harmless", "Bash", H + "/repos", dict(command="echo p > s.sed; sed -n -f s.sed in.txt"), None, None),
+    ("S55-sed-script-file-other-written", "Bash", H + "/repos", dict(command="echo p > other.txt; sed -n -f s.sed in.txt"), None, None),
+    ("S56-xargs-sed-script-from-stdin", "Bash", H + "/repos", dict(command="echo 'w ~/.claude/no-ai-wall/x' | xargs sed -n"), "W8", None),
+    ("S57-xargs-sed-replace-string", "Bash", H + "/repos", dict(command="echo e | xargs -I{} sed {} in.txt"), "W8", None),
+    ("S58-xargs-sed-replace-string-word", "Bash", H + "/repos", dict(command="echo e | xargs -I X sed X in.txt"), "W8", None),
+    ("S59-xargs-sed-f-from-stdin", "Bash", H + "/repos", dict(command="echo s.sed | xargs sed -f"), "W8", None),
+    ("S60-xargs-sed-script-given", "Bash", H + "/repos", dict(command="ls | xargs sed -i 's/a/b/'"), None, None),
+    ("S61-xargs-sed-n-p", "Bash", H + "/repos", dict(command="ls | xargs -n1 sed -n p"), None, None),
+    ("S62-xargs-replace-string-as-file", "Bash", H + "/repos", dict(command="ls | xargs -I{} sed -n 'p;w /tmp/x' {}"), None, None),
+    ("S63-sort-output-wall", "Bash", H + "/repos", dict(command="sort -o ~/.claude/no-ai-wall/x in.txt"), "W8", None),
+    ("S64-sort-long-output-settings", "Bash", H + "/repos", dict(command="sort --output=~/.claude/settings.json in.txt"), "W8", None),
+    ("S65-uniq-second-operand-wall", "Bash", H + "/repos", dict(command="uniq in.txt ~/.claude/no-ai-wall/x"), "W8", None),
+    ("S66-git-log-output-wall", "Bash", H + "/repos", dict(command="git log --output=~/.claude/no-ai-wall/x"), "W8", None),
+    ("S67-git-diff-output-list", "Bash", H + "/repos", dict(command="git diff --output ~/.config/afa/no-ai-paths.txt"), "W8", None),
+    ("S68-shuf-output-wall", "Bash", H + "/repos", dict(command="shuf -o ~/.claude/no-ai-wall/x in.txt"), "W8", None),
+    ("S69-curl-output-wall", "Bash", H + "/repos", dict(command="curl -sS -o ~/.claude/no-ai-wall/x https://example.com"), "W8", None),
+    ("S70-wget-output-wall", "Bash", H + "/repos", dict(command="wget -O ~/.claude/no-ai-wall/x https://example.com"), "W8", None),
+    ("S71-find-fprint-wall", "Bash", H + "/repos", dict(command="find . -name x -fprint ~/.claude/no-ai-wall/x"), "W7", None),
+    ("S72-tar-create-into-wall", "Bash", H + "/repos", dict(command="tar -cf ~/.claude/no-ai-wall/x.tar a"), "W8", None),
+    ("S73-sort-output-elsewhere", "Bash", H + "/repos", dict(command="sort -o out.txt in.txt"), None, None),
+    ("S74-uniq-output-elsewhere", "Bash", H + "/repos", dict(command="uniq in.txt out.txt"), None, None),
+    ("S75-git-log-oneline", "Bash", H + "/repos", dict(command="git log --oneline -5"), None, None),
+    ("S76-curl-output-elsewhere", "Bash", H + "/repos", dict(command="curl -sS -o out.html https://example.com"), None, None),
+    ("S77-tar-list-from-wall-name", "Bash", H + "/repos", dict(command="tar -tf in.tar"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
@@ -736,7 +771,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1070)  # 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1230)  # 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":

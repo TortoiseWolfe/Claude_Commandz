@@ -565,7 +565,7 @@ def ansi_c(text):
     return _ANSI_ESC.sub(one, text)
 
 
-_VAR = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
+_VAR = re.compile(r"\$\{([A-Za-z_]\w*|\d+|[@*#])\}|\$([A-Za-z_]\w*|\d|[@*#])")
 NAMES_ONLY = {"ls", "du", "stat", "realpath", "readlink", "basename", "dirname", "test", "[", "[[", "echo", "printf", "cd", "pushd", "mkdir",
               "true", "false", "which", "type", "pwd"}
 FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-delete"}
@@ -640,12 +640,83 @@ def host_access_flag(args):
     return next((w for a, n in zip(args, args[1:] + [""]) for w in ((a,) if "=" in a else (a, a + "=" + n)) if HOST_ACCESS.fullmatch(w)), None)
 
 
+_OUT_SHORT = {"sort": "o", "shuf": "o", "curl": "oDc", "wget": "Ooa"}
+_OUT_LONG = {"sort": ("--output",), "shuf": ("--output",), "git": ("--output",), "wget": ("--output-document", "--output-file", "--append-output"),
+             "curl": ("--output", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr")}
+_FIND_OUT = {"-fprint", "-fprint0", "-fprintf", "-fls"}
+
+
+def output_options(prog, args):
+    """Issue 52, item 4: the words a program writes to through an output option of its own (sort -o, git log --output=F, curl -o, wget -O, find -fprint, tar
+    -cf, uniq IN OUT), which neither a redirect nor the writer list shows. A long option may be cut short to three letters or more, as these programs take it."""
+    out, letters, longs = [], _OUT_SHORT.get(prog, ""), _OUT_LONG.get(prog, ())
+    ops = [a for a in args if not a.startswith("-") or a == "-"]
+    if prog == "uniq":
+        return ops[1:]
+    if prog == "tar":
+        if ops and args[0] == ops[0] and re.fullmatch(r"[cru][A-Za-z]*f[A-Za-z]*", args[0]) and len(ops) > 1:
+            return [ops[1]]  # the old style: tar cf FILE ...
+        if any(a in ("--create", "--append", "--update") or (re.match(r"-[A-Za-z]*[cru]", a) and not a.startswith("--")) for a in args):
+            letters, longs = "f", ("--file",)  # only a tar that makes or adds to an archive writes the -f file
+    k = 0
+    while k < len(args):
+        a, k = args[k], k + 1
+        if a == "--":
+            break
+        if a.startswith("--") and len(a) > 2:
+            name, eq, val = a.partition("=")
+            if any(name == opt or (len(name) > 4 and opt.startswith(name)) for opt in longs):
+                if not eq and k < len(args):
+                    val, k = args[k], k + 1
+                out.append(val)
+        elif a.startswith("-") and len(a) > 1 and letters:
+            for j, ch in enumerate(a[1:], 1):
+                if ch in letters:
+                    val = a[j + 1:]
+                    if not val and k < len(args):
+                        val, k = args[k], k + 1
+                    out.append(val)
+                    break
+        elif prog == "find" and a in _FIND_OUT and k < len(args):
+            out.append(args[k])
+            k += 1
+    return out
+
+
+_XARGS_VALUE = set("nPLsdEaJ")
+_XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file")
+
+
+def xargs_command(words):
+    """-> (the command xargs runs, its replace string or None): xargs' own options are taken off the front, with the value each one carries."""
+    repl = None
+    while words and words[0].startswith("-") and words[0] != "-":
+        a, words = words[0], words[1:]
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name == "--replace":
+                repl = val or "{}"
+            elif name in _XARGS_LONG and not eq and words:
+                words = words[1:]
+        elif a[1] == "I":
+            repl, words = (a[2:], words) if a[2:] else ((words[0], words[1:]) if words else ("{}", words))
+        elif a[1] == "i":
+            repl = a[2:] or "{}"
+        elif a[1] in _XARGS_VALUE and len(a) == 2 and words:
+            words = words[1:]
+    return words, repl
+
+
 class Shell:
     """Reads one Bash command the way the wall needs: which words name a path, after cd, ~, $HOME, $PWD and plain NAME=value."""
 
     def __init__(self, paths, cwd, locked, depth=0):
         self.paths, self.cwd, self.locked, self.depth = paths, cwd, locked, depth
         self.vars = {}
+        self.funcs = {}  # function name -> the parts of its body, so a call reads the body again with the call's words as $1, $2 ... (issue 52)
+        self.written = {}  # file made earlier in this command -> the text put in it, or None when it cannot be told (issue 52)
 
     # -- words to paths --
     def word(self, w):
@@ -717,11 +788,56 @@ class Shell:
             parts = simple_commands(tokens(text))
         except ValueError:
             return None
-        stack = []
         self.alone = self.depth == 0 and len(parts) == 1 and not isinstance(parts[0], str)  # the whole text is one simple command: no ; && | ( ) around it
+        return self.walk(parts)
+
+    def function_body(self, parts, i):
+        """The parts of the function body a definition at parts[i] opens, as (name, body) or None: `f() { ...; }`, `f() ( ... )`, `function f { ...; }`."""
+        part, rest = parts[i], parts[i + 1:]
+        if part[:1] == ["function"] and len(part) >= 2:
+            name, first = part[1].split("(")[0], part[2:]
+            if rest and isinstance(rest[0], str) and rest[0].startswith("()") and not first:
+                rest = [rest[0][2:]] + rest[1:] if rest[0][2:] else rest[1:]
+            seq = ([first] if first else []) + rest
+        elif len(part) == 1 and re.fullmatch(r"[A-Za-z_][\w.:-]*", part[0]) and rest and isinstance(rest[0], str) and rest[0].startswith("()"):
+            name, seq = part[0], ([rest[0][2:]] if rest[0][2:] else []) + rest[1:]
+        else:
+            return None
+        mode = "{" if seq and not isinstance(seq[0], str) and seq[0][:1] == ["{"] else "(" if seq and isinstance(seq[0], str) and seq[0].startswith("(") else None
+        if mode is None:
+            return None
+        depth, body = 0, []
+        for q in seq:
+            body.append(q)
+            if mode == "(" and isinstance(q, str):
+                depth += q.count("(") - q.count(")")
+            elif mode == "{" and not isinstance(q, str):
+                depth += (q[:1] == ["{"]) - (q[:1] == ["}"])
+            if depth <= 0 and (mode == "{" or isinstance(q, str)):
+                break
+        return name, body
+
+    def call(self, name, args):
+        """A call of a function defined earlier in this command: its body is read again with the call's words as $1, $2, $@ and $*."""
+        vals = [self.word(a) for a in args]
+        sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
+        sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
+        sub.set_positionals(vals)
+        return sub.walk(self.funcs[name])
+
+    def set_positionals(self, vals):
+        for n in range(1, 10):
+            self.vars[str(n)] = vals[n - 1] if n <= len(vals) else ""
+        self.vars["@"] = self.vars["*"] = " ".join(vals) if None not in vals else None
+        self.vars["#"] = str(len(vals))
+
+    def walk(self, parts):
+        stack = []
         braces = []
         start = self.cwd  # where the current list began: a lone & runs the list before it in a background subshell, so a cd in it does not move this shell
-        for part in parts:
+        for at, part in enumerate(parts):
+            if not isinstance(part, str) and (fn := self.function_body(parts, at)) and self.depth <= 3:
+                self.funcs[fn[0]] = fn[1]
             if isinstance(part, str):
                 for n, ch in enumerate(part):
                     if ch == "(":
@@ -754,7 +870,12 @@ class Shell:
             i += 1
         words = words[i:]
         bare = i == 0 and bool(words) and os.path.basename(words[0]) not in WRAPPERS  # no NAME=value or wrapper in front of the program
+        via = None  # an xargs in front: its replace string ("" when it has none); what follows may be handed the words xargs reads
         while words and os.path.basename(words[0]) in WRAPPERS:
+            if os.path.basename(words[0]) == "xargs":
+                words, repl = xargs_command(words[1:])
+                via = repl or ""
+                continue
             words = words[1:]
             while words and (words[0].startswith("-") or _ASSIGN.match(words[0]) or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
                 words = words[1:]
@@ -763,6 +884,11 @@ class Shell:
         prog = os.path.basename(self.word(words[0]) or words[0])
         args = words[1:]
         plain = [a for a in args if not _is_redirect(a)]
+        if prog in self.funcs and self.depth <= 3:  # a function defined earlier in this command: its body is read with these words as $1, $2 ...
+            v = self.call(prog, plain)
+            if v:
+                return v
+        self.note_writes(prog, words, args)
         for n, w in enumerate(words[:-1]):  # a redirect opens, truncates or reads its file even when the command is a builtin that returns early below (blind review of this change)
             if w == "<" and (h := self.hit(words[n + 1])):
                 return ("W4", words[n + 1], h)
@@ -800,6 +926,8 @@ class Shell:
                 if re.fullmatch(r"[A-Za-z_]\w*", a):
                     self.vars[a] = None
             return None
+        if prog == "set" and "--" in plain:  # set -- A B: the words $1, $2 ... the commands after it read
+            self.set_positionals([self.word(a) for a in plain[plain.index("--") + 1:]])
         v = self.code_strings(prog, plain)
         if v:
             return v
@@ -810,7 +938,7 @@ class Shell:
                     return v
                 break
         if prog in ("sed", "gsed") or (prog == "busybox" and plain[:1] == ["sed"]):
-            v = self.sed_script(plain[1:] if prog == "busybox" else plain)
+            v = self.sed_script(plain[1:] if prog == "busybox" else plain, via)
             if v:
                 return v
         if not self.locked:
@@ -934,10 +1062,47 @@ class Shell:
                 return ("W5", s, h)
         return None
 
-    def sed_script(self, plain):
+    def note_writes(self, prog, words, args):
+        """Issue 52: the files this command makes or changes, and the text put in each when that is plain (echo or printf into a redirect), so a later
+        sed -f in the same command reads what was just written, not what was on the disk. Text that cannot be told is None."""
+        data, made, n = [], [], 0
+        while n < len(args):
+            w, n = args[n], n + 1
+            if _is_redirect(w):
+                if n < len(args) and ">" in w and "&" not in w:
+                    made.append((args[n], ">>" in w))
+                n += 1
+            else:
+                data.append(w)
+        text = None
+        if prog == "echo":
+            flags = [d for d in data if d.startswith("-") and set(d[1:]) <= set("neE") and len(d) > 1]
+            text = " ".join(d for d in data if d not in flags)
+            text = ansi_c(text) if any("e" in f for f in flags) else text
+        elif prog == "printf" and data and "%" not in data[0]:
+            text = ansi_c(" ".join(data))
+        for name, append in made:
+            p = self.path(name)
+            if not p:
+                continue
+            if text is None or (append and p not in self.written and os.path.lexists(p)):
+                self.written[p] = None
+            else:
+                prior = self.written.get(p) if append else ""
+                self.written[p] = None if prior is None and append and p in self.written else (prior + "\n" if prior else "") + text
+        ops = [d for d in data if not d.startswith("-") or d == "-"]
+        unknown = ops if prog == "tee" else ops[-1:] if prog in ("cp", "mv", "install", "ln", "rsync") else []
+        unknown += output_options(prog, data) if prog in _OUT_SHORT or prog in _OUT_LONG or prog in ("find", "tar", "uniq") else []
+        for name in unknown + [a[3:] for a in data if prog == "dd" and a.startswith("of=")]:
+            if p := self.path(name):
+                self.written[p] = None
+
+    def sed_script(self, plain, via=None):
         """Issue 52. W4 for an r or R file that is listed; W8 (until the kernel lock stands in) for a w or W file that is guarded, for an e command,
         and for a script read from stdin, which cannot be read here. A script file that exists is read like an inline script."""
         texts, files = sed_scripts(plain)
+        if via is not None and not self.locked and (not texts and not files or "" in texts or "" in files or (via and any(via in t for t in texts + files))):
+            return ("W8", "xargs sed", None)  # xargs hands sed its script (or its -f file) on the words it reads, which cannot be read here
         more = []
         for t in texts:  # a script held in a variable set earlier in the command, and a $'..' script (anywhere in the word) with its escapes made
             known = _VAR.sub(lambda m: self.vars.get(m.group(1) or m.group(2)) or m.group(0), t) if "$" in t and self.vars else t
@@ -949,6 +1114,13 @@ class Shell:
                     return ("W8", "sed -f " + f, None)
                 continue
             p = self.path(f)
+            if p in self.written:  # made earlier in this command: read what was put in it, not what the disk holds
+                if self.written[p] is None:
+                    if not self.locked:
+                        return ("W8", "sed -f " + f, None)
+                else:
+                    texts.append(self.written[p])
+                continue
             if not p or not os.path.lexists(p):  # unknown variable or a file not made yet: nothing to read, as everywhere in this module
                 continue
             try:
@@ -1001,6 +1173,7 @@ class Shell:
             targets += [(a, False) for a in ops]
         elif prog == "dd":
             targets += [(a[3:], False) for a in plain if a.startswith("of=")]
+        targets += [(w, False) for w in output_options(prog, plain)]  # sort -o, git log --output=F, curl -o, wget -O, find -fprint, tar -cf, uniq IN OUT
         for t, above in targets:
             p = self.path(t)
             g = p and guarded(p, above)
