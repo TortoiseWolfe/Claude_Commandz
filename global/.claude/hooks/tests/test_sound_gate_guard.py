@@ -242,6 +242,78 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.allowed(self.run_hook(cmd))
 
+    def test_a_message_held_in_a_variable_and_sent_to_a_lane_is_text(self):
+        # issue 521: the hub's own send, `msg="...never gh pr merge..."; lane.sh --send NAME "$msg Order: ..."`, was refused as a merge
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("msg=\"Do the merges yourself: gh pr update-branch 5 -R %s, then gh pr merge 5 -R %s. Never --auto.\"; "
+                    "~/.claude/scripts/lane.sh --send made-up-lane \"$msg Order: 5, then 6.\" 2>&1 | tail -1" % (STAGE, STAGE),
+                    "msg='gh pr merge 7 -R %s later'\n~/.claude/scripts/lane.sh --send made-up-lane \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7'; a='gh pr merge 8'; lane.sh --send one \"$msg\"; lane.sh --send two \"$a $msg\"",
+                    "note=\"run gh pr merge 7\"; echo \"$note\" >> /tmp/made-up-notes.md",
+                    "note='gh pr merge 7'; printf '%%s\\n' \"${note}\" >> /tmp/made-up-notes.md"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_variable_holding_merge_text_that_can_run_is_still_read_as_a_merge(self):
+        self.set_pr()
+        for cmd in ("msg='gh pr merge 7 -R %s'; $msg" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; ${msg}" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; echo ok; $msg --auto" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; eval \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; bash -c \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; echo \"$msg\" | sh" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; $msg" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; export msg; ./made-up-script.sh" % STAGE,
+                    "msg='$(gh pr merge 7 -R %s)'; echo \"${msg@P}\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; n=msg; echo \"${!n}\"; ${!n}" % STAGE,
+                    "msg=\"$(gh pr merge 7 -R %s)\"; lane.sh --send made-up-lane \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s' gh pr merge 7 -R %s" % (STAGE, STAGE),
+                    "msg='x'; gh pr merge 7 -R %s; lane.sh --send made-up-lane \"$msg\"" % STAGE,
+                    # security review of the first commit: a second variable hands the text on, the name is spelled in pieces, the value runs inside arithmetic,
+                    # a variable a program reads, a name used as a bare word
+                    "a='gh pr merge 7 -R %s'; b=\"$a\"; lane.sh --send made-up-lane \"$a\"; $b" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; e'v'al \"\\$m\"s'g'" % STAGE,
+                    "s'e't -a; msg='gh pr merge 7 -R %s'; ./made-up-script.sh" % STAGE,
+                    "msg='a[$(gh pr merge 7 -R %s)]'; echo \"$((msg))\"" % STAGE,
+                    "msg='a[$(gh pr merge 7 -R %s)]'; lane.sh --send made-up-lane 'x'; (( msg ))" % STAGE,
+                    "GIT_PAGER='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; git log" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; declare -n r=msg; $r" % STAGE,
+                    "printf -v x '%%s' 'gh pr merge 7 -R %s'; $x" % STAGE,
+                    # second review: strings side by side or a quoted command word spell eval and a name; $_ is the last argument of the line before
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; \"eval\" '$m'\"sg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; $'eval' '$m'sg" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; $_" % STAGE,
+                    # third review: pieces joined through an expansion, a quoted command word behind a prefix, $_ inside a string, a name reference to $_
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; command \"eval\" '$m'${e}'sg'" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ! \"eval\" '$msg'" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; x=\"$_\"; $x" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; n=_; ${!n}" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; declare -n r=_; $r" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ${_}" % STAGE,
+                    # fourth review: n in a later option word, a quoted option word, and the option list after a quoted word
+                    "echo 'gh pr merge 7 -R %s'; declare -r -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; declare '-n' r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; typeset -g -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; local -i -n r=_; $r" % STAGE,
+                    # fifth review: the option built at run time, so any declare, typeset or local counts
+                    "echo 'gh pr merge 7 -R %s'; o=-n; declare $o r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; declare $(echo -n) r=_; $r" % STAGE,
+                    # sixth review: the word declare itself built at run time, quoted, escaped or behind a prefix word
+                    "echo 'gh pr merge 7 -R %s'; d=declare; $d -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; ${d} -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; x=decl; ${x}are -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; \"$d\" -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; \\declare -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; command $d -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; builtin declare -n r=_; $r" % STAGE,
+                    # seventh review: the built word after ( or a time option, and any unquoted $ in the call
+                    "echo 'gh pr merge 7 -R %s'; d=declare; ( $d -n r=_; ( $r ) )" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; time -p $d -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; coproc ${d:-declare} -n r=_; $r" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
     def test_a_text_only_command_that_can_reach_a_shell_is_still_read_as_a_merge(self):
         self.set_pr()
         for cmd in ("echo 'gh pr merge 7 -R %s' | sh" % STAGE, "echo 'gh pr merge 7 -R %s' | bash -s" % STAGE,
