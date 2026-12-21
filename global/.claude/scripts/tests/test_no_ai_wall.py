@@ -167,6 +167,10 @@ CASES = [
     ("S13-sed-letter-e-in-text", "Bash", H + "/repos", dict(command="sed 's/a/e/;s/e/E/g;/e/p' in.txt"), None, None),
     ("S14-sed-w-elsewhere", "Bash", H + "/repos", dict(command="sed -n 'w out.txt' in.txt"), None, None),
     ("S15-sed-y-and-append", "Bash", H + "/repos", dict(command="sed -e 'y/abc/xyz/' -e '$!N' -e '/e/a\\\nhello e' in.txt"), None, None),
+    ("S17-sed-line-length-then-e", "Bash", H + "/repos", dict(command="sed --line-length 5 e in.txt"), "W8", None),
+    ("S18-gsed-e", "Bash", H + "/repos", dict(command="gsed '1e' in.txt"), "W8", None),
+    ("S19-busybox-sed-w-wall", "Bash", H + "/repos", dict(command="busybox sed 'w ~/.claude/no-ai-wall/x' in.txt"), "W8", None),
+    ("S20-sed-line-length-print", "Bash", H + "/repos", dict(command="sed -l 5 --line-length=7 -n p in.txt"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
@@ -249,6 +253,13 @@ class SedScripts(Fixture):
     def test_script_file_with_an_e_command_is_refused(self):
         p = self.script("s/a/b/\n1e\n")
         self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed --file=" + p + " in.txt")), "W8")
+
+    def test_script_file_that_is_a_directory_or_too_big_is_refused(self):
+        d = os.path.join(self.home, "repos", "dir.sed")
+        os.makedirs(d)
+        self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed -f " + d + " in.txt")), "W8")
+        big = self.script("p\n" + "#" * 300000)
+        self.assertEqual(self.rule("Bash", H + "/repos", dict(command="sed -f " + big + " in.txt")), "W8")
 
     def test_plain_script_file_still_runs(self):
         p = self.script("s/a/b/\n/x/d\n")
@@ -703,7 +714,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1040)  # 905 until issue 52 (a sed script is read for its r, w and e commands) took 134 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1050)  # 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":

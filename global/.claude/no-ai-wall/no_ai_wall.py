@@ -518,6 +518,8 @@ def sed_scripts(args):
         if a.startswith("--") and len(a) > 2:
             name, eq, val = a.partition("=")
             kind = texts if "--expression".startswith(name) and len(name) > 2 else files if "--file".startswith(name) else None
+            if "--line-length".startswith(name) and len(name) > 2 and not eq:
+                k += 1  # --line-length N: the number is not the script
             if kind is not None:
                 if not eq and k < len(args):
                     val, k = args[k], k + 1
@@ -789,8 +791,8 @@ class Shell:
                 if v:
                     return v
                 break
-        if prog == "sed":
-            v = self.sed_script(plain)
+        if prog in ("sed", "gsed") or (prog == "busybox" and plain[:1] == ["sed"]):
+            v = self.sed_script(plain[1:] if prog == "busybox" else plain)
             if v:
                 return v
         if not self.locked:
@@ -924,12 +926,16 @@ class Shell:
                     return ("W8", "sed -f " + f, None)
                 continue
             p = self.path(f)
+            if not p or not os.path.lexists(p):  # unknown variable or a file not made yet: nothing to read, as everywhere in this module
+                continue
             try:
-                if p and os.path.isfile(p) and os.path.getsize(p) <= 262144:
-                    with open(p, errors="replace") as fh:
-                        texts.append(fh.read())
-            except OSError:
-                pass
+                if not os.path.isfile(p) or os.path.getsize(p) > 262144:
+                    raise OSError
+                with open(p, errors="replace") as fh:
+                    texts.append(fh.read())
+            except OSError:  # there, but not a plain file we can read whole: it cannot be judged
+                if not self.locked:
+                    return ("W8", "sed -f " + f, None)
         for text in texts:
             for kind, name in sed_script_actions(text):
                 if kind == "r" and name and (h := self.hit(name)):
