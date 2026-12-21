@@ -44,6 +44,10 @@ _spec.loader.exec_module(sg)
     "ln -s ~ q; ln -s /work/q r; cat r/.c*/a*/g*/t*",
     "bash -c 'ln -s ~ q; cat q/.c*/a*/g*/t*'",
     "eval 'ln -s ~ q; cat q/.c*/a*/g*/t*'",
+    "sudo bash -c 'ln -s ~ q; cat q/.c*/a*/g*/t*'",
+    "bash -c 'ln -s ~ q'; cat q/.c*/a*/g*/t*",  # the link is made inside a quoted program, the glob is outside it
+    "ln -s ~ q; bash -c 'cat q/.c*/a*/g*/t*'",  # the link is outside, the glob inside the quoted program
+    "env sh -c 'cp -rs ~ q'; cat q/.c*/a*/g*/t*",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True
@@ -59,6 +63,8 @@ def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     "git log --oneline -3 && ls docs/*.md",
     "ln -s /usr/share/doc d && ls d/*/copyright",
     "ln x y",  # a hard link
+    "bash -c 'cp -r a b'; ls docs/*.md",  # a copy, not a link
+    "bash -c 'echo hi'; ls docs/*.md",
 ])
 def test_prose_and_harmless_links_are_not_read(cmd):
     assert sg._link_made_then_glob(cmd) is False

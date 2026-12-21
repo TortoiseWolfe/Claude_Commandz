@@ -7516,15 +7516,18 @@ def _link_made_then_glob(cmd):
             words.pop(0)
         if words and words[-1].endswith((")", "}")) and re.match(r"\s*[({]", seg):
             words[-1] = words[-1].rstrip(")}")  # (ln -s ~ q): the closing bracket is not part of the name
-        if words and os.path.basename(words[0]) in ("command", "builtin", "exec", "env", "sudo", "nice", "nohup", "time", "stdbuf", "doas", "ionice", "setsid", "timeout", "xargs"):
-            for i, w in enumerate(words[:10]):  # a wrapper in front of the maker (command ln -s ..., env X=1 ln -s ...): read from the maker's word on
-                if os.path.basename(w) in ("ln", "cp"):
+        if words and os.path.basename(words[0]) in _HEAD_WRAPPER_NAMES | _WRAPPERS:
+            for i, w in enumerate(words[:12]):  # a wrapper in front of the maker or the shell (command ln -s ..., env X=1 ln -s ..., sudo bash -c ...): read from that word on
+                if os.path.basename(w) in ("ln", "cp", "bash", "sh", "zsh", "dash", "ksh", "eval"):
                     words = words[i:]
                     break
         if words and os.path.basename(words[0]) in ("bash", "sh", "zsh", "dash", "ksh", "eval"):
-            for w in words[1:]:  # bash -c 'ln -s ~ q; cat q/*/..': the quoted program is read the same way
-                if re.search(r"(?<![\w.-])(?:ln|cp)(?![\w-])|symlink", w, re.I) and _link_made_then_glob(w):
-                    return True
+            for w in words[1:]:  # bash -c 'ln -s ~ q; cat q/*/..': the quoted program is read the same way, and as a maker of unknown name for the words that follow it
+                if re.search(r"(?<![\w.-])ln(?![\w-])|symlink|(?<![\w.-])cp(?:\s[^;|&]*?)?\s-(?:-symbolic|[A-Za-z]*s)", w, re.I):
+                    if _link_made_then_glob(w):
+                        return True
+                    makers.append((k, None, True))
+                    break
         parsed.append(words)
         if not words:
             continue
@@ -7554,7 +7557,7 @@ def _link_made_then_glob(cmd):
     for k, name, _ in makers:
         for words in parsed[k + 1:]:
             for j, w in enumerate(words):
-                if _link_word_globs(w, name):
+                if _link_word_globs(w, name) or (re.search(r"\s", w) and any(_link_word_globs(p, name) for p in w.split())):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
                     return True
                 if w in ("cd", "pushd") and j + 1 < len(words) and (name is None or fnmatch.fnmatchcase(name, words[j + 1].rstrip("/")) or words[j + 1].rstrip("/") == name):
                     if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
