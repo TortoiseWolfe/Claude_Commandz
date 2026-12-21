@@ -267,4 +267,7 @@ jobs:
         run: node test-a11y.js
       - name: run contrast unit tests
         working-directory: lane-board/site
-        run: node test-contrast.js
+        run: |
+          # The selftest proves the test reads both themes and reads colours from board.css; then the real rows run.
+          node test-contrast.js --selftest
+          node test-contrast.js
