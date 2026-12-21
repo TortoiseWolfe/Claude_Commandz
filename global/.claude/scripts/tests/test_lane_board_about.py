@@ -108,13 +108,16 @@ def listed_nothing(case, root, lines=""):
     """A readable no-AI list in the made-up home, read by the wall's own reader; the machine's root copy is never looked at."""
     path = Path(root) / "no-ai-paths.txt"
     path.write_text(lines)
-    wall = a.wall_module()
+    wall = a.load_wall()
+    real_loader = a.load_wall
+    a.load_wall = lambda: wall          # one module for the whole test, so the made-up root list below holds
     real_root_list = wall.ROOT_LIST
     wall.ROOT_LIST = str(Path(root) / "no-root-copy")
     os.environ["NO_AI_PATHS_FILE"] = str(path)
 
     def undo():
         wall.ROOT_LIST = real_root_list
+        a.load_wall = real_loader
         os.environ.pop("NO_AI_PATHS_FILE", None)
 
     case.addCleanup(undo)
@@ -252,6 +255,62 @@ class RefusalTest(unittest.TestCase):
     def test_copy_file_without_a_check_copies_nothing(self):
         path = self.plain()
         self.assertEqual(a.copy_file(str(path), self.web, [self.root], lambda t, n: (t, 0)), "")
+
+
+class CopyNoAiListTest(unittest.TestCase):
+    """Issue 550: copy_file() must not copy out of a folder on the no-AI list (the copy lands where the wall's path rules no longer cover it)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.repo = self.root / "repo"
+        (self.repo / "members").mkdir(parents=True)
+        (self.repo / "docs").mkdir()
+        self.listed = self.repo / "members" / "roster.txt"
+        self.listed.write_text("a name and a phone number\n")
+        self.plain = self.repo / "docs" / "notes.txt"
+        self.plain.write_text("ordinary notes\n")
+        self.dest = self.root / "out"
+        self.listfile = self.root / "no-ai-paths.txt"
+        self.listfile.write_text("%s\n" % (self.repo / "members"))
+        self.scrub = lambda text, level=2: (text, 0)
+        self._saved = a.no_ai_list
+        self.addCleanup(setattr, a, "no_ai_list", self._saved)
+
+    def use_list(self, path):
+        wall = a.load_wall()
+        self.assertIsNotNone(wall, "the wall's list reader must load from this repo")
+        a.no_ai_list = lambda: wall.load_paths(path=str(path))
+
+    def copy(self, src):
+        return a.copy_file(str(src), self.dest, [self.repo], self.scrub, {}, allow=lambda path: True)
+
+    def test_a_file_inside_a_listed_folder_is_not_copied(self):
+        self.use_list(self.listfile)
+        self.assertEqual(self.copy(self.listed), "")
+        self.assertFalse(self.dest.exists() and any(self.dest.iterdir()))
+
+    def test_a_file_outside_the_listed_folder_is_still_copied(self):
+        self.use_list(self.listfile)
+        self.assertEqual(self.copy(self.plain), "notes.txt")
+        self.assertEqual((self.dest / "notes.txt").read_text(), "ordinary notes\n")
+
+    def test_an_unreadable_list_copies_nothing(self):
+        bad = self.root / "bad.txt"
+        bad.write_text("not an absolute path\n")
+        self.use_list(bad)
+        self.assertEqual(self.copy(self.plain), "")
+        self.assertEqual(self.copy(self.listed), "")
+
+    def test_a_list_that_cannot_be_loaded_copies_nothing(self):
+        a.no_ai_list = lambda: None
+        self.assertEqual(self.copy(self.plain), "")
+        self.assertFalse(self.dest.exists() and any(self.dest.iterdir()))
+
+    def test_a_missing_list_copies_nothing(self):
+        self.use_list(self.root / "no-such-list.txt")
+        self.assertEqual(self.copy(self.plain), "")
 
 
 class BuildTest(unittest.TestCase):
