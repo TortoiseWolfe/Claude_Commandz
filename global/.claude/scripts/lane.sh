@@ -18,12 +18,14 @@
 # claude.ai connectors (Gmail, Calendar) may not load under API-key auth, so email lanes
 # stay on the subscription.
 #
-# Console routing (17 Dec 2026): a Claude lane that needs no connector goes to --console --headless by itself, when the Console probe
-# (console_probe.py, answer cached 5 minutes in ~/.claude/state/console-probe-cache) says the key has credit. "No connector" is the same test
-# lane_connectors applies: not named *-mail, no Gmail, Calendar or Drive words in the prompt, no --connectors. Not routed: --console or --headless
-# given, --interactive (a lane the hub will type into), --engine other than claude, cc-local, a --restart of a lane whose last row was
-# subscription. AFA_CONSOLE_ROUTE=off (or 0) turns it off. Nothing in lane.sh paces subscription starts: that rule is the hub's, so a
-# Console lane is outside it by running on the Console key.
+# Console routing (17 Dec 2026; by the weekly gauge since 21 Dec 2026): a Claude lane runs on the weekly plan while the week has room. It goes to
+# --console --headless by itself only when console_route_gauge.py says the current pace passes 95% before the weekly reset, it needs no
+# connector, and the Console probe (console_probe.py, answer cached 5 minutes in ~/.claude/state/console-probe-cache) says the key has credit.
+# "No connector" is the same test lane_connectors applies: not named *-mail, no Gmail, Calendar or Drive words in the prompt, no --connectors.
+# Not routed: --console or --headless given, --interactive (a lane the hub will type into), --engine other than claude, cc-local, a --restart
+# of a lane whose last row was subscription, a stale or unreadable gauge, the first 24 hours after a reset. AFA_CONSOLE_ROUTE=off (or 0) turns
+# it off. Each Claude start prints "billing: ..." and keeps that line in route.txt beside the lane's report. Nothing in lane.sh paces
+# subscription starts: that rule is the hub's, so a Console lane is outside it by running on the Console key.
 #
 # --headless (only with --console): no interactive session; interactive Claude Code on Console
 # credits gets a 400, but claude -p works. The window runs
@@ -365,8 +367,10 @@ repository run inside lane_container.sh (a container with only the worktree and 
 and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
 --headless is only for Claude with --console.
 --interactive keeps a Claude lane in a window on the subscription, for a lane the hub will type into. Without it, a Claude lane that needs no connector (not named
-*-mail, no Gmail, Calendar or Drive in the prompt, no --connectors) is started as --console --headless when the Console key answers (console_probe.py, cached 5 minutes);
-AFA_CONSOLE_ROUTE=off turns that off. A --restart of a lane whose last row was on the subscription stays there.
+*-mail, no Gmail, Calendar or Drive in the prompt, no --connectors) is started as --console --headless only when the weekly gauge shows the current pace passing 95%
+before the reset (console_route_gauge.py) and the Console key answers (console_probe.py, cached 5 minutes). Otherwise, and when the gauge is stale (over 30 minutes) or
+unreadable, or in the first 24 hours after a reset, it starts on the weekly plan. The start says which and why. AFA_CONSOLE_ROUTE=off turns the route off. A --restart of
+a lane whose last row was on the subscription stays there.
 No-AI wall (issue 228): every engine, claude and --console included, is refused when the folder, any --add-dir or the prompt file sits under a path in
 ~/.config/afa/no-ai-paths.txt (private list; a missing list means the wall is off, an unreadable one refuses everything). --allow-client does not
 override it. --clean-room <scratch-dir> starts the lane in that scratch folder instead of <dir>, and only when the scratch folder and the prompt file
@@ -2109,6 +2113,7 @@ if [ "$mode" = status ]; then
       case "${b:-subscription}" in codex|copilot|agy|opencode|local) cn="n/a" ;; *) if [ -z "$row" ]; then cn="?"; else cn="${conn:--}"; [ "$cn" = - ] && cn=on; fi ;; esac
       [ -z "$why" ] || printf '    report stale: %s\n' "$([ "$why" = input ] && echo 'the lane got input after report.md was written; the report is not its last word' || echo 'a background job it started has not finished')"
       printf '    dir:%s model:%s effort:%s connectors:%s%s%s%s context:%s start:%s engine/billing:%s session:%s %s\n' "${dir:-?}" "${m:-?}" "${eff:-?}" "$cn" "$([ "${pm:--}" = - ] || printf ' project-mcp:%s' "$pm")" "$([ "${ad:--}" = - ] || printf ' add-dirs:%s' "$ad")" "$([ "${rd:--}" = - ] || printf ' read-dirs:%s' "$rd")" "$ctx" "$sload" "${b:-subscription}" "$([ "${id:--}" = - ] && echo unknown || echo "$id")" "$extra"
+      if [ -n "${rep:-}" ] && [ -s "$(dirname "$rep")/route.txt" ]; then printf '    %s\n' "$(head -n 1 "$(dirname "$rep")/route.txt" | cut_chars 220)"; fi
       # A hand-off newer than the report (or with no report) is the lane's latest word: show its Done and Next first lines, read by the
       # same rules as hub_digest.py, so a recycled lane's state is visible here without opening its folder.
       if [ -n "${rep:-}" ] && [ -s "$(dirname "$rep")/handoff.md" ] && { [ ! -e "$rep" ] || [ "$(dirname "$rep")/handoff.md" -nt "$rep" ]; }; then
@@ -3340,7 +3345,7 @@ if [ "$mode" = update ]; then
   esac
   # The restart, built from the row. Its prompt is a note stored beside the original prompt.md.
   ra=(--restart)
-  [ "${b:-}" = console ] && ra+=(--console)
+  if [ "${b:-}" = console ]; then ra+=(--console); export AFA_ROUTE_CARRIED=1; fi   # so the billing line does not call it a forced start
   [ -n "${eff:-}" ] && [ "$eff" != - ] && ra+=(--effort "$eff")
   [ "${conn:-}" = off ] && ra+=(--no-connectors) || ra+=(--connectors)
   [ -n "${ent:-}" ] && [ "$ent" != - ] && ra+=(--allow-high-tier "$ent")
@@ -3521,6 +3526,11 @@ if [ "$mode" = resume ]; then
   lock_lane_worktree "$dir" "$name"
   pane_ready_for_start "$SESSION:$name" || exit 1
   send_start_line "$SESSION:$name" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" "$cmd"
+  if [ "$cc_local" != 1 ] && [ -n "${rep:-}" ] && [ -d "$(dirname "$rep")" ]; then
+    route_line="billing: $([ "$console" = 1 ] && echo 'Console key' || echo 'weekly plan'), because a resume keeps what the lane started on."
+    echo "$route_line"
+    [ "$dry" = 1 ] || printf '%s\n' "$route_line" >"$(dirname "$rep")/route.txt" 2>/dev/null || true
+  fi
   echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$cc_local" = 1 ] && echo cc-local || { [ "$console" = 1 ] && echo console || echo subscription; }))"
   exit 0
 fi
@@ -3671,17 +3681,56 @@ console_probe_ok() {
   if [ "$dry" != 1 ]; then mkdir -p "$(dirname "$cache")" 2>/dev/null && printf '%s %s\n' "$now" "$ok" >"$cache" 2>/dev/null; fi
   [ "$ok" = 1 ]
 }
-# console_autoroute <name> <prompt-file> <previous index row or empty>: sets console=1 headless=1 when this start qualifies.
+# By the weekly gauge since 21 Dec 2026 (Jonathan: "Use the weekly plan, not the paid Console key."): a lane that could use either goes to the
+# Console only when console_route_gauge.py says the current pace passes 95% before the reset. A stale or unreadable gauge is the weekly plan, and
+# it is said: a TELL JONATHAN line, a Windows notification, and the reason on the lane's row (route.txt beside its report).
+# route_say <plan|console> <why>: route_line is what this start used and why, in one line.
+route_line=; route_tell=
+route_say() {
+  local used="weekly plan"
+  [ "$1" != console ] || used="Console key"
+  route_line="billing: $used, because $2."
+}
+# console_autoroute <name> <prompt-file> <previous index row or empty>: sets console=1 headless=1 when this start qualifies, and route_line for
+# every Claude start.
 console_autoroute() {
   [ "$engine" = claude ] && [ "$cc_local" != 1 ] && [ "$mode" = start ] || return 0
-  [ "$console" = 0 ] && [ "$headless" = 0 ] && [ "$interactive" = 0 ] || return 0
-  case "$(printf %s "${AFA_CONSOLE_ROUTE:-}" | tr '[:upper:]' '[:lower:]')" in off|0) return 0 ;; esac
-  [ "$(lane_connectors "$1" "$2")" = off ] || return 0
+  if [ "$console" = 1 ]; then
+    if [ "${AFA_ROUTE_CARRIED:-}" = 1 ]; then route_say console "an update restart keeps what the lane was on"; else route_say console "--console was given"; fi
+    return 0
+  fi
+  if [ "$interactive" = 1 ]; then route_say plan "--interactive was given"; return 0; fi
+  case "$(printf %s "${AFA_CONSOLE_ROUTE:-}" | tr '[:upper:]' '[:lower:]')" in off|0) route_say plan "AFA_CONSOLE_ROUTE turns the Console route off"; return 0 ;; esac
+  if [ "$(lane_connectors "$1" "$2")" != off ]; then route_say plan "it needs Gmail, Calendar or Drive (or --connectors was given)"; return 0; fi
   # A restart of a lane that was a subscription window keeps its window: the hub may be typing into it.
-  if [ "$restart_opt" = 1 ] && [ -n "${3:-}" ] && [ "$(cut -f5 <<<"$3")" = subscription ]; then return 0; fi
-  console_probe_ok || return 0
+  if [ "$restart_opt" = 1 ] && [ -n "${3:-}" ] && [ "$(cut -f5 <<<"$3")" = subscription ]; then
+    route_say plan "this restarts a lane that was on the weekly plan"; return 0
+  fi
+  local out where= tell= why= keep=()
+  [ "$dry" = 1 ] || keep=(--write)
+  out="$(timeout 20 python3 -I "$SCRIPT_DIR/console_route_gauge.py" ${keep[@]+"${keep[@]}"} 2>/dev/null)" || out=
+  IFS="$TAB" read -r where tell why <<<"$out"
+  case "$where" in plan|console) ;; *) where=plan; tell=tell; why="the weekly gauge cannot be read (console_route_gauge.py did not answer)" ;; esac
+  [ "$tell" != tell ] || route_tell="$why"
+  if [ "$where" = plan ]; then route_say plan "$why"; return 0; fi
+  if ! console_probe_ok; then route_say plan "the Console did not answer, although $why"; return 0; fi
   console=1; headless=1
+  route_say console "$why"
   echo "# routed to the Console key, headless: $1 needs no connector and the Console answered. --interactive keeps the subscription window; AFA_CONSOLE_ROUTE=off turns this off."
+}
+# route_write <lane folder>: the start's line goes beside the lane's report, where lane.sh --status and the lane board read it. A start on another
+# engine uses neither, so an older line in a reused folder is removed.
+route_write() {
+  if [ -n "$route_line" ]; then
+    if [ "$dry" = 1 ]; then echo "# would write $1/route.txt: $route_line"; else printf '%s\n' "$route_line" >"$1/route.txt" 2>/dev/null || true; fi
+  elif [ "$dry" != 1 ]; then rm -f -- "$1/route.txt"
+  fi
+}
+# route_alarm <name>: the lane is running on the weekly plan without a gauge reading; a Windows notification says so.
+route_alarm() {
+  [ -n "$route_tell" ] && [ "$dry" != 1 ] || return 0
+  timeout 30 python3 "${AFA_ROUTE_TRAY:-$SCRIPT_DIR/openclaw_tray.py}" notify "Weekly gauge not read" "$1 started on the weekly plan: $route_tell" >/dev/null 2>&1 ||
+    echo "the Windows notification about the gauge did not go out; tell him yourself" >&2
 }
 
 [ $# -eq 4 ] || { usage >&2; exit 1; }
@@ -3741,6 +3790,8 @@ if [ -n "$prev_row" ]; then
   [ "$hand" = "$prev_dir" ] && { prev_rk="$(cut -f12 <<<"$prev_row")"; prev_ad="$(cut -f15 <<<"$prev_row")"; prev_rd="$(cut -f16 <<<"$prev_row")"; prev_pm="$(cut -f14 <<<"$prev_row")"; }
 fi
 console_autoroute "$name" "$prompt" "$prev_row"
+[ -z "$route_line" ] || echo "$route_line"
+[ -z "$route_tell" ] || echo "TELL JONATHAN: $name starts on the weekly plan without a gauge reading: $route_tell."
 rd_start=-
 if [ "$engine" = local ]; then
   rd_start="$(rd_merge "${prev_rd:--}" ${read_dirs_new[@]+"${read_dirs_new[@]}"})"
@@ -4121,8 +4172,11 @@ if [ "$dry" = 0 ]; then
   lane_row="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date +%F)" "$name" "$dir" "$model" \
     "$lane_billing" "$hprompt" "$report" "${sid:--}" "$start_epoch" "$eff" "$conn" "${rk:--}" "$lane_ent" "$pm_start" "$ad_start")"
   [ "$rd_start" = - ] || lane_row+="$(printf '\t%s' "$rd_start")"
+  route_write "$hand"   # before the row: a new row is what makes the lane board read the lane again
   index_append "$lane_row"
+  route_alarm "$name"
 else
+  route_write "$hand"
   echo "# would append a row to $INDEX"
 fi
 

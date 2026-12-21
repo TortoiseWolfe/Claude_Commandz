@@ -325,6 +325,7 @@ function tile(row, state, asked) {
   if (row.machine) meta.append(el("span", "mach", row.machine), document.createTextNode(" · "));
   meta.append(document.createTextNode([row.repo, row.model].filter(Boolean).join(" · ")));
   t.append(meta);
+  if (row.route) t.append(el("div", "meta", row.route));   // weekly plan or Console key, and why, as lane.sh wrote it at the start
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
   for (const item of asked || []) t.append(askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
@@ -466,6 +467,7 @@ function fillLaneTip(target, d) {
   add("Repo", row.repo || "unknown");
   add("Model", [row.model, row.engine].filter(v => v && v !== "unknown").join(" · ") || "unknown");
   add("Reported", row.report_time ? ageText(row.report_time) : "never");
+  if (row.route) add("Billing", row.route.replace(/^billing: /, ""));
   if (d.state === "blocked") {
     const n = nextFor(row);
     add("What blocks it", (n.blocker || BLOCKER_UNKNOWN) + (n.cause ? " (" + n.cause + ")" : ""));
