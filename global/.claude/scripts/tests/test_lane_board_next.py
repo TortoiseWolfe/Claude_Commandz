@@ -326,6 +326,15 @@ class OneLine1ReaderTest(unittest.TestCase):
             old_guarded = (text or "").splitlines()[0] if text else ""
             self.assertEqual(n.line1_of(text), old_guarded, repr(text))
 
+    def test_parse_reads_line_1_through_line1_of_not_its_own_cut(self):
+        real = n.line1_of
+        try:
+            n.line1_of = lambda text: "usage limit reached"
+            self.assertEqual(n.parse("BLOCKED | something else\nNext: wait\n")["cause"], "An engine is out of usage or a model is missing")
+        finally:
+            n.line1_of = real
+        self.assertEqual(n.parse("BLOCKED | something else\nNext: wait\n")["cause"], "Other")
+
     def test_no_script_cuts_line_1_out_a_second_way(self):
         self.assertEqual(scripts_that_cut_line_1_themselves(SCRIPTS), [])
 

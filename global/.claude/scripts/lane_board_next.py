@@ -190,7 +190,7 @@ def line1_fields(line1):
 
 def _parse_body(text):
     lines = text.splitlines()
-    line1 = lines[0] if lines else ""
+    line1 = line1_of(text)  # the one place that cuts line 1 out of a report (issue 20)
     out = {"next": "unknown (the report does not say)", "who": "unknown", "link": find_link(lines), "cause": cause_of(line1), "recheck": ""}
     found = None
     for line in lines[1:]:

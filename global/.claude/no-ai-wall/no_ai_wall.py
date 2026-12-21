@@ -589,14 +589,24 @@ class Shell:
             return None
         stack = []
         self.alone = self.depth == 0 and len(parts) == 1 and not isinstance(parts[0], str)  # the whole text is one simple command: no ; && | ( ) around it
+        braces = []
+        start = self.cwd  # where the current list began: a lone & runs the list before it in a background subshell, so a cd in it does not move this shell
         for part in parts:
             if isinstance(part, str):
-                for ch in part:
+                for n, ch in enumerate(part):
                     if ch == "(":
-                        stack.append((self.cwd, dict(self.vars)))
+                        stack.append((self.cwd, dict(self.vars), start))
                     elif ch == ")" and stack:
-                        self.cwd, self.vars = stack.pop()
+                        self.cwd, self.vars, start = stack.pop()
+                    elif ch in ";\n":
+                        start = self.cwd
+                    elif ch == "&" and part[n - 1:n] not in ("&", "|") and part[n + 1:n + 2] != "&":
+                        self.cwd = start  # a lone & (not && or |&)
                 continue
+            if part[:1] == ["{"]:
+                braces.append(start)  # a group's own ; lists end at its }, where the list that held it is back
+            elif part[:1] == ["}"] and braces:
+                start = braces.pop()
             v = self.command(part)
             if v:
                 return v
@@ -638,6 +648,12 @@ class Shell:
             return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
+            if len(ops) > 1:  # a second operand: bash fails the cd (or an empty expansion lets it work), so the shell may stay where it was; a folder the wall guards or holds one in is taken as entered
+                if self.risky(ops[0]):
+                    if not self.locked and self.cwd and (g := guarded(self.cwd, above=True)):
+                        return ("W8", self.cwd, g)  # the start folder is itself guarded: a failed cd leaves the next write there; above: it may hold a guarded folder
+                    self.cwd = self.path(ops[0])
+                return None
             self.cwd = home() if not ops else (None if ops[0] == "-" else self.path(ops[0]))
             return None
         if prog == "popd":
