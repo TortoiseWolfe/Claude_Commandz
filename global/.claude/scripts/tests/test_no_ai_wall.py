@@ -146,6 +146,9 @@ CASES = [
     ("X29-semicolon-cd-write-elsewhere", "Bash", H + "/.claude/no-ai-wall", dict(command="cd /tmp; echo x > a"), None, None),
     ("X30-background-then-cd-write-elsewhere", "Bash", H + "/.claude/no-ai-wall", dict(command="sleep 1 & cd /tmp && echo x > a"), None, None),
     ("X31-same-list-cd-before-background-write", "Bash", H + "/repos", dict(command="cd " + H + "/.claude/no-ai-wall && echo x > a &"), "W8", None),
+    ("X32-subshell-cd-then-background-write", "Bash", H + "/.claude/no-ai-wall", dict(command="(cd /tmp; true) & echo x > a"), "W8", None),
+    ("X33-cd-extra-operand-holds-protected", "Bash", H + "/repos", dict(command="cd " + H + "/.claude $X; echo x > no-ai-wall/a"), "W8", None),
+    ("X34-cd-extra-operand-from-protected", "Bash", H + "/.claude/no-ai-wall", dict(command="cd " + H + "/.claude $X; echo x > a"), "W8", None),
 ]
 
 
@@ -647,7 +650,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 900)  # 890 until issue 45 (a background & and a second cd operand) took 9 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 905)  # 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
