@@ -1632,6 +1632,26 @@ def _split_with_subs_masked(seg):
         return None
 
 
+def _literal_vars_before(segs, ops, k, literal_vars):
+    """The part of literal_vars that is already assigned when segment k runs (issue 49, follow-up to the review of PR 415): a name counts only when an earlier segment is
+    a plain top-level assignment of it (NAME=.. alone, or after export/declare/local/readonly/typeset and other assignments) and everything between that segment and
+    k is ; a newline or && (a pipe, an &, || or a group start/end in between, or an assignment that stands in a subshell, a function body, a compound command or quoted
+    text, is not the shell that runs segment k). _literal_path_vars already limits the map to a name assigned once to a literal folder; this only places it."""
+    if not literal_vars:
+        return literal_vars
+    keep = {}
+    for name, value in literal_vars.items():
+        pat = re.compile(r"\s*(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?(?:[A-Za-z_]\w*=\S*\s+)*" + re.escape(name) + r"=")
+        for j in range(k - 1, -1, -1):
+            if not pat.match(segs[j]):
+                continue
+            between = "".join(ops[j + 1:k + 1])
+            if re.fullmatch(r"(?:;|\n|&&)+", between):
+                keep[name] = value
+            break
+    return keep
+
+
 def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_vars=None):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
@@ -1662,7 +1682,7 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
                 words = words[j + 1:]
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
-            if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i, literal_vars):
+            if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i, _literal_vars_before(segs, ops, k, literal_vars)):
                 # a shell script file named in a write of the same text (> f.sh, tee, cp, mv, ln, install, dd, sed -i, a heredoc) may be the very text an echo wrote:
                 # the shell keeps its strict reading then (python's file has always had the one hole noted above; a shell's is closed)
                 if not (os.path.basename(words[i]) in ("bash", "sh") and re.search(r">[^;&|\n]*\.sh\b|\b(?:tee|cp|mv|ln|install|dd|rsync|curl|wget)\b[^;&|\n]*\.sh\b|\bsed\s+(?:-\w*i|--in-place)|<<", text)):
