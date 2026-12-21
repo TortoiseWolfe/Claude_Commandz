@@ -4,6 +4,12 @@
     python3 ~/.claude/scripts/twilio_sign_in.py ident [screenshot.png]
         Opens a tab through the browser's own /json/new, types his address into https://www.twilio.com/login (and
         nowhere else), presses Continue, and prints what the next page offers (text and buttons, addresses masked).
+    python3 ~/.claude/scripts/twilio_sign_in.py ident --page sendgrid [screenshot.png]
+        Same, on https://login.sendgrid.com/login/identifier, into input[name=username]. Runs only while
+        ~/.config/afa/identity-guard.json holds "twilio_sign_in_pages": ["sendgrid"]; without that key it prints a
+        BLOCKED line and exits non-zero before it opens a tab or reads his address. --page twilio is the default.
+    python3 ~/.claude/scripts/twilio_sign_in.py pages
+        Prints which pages ident may use right now. Opens no tab and reads no address.
     python3 ~/.claude/scripts/twilio_sign_in.py click "<button or link text>" [screenshot.png]
         On the tab ident left open, presses the ONE control whose text matches (case-insensitive, whole text), for
         example "Forgot password" or "Use authenticator", and prints the next page the same way.
@@ -27,6 +33,8 @@ import websockets
 
 BASE = "http://127.0.0.1:9334"
 LOGIN = "https://www.twilio.com/login"
+SENDGRID_LOGIN = "https://login.sendgrid.com/login/identifier"
+GUARD_CONFIG = os.path.expanduser("~/.config/afa/identity-guard.json")
 STATE = os.path.expanduser("~/.claude/state/out/twilio-sign-in-tab.json")
 GMAIL = [sys.executable, os.path.expanduser("~/.claude/scripts/gmail_api.py"), "messages-list", "--limit", "5",
          "from:twilio.com newer_than:1d"]
@@ -47,8 +55,8 @@ def mask(t):
     return MASK.sub("[email]", t)
 
 
-def open_tab():
-    req = urllib.request.Request(f"{BASE}/json/new?{LOGIN}", method="PUT")
+def open_tab(url=LOGIN):
+    req = urllib.request.Request(f"{BASE}/json/new?{url}", method="PUT")
     tab = json.load(urllib.request.urlopen(req))
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     json.dump({"id": tab["id"], "ws": tab["webSocketDebuggerUrl"]}, open(STATE, "w"))
@@ -114,8 +122,38 @@ class Page:
 
 
 EMAIL_BOX = "input[type=email], input[name=email], input[name*=email i]:not([name*=code i])"
+SENDGRID_BOX = "input[name=username]"
+# page name -> (login URL, address box). Twilio is the default and always allowed; every other page needs its name
+# in "twilio_sign_in_pages" in the guard config (the hub adds and removes that key).
+PAGES = {"twilio": (LOGIN, EMAIL_BOX), "sendgrid": (SENDGRID_LOGIN, SENDGRID_BOX)}
 CODE_BOX = "input[autocomplete=one-time-code], input[name*=code i], input[name*=otp i], input[inputmode=numeric], input[type=tel]"
 GO = "continue|verify|submit|log in|sign in|next"
+
+
+def allowed_pages():
+    """Page names ident may use now: twilio always, others only when the guard config lists them. Never reads the address."""
+    try:
+        with open(GUARD_CONFIG) as f:
+            listed = json.load(f).get("twilio_sign_in_pages", [])
+    except (OSError, ValueError, AttributeError):
+        listed = []
+    if not isinstance(listed, list):
+        listed = []
+    return [n for n in PAGES if n == "twilio" or n in listed]
+
+
+def split_page(argv):
+    """Take --page NAME out of argv. Returns (name, rest); name is 'twilio' when the flag is absent."""
+    rest, name, i = [], "twilio", 0
+    while i < len(argv):
+        if argv[i] == "--page":
+            if i + 1 >= len(argv):
+                sys.exit("BLOCKED --page needs a page name")
+            name, i = argv[i + 1], i + 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    return name, rest
 
 
 def otp_for(name):
@@ -139,19 +177,31 @@ def mail_code(seen):
 
 
 async def main():
-    if len(sys.argv) < 2:
+    page, argv = split_page(sys.argv)
+    if len(argv) < 2:
         sys.exit(__doc__)
-    cmd = sys.argv[1]
+    cmd = argv[1]
+    if cmd == "pages":
+        print("allowed pages: " + ", ".join(allowed_pages()))
+        return 0
+    if cmd == "ident":
+        if page not in PAGES:
+            print(f"BLOCKED unknown page {page!r}; known pages: {', '.join(PAGES)}")
+            return 1
+        if page not in allowed_pages():
+            print(f"BLOCKED page {page!r} is not allowed: identity-guard.json has no twilio_sign_in_pages entry for it")
+            return 1
+    login_url, email_box = PAGES[page] if page in PAGES else PAGES["twilio"]
     if cmd == "close":
         s = saved_tab()
         print(urllib.request.urlopen(f"{BASE}/json/close/{s['id']}").read().decode())
         return 0
     shot_i = {"ident": 2, "click": 3, "code": 3, "mailcode": 2}.get(cmd, 2)
-    shot = sys.argv[shot_i] if len(sys.argv) > shot_i else os.path.expanduser(f"~/.claude/state/out/twilio-sign-in-{cmd}.png")
+    shot = argv[shot_i] if len(argv) > shot_i else os.path.expanduser(f"~/.claude/state/out/twilio-sign-in-{cmd}.png")
     addr = ""
     if cmd == "ident":
         addr = address()
-        tab = open_tab()
+        tab = open_tab(login_url)
         ws_url = tab["webSocketDebuggerUrl"]
     else:
         ws_url = saved_tab()["ws"]
@@ -160,11 +210,11 @@ async def main():
         await p.call("Page.bringToFront")
         if cmd == "ident":
             await asyncio.sleep(5)
-            if not await p.wait_for(f"!!document.querySelector({json.dumps(EMAIL_BOX)})", 20):
+            if not await p.wait_for(f"!!document.querySelector({json.dumps(email_box)})", 20):
                 await p.describe(shot)
                 print("BLOCKED no email box on the login page")
                 return 1
-            await p.type_into(EMAIL_BOX, addr)
+            await p.type_into(email_box, addr)
             print("address typed")
             for _ in range(45):
                 if await p.click_text("continue") == "clicked":
@@ -176,15 +226,15 @@ async def main():
                 return 1
             print("Continue pressed")
         elif cmd == "click":
-            r = await p.click_text(re.escape(sys.argv[2]))
-            print(f"click {sys.argv[2]!r}: {r}")
+            r = await p.click_text(re.escape(argv[2]))
+            print(f"click {argv[2]!r}: {r}")
             if r != "clicked":
                 await p.describe(shot)
                 print("BLOCKED the text did not match exactly one visible control")
                 return 1
         elif cmd in ("code", "mailcode"):
             if cmd == "code":
-                code = otp_for(sys.argv[2])
+                code = otp_for(argv[2])
             else:
                 seen = mail_ids()
                 code, deadline = None, time.time() + 300
