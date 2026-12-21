@@ -838,6 +838,24 @@ class Layer1Policy(Fixture):
             fh.write("# root copy\n%s\n" % self.album)
         self.assertIn(self.album, iwl.old_root_patterns(args, self.wall()))
 
+    def test_real_mode_runs_every_hook_check_it_lists(self):
+        """Issue 583: the real-machine shell-copy check (a Bash check, no file_path) was skipped without a word, so a real install read locked 4/4."""
+        checks = iwl.hook_checks(True, "/x/probe.txt", "/s/plain.txt", "/s/list.txt", "/h", "/lib")
+        self.assertEqual(len(checks), 3)
+        self.assertEqual([c[1][0] for c in checks], ["Read", "Read", "Bash"])
+        self.assertEqual([iwl.needs_missing_path(c[1][1]) for c in checks], [False, False, False])
+        self.assertIn("/lib/no_ai_wall.py", checks[2][1][1]["command"])
+
+    def test_real_mode_without_a_probe_path_still_runs_the_shell_check(self):
+        checks = iwl.hook_checks(True, None, "/s/plain.txt", "/s/list.txt", "/h", "/lib")
+        self.assertEqual([iwl.needs_missing_path(c[1][1]) for c in checks], [True, False, False])  # only the listed-path read has no path to try
+        self.assertEqual(checks[2][1][0], "Bash")
+
+    def test_test_folder_mode_runs_all_four_checks(self):
+        checks = iwl.hook_checks(False, "/a/probe.txt", "/s/plain.txt", "/s/list.txt", "/h", "/lib")
+        self.assertEqual(len(checks), 4)
+        self.assertFalse(any(iwl.needs_missing_path(c[1][1]) for c in checks))
+
     def test_probe_path_picks_a_plain_entry_first(self):
         self.assertEqual(iwl.probe_path(["/a/*/b", "/c/d"]), "/c/d/probe.txt")
         self.assertEqual(iwl.probe_path(["/a/*/b"]), "/a/x/b/probe.txt")
