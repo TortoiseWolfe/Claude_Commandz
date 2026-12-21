@@ -696,6 +696,11 @@ class CountsOnlyScripts(Fixture):
                     "import runpy\nrunpy.run_path('/x/y.py')\n",
                     "mod = __import__('helper_mod')\n",
                     "exec(open('/x/y.py').read())\n",
+                    "import sys\nx = sys\nx.path.append('/x')\n",
+                    "import sys\nsys.meta_path.append(1)\n",
+                    "import builtins\nbuiltins.exec('1')\n",
+                    "import sys\ngetattr(sys, 'pa' + 'th').append('/x')\n",
+                    "import types\n",
                     "this is not python (\n"):
             self.use_source(src)
             self.refused(cmd)

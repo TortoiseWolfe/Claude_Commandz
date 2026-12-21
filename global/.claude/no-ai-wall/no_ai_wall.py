@@ -408,11 +408,11 @@ def _sha256(path):
         return None
 
 
-LOADERS = {"importlib", "runpy", "imp", "pkgutil", "zipimport", "zipapp"}
+LOADERS = {"importlib", "runpy", "imp", "pkgutil", "zipimport", "zipapp", "builtins", "site", "ctypes", "marshal", "types", "code", "codeop"}
 
 
 def _stdlib_only(path):
-    # Standard-library imports only, sys.path and friends untouched, no __import__ / exec / eval / compile (issue 557: -I keeps the script's folder
+    # Standard-library imports only, sys.path and friends untouched (whatever it is reached through), no __import__ / exec / eval / compile / getattr (issue 557: -I keeps the script's folder
     # off sys.path but a script can add it back and import an unhashed sibling). A source screen for that pattern, not a sandbox.
     import ast
     names = getattr(sys, "stdlib_module_names", None)
@@ -424,22 +424,23 @@ def _stdlib_only(path):
     if not names:
         return False
     bad = lambda top: top not in names or top in LOADERS  # noqa: E731
-    sysnames = {"sys"}
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             if any(bad(a.name.split(".")[0]) for a in n.names):
                 return False
-            sysnames |= {a.asname for a in n.names if a.name == "sys" and a.asname}
         elif isinstance(n, ast.ImportFrom):
             if n.level or not n.module or bad(n.module.split(".")[0]) or (n.module == "sys" and any(a.name in IMPORT_STATE for a in n.names)):
                 return False
-        elif isinstance(n, ast.Name) and n.id in ("__import__", "exec", "eval", "compile"):
+        elif isinstance(n, ast.Name) and n.id in BUILTIN_LOADERS:
             return False
-    return not any(isinstance(n, ast.Attribute) and n.attr in IMPORT_STATE and isinstance(n.value, ast.Name) and n.value.id in sysnames
-                   for n in ast.walk(tree))
+        elif isinstance(n, ast.Attribute) and (n.attr in BUILTIN_LOADERS or n.attr in IMPORT_STATE[1:]
+                                               or (n.attr == "path" and not (isinstance(n.value, ast.Name) and n.value.id == "os"))):
+            return False  # any base: `x = sys; x.path`, `builtins.exec`; only os.path is a path attribute a script may use
+    return True
 
 
 IMPORT_STATE = ("path", "meta_path", "path_hooks", "path_importer_cache")
+BUILTIN_LOADERS = ("__import__", "exec", "eval", "compile", "getattr", "setattr", "vars", "globals")
 
 
 # ---- paths named in free text (lane prompts, MCP arguments, inline code) ----------------------------------------------
