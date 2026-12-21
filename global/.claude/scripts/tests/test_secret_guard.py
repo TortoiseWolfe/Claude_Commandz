@@ -6796,20 +6796,49 @@ class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
         """The breath call's verdict, and what the hook saw while judging it: every glob word it expanded with how many files matched, the folders it treats as the mail
         token's, the PATH and the working folder. Issue 414: this call was refused once on a CI runner (rule G) and never again in 400 local runs, so a repeat has to
         say which part of the machine decided it."""
-        seen = []
+        return self.traced_verdict_and_facts(self.BREATH)
+
+    def traced_verdict_and_facts(self, cmd):
+        """Issue 414, second repeat: the glob log came back empty, so the walks were not what decided it (an expired walk budget skips a walk and allows the call; 50 local
+        runs with the budget already spent confirmed it). Two more records are kept so the next repeat names its cause: a glob word is logged when its walk STARTS (and
+        again with its match count when it ends, so a walk cut short by a refusal shows), and every line of the hook that returns a true value while the call is
+        judged (a refusal is a return, so the last such lines are the road to it). Only the hook's own functions are watched, and only their returns."""
+        hook_file = sg.__file__ if hasattr(sg, "__file__") else HOOK
+        seen, returns = [], []
         real_glob = sg.bash_glob
+        started = time.monotonic()
 
         def logged(pattern):
             hits = []
+            seen.append((pattern[:120], "started"))
             for m in real_glob(pattern):
                 hits.append(m)
                 yield m
             seen.append((pattern[:120], len(hits), [h for h in hits[:3]]))
 
-        with mock.patch.object(sg, "bash_glob", logged):
-            verdict = self.run_case(self.BREATH)
-        facts = ("globs tried (word, matches, first matches): %r; mail folders: %r; PATH: %r; cwd: %r; HOME: %r"
-                 % (seen, sg._mail_folder_candidates(), os.environ.get("PATH"), os.getcwd(), os.environ.get("HOME")))
+        def local(frame, event, arg):
+            if event == "return" and arg and len(returns) < 200:
+                returns.append((frame.f_code.co_name, frame.f_lineno, repr(arg)[:100]))
+            return local
+
+        def watch(frame, event, arg):
+            if event == "call" and frame.f_code.co_filename == hook_file:
+                frame.f_trace_lines = False
+                return local
+            return None
+
+        before = sys.gettrace()
+        sys.settrace(watch)
+        try:
+            with mock.patch.object(sg, "bash_glob", logged):
+                verdict = self.run_case(cmd)
+        finally:
+            sys.settrace(before)
+        spent = time.monotonic() - started
+        budget = sg._GLOB_END[0] - started if sg._GLOB_END else None
+        facts = ("globs tried (word, then matches and first matches once the walk ended): %r; true returns of the hook's functions, last 25 (function, line, value): %r; "
+                 "seconds spent: %.2f; glob budget end minus start: %r; mail folders: %r; PATH: %r; cwd: %r; HOME: %r"
+                 % (seen, returns[-25:], spent, budget, sg._mail_folder_candidates(), os.environ.get("PATH"), os.getcwd(), os.environ.get("HOME")))
         return verdict, facts
 
     def test_the_hub_breath_overture_check_call_is_allowed(self):
@@ -6822,6 +6851,20 @@ class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
         self.assertEqual(verdict, ("G", "refused"))
         for part in ("globs tried", "mail folders", "PATH", "cwd", "HOME"):
             self.assertIn(part, facts)
+
+    def test_the_report_of_a_refused_call_names_the_hook_function_and_line_that_refused(self):
+        # issue 414: the report must say which return of the hook decided, so a repeat on a runner names its cause
+        verdict, facts = self.traced_verdict_and_facts("cat ~/.config/afa/gmail/token.json")
+        self.assertIsNotNone(verdict)
+        self.assertIn("gmail_credential_use", facts)
+        self.assertRegex(facts, r"\('evaluate', \d+, ")
+        self.assertIn("seconds spent", facts)
+
+    def test_the_report_logs_each_glob_walk_when_it_starts_as_well_as_when_it_ends(self):
+        # a walk that a refusal ends early never reaches its end line; the start line is what shows it
+        verdict, facts = self.breath_verdict_and_facts()
+        self.assertIn("'started')", facts)
+        self.assertIn(", 0, [])", facts)
 
     def test_the_breath_call_reads_the_same_with_the_glob_walks_logged(self):
         # the log wraps bash_glob only: the verdict must be the one an unwrapped run gives, and the log must hold the program text's glob words
