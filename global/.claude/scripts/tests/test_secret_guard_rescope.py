@@ -199,6 +199,27 @@ class WrappedReadsFromTheReview(Home):
     def test_perl_print_loop(self):
         self.refused("perl -pe1 .env", "B")
 
+    def test_xargs_fed_by_a_pipe(self):
+        for cmd in ("echo .env | xargs cat", "find . -name .env | xargs cat", "ls .env |\nxargs -n1 head"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+    def test_find_or_xargs_running_a_small_shell_script(self):
+        for cmd in ("find . -name .env -exec sh -c 'cat \"$1\"' _ {} \\;", "find . -name .env | xargs -I{} sh -c 'head {}'"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
+    def test_a_shell_flag_cluster_with_c_in_the_middle(self):
+        self.refused("bash -ce 'cat .env'", "B")
+
+    def test_a_file_named_by_key_and_value(self):
+        self.refused("base64 --input=.env", "B")
+
+    def test_find_exec_with_a_count_flag_that_is_not_a_count(self):
+        for cmd in ("find . -name .env -exec head -c 100 {} +", "find . -name .env -exec cut -c1-200 {} \\;"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd, "B")
+
 
 class OtherWrappedReads(Home):
     """The same class of read, in shapes the review did not list. The old rule refused each of these."""
@@ -259,6 +280,13 @@ class NormalCommandsStillWork(Home):
                     "bash -lc 'ls -l .env'", "cp .env.example .env", "chmod 600 .env", "git add .env.example && git check-ignore -v .env",
                     "docker compose --env-file .env up -d", "node --env-file .env server.js", "openssl x509 -in cert.pem -noout -enddate",
                     "set -a; . ./.env; set +a", "source .env && npm test", "PAGER=/usr/bin/less tool --env-file .env"):
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+
+    def test_a_pipe_into_xargs_that_prints_no_credential_file(self):
+        for cmd in ("find . -name .env | xargs ls -l", "find . -name .env | xargs grep -c KEY", "find . -not -name .env | xargs cat",
+                    "find . -name '*.py' | xargs grep -n load_dotenv", "echo see .env | xargs echo", "ls .env && ls src | xargs cat",
+                    "ls .env || find src -type f | xargs cat", "bash -ce 'ls -l .env'", "find . -name .env -exec sh -c 'ls -l \"$1\"' _ {} +"):
             with self.subTest(cmd=cmd):
                 self.allowed(cmd)
 
