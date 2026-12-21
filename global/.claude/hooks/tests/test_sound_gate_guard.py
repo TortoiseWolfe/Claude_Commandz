@@ -284,6 +284,12 @@ class Merges(Base):
                     "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; \"eval\" '$m'\"sg\"" % STAGE,
                     "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; $'eval' '$m'sg" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; $_" % STAGE,
+                    # third review: pieces joined through an expansion, a quoted command word behind a prefix, $_ inside a string, a name reference to $_
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; command \"eval\" '$m'${e}'sg'" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ! \"eval\" '$msg'" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; x=\"$_\"; $x" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; n=_; ${!n}" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; declare -n r=_; $r" % STAGE,
                     "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ${_}" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
