@@ -248,6 +248,9 @@ CASES = [
     ("S94-set-bundled-o-option", "Bash", H + "/repos", dict(command="set -eo pipefail -- 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
     ("S95-shift-by-unknown-count", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x' p; shift $n; sed -n \"$1\" x.txt"), "W8", None),
     ("S96-shift-more-than-nine", "Bash", H + "/repos", dict(command="set -- a b c d e f g h i 'w ~/.claude/no-ai-wall/x'; shift 9; sed -n \"$1\" x.txt"), "W8", None),
+    ("S97-shift-past-the-count", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; shift 5; sed -n \"$1\" x.txt"), "W8", None),
+    ("S98-positional-past-nine", "Bash", H + "/repos", dict(command="set -- a b c d e f g h i 'w ~/.claude/no-ai-wall/x'; sed -n \"${10}\" x.txt"), "W8", None),
+    ("S99-positional-in-range-allowed", "Bash", H + "/repos", dict(command="set -- a 'p'; shift; sed -n \"$1\" x.txt"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 

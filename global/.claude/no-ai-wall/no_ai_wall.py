@@ -687,7 +687,14 @@ _XARGS_VALUE = set("nPLsdEaJ")
 _XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file")
 
 
-_POSITIONAL = frozenset("123456789@*#")
+_POSITIONAL = frozenset("@*#")
+
+
+def _positional_lost(name, known):
+    """True for a positional word whose value is not known: one this reader lost track of, or $10 and up, which it does not keep."""
+    if name.isdigit():
+        return int(name) > 9 or known.get(name, "") is None
+    return name in _POSITIONAL and known.get(name, "") is None
 
 
 def set_operands(args):
@@ -854,6 +861,9 @@ class Shell:
         by = plain[0] if plain else "1"
         count = self.vars.get("#")
         if not by.isdigit() or count is None or not count.isdigit() or int(count) > 9:  # a count from a variable, or words past $9: not followed
+            self.unknown_positionals()
+            return
+        if int(by) > int(count):  # a shift past the words there are fails in the shell and leaves them; either way, not followed
             self.unknown_positionals()
             return
         cur = [self.vars.get(str(n)) for n in range(1, int(count) + 1)]
@@ -1141,7 +1151,7 @@ class Shell:
         texts, files = sed_scripts(plain)
         if via is not None and not self.locked and (not texts and not files or "" in texts or "" in files or (via and any(via in t for t in texts + files))):
             return ("W8", "xargs sed", None)  # xargs hands sed its script (or its -f file) on the words it reads, which cannot be read here
-        if not self.locked and any((m.group(1) or m.group(2)) in _POSITIONAL and self.vars.get(m.group(1) or m.group(2), "") is None for t in texts + files for m in _VAR.finditer(t)):
+        if not self.locked and any(_positional_lost(m.group(1) or m.group(2), self.vars) for t in texts + files for m in _VAR.finditer(t)):
             return ("W8", "sed script from a positional word this reader lost track of", None)  # set or shift moved the positional words in a way it does not follow
         more = []
         for t in texts:  # a script held in a variable set earlier in the command, and a $'..' script (anywhere in the word) with its escapes made
