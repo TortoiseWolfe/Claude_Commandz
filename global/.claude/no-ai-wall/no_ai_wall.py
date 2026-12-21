@@ -547,20 +547,22 @@ def sed_scripts(args):
 _OPS = "();<>|&\n"
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 _ASSIGN = re.compile(r"[A-Za-z_]\w*=")
-_ANSI_ESC = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|.)", re.S)
+_ANSI_ESC = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|c.|[0-7]{1,3}|.)", re.S)
 _ANSI_ONE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "E": "\x1b"}
 
 
 def ansi_c(text):
-    """What the shell makes of the inside of $'...': the word reaches here as a $ and the quoted text, so a script that begins with $ is read both ways."""
+    """What the shell makes of $'...' text: the word reaches here as a $ and the quoted text (anywhere in the word), so the text is read with its escapes made."""
     def one(m):
         g = m.group(1)
-        if g[0] == "x":
-            return chr(int(g[1:], 16))
+        if g[0] in "xuU":
+            return chr(min(int(g[1:], 16), 0x10FFFF))
+        if g[0] == "c" and len(g) == 2:
+            return chr(ord(g[1]) & 31)
         if g[0] in "01234567":
             return chr(int(g, 8) & 255)
         return _ANSI_ONE.get(g, g)
-    return _ANSI_ESC.sub(one, text[1:])
+    return _ANSI_ESC.sub(one, text)
 
 
 _VAR = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
@@ -937,9 +939,9 @@ class Shell:
         and for a script read from stdin, which cannot be read here. A script file that exists is read like an inline script."""
         texts, files = sed_scripts(plain)
         more = []
-        for t in texts:  # a script held in a variable set earlier in the command, and a $'..' script with its escapes made
+        for t in texts:  # a script held in a variable set earlier in the command, and a $'..' script (anywhere in the word) with its escapes made
             known = _VAR.sub(lambda m: self.vars.get(m.group(1) or m.group(2)) or m.group(0), t) if "$" in t and self.vars else t
-            more += [x for x in (known, ansi_c(t) if t.startswith("$") and "\\" in t else None, ansi_c(known) if known != t and known.startswith("$") and "\\" in known else None) if x and x != t]
+            more += [x for x in (known, ansi_c(t) if "\\" in t else None, ansi_c(known) if known != t and "\\" in known else None) if x and x != t]
         texts += more
         for f in files:
             if f == "-" or f.startswith(("/dev/", "/proc/")):

@@ -184,6 +184,15 @@ CASES = [
     ("S30-sed-ansi-c-w-after-newline", "Bash", H + "/repos", dict(command="sed -n $'p\\nw ~/.claude/no-ai-wall/x' in.txt"), "W8", None),
     ("S31-sed-ansi-c-print-lines", "Bash", H + "/repos", dict(command="sed -n $'1p\\n3p' in.txt"), None, None),
     ("S32-sed-replacement-newline-escape", "Bash", H + "/repos", dict(command="sed 's/,/\\n/g;$s/a/b/' in.txt"), None, None),
+    # issue 52, review of the second round: more $'..' escapes and $'..' inside a word; a script that is still an unknown expansion stays allowed (`sed -n "$n,$((n+2))p"` is everyday use, corpus case wall-read-test-line-arith-13dec)
+    ("S33-sed-ansi-c-unicode-newline", "Bash", H + "/repos", dict(command="sed $'p\\u000ae' in.txt"), "W8", None),
+    ("S34-sed-ansi-c-big-unicode-newline", "Bash", H + "/repos", dict(command="sed $'p\\U0000000ae' in.txt"), "W8", None),
+    ("S35-sed-ansi-c-control-newline", "Bash", H + "/repos", dict(command="sed $'p\\cJe' in.txt"), "W8", None),
+    ("S36-sed-ansi-c-inside-a-word", "Bash", H + "/repos", dict(command="sed -e p$'\\ne' in.txt"), "W8", None),
+    ("S37-sed-script-unknown-variable-allowed", "Bash", H + "/repos", dict(command="sed -n \"$n,$((n+2))p\" in.txt"), None, None),
+    ("S41-sed-last-line-address-plain", "Bash", H + "/repos", dict(command="sed -n '$p' in.txt"), None, None),
+    ("S42-sed-last-line-join", "Bash", H + "/repos", dict(command="sed '$!N;P;D' in.txt"), None, None),
+    ("S43-sed-last-line-substitute", "Bash", H + "/repos", dict(command="sed '$s/a/b/' in.txt"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
