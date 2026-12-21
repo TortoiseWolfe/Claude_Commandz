@@ -130,6 +130,35 @@ class Section(Lanes):
         self.assertIn("1 older than 14 days not listed", lines[0])
         self.assertEqual(len(bl.section_lines(self.rows(), days=None)), 3)
 
+    def test_ten_blocked_over_48_h_print_no_warning(self):
+        for i in range(10):
+            self.lane("2026-12-05-old%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=100 + i)
+        lines = bl.section_lines(self.rows())
+        self.assertFalse(any(l.startswith("WARNING") for l in lines))
+        self.assertEqual(len(lines), 11)
+
+    def test_more_than_ten_blocked_over_48_h_print_a_warning_and_list_those_first(self):
+        self.lane("2026-12-11-fresh", "BLOCKED | Takes it: Jonathan", age_hours=2)
+        for i in range(11):
+            self.lane("2026-12-05-old%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=100 + i)
+        self.lane("2026-12-11-client", "BLOCKED | Takes it: Jonathan", age_hours=3, repo="chattanooga-digital")
+        lines = bl.section_lines(self.rows())
+        self.assertTrue(lines[0].startswith("Blocked lanes: 13 | over 48 h: 11"), lines[0])
+        self.assertTrue(lines[1].startswith("WARNING: 11 lanes have been blocked over 48 h"), lines[1])
+        self.assertIn("no lane start is held", lines[1])
+        self.assertEqual(len(lines), 2 + 13)
+        listed = lines[2:]
+        self.assertTrue(all("OVER 48 H" in l for l in listed[:11]), listed)
+        self.assertFalse(any("OVER 48 H" in l for l in listed[11:]), listed)
+        self.assertIn("fresh", listed[11] + listed[12])
+        self.assertIn("client", listed[11] + listed[12])
+
+    def test_the_warning_reaches_the_digest_section_and_changes_nothing_else(self):
+        for i in range(11):
+            self.lane("2026-12-05-old%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=100 + i)
+        lines = bl.blocked_section(self.lanes, NOW.timestamp(), is_open=lambda name: True)
+        self.assertEqual(sum(1 for l in lines if l.startswith("WARNING")), 1)
+
     def test_none_is_a_head_line_with_zero(self):
         lines = bl.section_lines([])
         self.assertEqual(len(lines), 1)
