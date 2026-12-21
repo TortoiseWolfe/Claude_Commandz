@@ -9799,6 +9799,30 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
             cmd = pre + "for f in a.py b.sh; do diff ~/.claude/hooks/$f /tmp/x; done"
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
 
+    def test_git_diff_inside_a_substitution_or_after_an_assignment_is_gits_own_diff(self):
+        # 21 Dec 2026, the hub's push loop: `n=$(git -C "$W" diff --name-only origin/main HEAD)` was refused as a compare because `n=$` stood before git
+        for cmd in ('W=/tmp/wt; n=$(git -C "$W" diff --name-only origin/main HEAD)', 'n=$(git -C /tmp/wt diff --name-only origin/main HEAD)',
+                    'GIT_PAGER=cat git -C /tmp/wt diff --stat x.md',
+                    'W=~/.claude/jobs/6b0015d6/tmp/wt2; for i in 1 2 3; do git -C "$W" fetch -q origin && git -C "$W" rebase -q origin/main && n=$(git -C "$W" diff --name-only origin/main HEAD) && [ "$n" = "hub/lane-rules/apply.md" ] && git -C "$W" push -q origin HEAD:main 2>&1 | tail -1 && { git -C "$W" fetch -q origin; git -C "$W" merge-base --is-ancestor HEAD origin/main && { echo "PUSHED $(git -C "$W" log -1 --format=%h)"; break; }; }; sleep 5; done'):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+        # the same wrappers around a real compare or a read stay refused
+        for cmd in ('n=$(git -C /tmp/wt diff --no-index ~/.claude /tmp/x)', 'n=$(diff -r ~/.claude /tmp/x)', 'n=$(cat git -o diff -r ~/.claude /tmp/x)', 'n=$(git -C /tmp/wt diff ~/.claude/settings.json /tmp/x)',
+                    'n=$(git -o diff -r ~/.claude /tmp/x)', 'x=$(cat ~/.claude/settings.json)', 'W=/tmp/wt; n=$(git -C "$W" diff --stat); cat ~/.claude/settings.json'):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_word_before_git_that_is_another_command_does_not_make_the_diff_gits_own(self):
+        # 21 Dec 2026, the automated security review of PR 533: a skipped assignment word (`n=$(cat`, `n=$(echo`) or a closed substitution before `git` means something other than git
+        # reads the folder, so `git` is then an argument and `diff` is the comparing tool
+        s = "~/.claude/settings.json"
+        for cmd in ("n=$(cat git diff %s)" % s, "n=$(cat; git diff %s)" % s, "n=$(cat) git diff %s" % s, "n=$(echo hi) git -C /tmp diff %s" % s, "n=$(git diff %s)" % s,
+                    "n=`cat` git diff %s" % s, "n=$(cat git -C /tmp diff -r ~/.claude /tmp/x)", "n=$(cat) git -C /tmp diff -r ~/.claude /tmp/x", "n=`cat` git -C /tmp diff -r ~/.claude /tmp/x",
+                    "n=$() git -C /tmp diff -r ~/.claude /tmp/x", "n=$(true) git -C /tmp diff -r ~/.claude /tmp/x",
+                    "n=$(echo hi) git -C /tmp diff --name-only a b; cat %s" % s):
+            self.blocked(cmd)  # the whole guard, as the corpus runs it (sensitive_in only labels)
+        # a plain literal assignment before git, and the hub's loop, stay allowed
+        for cmd in ("X=1 git diff --stat a.md", "X=1 git -C /tmp/wt diff --name-only origin/main HEAD", 'n=$(git -C /tmp/wt diff --name-only origin/main HEAD)'):
+            self.allowed(cmd)
+
     def test_reads_of_the_settings_file_next_to_the_new_allowances_stay_refused(self):
         s = "~/.claude/settings.json"
         for cmd in ("cat " + s, "head -5 " + s, "sed -n 1,5p " + s, "less " + s, "cmp -l %s /tmp/x" % s, "diff %s /tmp/x" % s, "cd ~/repos && diff a b; cat " + s,

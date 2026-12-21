@@ -372,7 +372,9 @@ def _is_gits_own_diff(words, i):
     # Security review of 07748784: with options between, `git` must be the command word of its segment (first, or after do, then, else, !, time, {), and every word between it and
     # `diff` must be a known git global option or the value of one: an arbitrary dash word (`-exec`, `-o`) or another command's word does not make it git's own.
     j = 0
-    while j < i and words[j] in ("do", "then", "else", "!", "time", "{"):
+    # 21 Dec 2026 (guard-328, the hub's push loop): a variable assignment or the `$` of a `$(` / `"$(` that opens the substitution holding git (`n=$(git -C "$W" diff --name-only ...)`)
+    # stands before git without making it another command's argument, so those words are skipped like `do` and `then`.
+    while j < i and (words[j] in ("do", "then", "else", "!", "time", "{") or re.fullmatch(r"[A-Za-z_]\w*\+?=\S*|\"?\$", words[j])):
         j += 1
     if j >= i or os.path.basename(words[j].strip("'\"")) != "git":
         return False
