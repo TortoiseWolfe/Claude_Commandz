@@ -290,7 +290,12 @@ class Merges(Base):
                     "echo 'gh pr merge 7 -R %s'; x=\"$_\"; $x" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; n=_; ${!n}" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; declare -n r=_; $r" % STAGE,
-                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ${_}" % STAGE):
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ${_}" % STAGE,
+                    # fourth review: n in a later option word, a quoted option word, and the option list after a quoted word
+                    "echo 'gh pr merge 7 -R %s'; declare -r -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; declare '-n' r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; typeset -g -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; local -i -n r=_; $r" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 

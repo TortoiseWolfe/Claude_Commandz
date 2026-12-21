@@ -353,7 +353,7 @@ GLUED_QUOTE = re.compile(r"[^\s=]\x00|\x01[^\x01\s;&|<>)]|\\")  # a string opens
 # A quoted word where the command word stands, after any prefix word (command "eval", ! "eval", if "eval"): the shell runs what the string says.
 QUOTED_COMMAND_WORD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:command|builtin|exec|time|nohup|if|then|do|else|elif|while|until|!|\{)\s+)*\x00")
 # A name reference (declare -n r=_) or an indirect expansion (${!n}) reaches variables, and $_, by a name we cannot read.
-NAME_REFERENCE = re.compile(r"(?<![\w.-])(?:declare|typeset|local)\s+-\w*n|\$\{!")
+NAME_REFERENCE = re.compile(r"(?<![\w.-])(?:declare|typeset|local)(?![\w.-])[^;&|\n]*\s-\w*n|\$\{!")  # n in any option word of the list (declare -r -n r=_)
 # The shell's `$_` is the last argument of the previous command (echo 'gh pr merge 7'; $_ runs the echoed text), so a command that uses it reads every string.
 LAST_ARGUMENT = re.compile(r"\$\{?_(?![\w])")
 
@@ -365,7 +365,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if (RUNNER.search(plain) or LAST_ARGUMENT.search(masked) or NAME_REFERENCE.search(plain) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked))):  # also with quote marks and backslashes gone: gr\ep() {...}
+    if (RUNNER.search(plain) or LAST_ARGUMENT.search(masked) or NAME_REFERENCE.search(plain) or NAME_REFERENCE.search(re.sub(r"[\\'\"]", "", masked)) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked))):  # also with quote marks and backslashes gone: gr\ep() {...}
         return masked
 
     def keep_or_blank(m):
