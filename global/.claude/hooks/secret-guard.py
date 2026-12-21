@@ -356,7 +356,9 @@ def _separators_are_bare(text):
     return not q
 
 
-_GIT_OPTIONS_WITH_A_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env")
+_GIT_OPTIONS_WITH_A_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env")
+_GIT_OPTIONS_PLAIN = ("--no-pager", "-P", "--paginate", "-p", "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+                      "--icase-pathspecs", "--no-optional-locks", "--no-advice")
 
 
 def _is_gits_own_diff(words, i):
@@ -365,16 +367,25 @@ def _is_gits_own_diff(words, i):
     two plain folders and print their files, so that one is read as the comparing tool."""
     if any(a.startswith("--no-i") and "--no-index".startswith(a) for a in words[i + 1:]):
         return False
-    j = i - 1
-    while j >= 0:
-        w = words[j]
-        if os.path.basename(w.strip("'\"")) == "git":
-            return True
-        if w.startswith("-") or (j and words[j - 1] in _GIT_OPTIONS_WITH_A_VALUE):
-            j -= 1
-            continue
+    if i and words[i - 1] == "git":
+        return True  # the old reading, kept as it was
+    # Security review of 07748784: with options between, `git` must be the command word of its segment (first, or after do, then, else, !, time, {), and every word between it and
+    # `diff` must be a known git global option or the value of one: an arbitrary dash word (`-exec`, `-o`) or another command's word does not make it git's own.
+    j = 0
+    while j < i and words[j] in ("do", "then", "else", "!", "time", "{"):
+        j += 1
+    if j >= i or os.path.basename(words[j].strip("'\"")) != "git":
         return False
-    return False
+    j += 1
+    while j < i:
+        w = words[j]
+        if w in _GIT_OPTIONS_WITH_A_VALUE:
+            j += 2  # the option and its value
+        elif w.partition("=")[0] in _GIT_OPTIONS_WITH_A_VALUE or w in _GIT_OPTIONS_PLAIN:
+            j += 1
+        else:
+            return False
+    return j == i
 
 
 def _single_cd_target(text):
@@ -384,7 +395,13 @@ def _single_cd_target(text):
         return None
     if re.search(r"[({`|]", text[:found[0].start(2)]) or text[found[0].end():].lstrip(" \t").startswith(")"):
         return None  # a cd inside a subshell, a group, a substitution or a pipe does not move the shell the compare runs in
-    m = re.match(r"[ \t]+([^\s;|&()<>$`\\\"'*?\[\]{}-][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
+    # Security review of 07748784: the target is placed only when it is written absolutely (a leading / or ~), no CDPATH is in the command, and nothing in the command makes a link or
+    # copies or moves a file (a link made before the cd could point the folder at the real one). Otherwise the old fail-closed reading stands.
+    # The file-making words count only as the command word of a segment (first after a separator or newline, or after sudo, env, xargs, do, then and the like), so prose such as
+    # "the install line" in a heredoc body is not mistaken for a command.
+    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+)*(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`]|$)", text):
+        return None
+    m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
     return _resolved_word(m.group(1)) if m else None
 
 
@@ -400,9 +417,14 @@ def _for_loop_expansions(text):
     var, items, tail = m.group(1), m.group(2).split(), text[m.end():]
     if not items or len(items) > 12 or any(not re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*", it) or it in (".", "..") for it in items):
         return [text]
-    if re.search(r"\b" + re.escape(var) + r"=", tail) or re.search(r"\b(read|eval|declare|local|printf\s+-v|mapfile|readarray)\b", tail):
+    # Security review of 07748784: the name must not be set, changed or read into by anything after the loop head, in any of the ways a shell has; any such word fails closed. This
+    # covers a second loop, a case, an assignment (also `+=`, `v[`, `((v=`, `let`), `read`, `eval`, `declare`, `typeset`, `export`, `readonly`, `unset`, `getopts`, `mapfile`, `printf -v`,
+    # and any `${v` form other than the bare `${v}` (which is the one form replaced below).
+    v = re.escape(var)
+    if (re.search(r"\b" + v + r"\s*(\+|\[|=)", tail) or re.search(r"\$\{" + v + r"[^}]", tail)
+            or re.search(r"(^|[\s;|&(`])(for|select|case|read|eval|declare|typeset|local|export|readonly|unset|getopts|let|mapfile|readarray|printf\s+-v|source|\.)(?=[\s;|&)`]|$)", tail)):
         return [text]
-    return [text[:m.start()] + " ; " + re.sub(r"\$\{" + re.escape(var) + r"\}|\$" + re.escape(var) + r"(?!\w)", it, tail) for it in items]
+    return [text[:m.start()] + " ; " + re.sub(r"\$\{" + v + r"\}|\$" + v + r"(?!\w)", it, tail) for it in items]
 
 
 def _compares_the_real_claude_folder(text):

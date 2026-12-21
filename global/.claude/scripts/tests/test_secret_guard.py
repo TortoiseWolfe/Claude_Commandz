@@ -9748,6 +9748,25 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
                     "for f in settings.local.json a; do diff ~/.claude/$f /tmp/x; done", "for f in a b; do diff -r ~/.claude/$f/.. /tmp/x; done"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
 
+    def test_security_review_of_07748784_each_allowance_fails_closed_around_its_edges(self):
+        # git: the command word, and only git's own global options between git and diff
+        for cmd in ("echo go; cat git -o diff -r ~/.claude /tmp/x", "find . -exec git -exec diff -r ~/.claude /tmp/x", "git -o diff -r ~/.claude /tmp/x", "ls git -C /tmp diff -r ~/.claude /tmp/x",
+                    "git -C diff -r ~/.claude /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("for d in a b; do git -C ~/repos --no-pager diff --stat x.md; done"))
+        self.assertIsNone(sg.sensitive_in("git --git-dir=/tmp/x/.git -c core.pager=cat diff --stat x.md"))
+        # for loop: the name must stay what the head says
+        for tail in ("f=../x; diff ~/.claude/hooks/$f /tmp/x", "f+=/..; diff ~/.claude/hooks/$f /tmp/x", "f[0]=..; diff ~/.claude/hooks/$f /tmp/x", "for f in ..; do diff ~/.claude/hooks/$f /tmp/x; done",
+                     "unset f; diff ~/.claude/hooks/$f /tmp/x", "getopts a f; diff ~/.claude/hooks/$f /tmp/x", "let f=1; diff ~/.claude/hooks/$f /tmp/x", "diff ~/.claude/hooks/${f:-..} /tmp/x",
+                     "case x in x) f=..;; esac; diff ~/.claude/hooks/$f /tmp/x", "export f=..; diff ~/.claude/hooks/$f /tmp/x", "printf -v f %s ..; diff ~/.claude/hooks/$f /tmp/x",
+                     "(( f = 1 )); diff ~/.claude/hooks/$f /tmp/x", ". ./setf.sh; diff ~/.claude/hooks/$f /tmp/x"):
+            cmd = "for f in a.py b.sh; do " + tail + "; done"
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # cd: written absolutely, no CDPATH, no link or file moved first
+        for cmd in ("cd repos && diff -r .. /tmp/x", "cd repos && diff -r ../.claude /tmp/x", "ln -s ~/.claude /tmp/l && cd /tmp && diff -r l x", "cd /tmp && cp -a ~/.claude/. /tmp/q && diff -r q x; diff -r l x",
+                    "CDPATH=~ cd .claude && diff -r . x", "export CDPATH=~; cd .claude && diff -r . x", "mv ~/.claude /tmp/m; cd /tmp && diff -r m x", "python3 -c 'import os; os.symlink(1,2)'; cd /tmp && diff -r l x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
     def test_reads_of_the_settings_file_next_to_the_new_allowances_stay_refused(self):
         s = "~/.claude/settings.json"
         for cmd in ("cat " + s, "head -5 " + s, "sed -n 1,5p " + s, "less " + s, "cmp -l %s /tmp/x" % s, "diff %s /tmp/x" % s, "cd ~/repos && diff a b; cat " + s,
