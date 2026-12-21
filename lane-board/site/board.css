@@ -252,7 +252,7 @@ a.source:hover,a.source:focus{background:#1e2430}
   .machine-chip b{color:var(--text)}
   .mach{background:#dbeafe;color:#1e40af}
   .lamp i,.engine .bulb{background:#dc2626;box-shadow:0 0 .55rem .12rem #ef4444cc,inset 0 0 0 2px #fca5a5}
-  .lamp-lit{color:#fca5a5}
+  .lamp-lit{color:#b91c1c}
   .lamp-dim i,.engine.dim .bulb{background:#991b1b;box-shadow:inset 0 0 0 2px #ef4444}
   .engine{border-color:var(--muted);color:var(--muted)}
   .engine.lit{border-color:#ef4444;background:#fef2f2;color:#b91c1c}
@@ -292,6 +292,15 @@ a.source:hover,a.source:focus{background:#1e2430}
   .tile .act dd{color:var(--text)}
   .tile .act .unk{color:#dc2626}
   .tile a{color:#2563eb}
+  /* the report-line, blocked-row, link and lane-chip links: the dark theme's #9cc7ff is about 1.75:1 on white (issue 555) */
+  .tile .line a,.tile .act a,.tile .links a,.chip-lane a{color:#1d4ed8}
+  /* flag badges: white text needs these darker shades (4.5:1 or better) */
+  .f-P0{--c:#b91c1c}.f-P1{--c:#a0522d}.f-P2{--c:#2563eb}.f-P3{--c:#4b5563}.f-P4{--c:#7c3aed}
+  .intake-total .tot-change.down{color:#15803d}
+  .intake-total .tot-change.up{color:#b45309}
+  .machine-chip.old{color:#92400e}
+  /* a waiting ticket is still marked by its dashed border; the dark theme's 80% opacity pulls its text under 4.5:1 on white */
+  .ticket.waits{opacity:1}
   .tile .ctx{background:#e2e8f0}
   .tile .age{color:var(--muted)}
   .tile.old .age{color:#dc2626;font-weight:700}

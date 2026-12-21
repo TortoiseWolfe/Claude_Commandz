@@ -1,35 +1,9 @@
 # Open WCAG 2.2 AA violations on the lane board that test-a11y.js already sees. One per line: theme, axe rule, element (tab-separated).
-# Light-theme contrast: issue 555. Dark-theme flags and the Past-runs link, and #engine's name: issue 562. The machines strip label: issue 556 (the fixture draws no machines yet).
+# Dark-theme flags and the Past-runs link, and #engine's name: issue 562. The machines strip label: issue 556 (the fixture draws no machines yet).
 # test-a11y.js fails on a violation that is not here, and on a line here that no longer happens: a fix deletes its lines, so this list only gets shorter.
 Dark	color-contrast	a[href$="#past"]
 Dark	color-contrast	article[data-key="t:he-12"] > .t-top > .flag
 Dark	color-contrast	article[data-key="t:he-13"] > .t-top > .flag
 Dark	color-contrast	article[data-key="t:he-14"] > .t-top > .flag
 Dark	label-content-name-mismatch	#engine
-Light	color-contrast	a[href="https://example.test/12"]
-Light	color-contrast	a[href="https://example.test/13"]
-Light	color-contrast	a[href="https://example.test/14"]
-Light	color-contrast	article[data-key="t:deadlines-hack-teaser-18dec"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:deadlines-jrdev-scrum-21dec"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:deck-2-7"] > .t-meta
-Light	color-contrast	article[data-key="t:deck-2-7"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:deck-2-7"] > .t-top > .t-ref
-Light	color-contrast	article[data-key="t:he-10"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:he-11"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:he-12"] > .t-meta
-Light	color-contrast	article[data-key="t:he-12"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:he-12"] > .t-top > .t-ref
-Light	color-contrast	article[data-key="t:he-13"] > .t-meta
-Light	color-contrast	article[data-key="t:he-13"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:he-13"] > .t-top > .t-ref
-Light	color-contrast	article[data-key="t:he-14"] > .t-meta
-Light	color-contrast	article[data-key="t:he-14"] > .t-top > .flag
-Light	color-contrast	article[data-key="t:he-14"] > .t-top > .t-ref
-Light	color-contrast	article[data-key="t:he-1"] > .t-top > .flag
-Light	color-contrast	.f-P3 > h3 > .flag
-Light	color-contrast	section[data-key="f:P0"] > h3 > .flag
-Light	color-contrast	section[data-key="f:P1"] > h3 > .flag
-Light	color-contrast	section[data-key="f:P2"] > h3 > .flag
-Light	color-contrast	section[data-key="f:P4"] > h3 > .flag
-Light	color-contrast	.tot-change
 Light	label-content-name-mismatch	#engine
