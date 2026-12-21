@@ -348,6 +348,8 @@ def wall_on():
 # script's folder) and a person installs it, like the list: with the root copy of the list present, only the root-owned
 # /etc/claude-code/afa-no-ai-counts-only.txt counts; otherwise ~/.config/afa/no-ai-counts-only.txt (NO_AI_COUNTS_FILE for tests).
 # One line per script:  <script path>  <sha256 of the file>  <subcommand>=<flag>[,<flag>] ...   (blank lines and # lines ignored).
+# The hash covers the entry file only, and -I does not stop a script adding its own folder to sys.path, so a registered script is also
+# refused unless _stdlib_only (below) finds its source imports only the standard library and never touches sys.path (issue 557).
 # No file, a bad file or a bad line means no exception at all. Nothing else is excused: the script's other operands, every other program
 # and every other way to the folder (cat, grep, cp, Read, a docker mount, a redirect, a pipe) stay refused.
 def counts_file():
@@ -404,6 +406,40 @@ def _sha256(path):
             return hashlib.sha256(fh.read()).hexdigest()
     except OSError:
         return None
+
+
+LOADERS = {"importlib", "runpy", "imp", "pkgutil", "zipimport", "zipapp"}
+
+
+def _stdlib_only(path):
+    # Standard-library imports only, sys.path and friends untouched, no __import__ / exec / eval / compile (issue 557: -I keeps the script's folder
+    # off sys.path but a script can add it back and import an unhashed sibling). A source screen for that pattern, not a sandbox.
+    import ast
+    names = getattr(sys, "stdlib_module_names", None)
+    try:
+        with open(path, "rb") as fh:
+            tree = ast.parse(fh.read())
+    except (OSError, SyntaxError, ValueError):
+        return False
+    if not names:
+        return False
+    bad = lambda top: top not in names or top in LOADERS  # noqa: E731
+    sysnames = {"sys"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            if any(bad(a.name.split(".")[0]) for a in n.names):
+                return False
+            sysnames |= {a.asname for a in n.names if a.name == "sys" and a.asname}
+        elif isinstance(n, ast.ImportFrom):
+            if n.level or not n.module or bad(n.module.split(".")[0]) or (n.module == "sys" and any(a.name in IMPORT_STATE for a in n.names)):
+                return False
+        elif isinstance(n, ast.Name) and n.id in ("__import__", "exec", "eval", "compile"):
+            return False
+    return not any(isinstance(n, ast.Attribute) and n.attr in IMPORT_STATE and isinstance(n.value, ast.Name) and n.value.id in sysnames
+                   for n in ast.walk(tree))
+
+
+IMPORT_STATE = ("path", "meta_path", "path_hooks", "path_importer_cache")
 
 
 # ---- paths named in free text (lane prompts, MCP arguments, inline code) ----------------------------------------------
@@ -816,7 +852,7 @@ class Shell:
 
     def counts_only(self, words, prog, args):
         """The positions in args of a vetted counts-only script's data-folder values, or an empty set. Only for one bare simple command:
-        python3 -I <registered script, same bytes, standard library only> [--env V] <registered subcommand> then `--flag value` pairs only.
+        python3 -I <registered script, same bytes, standard library only as _stdlib_only reads its source> [--env V] <registered subcommand> then `--flag value` pairs only.
         Only the value of a flag the registry names for that subcommand is excused; every other word is still judged."""
         if words[0] not in INTERPRETERS or not _root_safe(words[0]) or any(_is_redirect(a) or ".." in a for a in words):
             return set()  # only an absolute interpreter that root owns in a folder only root writes: no PATH lookup, no ./python3, nothing a session can plant
@@ -825,7 +861,7 @@ class Shell:
         at = 1
         script = self.path(args[at]) if at < len(args) else None
         row = next((r for r in load_counts() if script and r[0] == script), None)
-        if not row or os.path.realpath(script) != script or _sha256(script) != row[1]:
+        if not row or os.path.realpath(script) != script or _sha256(script) != row[1] or not _stdlib_only(script):
             return set()
         at += 1
         if args[at:at + 1] == ["--env"] and at + 1 < len(args):

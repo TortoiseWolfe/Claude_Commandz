@@ -669,6 +669,38 @@ class CountsOnlyScripts(Fixture):
         self.register("~/repos/tools/moves.py %s export=--out\n" % self.sha)
         self.ok(cmd)
 
+    def use_source(self, src):
+        """Replace the registered script with src and register the new hash, so only what the source does is under test."""
+        with open(self.script, "w") as fh:
+            fh.write(src)
+        with open(self.script, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+        self.register("~/repos/tools/moves.py %s export=--out restore=--in\n" % sha)
+
+    def test_a_standard_library_only_script_is_still_excused(self):
+        self.use_source("import argparse, json, os, sys\nfrom pathlib import Path\nprint(os.path.join('a', 'b'), sys.argv)\n")
+        self.ok(self.base + "export --out %s" % self.album)
+
+    def test_a_script_that_loads_code_the_hash_does_not_cover_is_refused(self):
+        # issue 557: the hash covers the entry file only; a sibling module put on sys.path runs unhashed
+        cmd = self.base + "export --out %s" % self.album
+        for src in ("import sys\nsys.path.insert(0, '/x')\nimport helper_mod\n",
+                    "import os, sys\nsys.path.append(os.path.dirname(__file__))\n",
+                    "import sys as s\ns.path = ['/x']\n",
+                    "from sys import path\npath.append('/x')\n",
+                    "import helper_mod\n",
+                    "from helper_mod import run\n",
+                    "from . import helper_mod\n",
+                    "import json, helper_mod.sub\n",
+                    "import importlib.util\n",
+                    "import runpy\nrunpy.run_path('/x/y.py')\n",
+                    "mod = __import__('helper_mod')\n",
+                    "exec(open('/x/y.py').read())\n",
+                    "this is not python (\n"):
+            self.use_source(src)
+            self.refused(cmd)
+            self.assertFalse(w._stdlib_only(self.script), src)
+
     def test_a_symlink_or_dotdot_script_path_is_not_the_registered_script(self):
         link = os.path.join(self.home, "repos", "tools", "alias.py")
         os.symlink(self.script, link)
@@ -714,7 +746,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1050)  # 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1075)  # 1050 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
