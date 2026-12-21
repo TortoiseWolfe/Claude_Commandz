@@ -244,6 +244,10 @@ CASES = [
     ("S90-tar-old-style-verbose", "Bash", H + "/repos", dict(command="tar cvf ~/.claude/no-ai-wall/x.tar a"), "W8", None),
     ("S91-tar-old-style-f-first", "Bash", H + "/repos", dict(command="tar cfv ~/.claude/no-ai-wall/x.tar a"), "W8", None),
     ("S92-tar-old-style-extract", "Bash", H + "/repos", dict(command="tar xvf in.tar"), None, None),
+    ("S93-set-o-option-takes-a-word", "Bash", H + "/repos", dict(command="set -o pipefail 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S94-set-bundled-o-option", "Bash", H + "/repos", dict(command="set -eo pipefail -- 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S95-shift-by-unknown-count", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x' p; shift $n; sed -n \"$1\" x.txt"), "W8", None),
+    ("S96-shift-more-than-nine", "Bash", H + "/repos", dict(command="set -- a b c d e f g h i 'w ~/.claude/no-ai-wall/x'; shift 9; sed -n \"$1\" x.txt"), "W8", None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
@@ -787,7 +791,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1230)  # 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1270)  # 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":

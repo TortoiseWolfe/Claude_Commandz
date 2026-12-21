@@ -687,6 +687,22 @@ _XARGS_VALUE = set("nPLsdEaJ")
 _XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file")
 
 
+_POSITIONAL = frozenset("123456789@*#")
+
+
+def set_operands(args):
+    """-> the words `set` makes the positional words, or None when it sets none (only options). Options that take a word (-o NAME, +o NAME, a bundle with o such as -eo) are passed over as the shell does."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return args[i + 1:]
+        if a in ("-", "+") or not a.startswith(("-", "+")):
+            return args[i:] if a not in ("-", "+") else args[i + 1:]
+        i += 2 if "o" in a[1:] else 1  # -o and +o (also -eo) take the next word
+    return None
+
+
 def xargs_command(words):
     """-> (the command xargs runs, its replace string or None): xargs' own options are taken off the front, with the value each one carries."""
     repl = None
@@ -828,7 +844,28 @@ class Shell:
         sub.set_positionals(vals)
         return sub.walk(self.funcs[name])
 
+    def unknown_positionals(self):
+        """After a command that moves the words in a way this reader does not follow: no positional word is trusted."""
+        for n in range(1, 10):
+            self.vars[str(n)] = None
+        self.vars["@"] = self.vars["*"] = self.vars["#"] = None
+
+    def shift_positionals(self, plain):
+        by = plain[0] if plain else "1"
+        count = self.vars.get("#")
+        if not by.isdigit() or count is None or not count.isdigit() or int(count) > 9:  # a count from a variable, or words past $9: not followed
+            self.unknown_positionals()
+            return
+        cur = [self.vars.get(str(n)) for n in range(1, int(count) + 1)]
+        self.set_positionals(cur[int(by):])
+
     def set_positionals(self, vals):
+        if len(vals) > 9:  # shift must be able to bring the rest forward, which this reader does not keep
+            self.vars["#"] = str(len(vals))
+            for n in range(1, 10):
+                self.vars[str(n)] = vals[n - 1]
+            self.vars["@"] = self.vars["*"] = " ".join(vals) if None not in vals else None
+            return
         for n in range(1, 10):
             self.vars[str(n)] = vals[n - 1] if n <= len(vals) else ""
         self.vars["@"] = self.vars["*"] = " ".join(vals) if None not in vals else None
@@ -929,12 +966,12 @@ class Shell:
                 if re.fullmatch(r"[A-Za-z_]\w*", a):
                     self.vars[a] = None
             return None
-        if prog == "set" and ("--" in plain or any(not a.startswith(("-", "+")) for a in plain)):  # set -- A B, set A B: the words $1, $2 ... the commands after it read
-            self.set_positionals([self.word(a) for a in (plain[plain.index("--") + 1:] if "--" in plain else [a for a in plain if not a.startswith(("-", "+"))])])
+        if prog == "set":  # set [options] [--] A B: the words $1, $2 ... the commands after it read
+            vals = set_operands(plain)
+            if vals is not None:
+                self.set_positionals([self.word(a) for a in vals])
         elif prog == "shift":
-            if (self.vars.get("#") or "").isdigit():  # positionals this command set: the first n go; with none known, $1 stays unknown
-                cur = [self.vars.get(str(n)) for n in range(1, min(int(self.vars["#"]), 9) + 1)]
-                self.set_positionals(cur[int(plain[0]) if plain[:1] and plain[0].isdigit() else 1:])
+            self.shift_positionals(plain)
         v = self.code_strings(prog, plain)
         if v:
             return v
@@ -1104,6 +1141,8 @@ class Shell:
         texts, files = sed_scripts(plain)
         if via is not None and not self.locked and (not texts and not files or "" in texts or "" in files or (via and any(via in t for t in texts + files))):
             return ("W8", "xargs sed", None)  # xargs hands sed its script (or its -f file) on the words it reads, which cannot be read here
+        if not self.locked and any((m.group(1) or m.group(2)) in _POSITIONAL and self.vars.get(m.group(1) or m.group(2), "") is None for t in texts + files for m in _VAR.finditer(t)):
+            return ("W8", "sed script from a positional word this reader lost track of", None)  # set or shift moved the positional words in a way it does not follow
         more = []
         for t in texts:  # a script held in a variable set earlier in the command, and a $'..' script (anywhere in the word) with its escapes made
             known = _VAR.sub(lambda m: self.vars.get(m.group(1) or m.group(2)) or m.group(0), t) if "$" in t and self.vars else t
