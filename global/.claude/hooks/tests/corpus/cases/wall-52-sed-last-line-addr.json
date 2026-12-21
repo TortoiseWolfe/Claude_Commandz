@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-last-line-addr", "source": "issue 52, 21 Dec 2026 (review of second round)", "tool": "Bash", "tool_input": {"command": "sed -n '$p' in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "The last-line address $p is a sed address, not a shell variable, and stays allowed.", "issue": 52}
