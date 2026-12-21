@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-var-print", "source": "issue 52, 21 Dec 2026 (second round)", "tool": "Bash", "tool_input": {"command": "S=p; sed -n \"$S\" in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "A script held in a variable that only prints is an ordinary sed and stays allowed.", "issue": 52}
