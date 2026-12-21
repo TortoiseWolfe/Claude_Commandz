@@ -7486,6 +7486,18 @@ def _link_word_globs(w, name):
     return name is None or any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[:-1])
 
 
+def _word_pieces(w):
+    """Issue 55: the word itself, and when it holds blanks (a quoted program) its pieces read two ways: split on blanks, and as a shell reads them (quotes taken off)."""
+    pieces = [w]
+    if re.search(r"\s", w):
+        pieces += w.split()
+        try:
+            pieces += shlex.split(w, posix=True)
+        except ValueError:
+            pass
+    return pieces
+
+
 def _link_made_then_glob(cmd):
     """Issue 55: True when one call makes a symbolic link (ln -s, cp -s, an interpreter that calls symlink) whose target is, or could be, the home folder, the config
     folder, the mail token folder or any folder above or inside it, and a LATER word of the call walks through the link's name with a glob character (q/*/a*/g*/t*,
@@ -7522,12 +7534,15 @@ def _link_made_then_glob(cmd):
                     words = words[i:]
                     break
         if words and os.path.basename(words[0]) in ("bash", "sh", "zsh", "dash", "ksh", "eval"):
-            for w in words[1:]:  # bash -c 'ln -s ~ q; cat q/*/..': the quoted program is read the same way, and as a maker of unknown name for the words that follow it
-                if re.search(r"(?<![\w.-])ln(?![\w-])|symlink|(?<![\w.-])cp(?:\s[^;|&]*?)?\s-(?:-symbolic|[A-Za-z]*s)", w, re.I):
-                    if _link_made_then_glob(w):
-                        return True
-                    makers.append((k, None, True))
-                    break
+            # bash -c 'ln -s ~ q; cat q/*/..': every quoted program (and, for eval, the words joined) is read the same way, and a maker in one is a maker of unknown name for the
+            # words that follow it, in the outer call and in the same segment (security review of PR 578, third round)
+            progs = words[1:] + [" ".join(words[1:])]
+            if any(re.search(r"(?<![\w.-])ln(?![\w-])|symlink|(?<![\w.-])cp(?:\s[^;|&]*?)?\s-(?:-symbolic|[A-Za-z]*s)", w, re.I) for w in progs):
+                if any(_link_made_then_glob(w) for w in progs):
+                    return True
+                makers.append((k, None, True))
+                if any(_link_word_globs(p, None) for w in words[1:] for p in _word_pieces(w)):
+                    return True
         parsed.append(words)
         if not words:
             continue
@@ -7557,7 +7572,7 @@ def _link_made_then_glob(cmd):
     for k, name, _ in makers:
         for words in parsed[k + 1:]:
             for j, w in enumerate(words):
-                if _link_word_globs(w, name) or (re.search(r"\s", w) and any(_link_word_globs(p, name) for p in w.split())):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
+                if any(_link_word_globs(p, name) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
                     return True
                 if w in ("cd", "pushd") and j + 1 < len(words) and (name is None or fnmatch.fnmatchcase(name, words[j + 1].rstrip("/")) or words[j + 1].rstrip("/") == name):
                     if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
