@@ -352,10 +352,22 @@ SHELL_READS_LOWER = frozenset({"auto_resume", "histchars"})
 GLUED_QUOTE = re.compile(r"[^\s=]\x00|\x01[^\x01\s;&|<>)]|\\")  # a string opens only after white space or `=` and closes only before white space, ; & | < > ) or the end
 # A quoted word where the command word stands, after any prefix word (command "eval", ! "eval", if "eval"): the shell runs what the string says.
 QUOTED_COMMAND_WORD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:command|builtin|exec|time|nohup|if|then|do|else|elif|while|until|!|\{)\s+)*\x00")
+# A command word that holds a $ or a backtick outside any string (${x}are, $d, a$(cmd)): the shell builds the command's name at run time, so it can be declare, eval
+# or anything else the text above cannot see. Read on the unquoted text (a quoted word is QUOTED_COMMAND_WORD's).
+COMPUTED_COMMAND_WORD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:command|builtin|exec|time|nohup|if|then|do|else|elif|while|until|!|\{)\s+)*[^\s;&|]*[$`]")
 # A name reference (declare -n r=_) or an indirect expansion (${!n}) reaches variables, and $_, by a name we cannot read.
 NAME_REFERENCE = re.compile(r"(?<![\w.-])(?:declare|typeset|local)(?![\w.-])|\$\{!")  # any declare, typeset or local (its options can be built or quoted any way), and ${!
 # The shell's `$_` is the last argument of the previous command (echo 'gh pr merge 7'; $_ runs the echoed text), so a command that uses it reads every string.
 LAST_ARGUMENT = re.compile(r"\$\{?_(?![\w])")
+
+
+def segment_bounds(plain):
+    """(start, end) of each command segment of the text, cut at the separators."""
+    bounds, start = [], 0
+    for sep in list(SEPARATOR.finditer(plain)) + [None]:
+        bounds.append((start, sep.start() if sep else len(plain)))
+        start = sep.end() if sep else len(plain)
+    return bounds
 
 
 def blank_inert_text(masked):
@@ -365,7 +377,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if (RUNNER.search(plain) or LAST_ARGUMENT.search(masked) or NAME_REFERENCE.search(plain) or NAME_REFERENCE.search(re.sub(r"[\\'\"]", "", masked)) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked))):  # also with quote marks and backslashes gone: gr\ep() {...}
+    if (any(COMPUTED_COMMAND_WORD.match(plain[x:y]) for x, y in segment_bounds(plain)) or RUNNER.search(plain) or LAST_ARGUMENT.search(masked) or NAME_REFERENCE.search(plain) or NAME_REFERENCE.search(re.sub(r"[\\'\"]", "", masked)) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked))):  # also with quote marks and backslashes gone: gr\ep() {...}
         return masked
 
     def keep_or_blank(m):
@@ -374,11 +386,8 @@ def blank_inert_text(masked):
             return text
         return "Q" * len(text)
     nul = QUOTED.sub(lambda m: "\x00" + "\x01" * (len(m.group(0)) - 1), masked)
-    bounds, start = [], 0
-    for sep in list(SEPARATOR.finditer(plain)) + [None]:
-        bounds.append((start, sep.start() if sep else len(plain)))
-        start = sep.end() if sep else len(plain)
-    glued = GLUED_QUOTE.search(nul) or any(QUOTED_COMMAND_WORD.match(nul[a:b]) for a, b in bounds)
+    bounds = segment_bounds(plain)
+    glued = GLUED_QUOTE.search(nul) or any(QUOTED_COMMAND_WORD.match(nul[a:b]) or COMPUTED_COMMAND_WORD.match(plain[a:b]) for a, b in bounds)
     out, last, assigns = [], 0, []
     for sep in list(SEPARATOR.finditer(plain)) + [None]:
         end = sep.start() if sep else len(plain)

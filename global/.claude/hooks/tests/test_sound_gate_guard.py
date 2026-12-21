@@ -298,7 +298,15 @@ class Merges(Base):
                     "echo 'gh pr merge 7 -R %s'; local -i -n r=_; $r" % STAGE,
                     # fifth review: the option built at run time, so any declare, typeset or local counts
                     "echo 'gh pr merge 7 -R %s'; o=-n; declare $o r=_; $r" % STAGE,
-                    "echo 'gh pr merge 7 -R %s'; declare $(echo -n) r=_; $r" % STAGE):
+                    "echo 'gh pr merge 7 -R %s'; declare $(echo -n) r=_; $r" % STAGE,
+                    # sixth review: the word declare itself built at run time, quoted, escaped or behind a prefix word
+                    "echo 'gh pr merge 7 -R %s'; d=declare; $d -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; ${d} -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; x=decl; ${x}are -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; \"$d\" -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; \\declare -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; command $d -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; builtin declare -n r=_; $r" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
