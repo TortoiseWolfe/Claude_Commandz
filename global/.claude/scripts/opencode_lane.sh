@@ -52,14 +52,14 @@ DEFAULT_MODELS=(google/gemini-3-flash-preview openrouter/recursive/flint-v1.1:fr
 LIMIT="${OPENCODE_LANE_TIMEOUT:-7200}"
 # Issue 542 (21 Dec 2026): openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, the second default, died at its start on every try with
 # "Specified function ... is not found" (the vendor stopped serving it; it is still in OpenRouter's list), and a lane that reached it ended there.
-# A model whose run ends within OPENCODE_START_FAIL_SECS (default 60) on an "Error:" line that is not a quota line is a START FAILURE: the wrapper
+# A model whose run ends within OPENCODE_START_FAIL_SECS (default 300; the dead model of 21 Dec 2026 answered "not found" only after about two minutes of its own retries, so a minute was too short) on an "Error:" line that is not a quota line is a START FAILURE: the wrapper
 # writes one record for it in OPENCODE_BAD_MODEL_DIR (default ~/.claude/state/opencode-bad-models; lane.sh reads the same folder), says why in one
 # line, and goes on to the next model. A recorded model is skipped, with a line saying why, for OPENCODE_BAD_MODEL_TTL seconds (default 86400);
 # a model that then runs without failing clears its record. When no model starts, the last line is "opencode: no free model started (...)" and
 # the exit is 75, which lane_quota_fallback.sh answers by moving the lane to Claude Sonnet.
 BAD_DIR="${OPENCODE_BAD_MODEL_DIR:-$HOME/.claude/state/opencode-bad-models}"
 BAD_TTL="${OPENCODE_BAD_MODEL_TTL:-86400}"
-START_FAIL_SECS="${OPENCODE_START_FAIL_SECS:-60}"
+START_FAIL_SECS="${OPENCODE_START_FAIL_SECS:-300}"
 
 # nvm's node is not always on PATH in a bare tmux window.
 OPENCODE_BIN="${OPENCODE_BIN:-opencode}"
