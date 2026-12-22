@@ -491,7 +491,9 @@ def _grep_patterns_are_data(cmd):
     unq = "".join(out)
     if q or re.search(r"[$`(){}#\\]|<<", unq):  # a glob in a FILE word is fine; one in the command word is no name on the list, so it fails below
         return False
-    unq = re.sub(r"[0-9]*>&[0-9]+", " ", unq)  # `2>&1` is not a separator
+    if "&>" in unq:  # round 6: `&>FILE` is an output redirect that also reads like a separator before it; no form of it is allowed
+        return False
+    unq = re.sub(r"[0-9]*>&[0-9]+(?=[ \t;|&\n]|$)", " ", unq)  # `2>&1` is not a separator (a whole word only: `>&1/../x` keeps its `>` and fails below)
     unq = re.sub(r"[0-9]*>>?[ \t]*/dev/null(?=[ \t;|&\n]|$)", " ", unq)  # the one output target that makes no file
     if ">" in unq:  # round 5: any other output redirect could make a file named grep in a folder on the path
         return False
@@ -517,7 +519,7 @@ def _grep_patterns_are_data(cmd):
                     k += 1
                 elif args[k] == "-p" and k + 1 < len(args) and args[k + 1] == "no:cacheprovider":
                     k += 2
-                elif re.fullmatch(r"[\w./-]+\.py(::\w+)?", args[k]):
+                elif re.fullmatch(r"(?!-)[\w./-]+\.py(::\w+)?", args[k]):  # (no leading dash: `-pevil.py` and `-c/tmp/x.py` are options)
                     k += 1
                 else:
                     ok = False

@@ -132,7 +132,11 @@ def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern(monkeypatch)
                  'cat a > /tmp/d/grep; grep "diff" f', 'cat a >> /tmp/d/grep; grep "diff" f', 'echo x &> /tmp/d/grep; grep "diff" f',
                  'grep "diff" f; python3 -m pytest -c x.ini t.py', 'grep "diff" f; python3 -m pytest -o addopts=x t.py', 'grep "diff" f; python3 -m pytest --rootdir /x t.py',
                  'grep "diff" f; python3 -m pytest -p other t.py', 'grep "diff" f; python3 -m pytest t.txt', 'grep "diff" f; python3 -m pytest "t.py"',
-                 'grep "diff" f\x00', 'grep "diff" f; python3 -c x','grep "diff" f; python3 x.py', 'grep "diff" f; cd a b', 'grep "diff" f; timeout 5 bash x'):
+                 # round 6: `&>` as a separator, a descriptor word that runs on, a pytest option written as a file
+                 'sed -n 1p f &>/dev/null cat -i', "sed -n 1p f &>>/dev/null cat -e '1e id'", 'python3 -m pytest t.py &>/dev/null ls -p other',
+                 'echo x >&2grep; grep "diff" f', 'cat a >&1/../grep; grep "diff" f', 'echo x >&1"g"; grep "diff" f',
+                 'python3 -m pytest -pevil.py t.py', 'python3 -m pytest -c/tmp/x.py t.py',
+                 'grep "diff" f\x00','grep "diff" f; python3 -c x','grep "diff" f; python3 x.py', 'grep "diff" f; cd a b', 'grep "diff" f; timeout 5 bash x'):
         assert sg._grep_patterns_are_data(kept) is False
     assert sg._grep_patterns_are_data('grep "diff" f 2>/dev/null | head >/dev/null') is True  # the one output target that makes no file
     assert sg._grep_patterns_are_data('cd d && timeout 300 python3 -m pytest -q t.py 2>&1 | grep -E "^(FAILED|E  )" | cut -c1-300; grep -n "diff" t.py') is True
