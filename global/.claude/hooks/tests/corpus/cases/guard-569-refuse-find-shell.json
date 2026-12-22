@@ -1,0 +1,1 @@
+{"id": "guard-569-refuse-find-shell", "source": "issue 569, 21 Dec 2026 (made-up names only)", "tool": "Bash", "tool_input": {"command": "find . -name .env -exec sh -c 'cat \"$1\"' _ {} \\;"}, "cwd": "__HOME__/repos/made-up-app", "guard": "secret-guard", "expect": "refuse", "why": "A wrapped or indirect read of a credential file.", "issue": 569}

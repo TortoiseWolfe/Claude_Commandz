@@ -8524,6 +8524,9 @@ def prints_sensitive(cmd):
         j_segs = [] if all(is_viewer_segment(seg) for seg in j_segs) else j_segs
         if _expansion_never_closes(j_segs, j_ops):
             return whole
+    piped = _xargs_pipe_read(cmd)
+    if piped:
+        return piped
     if _expansion_never_closes(segs, all_ops):
         return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
@@ -8536,7 +8539,9 @@ def prints_sensitive(cmd):
         if (k > 0 and all_ops[k] == "|" and len([s for s in all_segs if s.strip()]) == 2
                 and _names_producer(segs[k - 1]) and _names_pattern_grep(seg)):
             continue
-        scan = seg if SHELL_C.search(seg) else blank_quotes(seg)
+        scan = seg if SHELL_C.search(seg) or _SHELL_C_MIDDLE.search(blank_quotes(seg)) else blank_quotes(seg)
+        if _LOOP_INTERPRETER.search(blank_quotes(seg)):
+            return label  # issue 569: perl -pe1 FILE and ruby -ne ... FILE print each line of their file arguments
         if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):
             return label  # (a segment that names the viewer but is not the real one is a lookalike script; in a quoted sentence the name is prose)
         verbs = set(VERB.findall(scan))
@@ -8869,19 +8874,25 @@ _READ_VERBS = frozenset(("cat", "tac", "head", "tail", "less", "more", "nl", "gr
                          "strings", "xxd", "od", "hexdump", "base64", "jq", "yq", "bat", "diff", "cmp", "paste", "column", "fold", "tee"))
 _PATTERN_FIRST = frozenset(("grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk"))
 _PREFIX_WORDS = frozenset(("sudo", "env", "command", "nohup", "time", "exec", "builtin"))
-_HEREDOC = re.compile(r"<<-?[ \t]*(?:'([A-Za-z_][\w]*)'|\"([A-Za-z_][\w]*)\"|\\?([A-Za-z_][\w]*))")
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)-?[ \t]*(?:'([A-Za-z_][\w]*)'|\"([A-Za-z_][\w]*)\"|\\?([A-Za-z_][\w]*))")
+# a shell that takes its program from the heredoc (bash <<EOF, ssh host bash -s <<EOF): the body is commands, not a note
+_HEREDOC_SHELL = re.compile(r"(?<![\w./-])(?:/[\w./-]*bin/)?(?:ba|z|da)?sh(?:[ \t]+-[^\s<>;&|]+)*[ \t]*<<(?!<)")
 
 
-def _drop_heredoc_bodies(text):
+def _drop_heredoc_bodies(text, expanded=None):
+    """text without its heredoc bodies, except a body a shell runs. A body under an unquoted tag is expanded by the shell, so it is put into `expanded` when given."""
     out, lines, i = [], text.split("\n"), 0
     while i < len(lines):
         line = lines[i]
         out.append(line)
         m = _HEREDOC.search(line)
         i += 1
-        if m:
+        if m and not _HEREDOC_SHELL.search(line):
             tag = m.group(1) or m.group(2) or m.group(3)
+            unquoted = m.group(3) is not None and "\\" not in m.group(0)
             while i < len(lines) and lines[i].strip() != tag:
+                if unquoted and expanded is not None:
+                    expanded.append(lines[i])
                 i += 1
             i += 1
     return "\n".join(out)
@@ -8948,6 +8959,185 @@ def _credential_file_args(words, depth=0):
     return None
 
 
+# Issue 569: the narrowed rule B read only the first command word, so a reader behind a launcher, a keyword, a wrapper or a flag went through. The words below are looked for
+# anywhere in a simple command. A quoted note is one word and never matches. This runs only after the old strict rule has refused, so it cannot refuse anything that rule allowed.
+_MORE_READ_VERBS = frozenset(("fmt", "rev", "expand", "unexpand", "hd", "zcat", "bzcat", "xzcat", "zgrep", "view", "vi", "vim", "nano", "ed", "emacs", "openssl", "mawk",
+                              "comm", "join", "dd"))
+_SHELLS = frozenset(("bash", "sh", "zsh", "dash"))
+_SHELL_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+_GIT_VALUE_OPTIONS = frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"))
+# per interpreter: a flag cluster that carries an inline program or a read-each-line loop (the first letters take the program as the next word when they end the cluster)
+_INLINE_FLAGS = {"python": ("c", re.compile(r"-[A-Za-z]*c")), "perl": ("eE", re.compile(r"-[A-Za-z0-9]*[eEpn]")),
+                 "ruby": ("e", re.compile(r"-[A-Za-z0-9]*[enp]")), "node": ("ep", re.compile(r"-[ep]+|--eval|--print"))}
+_PRINTING_MODULES = frozenset(("base64", "json.tool", "quopri", "tokenize"))
+_LOOP_INTERPRETER = re.compile(r"(?<![\w.-])(?:perl|ruby)(?![\w.-])[^\n]*?[ \t]-[A-Za-z0-9]*[pne]")
+# bash -ce, -cx: the program flag with more letters after it (SHELL_C reads only a cluster that ends in c)
+_SHELL_C_MIDDLE = re.compile(r"(?<![\w.-])(?:ba|z|da)?sh\s+-[A-Za-z]*c[A-Za-z]+(?![\w-])")
+_GREPS = frozenset(("grep", "egrep", "fgrep", "zgrep", "rg", "ag"))
+
+
+def _runs_a_content_reader(words):
+    """True when the command find or xargs runs prints what its files hold (a count, a list of names or an exit code does not)."""
+    for j, w in enumerate(words):
+        verb = w.rpartition("/")[2]
+        if verb in _SHELLS:  # find -exec sh -c 'cat "$1"': the reader is inside the script
+            k = next((k for k in range(j + 1, len(words)) if _SHELL_C_FLAG.fullmatch(words[k])), None)
+            script = words[k + 1] if k is not None and words[k + 1:] else ""
+            try:
+                return any(_runs_a_content_reader(seg) for seg in _shell_words(script))
+            except ValueError:
+                return False
+        if verb in _READ_VERBS or verb in _MORE_READ_VERBS:
+            quiet = verb == "wc" or verb in _GREPS and any(re.fullmatch(r"-[A-Za-z]*[clqL][A-Za-z]*", a) for a in words[j + 1:])
+            return not quiet
+    return False
+
+
+def _named_down_the_pipe(words):
+    """The label of a credential file whose name this echo, printf, ls or find writes out."""
+    words = [w for w in words if not re.match(r"[A-Za-z_]\w*=", w)]
+    head = words[0].rpartition("/")[2] if words else ""
+    if head in ("echo", "printf", "ls"):
+        return _first_sensitive(a for a in words[1:] if not a.startswith("-"))
+    if head != "find":
+        return None
+    for k in range(1, len(words) - 1):
+        if words[k] in ("-name", "-iname", "-path", "-wholename") and words[k - 1] not in ("-not", "!") and sensitive_in(words[k + 1]):
+            return sensitive_in(words[k + 1])
+    start = next((k for k, a in enumerate(words) if k and a.startswith(("-", "!"))), len(words))
+    return _first_sensitive(words[1:start])
+
+
+def _xargs_pipe_read(text):
+    """Issue 569: the label of a credential file named on the left of a pipe and printed by a reader xargs runs on the right."""
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()\n")
+    lex.whitespace_split = True
+    lex.whitespace = " \t\r"
+    try:
+        tokens = list(lex) + [";"]
+    except ValueError:
+        return None
+    label, words = None, []
+    for tok in tokens:
+        if not (tok and all(ch in ";&|()\n" for ch in tok)):
+            words.append(tok)
+            continue
+        names = [w.rpartition("/")[2] for w in words]
+        if label and "xargs" in names and _runs_a_content_reader(words[names.index("xargs") + 1:]):
+            return label
+        if words:  # a line break right after a pipe keeps the pipeline open
+            label = (label or _named_down_the_pipe(words)) if tok.replace("\n", "") in ("|", "|&") else None
+        words = []
+    return None
+
+
+def _first_sensitive(words):
+    for w in words:
+        label = sensitive_in(w)
+        if label:
+            return label
+    return None
+
+
+def _git_print_args(args, depth):
+    k = 0
+    while k < len(args) and args[k].startswith("-"):
+        k += 2 if args[k] in _GIT_VALUE_OPTIONS else 1
+    sub, rest = (args[k], args[k + 1:]) if k < len(args) else ("", [])
+    if sub == "grep":
+        return _credential_file_args(["grep"] + rest, depth)
+    patch = any(a == "--patch" or re.fullmatch(r"-[A-Za-z]*p[A-Za-z]*", a) for a in rest)
+    if sub in ("show", "diff", "cat-file", "blame") or sub == "log" and patch or sub == "stash" and rest[:1] == ["show"]:
+        return _first_sensitive(a for a in rest if not a.startswith("-"))
+    return None
+
+
+def _interpreter_args(kind, args):
+    """The label of a credential file handed to an inline program or a print loop as an argument. A script run by name keeps its own arguments."""
+    takes_next, flags = _INLINE_FLAGS[kind]
+    inline, i = False, 0
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if kind == "python" and a == "-m":
+            return _first_sensitive(args[i + 2:]) if args[i + 1:i + 2] and args[i + 1] in _PRINTING_MODULES else None
+        m = flags.match(a)
+        if m:
+            inline = True
+            if a[-1] in takes_next:
+                i += 1  # the next word is the program text, not a file
+        i += 1
+    if not inline:
+        return None
+    return _first_sensitive(a for a in args[i:] if not a.startswith("-"))
+
+
+def _reader_at(verb, args, depth):
+    """The label of the credential file `verb` would print from these arguments, else None."""
+    if verb in _SHELLS:
+        for k, a in enumerate(args):
+            if _SHELL_C_FLAG.fullmatch(a):
+                script = next((s for s in args[k + 1:] if not s.startswith("-")), None)
+                return _scoped_credential_read(script, depth + 1) if script and depth < 3 else None
+        return None
+    if verb == "git":
+        return _git_print_args(args, depth)
+    kind = "python" if re.fullmatch(r"python[\d.]*", verb) else verb
+    if kind in _INLINE_FLAGS:
+        return _interpreter_args(kind, args)
+    if verb == "dd":
+        return _first_sensitive(a for a in args if a.startswith("if="))
+    if verb == "openssl" and "-noout" in args and "-text" not in args:
+        return None
+    if verb not in _READ_VERBS and verb not in _MORE_READ_VERBS:
+        return None
+    named = _first_sensitive(a for a in args if a.startswith(("--file=", "--from-file=", "--to-file=", "--input=")))
+    if named:
+        return named
+    if verb in _MORE_READ_VERBS:
+        if verb in ("zgrep", "mawk"):
+            return _credential_file_args(["grep" if verb == "zgrep" else "awk"] + args, depth)
+        return _first_sensitive(a for a in args if not a.startswith("-"))
+    return _credential_file_args([verb] + args, depth)
+
+
+def _wrapped_file_args(words, depth=0):
+    """The label of a credential file one simple command prints through a launcher, a keyword, a wrapper or a flag the first-word reading does not follow."""
+    words = [w[3:] if w.startswith("<<<") and len(w) > 3 else w for w in words]
+    head = next((w for w in words if not re.match(r"[A-Za-z_]\w*=", w)), "")
+    if head in ("echo", "printf", ":"):
+        return None  # these print their words; they open no file (a substitution among them is read on its own)
+    seen = set()
+    for j, word in enumerate(words):
+        if word.startswith("-") or re.match(r"[A-Za-z_]\w*=", word):
+            continue
+        folder, _, verb = word.rpartition("/")
+        if folder and not folder.endswith("bin") or verb in seen:
+            continue
+        seen.add(verb)
+        rest = words[j + 1:]
+        if verb == "xargs":
+            for k, a in enumerate(rest):
+                if a in ("-a", "--arg-file") and rest[k + 1:]:
+                    label = sensitive_in(rest[k + 1])
+                elif a.startswith("--arg-file="):
+                    label = sensitive_in(a)
+                else:
+                    continue
+                if label:
+                    return label
+        if verb == "find":
+            # find names the file before the command it runs on it
+            for k, a in enumerate(rest):
+                if a in ("-exec", "-execdir", "-ok", "-okdir") and _runs_a_content_reader(rest[k + 1:]):
+                    label = _first_sensitive(rest)
+                    if label:
+                        return label
+        label = _reader_at(verb, rest, depth)
+        if label:
+            return label
+    return None
+
+
 _INTERPRETER = re.compile(r"(?<![\w./-])(?:python[\d.]*|node|ruby|perl)(?![\w-])")
 _FILE_READ_CALL = re.compile(r"\b(?:open|readFile|readFileSync|read_text|read_bytes|File\.read|IO\.read)\s*\(")
 _STRING_LITERAL = re.compile(r"""(['"])((?:(?!\1)[^\n])+?)\1""")
@@ -8979,18 +9169,33 @@ def _is_prose_literal(text):
     return not _credential_file_args(words)
 
 
-def _scoped_credential_read(cmd):
+def _scoped_credential_read(cmd, depth=0):
     """Outside the co-op folders, rule B's refusal stands only when a reader's file argument is a credential file. A command with a quote that does not close cannot be
     read: allowed with a warning."""
     try:
-        text = _drop_heredoc_bodies(cmd)
+        expanded = []
+        text = _drop_heredoc_bodies(cmd, expanded)
+        # a $( ) or backtick substitution runs even inside double quotes or an unquoted note, where the word split below sees one word or nothing
+        inner = [a or b for a, b in re.findall(r"(?<!\\)\$\(([^()]*)\)|(?<!\\)`([^`]*)`", "\n".join(expanded))]
+        try:
+            cut = _cut_substitutions(re.sub(r"(?m)(?:^|(?<=[ \t]))#[^\n'\"]*$", "", text))
+            inner += cut[1] if cut else []
+        except ValueError:
+            pass
+        for body in inner if depth < 3 else []:
+            label = _scoped_credential_read(body, depth + 1)
+            if label:
+                return label
         # an input redirect (cat < .env, wc -l <.env) is a read of that file by any command
         for m in re.finditer(r"(?<![<\w])<[ \t]*([^\s;&|<>()'\"]+)", text):
             label = sensitive_in(m.group(1))
             if label:
                 return label
+        label = _xargs_pipe_read(text)
+        if label:
+            return label
         for seg in _shell_words(text):
-            label = _credential_file_args(seg)
+            label = _credential_file_args(seg) or _wrapped_file_args(seg, depth)
             if label:
                 return label
         # a program run by an interpreter (a heredoc or -c text) that opens a credential file named as a string in its own text is a read of that file too
@@ -9010,7 +9215,8 @@ def _scoped_credential_read(cmd):
         try:
             for part in re.split(r"[;&|()\n]", _drop_heredoc_bodies(cmd)):
                 words = [w.strip("$'\"`\\") for w in part.split()]
-                label = _credential_file_args([w for w in words if w])
+                words = [w for w in words if w]
+                label = _credential_file_args(words) or _wrapped_file_args(words, depth)
                 if label:
                     return label
         except Exception:
