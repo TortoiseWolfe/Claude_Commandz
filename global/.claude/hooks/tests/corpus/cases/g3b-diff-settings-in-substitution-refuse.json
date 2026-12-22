@@ -1,1 +1,0 @@
-{"id": "g3b-diff-settings-in-substitution-refuse", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "n=$(diff __HOME__/.claude/settings.json b.md | wc -l); echo $n"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "a diff of the settings file inside $( ) stays refused", "issue": null}

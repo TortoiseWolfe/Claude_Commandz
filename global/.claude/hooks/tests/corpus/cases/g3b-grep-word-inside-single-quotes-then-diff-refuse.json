@@ -1,1 +1,0 @@
-{"id": "g3b-grep-word-inside-single-quotes-then-diff-refuse", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "echo '; grep '; diff -r __HOME__/.claude /tmp/x; echo ' '"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "the same with single quotes", "issue": null}
