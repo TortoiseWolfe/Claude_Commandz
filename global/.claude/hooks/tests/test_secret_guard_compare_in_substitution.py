@@ -32,7 +32,7 @@ CLAUDE = os.path.join(HOME, ".claude")
     'grep -ln "diff -r\\|cmp -r\\|diff .*/x/.claude" cases/*.json | head',
     "grep -c 'diff -r' cases/*.json",
     'egrep "diff|cmp" notes.txt',
-    "rg -n 'diff .*x' notes.txt | head",
+    "fgrep -n 'diff .*x' notes.txt | head",
 ])
 def test_a_compare_inside_a_substitution_or_a_grep_pattern_is_not_read(cmd):
     assert not sg.prints_sensitive(cmd)
@@ -81,9 +81,26 @@ def test_a_compare_inside_a_substitution_or_a_grep_pattern_is_not_read(cmd):
     '\\. ./f; grep "diff" -r %s /tmp/x' % CLAUDE,
     'ev""al "grep() { diff \\"\\$@\\"; }"; grep "x" %s b.md' % SETTINGS,
     'P""ATH=/tmp/x; grep "diff" -r %s /tmp/x' % CLAUDE,
+    # fourth review round (an allowlist now): a word boundary a denylist missed, a command word built by an expansion, a continued line, a file made first
+    '{ hash -p /usr/bin/env grep;}; grep "diff" -r %s /tmp/x' % CLAUDE,
+    '(hash -p /usr/bin/env grep); grep "diff" -r %s /tmp/x' % CLAUDE,
+    'hash>/dev/null -p /usr/bin/env grep; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'h=hash; $h -p /usr/bin/env grep; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'ha\\\nsh -p /usr/bin/env grep; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'ln -s /usr/bin/diff /tmp/d/grep; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'tee /tmp/d/grep < a.sh; grep "diff" -r %s /tmp/x' % CLAUDE,
 ])
 def test_a_compare_that_reads_the_settings_file_or_the_real_folder_is_still_read(cmd):
     assert sg.prints_sensitive(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    'grep -ln "diff -r\\|cmp -r\\|diff .*X/.claude" cases/*.json | head',
+    'grep -c "diff a b" notes.txt | wc -l',
+    'echo done; grep -rn "cmp -r" docs/ | head -5',
+])
+def test_a_plain_read_only_pipeline_lets_the_pattern_be_data(cmd):
+    assert sg._grep_patterns_are_data(cmd)
 
 
 def test_the_helper_does_nothing_unless_prints_sensitive_turned_it_on():
@@ -107,4 +124,9 @@ def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern(monkeypatch)
                  "echo $'a'; grep \"diff\" f", 'BASH_CMDS[grep]=x; grep "diff" f', '. ./f; grep "diff" f', 'PATH=/x grep "diff" f',
                  'printf -v PATH x; grep "diff" f', 'shopt -s expand_aliases; grep "diff" f'):
         assert sg._grep_patterns_are_data(kept) is False
-    assert sg._grep_patterns_are_data('grep -ln "diff -r\\|cmp -r" cases/*.json | head; sed -n 60,100p script.py') is True
+    assert sg._grep_patterns_are_data('grep -ln "diff -r\\|cmp -r" cases/*.json | head; wc -l script.py') is True
+    assert sg._grep_patterns_are_data('grep -ln "diff -r" cases/*.json | head; sed -n 60,100p script.py') is True  # a line-range print only
+    for kept in ('grep "diff" f; sed -n 60,100p -i script.py', 'grep "diff" f; sed -n "1e id" script.py', 'grep "diff" f; sed -e 1d script.py', 'grep "diff" f; sort -o grep f',
+                 'grep "diff" f; python3 -c x', 'grep "diff" f; python3 x.py', 'grep "diff" f; cd a b', 'grep "diff" f; timeout 5 bash x'):
+        assert sg._grep_patterns_are_data(kept) is False
+    assert sg._grep_patterns_are_data('cd d && timeout 300 python3 -m pytest -q t.py 2>&1 | grep -E "^(FAILED|E  )" | cut -c1-300; grep -n "diff" t.py') is True

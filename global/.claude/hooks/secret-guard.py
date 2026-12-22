@@ -457,18 +457,51 @@ _QUOTED_GREP_PATTERN = re.compile(
 _GREP_PATTERNS_ARE_DATA = False  # set by prints_sensitive for the length of one command, from _grep_patterns_are_data(the whole command)
 
 
+_GREP_SAFE_COMMANDS = frozenset(("grep", "egrep", "fgrep", "head", "tail", "wc", "cut", "tr", "ls", "echo", "cat"))  # no sort/uniq (an output file), no rg (--pre runs a program), no sed/awk
+
+
 def _grep_patterns_are_data(cmd):
-    """True when a quoted pattern after a plain grep may be read as data in this whole command. False when the text holds what the quote walk of _without_quoted_grep_patterns cannot
-    place (a comment, a heredoc, `$'..'`, `$".."`), or anything that could make `grep` another command: a function, an alias, a trap, eval, source or `.`, hash, enable, builtin, a
-    command that sets names or reads a file of commands, BASH_CMDS, BASH_ALIASES, BASH_ENV, expand_aliases, or any PATH (security review rounds 1 and 2 of PR 593)."""
-    # Round 3: (1) a substitution (`$(`, a backtick, `${`, `<(`, `>(`) opens a nested quoting context the flat quote walk cannot place, so any of them keeps the text as written;
-    # (2) the word list is read from the raw text AND from a copy with every quote and backslash removed, so `ha""sh`, `h\ash`, `"."` and `'source'` count as the words they run.
-    if re.search(r"#|<<|\$['\"(]|\$\{|[`]|[<>]\(|BASH_|expand_aliases|PATH", cmd):
+    """True when a quoted pattern after a plain grep may be read as data in this whole command: every command word is on the allowlist _GREP_SAFE_COMMANDS and the text holds nothing
+    that could build another command word or that the quote walk of _without_quoted_grep_patterns cannot place (security review rounds 1 to 4 of PR 593)."""
+    # Round 4 (an allowlist, after three rounds of a denylist that each lost to a new way to write a command word): the pattern is data only when EVERY command word of the whole
+    # command is a literal name from _GREP_SAFE_COMMANDS (tools that neither run another program nor make a file), and the text has none of what could build a command word or
+    # open a nested context: `$`, a backtick, a parenthesis, a brace, a comment, a here-document, a backslash outside a quotation, an unbalanced quote, or a name=value prefix.
+    # A quoted string counts as one inert word (`ha""sh` becomes haQsh, which is no tool on the list, so the gate is off).
+    out, q, i = [], "", 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            if c == q:
+                q = ""
+                out.append("Q")
+            elif c in "$`":
+                return False
+            elif c == "\\" and q == '"':
+                i += 1
+        elif c in "\"'":
+            q = c
+        else:
+            out.append(c)
+        i += 1
+    unq = "".join(out)
+    if q or re.search(r"[$`(){}#\\]|<<", unq):  # a glob in a FILE word is fine; one in the command word is no name on the list, so it fails below
         return False
-    words = (r"(^|[\s;|&(`])(function|alias|unalias|trap|eval|source|\.|hash|enable|builtin|command|declare|typeset|local|export|readonly|printf|read|mapfile|readarray|let|set|shopt|env|exec|exit)"
-             r"(?=[\s;|&)`]|$)|\w\s*\(\s*\)")
-    plain = re.sub(r"['\"\\]", "", cmd)
-    return not (re.search(words, cmd) or re.search(words, plain) or re.search(r"BASH_|expand_aliases|PATH", plain))
+    unq = re.sub(r"[0-9]*>&[0-9]+", " ", unq)  # `2>&1` is not a separator
+    for seg in re.split(r"[;|&\n]+", unq):
+        words = seg.split()
+        if not words or words[0] in _GREP_SAFE_COMMANDS:
+            continue
+        if words[0] == "cd" and len(words) == 2:
+            continue
+        # `sed -n 60,100p FILE` (a print of a line range, no option after it: GNU sed reads an option placed after the script, such as -i)
+        if words[0] == "sed" and len(words) >= 3 and words[1] == "-n" and re.fullmatch(r"[0-9]+(,[0-9]+)?p", words[2]) and not any(w.startswith("-") for w in words[3:]):
+            continue
+        # `[timeout N] python3 -m pytest ...`: the test run the lane itself uses; no `-c`, so no program text on the command line
+        rest = words[2:] if words[0] == "timeout" and len(words) > 4 and words[1].isdigit() else words
+        if rest[:3] == ["python3", "-m", "pytest"] and "-c" not in rest:
+            continue
+        return False
+    return True
 
 
 def _without_quoted_grep_patterns(text):
