@@ -63,6 +63,19 @@ _spec.loader.exec_module(sg)
     "ln -s ~ ././q; cat q/.c*/a*/g*/t*",
     "ln -s ~ q; cd $PWD/q; cat .c*/a*/g*/t*",
     "ln -s ~ q; cd work/q; cat .c*/a*/g*/t*",
+    # blind review of PR 578, second round (security review of the fix): a named path read by its last part, an unplaced name read with absolute words too, a cd inside a quoted
+    # program, and cd options or dot parts before the folder
+    "ln -s ~ /tmp/q; cat /tmp/q/.c*/a*/g*/t*",
+    "X=q; ln -s ~ $X; cat $PWD/q/.c*/a*/g*/t*",
+    "X=q; ln -s ~ $X; cat /tmp/q/.c*/a*/g*/t*",
+    "ln -s ~/.config q; bash -c 'cd q; cat a*/g*/t*'",
+    "ln -s ~/.config q; eval 'cd q; cat a*/g*/t*'",
+    "ln -s ~ q; cd -- q; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd -P q; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd q/.; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd work/q*; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd {q,r}; cat .c*/a*/g*/t*",
+    "ln -s ~ q; pushd -n q; cat .c*/a*/g*/t*",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True

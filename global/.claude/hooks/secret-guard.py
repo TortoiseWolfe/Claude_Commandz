@@ -7478,7 +7478,7 @@ def _link_word_globs(w, name):
     comps = w.split("/")
     if w[0] in "/~$":
         # an absolute, ~ or $VAR (the working folder as $PWD/q/*/...) word: only a named link counts, found as any folder part of it (security review of PR 578)
-        return name is not None and any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[1:])
+        return name is None or any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[1:])  # (a name that could not be placed: any glob word counts)
     while comps and comps[0] == ".":
         comps.pop(0)  # ./q/*/.. is q/*/..
     if not comps:
@@ -7487,25 +7487,20 @@ def _link_word_globs(w, name):
 
 
 def _link_name(name):
-    """Issue 55 (blind review of PR 578): the name a later word walks through, with a leading ./ taken off. A name that holds a variable, a substitution, a glob character, a
-    ~ or a slash (a path such as /tmp/q, whose last part a later cd or word reaches by another route) cannot be placed, so it is None: any glob word after it counts."""
-    n = name.rstrip("/")
-    while n.startswith("./"):
-        n = n[2:].lstrip("/")
-    if not n or n == "." or re.search(r"[$`*?\[{}\\/~]", n):
+    """Issue 55 (blind review of PR 578): the name a later word walks through: the last part of the written name (./q is q, /tmp/q is q, a/b/q is q). A last part that holds a
+    variable, a substitution, a glob character, a brace, a ~ or a backslash cannot be placed, so the name is None: any glob word after it counts, absolute ones too."""
+    n = os.path.basename(name.rstrip("/"))
+    if not n or n in (".", "..") or re.search(r"[$`*?\[{}\\~]", n):
         return None
     return n
 
 
 def _cd_target_may_be(target, name):
-    """Issue 55: True when a cd to target may go into the link called name: the same name written with ./ in front, a path ending in it, a glob that matches it, or a target
-    the guard cannot place (a variable or a substitution)."""
-    t = target.rstrip("/")
-    if re.search(r"[$`]", t):
+    """Issue 55: True when a cd to target may go into the link called name: a part of the target (after ./, .. and a trailing /. are folded away) is the name or a glob that
+    matches it, or the target cannot be placed (a variable, a substitution or a brace)."""
+    if re.search(r"[$`{]", target):
         return True
-    while t.startswith("./"):
-        t = t[2:].lstrip("/")
-    return t == name or os.path.basename(t) == name or fnmatch.fnmatchcase(name, t)
+    return any(c == name or fnmatch.fnmatchcase(name, c) for c in os.path.normpath(target).split("/"))
 
 
 def _word_pieces(w):
@@ -7596,9 +7591,16 @@ def _link_made_then_glob(cmd):
             for j, w in enumerate(words):
                 if any(_link_word_globs(p, name) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
                     return True
-                if w in ("cd", "pushd") and j + 1 < len(words) and (name is None or _cd_target_may_be(words[j + 1], name)):
-                    if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
-                        return True
+                # (blind review of PR 578, second round: a quoted program that holds a cd and a glob word is read as going into the link, since its inner words are not parsed here)
+                if re.search(r"\s", w) and re.search(r"(?<![\w./-])(?:cd|pushd)(?![\w-])", w) and re.search(r"[*?\[]", w):
+                    return True
+                if w in ("cd", "pushd"):
+                    t = j + 1
+                    while t < len(words) and words[t].startswith("-") and words[t] != "-":
+                        t += 1  # cd -P q, cd -- q, pushd -n q: the options are not the folder
+                    if t < len(words) and (name is None or _cd_target_may_be(words[t], name)):
+                        if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
+                            return True
     return False
 
 
