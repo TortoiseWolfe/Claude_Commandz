@@ -4,13 +4,14 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import md_sheet_page as msp  # noqa: E402
+from tmpdirs import fresh_dir  # noqa: E402
 
 SHEET = """# Call sheet for the demo
 
@@ -114,7 +115,7 @@ class Render(unittest.TestCase):
 
 class Command(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="mdsheet-"))
+        self.tmp = Path(fresh_dir(self, prefix="mdsheet-"))
         self.src = self.tmp / "demo-sheet.md"
         self.src.write_text(SHEET)
         self.out = self.tmp / "pages"
