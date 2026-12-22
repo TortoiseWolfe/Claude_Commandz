@@ -24,11 +24,8 @@
 # given, --interactive (a lane the hub will type into), --engine other than claude, cc-local, a --restart of a lane whose last row was
 # subscription. AFA_CONSOLE_ROUTE=off (or 0) turns it off. Nothing in lane.sh paces subscription starts: that rule is the hub's, so a
 # Console lane is outside it by running on the Console key.
-#
-# Console gate (22 Dec 2026): the key is billed per use, so every way onto it asks console_gate.py first. Refused: co-op work, a mail lane,
-# client work that mentions a secret, no daily cap in ~/.config/afa/console-daily-cap, today's estimated spend (UTC day) at or over it, or
-# anything that cannot be read. The routing then stays on the subscription and says why; an explicit --console is refused; a --resume of a
-# Console lane comes back on the subscription; console_worker.sh checks the money rules again. The cap stops new starts, not a running lane.
+# Console gate (22 Dec 2026): the billed key is used only if console_gate.py allows it (its header has the rules; daily cap:
+# ~/.config/afa/console-daily-cap). Refused: a routed or resumed lane stays on the subscription, an explicit --console does not start.
 #
 # --headless (only with --console): no interactive session; interactive Claude Code on Console
 # credits gets a 400, but claude -p works. The window runs
