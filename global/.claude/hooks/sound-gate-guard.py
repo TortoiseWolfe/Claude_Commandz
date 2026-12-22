@@ -35,8 +35,25 @@ import subprocess
 import sys
 
 LOCK_DIR = "/usr/local/lib/afa-merge"  # root-owned folder (issue 474); holds sound_yes.py once locked, else the scripts folder beside the hooks
-SCRIPTS = (LOCK_DIR if os.path.isdir(LOCK_DIR)
+LOCKED = os.path.isdir(LOCK_DIR)
+SCRIPTS = (LOCK_DIR if LOCKED
            else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+
+
+def _lock_problem():
+    """Why the locked folder cannot be trusted (issue 66), or None. It must belong to root and be closed to group and others."""
+    if not LOCKED:
+        return None
+    try:
+        st = os.stat(LOCK_DIR)
+    except OSError as e:
+        return "%s cannot be read (%s)" % (LOCK_DIR, type(e).__name__)
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        return "%s is not owned by root or can be written by group or others" % LOCK_DIR
+    return None
+
+
+LOCK_UNSAFE = _lock_problem()
 HOME = os.path.expanduser("~")
 
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
@@ -83,6 +100,9 @@ def segment(text, start):
 
 
 def load_library():
+    if LOCK_UNSAFE:
+        raise Refuse("the root-owned folder cannot be trusted (%s), so sound_yes.py is not loaded from it and a sound change "
+                     "cannot be checked; a person with root fixes the folder first." % LOCK_UNSAFE)
     path = os.path.join(SCRIPTS, "sound_yes.py")
     try:
         spec = importlib.util.spec_from_file_location("sound_yes", path)
