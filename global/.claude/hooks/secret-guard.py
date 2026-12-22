@@ -8240,6 +8240,8 @@ def _without_data_heredoc_bodies(cmd):
                 var, tag = nv.group(1), nv.group(2) or nv.group(3)
                 j = i + 1
                 while j < len(lines) and lines[j] != tag:
+                    if lines[j].startswith(tag):
+                        return cmd  # (inside `$( )` bash may end the body at `EOF)`; a line that only starts with the tag is not a body line this walk can vouch for)
                     j += 1
                 if var in note_vars or j + 1 >= len(lines) or lines[j + 1] != ")":
                     return cmd

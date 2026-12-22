@@ -73,6 +73,10 @@ def test_a_quoted_note_in_a_variable_posted_by_gh_issue_is_data(cmd):
     # the closing line is not a lone paren: more text follows it
     "body=$(cat <<'EOF'\n%sEOF\n) ; cat %s\n%s" % (PROSE, SETTINGS, POST),
     "body=$(cat <<'EOF'\n%sEOF\n)" % PROSE + "; cat %s" % SETTINGS,
+    # bash may end a body inside $( ) at `EOF)` or `EOF )`: what follows is then a command, even if a later exact EOF and ) follow
+    "body=$(cat <<'EOF'\n%sEOF)\ncat %s\n%sEOF\n)\n%s" % (PROSE, SETTINGS, PROSE, POST),
+    "body=$(cat <<'EOF'\n%sEOF )\ncat %s\nEOF\n)\n%s" % (PROSE, SETTINGS, POST),
+    "body=$(cat <<'EOF'\n%sEOF; cat %s\nEOF\n)\n%s" % (PROSE, SETTINGS, POST),
 ])
 def test_every_real_read_beside_a_note_in_a_variable_is_still_read(cmd):
     assert sg.prints_sensitive(cmd)
