@@ -333,6 +333,43 @@ class Parts(unittest.TestCase):
         self.assertEqual(len(sync), 1)
         self.assertNotIn(self.FLAG, sync[0])
 
+    # Issue 217: a lane's staged production change that carries a date promised to a client must not be moved or forgotten by the hub. A line 1 that
+    # says a change is staged AND names a day or date (today or later, or a weekday or window) carries a second flag. Invented lines only.
+    STAGED_FLAG = "[staged change with a date: if the date was promised to a client, keep it or ask the owner before moving it]"
+
+    def test_staged_date_flag_names_what_it_flags(self):
+        for line in ("READY | staged for Saturday morning, goes live in the window",
+                     "READY 9:00 PM | change staged, ship it Tue 1 Dec at 10 PM",
+                     "WORKING | production fix staged; promised to the client by Dec 10",
+                     "READY | the staged release is for 2026-12-09",
+                     "READY | staging the change for Sunday afternoon",
+                     "READY | staged, lands tomorrow", "READY | staged for tonight's window"):
+            self.assertTrue(hd.staged_client_date(line, self.TUE), line)
+
+    def test_staged_date_flag_leaves_other_lines_alone(self):
+        for line in ("READY | staged, no date given", "WORKING | all four songs done Mon 7 Dec", "READY | merged Mon 30 Nov, nothing staged",
+                     "READY | staged on 2026-11-28 (past)", "DONE | items 1 to 4", "WORKING | sat idle, staged files only", ""):
+            self.assertFalse(hd.staged_client_date(line, self.TUE), line)
+
+    def test_the_page_line_carries_the_staged_flag(self):
+        d = Path(fresh_dir(self))
+        for name, line in (("2026-12-01-prod-fix", "READY 9:00 PM | change staged for Saturday morning"),
+                           ("2026-12-01-no-date", "READY 9:00 PM | change staged, waiting on review")):
+            (d / name).mkdir()
+            p = d / name / "report.md"
+            p.write_text(line + "\n")
+            t = (self.TUE - timedelta(hours=1)).timestamp()
+            os.utime(p, (t, t))
+        secs = dict(hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=str(d), inbox_text="", git_log="",
+                                      tidy_text=TIDY, budget="Week resets Wed: used 1%", now=self.TUE))
+        rows = [r for k, v in secs.items() if k.startswith("Lane reports") for r in v]
+        with_date = [r for r in rows if "prod-fix" in r]
+        without = [r for r in rows if "no-date" in r]
+        self.assertEqual(len(with_date), 1)
+        self.assertTrue(with_date[0].endswith(self.STAGED_FLAG), with_date[0])
+        self.assertEqual(len(without), 1)
+        self.assertNotIn(self.STAGED_FLAG, without[0])
+
     def test_lane_reports_uses_handoff_when_newer(self):
         d = Path(fresh_dir(self))
         name = "2026-10-27-handoff-lane"
