@@ -152,6 +152,16 @@ class Gate(unittest.TestCase):
         with open(record) as f:
             self.assertEqual(f.read(), "/x/added\n")
 
+    def test_lane_sh_defines_everything_its_resume_path_calls_before_that_path(self):
+        with open(os.path.join(os.path.dirname(SCRIPT), "lane.sh"), encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        start = lines.index('if [ "$mode" = resume ]; then')
+        end = lines.index("fi", start)
+        block = "\n".join(x.split(" #")[0] for x in lines[start:end])
+        late = [m.group(1) for i, x in enumerate(lines) if i > start for m in [re.match(r"([A-Za-z_]\w*)\(\)\s*\{", x)] if m
+                and re.search(r"(^\s*|[;&|(!]\s*|\bif\s+)%s(\s|$|\))" % m.group(1), block, re.M)]
+        self.assertEqual(late, [], "bash runs top to bottom: a resume would stop on 'command not found'")
+
     def test_a_mail_lane_is_refused(self):
         self.assertEqual(self.why(name="acme-mail"), "a mail lane")
         self.assertEqual(self.why("Draft a reply to the landlord's email.\n"), "a mail lane")

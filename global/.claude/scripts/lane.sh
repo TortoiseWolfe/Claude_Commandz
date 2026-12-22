@@ -3453,6 +3453,65 @@ if [ "$mode" = update ]; then
   exit 0
 fi
 
+# console_gate <console_gate.py arguments>: the rules for spending on the Console key (never co-op, mail or client-secret work; a daily cap must
+# be set and today's spend under it). 0 = allowed; else it prints the one reason. A missing helper refuses.
+console_gate() {
+  [ -r "$SCRIPT_DIR/console_gate.py" ] || { echo "console_gate.py is not beside lane.sh"; return 1; }
+  timeout 120 python3 -I "$SCRIPT_DIR/console_gate.py" "$@" 2>/dev/null
+}
+# gate_dirs_record <name>: every folder asked for with --add-dir or --read-dir, one per line, for console_gate_start. The index row's own list
+# is shortened (ad_drop_covered drops the worktrees), so it cannot answer what a lane was given. The record sits beside the --deny lists, which
+# lanes are denied edits to, not in the lane's own folder, and is replaced by rename so a link left there is never written through. A lane
+# restarted, resumed or started again the same day with no record never gets one (what it was given before is unknown): it stays off the Console.
+gate_dirs_file() {
+  printf '%s/.claude/state/lanes/.deny/%s.gate-dirs' "$HOME" "$1"
+}
+# True when this start continues lane <name> (restart, resume, or again on the day of its row, in the same hand-off folder) and it has no record.
+gate_dirs_unknown() {
+  local f row
+  f="$(gate_dirs_file "$1")"
+  [ ! -f "$f" ] || [ -L "$f" ] || return 1
+  row="$(index_row "$1")"
+  [ -n "$row" ] || return 1
+  [ "${mode:-start}" = resume ] || [ "${restart_opt:-0}" = 1 ] || [ "$(cut -f7 <<<"$row")" = "$HOME/.claude/state/lanes/$(date +%F)-$1/report.md" ]
+}
+gate_dirs_record() {
+  local f t d
+  [ "$dry" = 0 ] || return 0
+  ! gate_dirs_unknown "$1" || return 0
+  f="$(gate_dirs_file "$1")"
+  mkdir -p "${f%/*}"
+  t="$(mktemp "$f.XXXXXX")"
+  {
+    if [ -f "$f" ] && [ ! -L "$f" ]; then cat "$f"; fi
+    for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"}; do printf '%s\n' "$d"; done
+  } | sort -u >"$t"
+  mv -f "$t" "$f"
+}
+# console_gate_start <name> <dir> <prompt-file>: the gate over this start's prompt and, when the lane already has a mission file, that too, so a
+# short restart note cannot hide what the lane's job is. Every extra folder goes with it (--add-dir, --read-dir, and the ones its index row
+# records), so client or co-op files cannot come in beside an ordinary main folder.
+console_gate_start() {
+  local -a a=(start --name "$1" --dir "$2" --prompt "$3") rec=()
+  local old row d f
+  if gate_dirs_unknown "$1"; then
+    echo "there is no record of the extra folders this lane was given before; a new lane name, or a new start on a later day, can use the Console"
+    return 1
+  fi
+  row="$(index_row "$1")"
+  IFS=: read -r -a rec <<<"$(cut -f15 <<<"$row"):$(cut -f16 <<<"$row")"
+  f="$(gate_dirs_file "$1")"
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    while IFS= read -r d; do rec+=("$d"); done <"$f"
+  fi
+  for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"} ${rec[@]+"${rec[@]}"}; do
+    [[ "$d" == /* ]] && a+=(--dir "$d")
+  done
+  for old in "$(cut -f6 <<<"$row")" "$HOME/.claude/state/lanes/$(date +%F)-$1/prompt.md"; do
+    [[ "$old" == /* ]] && [ -r "$old" ] && a+=(--prompt "$old")
+  done
+  console_gate "${a[@]}"
+}
 if [ "$mode" = resume ]; then
   [ $# -eq 1 ] || { echo "usage: lane.sh [--dry-run] [--console] --resume <name>" >&2; exit 1; }
   name="$1"
@@ -3685,65 +3744,6 @@ console_probe_ok() {
   [ "$rc" = 0 ] && ok=1 || ok=0
   if [ "$dry" != 1 ]; then mkdir -p "$(dirname "$cache")" 2>/dev/null && printf '%s %s\n' "$now" "$ok" >"$cache" 2>/dev/null; fi
   [ "$ok" = 1 ]
-}
-# console_gate <console_gate.py arguments>: the rules for spending on the Console key (never co-op, mail or client-secret work; a daily cap must
-# be set and today's spend under it). 0 = allowed; else it prints the one reason. A missing helper refuses.
-console_gate() {
-  [ -r "$SCRIPT_DIR/console_gate.py" ] || { echo "console_gate.py is not beside lane.sh"; return 1; }
-  timeout 120 python3 -I "$SCRIPT_DIR/console_gate.py" "$@" 2>/dev/null
-}
-# gate_dirs_record <name>: every folder asked for with --add-dir or --read-dir, one per line, for console_gate_start. The index row's own list
-# is shortened (ad_drop_covered drops the worktrees), so it cannot answer what a lane was given. The record sits beside the --deny lists, which
-# lanes are denied edits to, not in the lane's own folder, and is replaced by rename so a link left there is never written through. A lane
-# restarted, resumed or started again the same day with no record never gets one (what it was given before is unknown): it stays off the Console.
-gate_dirs_file() {
-  printf '%s/.claude/state/lanes/.deny/%s.gate-dirs' "$HOME" "$1"
-}
-# True when this start continues lane <name> (restart, resume, or again on the day of its row, in the same hand-off folder) and it has no record.
-gate_dirs_unknown() {
-  local f row
-  f="$(gate_dirs_file "$1")"
-  [ ! -f "$f" ] || [ -L "$f" ] || return 1
-  row="$(index_row "$1")"
-  [ -n "$row" ] || return 1
-  [ "${mode:-start}" = resume ] || [ "${restart_opt:-0}" = 1 ] || [ "$(cut -f7 <<<"$row")" = "$HOME/.claude/state/lanes/$(date +%F)-$1/report.md" ]
-}
-gate_dirs_record() {
-  local f t d
-  [ "$dry" = 0 ] || return 0
-  ! gate_dirs_unknown "$1" || return 0
-  f="$(gate_dirs_file "$1")"
-  mkdir -p "${f%/*}"
-  t="$(mktemp "$f.XXXXXX")"
-  {
-    if [ -f "$f" ] && [ ! -L "$f" ]; then cat "$f"; fi
-    for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"}; do printf '%s\n' "$d"; done
-  } | sort -u >"$t"
-  mv -f "$t" "$f"
-}
-# console_gate_start <name> <dir> <prompt-file>: the gate over this start's prompt and, when the lane already has a mission file, that too, so a
-# short restart note cannot hide what the lane's job is. Every extra folder goes with it (--add-dir, --read-dir, and the ones its index row
-# records), so client or co-op files cannot come in beside an ordinary main folder.
-console_gate_start() {
-  local -a a=(start --name "$1" --dir "$2" --prompt "$3") rec=()
-  local old row d f
-  if gate_dirs_unknown "$1"; then
-    echo "there is no record of the extra folders this lane was given before; a new lane name, or a new start on a later day, can use the Console"
-    return 1
-  fi
-  row="$(index_row "$1")"
-  IFS=: read -r -a rec <<<"$(cut -f15 <<<"$row"):$(cut -f16 <<<"$row")"
-  f="$(gate_dirs_file "$1")"
-  if [ -f "$f" ] && [ ! -L "$f" ]; then
-    while IFS= read -r d; do rec+=("$d"); done <"$f"
-  fi
-  for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"} ${rec[@]+"${rec[@]}"}; do
-    [[ "$d" == /* ]] && a+=(--dir "$d")
-  done
-  for old in "$(cut -f6 <<<"$row")" "$HOME/.claude/state/lanes/$(date +%F)-$1/prompt.md"; do
-    [[ "$old" == /* ]] && [ -r "$old" ] && a+=(--prompt "$old")
-  done
-  console_gate "${a[@]}"
 }
 # console_autoroute <name> <prompt-file> <previous index row or empty>: sets console=1 headless=1 when this start qualifies.
 console_autoroute() {
