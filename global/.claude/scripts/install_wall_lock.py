@@ -55,6 +55,7 @@ Changing the list later: edit ~/.config/afa/no-ai-paths.txt in a plain terminal,
 Last line printed:
   LOCK CHECK ready <sha> | LOCK CHECK installed <sha> | LOCK CHECK problem: <what>
   WALL LOCK OK <sha> locked <n>/<n> denied <n>/<n> | WALL LOCK FAILED <reason> after undoing itself
+  (locked is 5/5 on a real machine: 2 hook reads, the shell copy into the wall folder, 2 stub checks; 6/6 with the test-folder options, where 2 test-folder edits replace the shell copy. A check that cannot run is never skipped without being counted out of both numbers.)
 Test options (a temporary folder instead of the real ones): --lib-dir, --managed, --root-list, --backup-root, --python, --owner-uid, --owner-gid, --from-dir, --routine-cmd
 (a global/.claude folder instead of a commit).
 """
@@ -792,6 +793,26 @@ def managed_policy_problems(cfg, patterns, places):
     return probs
 
 
+def hook_checks(real, probe, plain, listfile, home, lib):
+    """-> [(label, (tool, tool_input), wanted exit)]: what the proof asks the managed hook. On a real machine the sandbox is off, so the hook's own text check
+    of the wall folder is asked too (a Bash check: it has a command, never a file_path)."""
+    checks = [("a read of a listed path is refused", ("Read", dict(file_path=probe)), 2),
+              ("a plain read is allowed", ("Read", dict(file_path=plain)), 0)]
+    if real:
+        # sandbox off: the wall does not call the lock kernel-complete, so the hook's text check of the wall folder stays on
+        checks.append(("a shell copy into the wall folder is refused (the hook stays on, the sandbox is off)",
+                       ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 2))
+    else:
+        checks += [("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
+                   ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2)]
+    return checks
+
+
+def needs_missing_path(ti):
+    """True for a check that names a file_path it does not have (no probe path could be made): only that one is left out, never a check with no file_path to give (issue 583)."""
+    return "file_path" in ti and ti["file_path"] is None
+
+
 def prove(args, sources, patterns=(), stub=False):
     """-> (locked_ok, locked_n, denied_ok, denied_n, problems). patterns: the read-deny patterns just written (the real install's hook probe)."""
     lib, home = args.lib_dir, args.home
@@ -834,15 +855,7 @@ def prove(args, sources, patterns=(), stub=False):
             probe = probe_path(patterns)
             if probe is None:
                 probs.append("every list entry holds a [ ] class, so no path to probe the hook with")
-        checks = [("a read of a listed path is refused", ("Read", dict(file_path=probe)), 2),
-                  ("a plain read is allowed", ("Read", dict(file_path=plain)), 0)]
-        if real:
-            # sandbox off: the wall does not call the lock kernel-complete, so the hook's own text check of the wall folder stays on
-            checks.append(("a shell copy into the wall folder is refused (the hook stays on, the sandbox is off)",
-                           ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 2))
-        else:
-            checks += [("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
-                       ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2)]
+        checks = hook_checks(real, probe, plain, listfile, home, lib)
         if stub:
             # the old hook entry of a session started before the lock, run exactly as that entry was written
             old_cmd = "python3 -I %s" % os.path.join(home, ".claude", "no-ai-wall", "no-ai-wall-guard.py")
@@ -857,7 +870,7 @@ def prove(args, sources, patterns=(), stub=False):
                 else:
                     probs.append("%s (stub exit %d, wanted %d)" % (label, r.returncode, want))
         for label, (tool, ti), want in checks:
-            if ti.get("file_path") is None:
+            if needs_missing_path(ti):
                 continue
             n += 1
             rc, err = hook(tool, **ti)
