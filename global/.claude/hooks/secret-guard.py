@@ -7471,14 +7471,16 @@ def _names_send_in_any_reading(cmd):
         return True
 
 
-def _link_word_globs(w, name):
-    """Issue 55: True when the word w starts with the name of a link made by the same call (name None: any name) and has a glob character in it, as q/*/a*/g* does for q."""
+def _link_word_globs(w, name, assigns=False):
+    """Issue 55: True when the word w starts with the name of a link made by the same call (name None: any name) and has a glob character in it, as q/*/a*/g* does for q.
+    assigns: the call sets PWD or HOME itself, so $PWD and $HOME may hold the link's name (security review, fourth round)."""
+    w = re.sub(r"^\d*[<>]+", "", w or "")  # (a redirection glued on in front: cat <q/.c*/a*/g*/t*, cat 0<q/.c*/a*)
     if not w or w[0] == "-" or "/" not in w or not re.search(r"[*?\[]", w):
         return False
     comps = w.split("/")
     if w[0] in "/~$":
         # an absolute, ~ or $VAR (the working folder as $PWD/q/*/...) word: only a named link counts, found as any folder part of it (security review of PR 578)
-        first = [comps[0]] if comps[0].startswith("$") and comps[0].strip("${}") not in ("PWD", "HOME") else []  # (a variable that may hold the name: X=q; $X/.c*)
+        first = [comps[0]] if comps[0].startswith("$") and (assigns or comps[0].strip("${}") not in ("PWD", "HOME")) else []  # (a variable that may hold the name: X=q; $X/.c*)
         return name is None or any(_part_may_be(c, name) for c in first + comps[1:])  # (a name that could not be placed: any glob word counts)
     while comps and comps[0] == ".":
         comps.pop(0)  # ./q/*/.. is q/*/..
@@ -7498,14 +7500,17 @@ def _link_name(name):
 
 def _part_may_be(part, name):
     """Issue 55: True when one folder part of a word may be the link called name: it is the name, a glob that matches it, or it holds a variable, a substitution or a brace."""
-    return part == name or bool(re.search(r"[$`{]", part)) or (bool(re.search(r"[*?\[]", part)) and fnmatch.fnmatchcase(name, part))
+    if "[" in part:
+        return True  # (a bracket set, [^r] or [[:alpha:]], is read by the shell in ways fnmatch does not match: any part with one may be the name; fourth review round)
+    return part == name or bool(re.search(r"[$`{]", part)) or (bool(re.search(r"[*?]", part)) and fnmatch.fnmatchcase(name, part))
 
 
 def _cd_target_may_be(target, name):
     """Issue 55: True when a cd to target may go into the link called name: a part of the target (after ./, .. and a trailing /. are folded away) is the name or a glob that
     matches it, or the target cannot be placed (a variable, a substitution or a brace)."""
     # the parts as written, with `..` NOT folded: q/.. through a link goes where the link's target goes, so any target that passes through the name counts
-    return any(_part_may_be(c, name) for c in target.split("/") if c and c != ".")
+    # (a redirection glued on, cd q>/dev/null or cd q</dev/null, is cut off: every piece is looked at)
+    return any(_part_may_be(c, name) for piece in re.split(r"[<>]", target) for c in piece.split("/") if c and c != ".")
 
 
 def _word_pieces(w):
@@ -7520,7 +7525,7 @@ def _word_pieces(w):
     return pieces
 
 
-def _link_made_then_glob(cmd):
+def _link_made_then_glob(cmd, _assigns=None):
     """Issue 55: True when one call makes a symbolic link (ln -s, cp -s, an interpreter that calls symlink) whose target is, or could be, the home folder, the config
     folder, the mail token folder or any folder above or inside it, and a LATER word of the call walks through the link's name with a glob character (q/*/a*/g*/t*,
     q/.c*/a*), or a later cd goes into it with a glob word after that. The link is not on disk yet when the hook runs, so the on-disk reading of a relative glob word
@@ -7535,6 +7540,9 @@ def _link_made_then_glob(cmd):
         segs = split_segments(code)
     except Exception:
         return True
+    if _assigns is None:
+        # (fourth review round: $PWD and $HOME are the real folders only while the call never sets them: PWD=q, export HOME=q, declare PWD=q, read PWD, printf -v HOME, for PWD in q)
+        _assigns = bool(re.search(r"(?<![\w$])(?:PWD|HOME)\s*\+?=|(?<![\w$])(?:read|declare|typeset|export|local|readonly|printf|for|unset|getopts|mapfile|readarray)\b[^;|&\n]*(?<![\w])(?:PWD|HOME)\b", cmd))
     folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
     makers = []  # (segment index, link name or None, wanted: True when the target reaches the folder or cannot be told)
     parsed = []
@@ -7560,10 +7568,10 @@ def _link_made_then_glob(cmd):
             # words that follow it, in the outer call and in the same segment (security review of PR 578, third round)
             progs = words[1:] + [" ".join(words[1:])]
             if any(re.search(r"(?<![\w.-])ln(?![\w-])|symlink|(?<![\w.-])cp(?:\s[^;|&]*?)?\s-(?:-symbolic|[A-Za-z]*s)", w, re.I) for w in progs):
-                if any(_link_made_then_glob(w) for w in progs):
+                if any(_link_made_then_glob(w, _assigns) for w in progs):
                     return True
                 makers.append((k, None, True))
-                if any(_link_word_globs(p, None) for w in words[1:] for p in _word_pieces(w)):
+                if any(_link_word_globs(p, None, _assigns) for w in words[1:] for p in _word_pieces(w)):
                     return True
         parsed.append(words)
         if not words:
@@ -7594,7 +7602,7 @@ def _link_made_then_glob(cmd):
     for k, name, _ in makers:
         for words in parsed[k + 1:]:
             for j, w in enumerate(words):
-                if any(_link_word_globs(p, name) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
+                if any(_link_word_globs(p, name, _assigns) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
                     return True
                 # (blind review of PR 578, second round: a quoted program that holds a cd and a glob word is read as going into the link, since its inner words are not parsed here)
                 if (re.search(r"\s", w) and re.search(r"(?<![\w./-])(?:cd|pushd)(?![\w-])", w)

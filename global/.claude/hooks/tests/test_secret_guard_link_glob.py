@@ -88,6 +88,22 @@ _spec.loader.exec_module(sg)
     "ln -s ~ q; cat {q,r}/.c*/a*/g*/t*",
     "ln -s ~ q; cat /tmp/{q,r}/.c*/a*/g*/t*",
     "ln -s ~ q; cat /tmp/$X/.c*/a*/g*/t*",
+    # security review of PR 578, fourth round (22 Dec 2026): bracket sets, a redirection glued on, PWD or HOME set by the call
+    "ln -s ~ q; cat [^r]/.c*/a*/g*/t*",  # a set that leaves out r still matches q
+    "ln -s ~ q; cat [[:alpha:]]/.c*/a*/g*/t*",
+    "ln -s ~ q; cd [[:alpha:]]; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd q>/dev/null; cat .c*/a*/g*/t*",  # the redirection is glued to the folder
+    "ln -s ~ q; cd q</dev/null; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cat <q/.c*/a*/g*/t*",
+    "ln -s ~ q; cat 0<q/.c*/a*/g*/t*",
+    "ln -s ~ q; PWD=q; cat $PWD/.c*/a*/g*/t*",
+    "ln -s ~ q; HOME=q; cat $HOME/.c*/a*/g*/t*",
+    "ln -s ~ q; export HOME=q; cat $HOME/.c*/a*/g*/t*",
+    "ln -s ~ q; declare PWD=q; cat $PWD/.c*/a*/g*/t*",
+    "ln -s ~ q; read PWD <<< q; cat $PWD/.c*/a*/g*/t*",
+    "ln -s ~ q; printf -v HOME q; cat $HOME/.c*/a*/g*/t*",
+    "ln -s ~ q; for PWD in q; do cat $PWD/.c*/a*/g*/t*; done",
+    "ln -s ~ q; PWD=q bash -c 'cat $PWD/.c*/a*/g*/t*'",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True
@@ -105,6 +121,8 @@ def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     "ln x y",  # a hard link
     "bash -c 'cp -r a b'; ls docs/*.md",  # a copy, not a link
     "bash -c 'echo hi'; ls docs/*.md",
+    "ln -s ~/repos/Claude_Commandz/docs notes; ls $PWD/docs/*.md",  # PWD is not set by the call: the real working folder
+    "ln -s ~/repos/Claude_Commandz/docs notes; ls $HOME/repos/*/a*",
 ])
 def test_prose_and_harmless_links_are_not_read(cmd):
     assert sg._link_made_then_glob(cmd) is False
