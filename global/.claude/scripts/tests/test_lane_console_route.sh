@@ -217,11 +217,16 @@ PR="$TMP/rotate-task.md"; printf 'Rotate the API key.\n' >"$PR"
 lane --dry-run extra-1 "$WORK" sonnet "$PR"; routed "a secret job with no client folder"
 lane --dry-run --add-dir "$CLIENT_DIR" extra-2 "$WORK" sonnet "$PR"; kept "a client --add-dir on a secret job"
 lane --dry-run --add-dir "$COOP_DIR" extra-3 "$WORK" sonnet "$P"; kept "a co-op --add-dir"
+lane --dry-run --add-dir "$HOME_T/repos" extra-3b "$WORK" sonnet "$P"; kept "an --add-dir that holds every repo"
 lane --dry-run --console --add-dir "$COOP_DIR" extra-4 "$WORK" sonnet "$P"
 [ "$LAST_RC" != 0 ] || fail "--console started with a co-op --add-dir: $LAST_OUT"; ok
 mkdir -p "$LANES/old-extra"; : >"$LANES/old-extra/prompt.md"
 printf '2026-12-16\told-extra\t%s\tsonnet\tconsole\t%s/prompt.md\t%s/report.md\t-\t1\t-\toff\t-\t-\t-\t%s\t-\n' \
   "$WORK" "$LANES/old-extra" "$LANES/old-extra" "$COOP_DIR" >>"$INDEX"
 lane --dry-run --restart old-extra "$WORK" sonnet "$P"; kept "a recorded co-op folder on a restart"
+mkdir -p "$LANES/old-gate"; : >"$LANES/old-gate/prompt.md"; row old-gate console >>"$INDEX"
+lane --dry-run --restart old-gate "$WORK" sonnet "$P"; routed "a restart with no extra folders"
+printf '%s\n' "$COOP_DIR" >"$LANES/old-gate/gate-dirs"
+lane --dry-run --restart old-gate "$WORK" sonnet "$P"; kept "a co-op folder kept only in gate-dirs"
 
 echo "ok: $checks checks"

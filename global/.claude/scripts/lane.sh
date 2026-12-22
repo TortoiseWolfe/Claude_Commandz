@@ -3503,6 +3503,7 @@ if [ "$mode" = resume ]; then
   pm="${project_mcp_opt:-${pm:--}}"
   [ -z "$project_mcp_opt" ] || index_set "$name" 14 "$pm"
   # The extra folders it started with stay; any --add-dir given now is added and recorded.
+  gate_dirs_record "$(dirname "${rep:-/nonexistent/report.md}")"
   _own=(); [ "$engine" = claude ] || mapfile -t _own < <(own_checkouts "$dir")   # a claude lane gets ~/repos/.worktrees whole (ad_drop_covered)
   if [ "${#add_dirs_new[@]}" -gt 0 ] || [ "${#_own[@]}" -gt 0 ] || [ "${ad:--}" != - ]; then
     _ad_old="${ad:--}"
@@ -3691,14 +3692,27 @@ console_gate() {
   [ -r "$SCRIPT_DIR/console_gate.py" ] || { echo "console_gate.py is not beside lane.sh"; return 1; }
   timeout 120 python3 -I "$SCRIPT_DIR/console_gate.py" "$@" 2>/dev/null
 }
+# gate_dirs_record <lane folder>: every folder asked for with --add-dir or --read-dir, one per line in <lane folder>/gate-dirs, for
+# console_gate_start. The index row's own list is shortened (ad_drop_covered drops the worktrees), so it cannot answer what a lane was given.
+gate_dirs_record() {
+  local d
+  { [ "$dry" = 0 ] && [[ "$1" == /* ]] && [ -d "$1" ]; } || return 0
+  for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"}; do
+    printf '%s\n' "$d" >>"$1/gate-dirs"
+  done
+}
 # console_gate_start <name> <dir> <prompt-file>: the gate over this start's prompt and, when the lane already has a mission file, that too, so a
 # short restart note cannot hide what the lane's job is. Every extra folder goes with it (--add-dir, --read-dir, and the ones its index row
 # records), so client or co-op files cannot come in beside an ordinary main folder.
 console_gate_start() {
   local -a a=(start --name "$1" --dir "$2" --prompt "$3") rec=()
-  local old row d
+  local old row d rep
   row="$(index_row "$1")"
   IFS=: read -r -a rec <<<"$(cut -f15 <<<"$row"):$(cut -f16 <<<"$row")"
+  rep="$(cut -f7 <<<"$row")"
+  if [[ "$rep" == /* ]] && [ -r "${rep%/*}/gate-dirs" ]; then
+    while IFS= read -r d; do rec+=("$d"); done <"${rep%/*}/gate-dirs"
+  fi
   for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"} ${rec[@]+"${rec[@]}"}; do
     [[ "$d" == /* ]] && a+=(--dir "$d")
   done
@@ -3895,6 +3909,7 @@ lock_lane_worktree "$dir" "$name"
 lane_t0=$(date +%s)
 target="$SESSION:$name"
 # Extra folders: the previous row's (same folder only, like the recycle line) plus any --add-dir given now.
+gate_dirs_record "$hand"
 _own=(); [ "$engine" = claude ] || mapfile -t _own < <(own_checkouts "$dir")   # a claude lane gets ~/repos/.worktrees whole (ad_drop_covered)
 ad_start="$(ad_merge "${prev_ad:--}" ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${_own[@]+"${_own[@]}"})"
 [ "$engine" != claude ] || ad_start="$(ad_drop_covered "$dir" "$ad_start")"

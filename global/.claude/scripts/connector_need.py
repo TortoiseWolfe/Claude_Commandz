@@ -21,7 +21,8 @@ GOAL_HEADING = "## Standing goal"                          # and lane.sh's own t
 GOAL_LINE = ("Jonathan's standing goal for the fleet (keep all five lane slots working, ready work in board order) is in "
              "~/.claude/projects/-home-TurtleWolfe-repos/memory/project_standing_goal_five_lanes.md. Read it only if your job starts, "
              "fills or reports on lanes.")
-BARE_TOOL = re.compile(r"^- /\S+/\.claude/(?:scripts|hooks)/[\w.-]+$")   # the catalog's fallback: a path and nothing else
+SAFETY = ("redact_view.py", "scrub_known_secrets.py", "coop_scrubber.py", "secret-guard.py",   # tools_catalog.SAFETY: its fallback
+          "ps_redacted.sh", "redact_process.py", "secret_scrubber.py", "output-scrubber.py")    # lines are a path and nothing else
 
 # Gmail in any case, but not the domain of an address (someone@gmail.com, mail.gmail.com). "Drive" only with its capital, or as Google's or
 # a person's: "drive the browser" and "the C: drive" are other words.
@@ -54,9 +55,11 @@ GONE = re.compile(r"^[^.;\n]{0,20}?\b(?:is|are)\s+not\s+available\b", re.I)
 
 def appended(h=None):
     """Every line lane.sh can append to a prompt: the two headings, the catalog's own tool lines and the two fixed sentences."""
+    claude = os.path.join(h or os.path.expanduser("~"), ".claude")
     out = {TOOLS_HEADING, CLOSING, GOAL_HEADING, GOAL_LINE}
+    out.update("- %s" % os.path.join(claude, d, n) for d in ("scripts", "hooks") for n in SAFETY)
     try:
-        with open(os.path.join(h or os.path.expanduser("~"), ".claude", "scripts", "TOOLS.md"), encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(claude, "scripts", "TOOLS.md"), encoding="utf-8", errors="replace") as f:
             out.update(x for x in f.read().splitlines() if x.startswith("- /"))
     except OSError:
         pass                              # no catalog: its lines are read as part of the job, which only ever refuses more
@@ -67,7 +70,7 @@ def mission(text, h=None):
     """The prompt without the lines lane.sh appends to it. Only a line that is word for word one of those is dropped, never a whole section,
     so nothing a caller writes can be hidden under a heading (22 Dec 2026, security review)."""
     drop = appended(h)
-    return "\n".join(x for x in text.splitlines() if x not in drop and not BARE_TOOL.match(x))
+    return "\n".join(x for x in text.splitlines() if x not in drop)
 
 
 def need(text):

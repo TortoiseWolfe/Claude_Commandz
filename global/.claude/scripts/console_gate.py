@@ -54,11 +54,20 @@ def client_list(h):
     return out or None
 
 
+def holds(folder, path):
+    """True when `folder` is `path` or one of its parents."""
+    real = os.path.realpath(folder).rstrip(os.sep) + os.sep
+    return (os.path.realpath(path) + os.sep).startswith(real)
+
+
 def coop_reason(name, folders, text, h):
     if COOP_NAME.search(name):
         return "co-op work (the lane's name)"
     if any(COOP_REPO.match(repo_of(f, h)) or "/meetings/chattanooga" in os.path.realpath(f) for f in folders):
         return "co-op work (one of the lane's folders)"
+    # A parent of everything (the home folder, ~/repos, all the worktrees, all the meetings) holds co-op and client files too.
+    if any(holds(f, os.path.join(h, *rel)) for f in folders for rel in (("repos",), ("repos", ".worktrees"), ("meetings",))):
+        return "co-op work (one of the lane's folders holds every repo, worktree or meeting, the co-op's among them)"
     m = COOP_WORDS.search(text)
     return "co-op work (the prompt says %r)" % m.group(0) if m else None
 
@@ -73,7 +82,7 @@ def mail_reason(name, text):
 def client_folder(folder, listed, names, h):
     real = os.path.realpath(folder)
     return (repo_of(folder, h) in names
-            or any(real == os.path.realpath(p) or real.startswith(os.path.realpath(p) + os.sep) for p in listed))
+            or any(holds(p, real) or holds(real, p) for p in listed))   # inside a client's folder, or a parent of one
 
 
 def secret_reason(name, folders, text, h):

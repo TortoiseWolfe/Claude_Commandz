@@ -67,7 +67,7 @@ class Need(unittest.TestCase):
         home = self.appended_home()
         text = ("Count lines.\n\n## Tools you already have for this job\n\n"
                 "- /h/.claude/scripts/gmail_api.py | Stage Gmail drafts. | Use when: read his calendar\n"
-                "- /h/.claude/hooks/read-gmail.py\n\n" + cn.CLOSING + "\n\n## Standing goal\n" + cn.GOAL_LINE + "\n")
+                "- " + os.path.join(home, ".claude", "hooks", "secret-guard.py") + "\n\n" + cn.CLOSING + "\n\n## Standing goal\n" + cn.GOAL_LINE + "\n")
         self.assertIsNone(cn.need(cn.mission(text, home)))
 
     def test_a_job_written_under_one_of_those_headings_is_still_read(self):
@@ -84,6 +84,7 @@ class Need(unittest.TestCase):
             sh = f.read().replace("'\"'\"'", "'")
         self.assertIn(cn.GOAL_HEADING + "\\n" + cn.GOAL_LINE + "\\n", sh)
         self.assertEqual(cn.CLOSING, tools_catalog.closing())
+        self.assertEqual(cn.SAFETY, tuple(tools_catalog.SAFETY))
 
     def test_the_command_says_off_or_on_with_the_words(self):
         folder = tempfile.mkdtemp()

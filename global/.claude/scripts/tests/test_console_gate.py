@@ -1,6 +1,7 @@
 """console_gate.py: which lanes may spend on the Console key. Each refusal is proved against the same lane that passes without it."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -82,6 +83,40 @@ class Gate(unittest.TestCase):
             code, out = self.cli(*ok, "--dir", extra, "--prompt", task)
             self.assertEqual(code, 1, extra)
             self.assertIn(word, out)
+
+    def test_a_folder_that_holds_co_op_or_client_work_is_refused(self):
+        for rel in (".", "repos", "repos/.worktrees", "meetings"):
+            self.assertIn("co-op", self.why(folder=[self.work, self.folder(rel)]), rel)
+        inner = self.folder("clients/acme/app")
+        self.put("repos/hub/client-repos.txt", "~/clients/acme/app\n")
+        self.assertIsNone(self.why("Rotate the API key.\n"))
+        self.assertIn("secret", self.why("Rotate the API key.\n", folder=[self.work, os.path.dirname(inner)]))
+
+    def test_a_tool_path_in_a_bullet_of_the_job_is_still_read(self):
+        ours = "- %s/.claude/hooks/secret-guard.py" % self.h
+        self.assertIsNone(self.why("Job.\n%s\n" % ours, folder=self.folder("repos/some-client")))
+        self.assertIn("co-op", self.why("Job.\n- %s/repos/CD/cd-hubzilla/.claude/scripts/sync.sh\n" % self.h))
+
+    def shell_functions(self, script):
+        """Run the gate's two functions out of lane.sh, with stand-ins for the index and the gate (which prints what it was given)."""
+        with open(os.path.join(os.path.dirname(SCRIPT), "lane.sh"), encoding="utf-8") as f:
+            sh = f.read()
+        funcs = "".join(re.search(r"^%s\(\) \{\n.*?^\}\n" % n, sh, re.M | re.S).group(0)
+                        for n in ("gate_dirs_record", "console_gate_start"))
+        stubs = 'set -euo pipefail\nindex_row() { cat "$ROW"; }\nconsole_gate() { printf "%s\\n" "$@"; }\n'
+        r = subprocess.run(["bash", "-c", stubs + funcs + script], capture_output=True, text=True, timeout=60,
+                           env={"HOME": self.h, "PATH": os.environ["PATH"], "ROW": os.path.join(self.h, "row")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def test_lane_sh_remembers_the_folders_the_index_row_drops(self):
+        hand = self.folder("hand")
+        self.put("row", "\t".join(["-"] * 6 + [hand + "/report.md"] + ["-"] * 9) + "\n")
+        record = 'dry=%d; add_dirs_new=(/x/repos/.worktrees/cd-a--b); read_dirs_new=(/x/read); gate_dirs_record "%s"\n'
+        ask = 'add_dirs_new=(); read_dirs_new=(); console_gate_start job /main /p.md\n'
+        self.assertNotIn("/x/read", self.shell_functions(record % (1, hand) + ask), "a dry run records nothing")
+        got = self.shell_functions(record % (0, hand) + ask)
+        self.assertEqual([got[i + 1] for i, x in enumerate(got) if x == "--dir"], ["/main", "/x/repos/.worktrees/cd-a--b", "/x/read"])
 
     def test_a_mail_lane_is_refused(self):
         self.assertEqual(self.why(name="acme-mail"), "a mail lane")
