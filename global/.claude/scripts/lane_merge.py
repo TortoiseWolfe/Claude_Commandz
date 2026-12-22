@@ -215,6 +215,25 @@ PA11Y_URL = re.compile(r"^\s*> \S+ - (\d+) errors?\s*$")
 # no summary refuses, because a test job that ran nothing looks the same as a lint job. Compared in lower case, whole name.
 QUIET_JOBS = frozenset({"gitleaks", "email-guard", "shell"})
 
+# Non-test jobs of one repo only, so a test job with the same name somewhere else still has to show its summary. Keys and names in
+# lower case. A name counts only when it is the one check of that name on the pull request.
+# ScriptHammer (read from .github/workflows and every job log of its PR 1599, 22 Dec 2026): a secrets-present check, a change
+# detector, two builds, two static checks and five roll-up verdicts, none of which runs a test suite. When the first two switch work
+# off, the jobs they switch off show as SKIPPED, which refuses before any log is read, so a quiet job here hides no skipped test.
+REPO_QUIET_JOBS = {"tortoisewolfe/scripthammer": frozenset({
+    "is a supabase project configured?",
+    "does this change need e2e?",
+    "build the app once for every shard",
+    "build with band overlay",
+    "validate component structure",
+    "live auth config matches the repo",
+    "auth config drift result",
+    "component structure result",
+    "conformance result",
+    "signup mailer result",
+    "e2e (local) result",
+})}
+
 # A roll-up (gate) job runs no tests: it only checks that the jobs it needs ended in success, and prints one line such as
 # "pytest suite: success; pytest hooks: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
 # line, every result on it is success, and every job it names showed a test summary in this same pull request. A name with no
@@ -689,8 +708,13 @@ def check_logs(repo, pr):
         parts = rollup_names(log)
         return bool(parts) and own_name.strip().lower() not in parts and all(part_proved(part) for part in parts)
 
-    unknown = [name for name, log in quiet_logs
-               if name.strip().lower() not in QUIET_JOBS and not rolls_up(log, name)]
+    of_repo = REPO_QUIET_JOBS.get(repo.lower(), frozenset())
+
+    def known_quiet(name):
+        low = name.strip().lower()
+        return low in QUIET_JOBS or (low in of_repo and name_count.get(low) == 1)
+
+    unknown = [name for name, log in quiet_logs if not known_quiet(name) and not rolls_up(log, name)]
     if unknown and pr.get("headRefOid"):
         # a build-only job (the workflow at the checked commit shows no test command in it) is quiet on purpose
         build_only = build_only_jobs(repo, pr["headRefOid"], {n.strip().lower() for n in unknown})
@@ -698,7 +722,7 @@ def check_logs(repo, pr):
     if unknown:
         refuse("job %r is green but its log shows no test summary, and it is not a known non-test job (%s); it may be a test "
                "job that ran nothing, so zero skips is not proven; the hub checks this one"
-               % (unknown[0], ", ".join(sorted(QUIET_JOBS))))
+               % (unknown[0], ", ".join(sorted(QUIET_JOBS | of_repo))))
     return jobs, unreadable, quiet
 
 
