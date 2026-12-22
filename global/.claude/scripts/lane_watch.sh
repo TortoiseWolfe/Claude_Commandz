@@ -1763,6 +1763,39 @@ if [ "$recycle_once" = 1 ]; then
   exit 0
 fi
 
+# One watcher at a time (issue 543). 20 Dec 2026: a process that was not the hub started lane_watch.sh seconds after the hub stopped a stray copy, and
+# two watchers wake the hub twice for every report. The place is the pid file (.lane_watch.pid in the state folder, the file the dead-watcher alarm and the
+# stop hook read): a starting watcher reads it and takes it inside one short flock on .lane_watch.lock, so two that start together cannot both pass. The lock is held only
+# for the check and the write, never while watching, so a child the watcher leaves behind cannot keep it. A pid that is alive with the start time the file names
+# is a running watcher (the same test as watcher_running, never a command line); a dead pid or a recycled one is not, and its file is taken over. A second copy
+# prints ONE line and exits 3. Only a real watcher takes the place: --recycle-once exited above, --wake-counts and a sourcing test never get here.
+# No flock program, or a state folder that cannot be written: the check still runs and the watcher starts (it never fails closed on its own bookkeeping).
+claim_watcher_place() { # prints the pid of a running watcher and returns 3, or writes this one's pid and start time and returns 0
+  local pf="$recycle_dir/.lane_watch.pid" pid start now have_flock=0
+  command -v flock >/dev/null 2>&1 && have_flock=1
+  (
+    [ "$have_flock" = 1 ] && { flock -w 5 8 || true; }
+    if [ -f "$pf" ]; then
+      read -r pid start < "$pf" 2>/dev/null || { pid=; start=; }
+      if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+        now=$(process_start_time "$pid") || now=
+        if [ -z "$start" ] || [ -z "$now" ] || [ "$start" = "$now" ]; then printf '%s' "$pid"; exit 3; fi
+      fi
+    fi
+    printf '%s %s\n' "$$" "$(process_start_time $$)" > "$pf" 2>/dev/null || true
+    exit 0
+  ) 8>"$recycle_dir/.lane_watch.lock" 2>/dev/null
+}
+mkdir -p "$recycle_dir" 2>/dev/null || true
+claim_rc=0
+other_watcher=$(claim_watcher_place) || claim_rc=$?
+if [ "$claim_rc" = 3 ]; then
+  echo "lane_watch.sh: not started, a watcher is already running (pid $other_watcher); two would wake the hub twice. Leave it be, or stop that pid first."
+  exit 3
+fi
+# The lock file could not be opened (unwritable state folder): claim_watcher_place did not run, so write the pid file the old way.
+[ "$claim_rc" = 0 ] || printf '%s %s\n' "$$" "$(process_start_time $$)" > "$recycle_dir/.lane_watch.pid" 2>/dev/null || true
+
 # From here the watcher can wake the hub: hold its output in a file and let wake_exit print it behind a WAKE-REASON line (no trap: a watcher killed by a timeout stays as quiet as before).
 # Descriptor 3 keeps the real stdout; the background children below close it, so none holds the caller's pipe open.
 # The held copy is an unlinked temp file (nothing is left behind when a timeout kills the watcher): descriptor 1 writes it, 4 reads it back.
@@ -1773,8 +1806,6 @@ fi
 # A real watcher announces itself before it watches: the pid file is how a later pass (or the Stop hook) finds it without reading a
 # command line and without knowing which Claude Code session started it. Starting also ends any gap a previous pass marked, so a watcher
 # that ran between two 15-minute passes is never named as missing. A stale file is harmless because watcher_running checks the start time.
-mkdir -p "$recycle_dir" 2>/dev/null || true
-printf '%s %s\n' "$$" "$(process_start_time $$)" > "$recycle_dir/.lane_watch.pid" 2>/dev/null || true
 rm -f "$recycle_dir/.no-watcher" "$recycle_dir/.no-watcher-named" 2>/dev/null || true
 # The watcher's own log (issue 510): one row when a watcher starts and one when it ends because its hub session handed off, so "why was no watcher
 # running" is answered from this file and not rebuilt from the wake log and the hand-off files. Never fails the watcher.

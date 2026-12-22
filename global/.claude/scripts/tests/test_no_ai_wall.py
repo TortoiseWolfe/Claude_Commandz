@@ -193,6 +193,64 @@ CASES = [
     ("S41-sed-last-line-address-plain", "Bash", H + "/repos", dict(command="sed -n '$p' in.txt"), None, None),
     ("S42-sed-last-line-join", "Bash", H + "/repos", dict(command="sed '$!N;P;D' in.txt"), None, None),
     ("S43-sed-last-line-substitute", "Bash", H + "/repos", dict(command="sed '$s/a/b/' in.txt"), None, None),
+    # issue 52, third round: a sed in a function body or fed by positional words, a script file written earlier in the same command, xargs, and writers with an output option
+    ("S44-sed-function-body-w", "Bash", H + "/repos", dict(command="f() { sed -n \"$1\" x.txt; }; f 'w ~/.claude/no-ai-wall/x'"), "W8", None),
+    ("S45-sed-set-positional-w", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S46-sed-function-all-args-e", "Bash", H + "/repos", dict(command="f() { sed \"$@\" x.txt; }; f e"), "W8", None),
+    ("S47-sed-function-keyword-body-e", "Bash", H + "/repos", dict(command="function f { sed -n \"${1}\" x.txt; }; f 1e"), "W8", None),
+    ("S48-sed-function-print-line", "Bash", H + "/repos", dict(command="f() { sed -n \"${1}p\" x.txt; }; f 3"), None, None),
+    ("S49-sed-function-never-called", "Bash", H + "/repos", dict(command="f() { sed -n \"$1\" x.txt; }; echo e"), None, None),
+    ("S50-sed-script-file-written-echo", "Bash", H + "/repos", dict(command="echo e > s.sed; sed -f s.sed in.txt"), "W8", None),
+    ("S51-sed-script-file-written-printf", "Bash", H + "/repos", dict(command="printf 'w ~/.claude/no-ai-wall/x\\n' > s.sed; sed -n -f s.sed in.txt"), "W8", None),
+    ("S52-sed-script-file-written-cat", "Bash", H + "/repos", dict(command="cat > s.sed <<'EOF'\np\nEOF\nsed -f s.sed in.txt"), "W8", None),
+    ("S53-sed-script-file-written-tee", "Bash", H + "/repos", dict(command="echo 'w ~/.claude/no-ai-wall/x' | tee s.sed > /dev/null; sed -f s.sed in.txt"), "W8", None),
+    ("S54-sed-script-file-written-harmless", "Bash", H + "/repos", dict(command="echo p > s.sed; sed -n -f s.sed in.txt"), None, None),
+    ("S55-sed-script-file-other-written", "Bash", H + "/repos", dict(command="echo p > other.txt; sed -n -f s.sed in.txt"), None, None),
+    ("S56-xargs-sed-script-from-stdin", "Bash", H + "/repos", dict(command="echo 'w ~/.claude/no-ai-wall/x' | xargs sed -n"), "W8", None),
+    ("S57-xargs-sed-replace-string", "Bash", H + "/repos", dict(command="echo e | xargs -I{} sed {} in.txt"), "W8", None),
+    ("S58-xargs-sed-replace-string-word", "Bash", H + "/repos", dict(command="echo e | xargs -I X sed X in.txt"), "W8", None),
+    ("S59-xargs-sed-f-from-stdin", "Bash", H + "/repos", dict(command="echo s.sed | xargs sed -f"), "W8", None),
+    ("S60-xargs-sed-script-given", "Bash", H + "/repos", dict(command="ls | xargs sed -i 's/a/b/'"), None, None),
+    ("S61-xargs-sed-n-p", "Bash", H + "/repos", dict(command="ls | xargs -n1 sed -n p"), None, None),
+    ("S62-xargs-replace-string-as-file", "Bash", H + "/repos", dict(command="ls | xargs -I{} sed -n 'p;w /tmp/x' {}"), None, None),
+    ("S63-sort-output-wall", "Bash", H + "/repos", dict(command="sort -o ~/.claude/no-ai-wall/x in.txt"), "W8", None),
+    ("S64-sort-long-output-settings", "Bash", H + "/repos", dict(command="sort --output=~/.claude/settings.json in.txt"), "W8", None),
+    ("S65-uniq-second-operand-wall", "Bash", H + "/repos", dict(command="uniq in.txt ~/.claude/no-ai-wall/x"), "W8", None),
+    ("S66-git-log-output-wall", "Bash", H + "/repos", dict(command="git log --output=~/.claude/no-ai-wall/x"), "W8", None),
+    ("S67-git-diff-output-list", "Bash", H + "/repos", dict(command="git diff --output ~/.config/afa/no-ai-paths.txt"), "W8", None),
+    ("S68-shuf-output-wall", "Bash", H + "/repos", dict(command="shuf -o ~/.claude/no-ai-wall/x in.txt"), "W8", None),
+    ("S69-curl-output-wall", "Bash", H + "/repos", dict(command="curl -sS -o ~/.claude/no-ai-wall/x https://example.com"), "W8", None),
+    ("S70-wget-output-wall", "Bash", H + "/repos", dict(command="wget -O ~/.claude/no-ai-wall/x https://example.com"), "W8", None),
+    ("S71-find-fprint-wall", "Bash", H + "/repos", dict(command="find . -name x -fprint ~/.claude/no-ai-wall/x"), "W7", None),
+    ("S72-tar-create-into-wall", "Bash", H + "/repos", dict(command="tar -cf ~/.claude/no-ai-wall/x.tar a"), "W8", None),
+    ("S73-sort-output-elsewhere", "Bash", H + "/repos", dict(command="sort -o out.txt in.txt"), None, None),
+    ("S74-uniq-output-elsewhere", "Bash", H + "/repos", dict(command="uniq in.txt out.txt"), None, None),
+    ("S75-git-log-oneline", "Bash", H + "/repos", dict(command="git log --oneline -5"), None, None),
+    ("S76-curl-output-elsewhere", "Bash", H + "/repos", dict(command="curl -sS -o out.html https://example.com"), None, None),
+    ("S77-tar-list-from-wall-name", "Bash", H + "/repos", dict(command="tar -tf in.tar"), None, None),
+    # issue 52, third round, review of PR 584: a recorded write may never run, positionals move with set and shift, bundled xargs flags, short long-options, old-style tar
+    ("S78-written-script-in-clause-disk-e", "Bash", H + "/repos", dict(command="printf 'e\\n' > s.sed; if false; then echo p > s.sed; fi; sed -f s.sed in.txt"), "W8", None),
+    ("S79-written-script-only-in-clause", "Bash", H + "/repos", dict(command="if false; then echo 'w ~/.claude/no-ai-wall/x' > s.sed; fi; sed -f s.sed in.txt"), "W8", None),
+    ("S80-set-without-dashes", "Bash", H + "/repos", dict(command="set 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S81-shift-moves-the-script", "Bash", H + "/repos", dict(command="set -- p 'w ~/.claude/no-ai-wall/x'; shift; sed -n \"$1\" x.txt"), "W8", None),
+    ("S82-shift-in-function", "Bash", H + "/repos", dict(command="f() { shift; sed -n \"$1\" x.txt; }; f p e"), "W8", None),
+    ("S83-shift-leaves-harmless", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x' p; shift; sed -n \"$1\" x.txt"), None, None),
+    ("S84-eval-calls-function", "Bash", H + "/repos", dict(command="f() { sed -n \"$1\" x.txt; }; eval \"f e\""), "W8", None),
+    ("S85-xargs-bundled-I", "Bash", H + "/repos", dict(command="echo e | xargs -tI{} sed {} in.txt"), "W8", None),
+    ("S86-xargs-bundled-n-then-I", "Bash", H + "/repos", dict(command="echo e | xargs -rI X sed X in.txt"), "W8", None),
+    ("S87-xargs-bundled-value-letter", "Bash", H + "/repos", dict(command="ls | xargs -rn1 sed -n p"), None, None),
+    ("S88-sort-short-long-option", "Bash", H + "/repos", dict(command="sort --out=~/.claude/no-ai-wall/x in.txt"), "W8", None),
+    ("S89-git-short-long-option", "Bash", H + "/repos", dict(command="git log --out=~/.claude/no-ai-wall/x"), "W8", None),
+    ("S90-tar-old-style-verbose", "Bash", H + "/repos", dict(command="tar cvf ~/.claude/no-ai-wall/x.tar a"), "W8", None),
+    ("S91-tar-old-style-f-first", "Bash", H + "/repos", dict(command="tar cfv ~/.claude/no-ai-wall/x.tar a"), "W8", None),
+    ("S92-tar-old-style-extract", "Bash", H + "/repos", dict(command="tar xvf in.tar"), None, None),
+    ("S93-set-o-option-takes-a-word", "Bash", H + "/repos", dict(command="set -o pipefail 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S94-set-bundled-o-option", "Bash", H + "/repos", dict(command="set -eo pipefail -- 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S95-shift-by-unknown-count", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x' p; shift $n; sed -n \"$1\" x.txt"), "W8", None),
+    ("S96-shift-more-than-nine", "Bash", H + "/repos", dict(command="set -- a b c d e f g h i 'w ~/.claude/no-ai-wall/x'; shift 9; sed -n \"$1\" x.txt"), "W8", None),
+    ("S97-shift-past-the-count", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; shift 5; sed -n \"$1\" x.txt"), "W8", None),
+    ("S98-positional-past-nine", "Bash", H + "/repos", dict(command="set -- a b c d e f g h i 'w ~/.claude/no-ai-wall/x'; sed -n \"${10}\" x.txt"), "W8", None),
+    ("S99-positional-in-range-allowed", "Bash", H + "/repos", dict(command="set -- a 'p'; shift; sed -n \"$1\" x.txt"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
@@ -691,6 +749,46 @@ class CountsOnlyScripts(Fixture):
         self.register("~/repos/tools/moves.py %s export=--out\n" % self.sha)
         self.ok(cmd)
 
+    def use_source(self, src):
+        """Replace the registered script with src and register the new hash, so only what the source does is under test."""
+        with open(self.script, "w") as fh:
+            fh.write(src)
+        with open(self.script, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+        self.register("~/repos/tools/moves.py %s export=--out restore=--in\n" % sha)
+
+    def test_a_standard_library_only_script_is_still_excused(self):
+        self.use_source("import argparse, json, os, sys\nfrom pathlib import Path\nprint(os.path.join('a', 'b'), sys.argv)\n")
+        self.ok(self.base + "export --out %s" % self.album)
+
+    def test_a_script_that_loads_code_the_hash_does_not_cover_is_refused(self):
+        # issue 557: the hash covers the entry file only; a sibling module put on sys.path runs unhashed
+        cmd = self.base + "export --out %s" % self.album
+        for src in ("import sys\nsys.path.insert(0, '/x')\nimport helper_mod\n",
+                    "import os, sys\nsys.path.append(os.path.dirname(__file__))\n",
+                    "import sys as s\ns.path = ['/x']\n",
+                    "from sys import path\npath.append('/x')\n",
+                    "import helper_mod\n",
+                    "from helper_mod import run\n",
+                    "from . import helper_mod\n",
+                    "import json, helper_mod.sub\n",
+                    "import importlib.util\n",
+                    "import runpy\nrunpy.run_path('/x/y.py')\n",
+                    "mod = __import__('helper_mod')\n",
+                    "exec(open('/x/y.py').read())\n",
+                    "import sys\nx = sys\nx.path.append('/x')\n",
+                    "import sys\nsys.meta_path.append(1)\n",
+                    "import builtins\nbuiltins.exec('1')\n",
+                    "import sys\ngetattr(sys, 'pa' + 'th').append('/x')\n",
+                    "import types\n",
+                    "import operator\n",
+                    "import json\njson.__dict__['x'] = 1\n",
+                    "__builtins__.exec\n",
+                    "this is not python (\n"):
+            self.use_source(src)
+            self.refused(cmd)
+            self.assertFalse(w._stdlib_only(self.script), src)
+
     def test_a_symlink_or_dotdot_script_path_is_not_the_registered_script(self):
         link = os.path.join(self.home, "repos", "tools", "alias.py")
         os.symlink(self.script, link)
@@ -736,7 +834,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1070)  # 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1300)  # 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
