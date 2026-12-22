@@ -127,6 +127,12 @@ def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern(monkeypatch)
     assert sg._grep_patterns_are_data('grep -ln "diff -r\\|cmp -r" cases/*.json | head; wc -l script.py') is True
     assert sg._grep_patterns_are_data('grep -ln "diff -r" cases/*.json | head; sed -n 60,100p script.py') is True  # a line-range print only
     for kept in ('grep "diff" f; sed -n 60,100p -i script.py', 'grep "diff" f; sed -n "1e id" script.py', 'grep "diff" f; sed -e 1d script.py', 'grep "diff" f; sort -o grep f',
-                 'grep "diff" f; python3 -c x', 'grep "diff" f; python3 x.py', 'grep "diff" f; cd a b', 'grep "diff" f; timeout 5 bash x'):
+                 # round 5: a quoted sed option, an output redirect, and a pytest run with an option or a file the gate does not list
+                 'grep "diff" f; sed -n 1p "-i" f', 'grep "diff" f; sed -n 1p ""-i f', "grep \"diff\" f; sed -n 1p '-e1e id' f",
+                 'cat a > /tmp/d/grep; grep "diff" f', 'cat a >> /tmp/d/grep; grep "diff" f', 'echo x &> /tmp/d/grep; grep "diff" f',
+                 'grep "diff" f; python3 -m pytest -c x.ini t.py', 'grep "diff" f; python3 -m pytest -o addopts=x t.py', 'grep "diff" f; python3 -m pytest --rootdir /x t.py',
+                 'grep "diff" f; python3 -m pytest -p other t.py', 'grep "diff" f; python3 -m pytest t.txt', 'grep "diff" f; python3 -m pytest "t.py"',
+                 'grep "diff" f\x00', 'grep "diff" f; python3 -c x','grep "diff" f; python3 x.py', 'grep "diff" f; cd a b', 'grep "diff" f; timeout 5 bash x'):
         assert sg._grep_patterns_are_data(kept) is False
+    assert sg._grep_patterns_are_data('grep "diff" f 2>/dev/null | head >/dev/null') is True  # the one output target that makes no file
     assert sg._grep_patterns_are_data('cd d && timeout 300 python3 -m pytest -q t.py 2>&1 | grep -E "^(FAILED|E  )" | cut -c1-300; grep -n "diff" t.py') is True

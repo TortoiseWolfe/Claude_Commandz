@@ -460,6 +460,9 @@ _GREP_PATTERNS_ARE_DATA = False  # set by prints_sensitive for the length of one
 _GREP_SAFE_COMMANDS = frozenset(("grep", "egrep", "fgrep", "head", "tail", "wc", "cut", "tr", "ls", "echo", "cat"))  # no sort/uniq (an output file), no rg (--pre runs a program), no sed/awk
 
 
+_QUOTE_MARK = "\x00"  # stands for a whole quoted string in _grep_patterns_are_data; a command that holds it itself is never read as data
+
+
 def _grep_patterns_are_data(cmd):
     """True when a quoted pattern after a plain grep may be read as data in this whole command: every command word is on the allowlist _GREP_SAFE_COMMANDS and the text holds nothing
     that could build another command word or that the quote walk of _without_quoted_grep_patterns cannot place (security review rounds 1 to 4 of PR 593)."""
@@ -467,13 +470,15 @@ def _grep_patterns_are_data(cmd):
     # command is a literal name from _GREP_SAFE_COMMANDS (tools that neither run another program nor make a file), and the text has none of what could build a command word or
     # open a nested context: `$`, a backtick, a parenthesis, a brace, a comment, a here-document, a backslash outside a quotation, an unbalanced quote, or a name=value prefix.
     # A quoted string counts as one inert word (`ha""sh` becomes haQsh, which is no tool on the list, so the gate is off).
+    if _QUOTE_MARK in cmd:
+        return False
     out, q, i = [], "", 0
     while i < len(cmd):
         c = cmd[i]
         if q:
             if c == q:
                 q = ""
-                out.append("Q")
+                out.append(_QUOTE_MARK)
             elif c in "$`":
                 return False
             elif c == "\\" and q == '"':
@@ -487,19 +492,38 @@ def _grep_patterns_are_data(cmd):
     if q or re.search(r"[$`(){}#\\]|<<", unq):  # a glob in a FILE word is fine; one in the command word is no name on the list, so it fails below
         return False
     unq = re.sub(r"[0-9]*>&[0-9]+", " ", unq)  # `2>&1` is not a separator
+    unq = re.sub(r"[0-9]*>>?[ \t]*/dev/null(?=[ \t;|&\n]|$)", " ", unq)  # the one output target that makes no file
+    if ">" in unq:  # round 5: any other output redirect could make a file named grep in a folder on the path
+        return False
     for seg in re.split(r"[;|&\n]+", unq):
         words = seg.split()
         if not words or words[0] in _GREP_SAFE_COMMANDS:
             continue
         if words[0] == "cd" and len(words) == 2:
             continue
+        # Round 5: a quoted word (the NUL mark) is never a sed or pytest option or script: `sed -n 1p "-i" f` and `sed -n 1p ""-i f` fail closed.
+        if any(_QUOTE_MARK in w for w in words):
+            return False
         # `sed -n 60,100p FILE` (a print of a line range, no option after it: GNU sed reads an option placed after the script, such as -i)
         if words[0] == "sed" and len(words) >= 3 and words[1] == "-n" and re.fullmatch(r"[0-9]+(,[0-9]+)?p", words[2]) and not any(w.startswith("-") for w in words[3:]):
             continue
-        # `[timeout N] python3 -m pytest ...`: the test run the lane itself uses; no `-c`, so no program text on the command line
+        # `[timeout N] python3 -m pytest [-q|-x|-v|-p no:cacheprovider] FILE.py...`: the test run the lane itself uses. Options are a fixed list (no -c, -o, --rootdir, --config-file, other -p);
+        # it runs test files that already exist, and a command that makes one is a separate command that this gate does not cover.
         rest = words[2:] if words[0] == "timeout" and len(words) > 4 and words[1].isdigit() else words
-        if rest[:3] == ["python3", "-m", "pytest"] and "-c" not in rest:
-            continue
+        if rest[:3] == ["python3", "-m", "pytest"]:
+            args, ok, k = rest[3:], True, 0
+            while k < len(args):
+                if args[k] in ("-q", "-x", "-v", "-vv", "-s"):
+                    k += 1
+                elif args[k] == "-p" and k + 1 < len(args) and args[k + 1] == "no:cacheprovider":
+                    k += 2
+                elif re.fullmatch(r"[\w./-]+\.py(::\w+)?", args[k]):
+                    k += 1
+                else:
+                    ok = False
+                    break
+            if ok:
+                continue
         return False
     return True
 
