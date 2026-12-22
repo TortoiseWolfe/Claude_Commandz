@@ -1,0 +1,1 @@
+{"id": "wall-52-eval-clause-variable", "source": "issue 52, 22 Dec 2026 (second security review of PR 597)", "tool": "Bash", "tool_input": {"command": "if false; then c=ls; fi; eval \"$c\""}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "A variable assigned inside a clause may not have the value the reader saw; eval of it cannot be trusted.", "issue": 52}

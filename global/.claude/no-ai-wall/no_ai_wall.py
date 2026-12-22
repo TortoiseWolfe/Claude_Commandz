@@ -783,7 +783,8 @@ class Shell:
         self.vars = {}
         self.funcs = {}  # function name -> the parts of its body, so a call reads the body again with the call's words as $1, $2 ... (issue 52)
         self.written = {}  # file made earlier in this command -> the text put in it, or None when it cannot be told (issue 52)
-        self.clause_depth = 0  # how many if, while, until, for, select or case clauses are open at the command being read
+        self.clause_seen = False  # an if, loop, case or brace group has been opened in this call: a set or shift after it may not run
+        self.maybe_lost = set()  # variables assigned where the assignment may not have run (in a clause) and was not kept: eval cannot trust what they hold
         self.may_not_run = False  # the command being read follows && || | & or leads a pipeline or a background job: it may not run in this shell (issue 52)
         self.feed = None  # the words of the command piped into the one being read, when there is one (issue 52)
 
@@ -890,7 +891,7 @@ class Shell:
         """A call of a function defined earlier in this command: its body is read again with the call's words as $1, $2, $@ and $*."""
         vals = [self.word(a) for a in args]
         sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
-        sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
+        sub.vars, sub.funcs, sub.written, sub.maybe_lost = dict(self.vars), self.funcs, self.written, set(self.maybe_lost)
         sub.set_positionals(vals)
         return sub.walk(self.funcs[name])
 
@@ -900,9 +901,10 @@ class Shell:
         feed = self.feed
         # Issue 52 (security review of PR 597): fails closed. Only a find that starts at a path (/, . or ~) and prints nothing it was not asked to (no -printf, -fprintf, -fprint,
         # -exec, -execdir, -ok, -okdir) is known to feed file names. No feed at all (a redirect, a here-string, xargs -a), an echo, printf, cat, tee or ls, or any other program may feed an option.
-        if not feed or os.path.basename(feed[0]) != "find":
+        rest = [a for a in (feed or [""])[1:] if not _is_redirect(a)]
+        # (a function named find, a changed PATH, a find by another path, or a variable, substitution or brace in a word may be anything)
+        if not feed or feed[0] not in ("find", "/usr/bin/find", "/bin/find") or "find" in self.funcs or "PATH" in self.vars or any(re.search(r"[$`{]", a) for a in rest):
             return True
-        rest = [a for a in feed[1:] if not _is_redirect(a)]
         starts = []
         for a in rest:
             if a.startswith("-") and a not in ("-H", "-L", "-P") or a in ("!", "(", ")"):
@@ -968,14 +970,12 @@ class Shell:
             before = parts[at - 1] if at and isinstance(parts[at - 1], str) else ""
             after = parts[at + 1] if at + 1 < len(parts) and isinstance(parts[at + 1], str) else ""
             # a command after && || | & may not run (or runs in a subshell); one that leads a pipeline or is followed by a lone & runs in a subshell
-            for w in part:  # the clause words that open or close a compound command in front of this one (issue 52: a set or shift in an if, a loop, a case or a brace group may not run)
-                if w in ("if", "while", "until", "for", "select", "case"):
-                    self.clause_depth += 1
-                elif w in ("fi", "done", "esac"):
-                    self.clause_depth = max(0, self.clause_depth - 1)
-                elif not (w in KEYWORDS or _ASSIGN.match(w) or w == "!"):
+            for w in part:  # a compound command (if, a loop, a case, a brace group) opened at the front of this one: from there to the end of the call a set or shift may not have run (issue 52; fails closed, no clause is ever counted closed)
+                if w in ("if", "while", "until", "for", "select", "case", "{"):
+                    self.clause_seen = True
+                elif not (w in KEYWORDS or _ASSIGN.match(w) or w in ("!", "time", "coproc")):
                     break
-            self.may_not_run = bool(re.search(r"[&|]", before) or _SUBSHELL_AFTER.search(after)) or self.clause_depth > 0 or bool(braces)
+            self.may_not_run = bool(re.search(r"[&|]", before) or _SUBSHELL_AFTER.search(after)) or self.clause_seen or bool(braces)
             self.feed = parts[at - 2] if before.strip() == "|" and at >= 2 and not isinstance(parts[at - 2], str) else None
             v = self.command(part)
             if v:
@@ -991,6 +991,8 @@ class Shell:
                 name, val = words[i].split("=", 1)
                 if not clause or self.risky(val):  # inside a clause it may never run, so only a value that names a protected or listed path is kept, as if it ran (security review of this change)
                     self.vars[name] = self.word(val)
+                else:
+                    self.maybe_lost.add(name)
             i += 1
         words = words[i:]
         bare = i == 0 and bool(words) and os.path.basename(words[0]) not in WRAPPERS  # no NAME=value or wrapper in front of the program
@@ -998,9 +1000,11 @@ class Shell:
         self.fed_options = False
         while words and os.path.basename(words[0]) in WRAPPERS:
             if os.path.basename(words[0]) == "xargs":
-                words, repl = xargs_command(words[1:])
+                rest, repl = xargs_command(words[1:])
+                own, words = words[1:len(words) - len(rest)], rest
                 via = repl or ""
-                self.fed_options = self.feeds_options()
+                # xargs' own -a or --arg-file reads its words from a file, and a redirect on the command replaces the pipe: the feed is then not the find (security review of PR 597)
+                self.fed_options = self.feeds_options() or any(re.match(r"-[A-Za-z]*a|--a", w) for w in own) or any(_is_redirect(w) and "<" in w for w in words)
                 continue
             words = words[1:]
             while words and (words[0].startswith("-") or _ASSIGN.match(words[0]) or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
@@ -1027,6 +1031,8 @@ class Shell:
             for a in plain:  # export, declare and the like: the same rule as a prefix assignment
                 if _ASSIGN.match(a) and self.risky(a.split("=", 1)[1]):
                     self.vars[a.split("=", 1)[0]] = self.word(a.split("=", 1)[1])
+                elif prog != "cd" and (m := re.match(r"[A-Za-z_]\w*", a)):
+                    self.maybe_lost.add(m.group(0))  # (also a for, read or select variable: its value is not known)
             return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
@@ -1143,7 +1149,7 @@ class Shell:
             return sub.scan(" ".join(a for a in rest if a not in ("Enter", "C-m")))
         if code is not None:
             sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
-            sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
+            sub.vars, sub.funcs, sub.written, sub.maybe_lost = dict(self.vars), self.funcs, self.written, set(self.maybe_lost)
             return sub.scan(code)
         flag = CODE_FLAGS.get(base)
         if flag and flag in args[:-1]:
@@ -1167,12 +1173,12 @@ class Shell:
             if name == "PWD" and self.cwd:
                 return self.cwd
             val = self.vars.get(name)
-            if val is None and name in self.vars:
+            if (val is None and name in self.vars) or name in self.maybe_lost:
                 known_lost.append(name)  # a variable this reader saw set to a value it could not compute (c=$(cat /tmp/p)): its words can be anything (security review of PR 597)
             return val if val is not None else m.group(0)
         known_lost = []
         text = _VAR.sub(sub, text)
-        lost = bool(known_lost)
+        lost = bool(known_lost) or bool(re.search(r"\$\{(?![A-Za-z_]\w*\}|\d+\}|[@*#]\})", text))  # (a ${c:-x} or ${!c} form this reader does not evaluate)
         for m in re.finditer(r"\$\(|`", text):  # a command substitution anywhere in the text: its output is words eval reads, so only a setup program's is let through
             # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
             gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start():])
