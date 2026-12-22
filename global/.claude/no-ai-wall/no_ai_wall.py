@@ -783,6 +783,7 @@ class Shell:
         self.vars = {}
         self.funcs = {}  # function name -> the parts of its body, so a call reads the body again with the call's words as $1, $2 ... (issue 52)
         self.written = {}  # file made earlier in this command -> the text put in it, or None when it cannot be told (issue 52)
+        self.clause_depth = 0  # how many if, while, until, for, select or case clauses are open at the command being read
         self.may_not_run = False  # the command being read follows && || | & or leads a pipeline or a background job: it may not run in this shell (issue 52)
         self.feed = None  # the words of the command piped into the one being read, when there is one (issue 52)
 
@@ -897,14 +898,20 @@ class Shell:
         """True when the command piped into xargs is an echo or printf whose words include one that starts with a dash: xargs adds those words to the
         command it runs, where a program that reads options anywhere (sed's -e and -f) takes them as options. A find, ls or cat feeds file names."""
         feed = self.feed
-        if not feed or os.path.basename(feed[0]) not in ("echo", "printf"):
-            return False
-        args = [a for a in feed[1:] if not _is_redirect(a)]
-        if os.path.basename(feed[0]) == "echo":
-            while args and re.fullmatch(r"-[neE]+", args[0]):
-                args = args[1:]
-        text = " ".join(self.word(a) or a for a in args)
-        return any(t.startswith("-") and t != "-" for t in text.split())
+        # Issue 52 (security review of PR 597): fails closed. Only a find that starts at a path (/, . or ~) and prints nothing it was not asked to (no -printf, -fprintf, -fprint,
+        # -exec, -execdir, -ok, -okdir) is known to feed file names. No feed at all (a redirect, a here-string, xargs -a), an echo, printf, cat, tee or ls, or any other program may feed an option.
+        if not feed or os.path.basename(feed[0]) != "find":
+            return True
+        rest = [a for a in feed[1:] if not _is_redirect(a)]
+        starts = []
+        for a in rest:
+            if a.startswith("-") and a not in ("-H", "-L", "-P") or a in ("!", "(", ")"):
+                break
+            if not a.startswith("-"):
+                starts.append(a)
+        if not starts or not all(s[:1] in ("/", ".", "~") for s in starts):
+            return True
+        return any(a in ("-printf", "-fprintf", "-fprint", "-fprint0", "-exec", "-execdir", "-ok", "-okdir") for a in rest)
 
     def unknown_positionals(self):
         """After a command that moves the words in a way this reader does not follow: no positional word is trusted."""
@@ -961,7 +968,14 @@ class Shell:
             before = parts[at - 1] if at and isinstance(parts[at - 1], str) else ""
             after = parts[at + 1] if at + 1 < len(parts) and isinstance(parts[at + 1], str) else ""
             # a command after && || | & may not run (or runs in a subshell); one that leads a pipeline or is followed by a lone & runs in a subshell
-            self.may_not_run = bool(re.search(r"[&|]", before) or _SUBSHELL_AFTER.search(after))
+            for w in part:  # the clause words that open or close a compound command in front of this one (issue 52: a set or shift in an if, a loop, a case or a brace group may not run)
+                if w in ("if", "while", "until", "for", "select", "case"):
+                    self.clause_depth += 1
+                elif w in ("fi", "done", "esac"):
+                    self.clause_depth = max(0, self.clause_depth - 1)
+                elif not (w in KEYWORDS or _ASSIGN.match(w) or w == "!"):
+                    break
+            self.may_not_run = bool(re.search(r"[&|]", before) or _SUBSHELL_AFTER.search(after)) or self.clause_depth > 0 or bool(braces)
             self.feed = parts[at - 2] if before.strip() == "|" and at >= 2 and not isinstance(parts[at - 2], str) else None
             v = self.command(part)
             if v:
@@ -1153,20 +1167,20 @@ class Shell:
             if name == "PWD" and self.cwd:
                 return self.cwd
             val = self.vars.get(name)
+            if val is None and name in self.vars:
+                known_lost.append(name)  # a variable this reader saw set to a value it could not compute (c=$(cat /tmp/p)): its words can be anything (security review of PR 597)
             return val if val is not None else m.group(0)
+        known_lost = []
         text = _VAR.sub(sub, text)
-        lost = False
-        for m in _EVAL_COMMAND_START.finditer(text):
-            if m.group(1):  # a command substitution: fine only for the programs people use to set a shell up
-                # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
-                gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start(1):])
-                name, words = (gen.group(1) or gen.group(3), (gen.group(2) or gen.group(4) or "").split()) if gen else (None, [])
-                # a shell function or a changed PATH can stand behind the name; these programs run another command when given one (ssh-agent CMD, mise x, direnv exec)
-                lost = lost or name not in SETUP_PROGRAMS or name in self.funcs or "PATH" in self.vars
-                lost = lost or bool(set(words) & {"exec", "run", "x", "--"}) or (name == "ssh-agent" and any(w not in ("-s", "-c", "-k") for w in words))
-            else:
-                lost = True
-        return text, lost
+        lost = bool(known_lost)
+        for m in re.finditer(r"\$\(|`", text):  # a command substitution anywhere in the text: its output is words eval reads, so only a setup program's is let through
+            # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
+            gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start():])
+            name, words = (gen.group(1) or gen.group(3), (gen.group(2) or gen.group(4) or "").split()) if gen else (None, [])
+            # a shell function or a changed PATH can stand behind the name; these programs run another command when given one (ssh-agent CMD, mise x, direnv exec)
+            lost = lost or name not in SETUP_PROGRAMS or name in self.funcs or "PATH" in self.vars
+            lost = lost or bool(set(words) & {"exec", "run", "x", "--"}) or (name == "ssh-agent" and any(w not in ("-s", "-c", "-k") for w in words))
+        return text, lost or any(not m.group(1) for m in _EVAL_COMMAND_START.finditer(text))  # (a word that starts a command and is a variable this reader lost)
 
     def docker(self, args):
         """W5: a bind mount source, or a build folder, that is listed or holds a listed folder. Docker runs outside the sandbox."""
