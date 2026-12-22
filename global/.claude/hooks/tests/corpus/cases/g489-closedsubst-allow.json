@@ -1,0 +1,13 @@
+{
+  "id": "g489-closedsubst-allow",
+  "source": "guard-328, issue 489, found by the fourth and fifth blind reviews of PR 485, pinned",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "n=$(grep -c 'a\"b' f || echo 0)\nm=`echo \"x\" | wc -c`\ngrep -q hooks __HOME__/.claude/settings.json && echo \"$n $m\""
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "Two ordinary closed substitutions (one with an or-or and a quoted double quote inside, one in backticks with quotes and a pipe), then a quiet search of the settings file: nothing is left open, so the walk must not refuse. Pinned: main already allows this; it guards against a hardening that over-refuses ordinary closed substitutions.",
+  "issue": 489
+}

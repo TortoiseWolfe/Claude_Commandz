@@ -1409,5 +1409,126 @@ class QuotesAreReadTheWayBashReadsThem(Base):
         self.assertEqual(misses[:5], [], f"bash ran npm, the guard allowed it ({len(misses)} of {ran})")
 
 
+class RedirectionsBetweenWords(Base):
+    """Issue 43: a redirection among a wrapper's words, or glued to a command, hides nothing."""
+
+    def test_redirection_between_wrapper_words_refused(self):
+        for command in (
+            "sudo >log -u root npm ci",
+            "nice -n >x 5 npm ci",
+            "timeout >x 10 npm ci",
+            "bash -c >x 'npm ci'",
+            "npm ci&</dev/null",
+            "pnpm <(echo x)",
+            "bun <(./gen)",
+        ):
+            self.refused(command)
+
+    def test_process_substitution_stays_allowed(self):
+        for command in ("echo hi >(cat)", "diff <(ls) <(ls)", "ls &>/dev/null", "ls 2>&1",
+                        "cat <(docker run x npm ci)", "echo '<(npm ci)'", "x=$((1<(2)))"):
+            self.allowed(command)
+
+    def test_the_text_inside_a_process_substitution_is_read(self):
+        # security review of PR 517: <( ) and >( ) run their text, so a host package command inside is a host run
+        for command in (
+            "diff <(npm ci) x",
+            "cat <(npm test)",
+            "echo >(npm ci)",
+            "tee >(npm ci) </dev/null",
+            "diff <(ls\nnpm ci\n) x",
+            "cat <(cat <(npm ci))",
+            "a<(npm i)",
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_deeply_nested_process_substitutions_are_read_once_each(self):
+        # security review of PR 517: a nested <( was read by the outer loop and again by the check of its inside, so the work doubled per level
+        import time
+        for inside, refused in (("npm ci", True), ("ls", False)):
+            command = "cat <(" * 60 + inside + ")" * 60
+            started = time.monotonic()
+            if refused:
+                self.refused(command)
+            else:
+                self.allowed(command)
+            self.assertLess(time.monotonic() - started, 5, "nested process substitutions took too long")
+
+
+class WatchedWordHiddenByQuotingOrExpansion(Base):
+    """Issue 42: a watched word spelled so that bash joins it (an empty $'' or "", an ANSI-C escape, an unset ${E}) is still that word."""
+
+    def test_joined_spellings_are_refused(self):
+        for command in (
+            "n$''pm test",
+            "n''pm test",
+            "$'\\x6e'pm test",
+            "$'\\156pm' test",
+            "$'\\u006e'pm test",
+            "$'\\x6e\\x70\\x6d' test",
+            "n$'\\x70'm test",
+            "n${E}pm test",
+            "n${E:-}pm test",
+            "n$(true)pm test",
+            "n`true`pm test",
+            "sudo n$''pm ci",
+            "cd web && n$''pm run build",
+            "bash -c 'n${E}pm test'",
+            "echo $(n$''pm test)",
+            "n$''px test",
+            "v${E}ite",
+            "no${E}de app.js",
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_a_variable_name_is_read_whole(self):
+        # $Epm is the variable Epm (unset), so n$Epm is just n: no watched word is spelled
+        self.allowed("n$Epm test")
+
+    def test_plain_ansi_c_strings_stay_allowed(self):
+        for command in (
+            "echo $'a\\tb'",
+            "echo $'line one\\nline two'",
+            "printf '%s' $'x\\x41y'",
+            "echo n$'\\x41'pm",
+            "git commit -m $'subject\\n\\nbody'",
+            "echo ${HOME}/bin",
+            "echo \"$HOME/work\"",
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
+    def test_a_watched_word_already_in_plain_text_goes_the_old_way(self):
+        # the plain reading already sees npm here, so the new reader adds nothing and the old rules decide
+        self.allowed("echo $'npm test'")
+        self.allowed("echo \"${HOME}/node\"")
+        self.refused("npm test")
+
+    def test_a_hidden_word_next_to_the_same_word_in_plain_text_is_refused(self):
+        # the words are counted, not compared as a set: a plain npm does not cover for the hidden one
+        for command in (
+            "echo npm; n$''pm test",
+            "echo 'npm'; n${E}pm test",
+            "echo node; no${E}de app.js",
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_a_lone_apostrophe_inside_double_quotes_is_a_letter(self):
+        # "it's" does not open a single-quoted string, so the n$''pm after it is still read as joined
+        self.refused("echo \"it's\"; n$''pm test")
+        self.refused("echo \"it's $HOME\" && n${E}pm test")
+        # $' inside double quotes is two letters, not an ANSI-C string
+        self.allowed("echo \"cost: $'5\" and more")
+
+    def test_an_unclosed_quote_beside_a_watched_word_is_refused(self):
+        self.refused("echo \"it's npm")
+        self.refused("n$''pm test 'unfinished")
+        # no watched word: an unclosed quote alone is not this rule's business
+        self.allowed("echo 'unfinished")
+
+
 if __name__ == "__main__":
     unittest.main()

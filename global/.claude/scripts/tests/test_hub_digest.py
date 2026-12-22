@@ -18,6 +18,8 @@ sys.path.insert(0, str(HERE.parent))
 import hub_digest as hd  # noqa: E402
 hd.PARKED_FILE = Path("/nonexistent/parked-cards.txt")   # no test reads the real private list
 hd.ROUTINE_CARDS = {}   # no test reads the real routine schedule logs
+REAL_LANE_WATCHER_RUNNING = hd.lane_watcher_running
+hd.lane_watcher_running = lambda *a, **k: None   # no test reads this machine's process table; None = unknown = no warning line (the tests below inject their own)
 from tmpdirs import fresh_dir  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 21, 0)
@@ -330,6 +332,43 @@ class Parts(unittest.TestCase):
         self.assertTrue(review[0].endswith(self.FLAG), review[0])
         self.assertEqual(len(sync), 1)
         self.assertNotIn(self.FLAG, sync[0])
+
+    # Issue 217: a lane's staged production change that carries a date promised to a client must not be moved or forgotten by the hub. A line 1 that
+    # says a change is staged AND names a day or date (today or later, or a weekday or window) carries a second flag. Invented lines only.
+    STAGED_FLAG = "[staged change with a date: if the date was promised to a client, keep it or ask the owner before moving it]"
+
+    def test_staged_date_flag_names_what_it_flags(self):
+        for line in ("READY | staged for Saturday morning, goes live in the window",
+                     "READY 9:00 PM | change staged, ship it Tue 1 Dec at 10 PM",
+                     "WORKING | production fix staged; promised to the client by Dec 10",
+                     "READY | the staged release is for 2026-12-09",
+                     "READY | staging the change for Sunday afternoon",
+                     "READY | staged, lands tomorrow", "READY | staged for tonight's window"):
+            self.assertTrue(hd.staged_client_date(line, self.TUE), line)
+
+    def test_staged_date_flag_leaves_other_lines_alone(self):
+        for line in ("READY | staged, no date given", "WORKING | all four songs done Mon 7 Dec", "READY | merged Mon 30 Nov, nothing staged",
+                     "READY | staged on 2026-11-28 (past)", "DONE | items 1 to 4", "WORKING | sat idle, staged files only", ""):
+            self.assertFalse(hd.staged_client_date(line, self.TUE), line)
+
+    def test_the_page_line_carries_the_staged_flag(self):
+        d = Path(fresh_dir(self))
+        for name, line in (("2026-12-01-prod-fix", "READY 9:00 PM | change staged for Saturday morning"),
+                           ("2026-12-01-no-date", "READY 9:00 PM | change staged, waiting on review")):
+            (d / name).mkdir()
+            p = d / name / "report.md"
+            p.write_text(line + "\n")
+            t = (self.TUE - timedelta(hours=1)).timestamp()
+            os.utime(p, (t, t))
+        secs = dict(hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=str(d), inbox_text="", git_log="",
+                                      tidy_text=TIDY, budget="Week resets Wed: used 1%", now=self.TUE))
+        rows = [r for k, v in secs.items() if k.startswith("Lane reports") for r in v]
+        with_date = [r for r in rows if "prod-fix" in r]
+        without = [r for r in rows if "no-date" in r]
+        self.assertEqual(len(with_date), 1)
+        self.assertTrue(with_date[0].endswith(self.STAGED_FLAG), with_date[0])
+        self.assertEqual(len(without), 1)
+        self.assertNotIn(self.STAGED_FLAG, without[0])
 
     def test_lane_reports_uses_handoff_when_newer(self):
         d = Path(fresh_dir(self))
@@ -2287,6 +2326,16 @@ class LaneBoardReaderHelpers(unittest.TestCase):
         (root / "report.md").write_text("WORKING | co-op Deck #2403\n")
         self.assertEqual(hd.lane_cards(root), {2401, 2402, 2403})
 
+    def test_lane_cards_reads_line_1_through_the_one_report_reader_issue_20(self):
+        # a blank first line used to leave line 1 empty here while every other reader (lane_brief.first_line) took the next non-blank line
+        import lane_brief
+        root = Path(fresh_dir(self))
+        (root / "prompt.md").write_text("A job about nothing numbered.\n")
+        (root / "report.md").write_text("\nBLOCKED | co-op window | 198, 215 production run\n")
+        self.assertEqual(lane_brief.first_line(root / "report.md"), "BLOCKED | co-op window | 198, 215 production run")
+        self.assertEqual(hd.lane_cards(root), {198, 215})
+        self.assertNotIn("split(\"\\n\", 1)[0]", Path(hd.__file__).read_text().split("def lane_cards")[1].split("def lane_card_times")[0])
+
     def test_parse_budget_accepts_fresh_and_stale_budget_headlines_only(self):
         line = "Week resets Wed 2026-10-21 12:00 PM EDT: used 21.6%, burn 8.5% per day, projected 60.8% (24 h rate)"
         expected = {"used": 21.6, "burn_per_day": 8.5, "projected": 60.8,
@@ -2646,6 +2695,123 @@ class TestGreenPRsSection(unittest.TestCase):
             self.assertFalse(hd._pr_green("o/r", 2, "gh"))
 
     real_pr_green = staticmethod(hd._pr_green)
+
+
+class LaneWatcherWarningTests(unittest.TestCase):
+    """20 Dec 2026: the page's first lines carry a WARNING when no lane_watch.sh watcher is alive (not running at /prep three sessions in a row).
+    The process list is injected; no test runs a real pgrep or reads this machine's process table."""
+
+    WATCH = ("WARNING: lane_watch.sh is not running: arm it before anything else "
+             "(~/.claude/scripts/lane_watch.sh --max-min 60, run in the background)")
+
+    def secs(self):
+        return [("Deadlines", ["- d%d xxxxxxxxxx" % i for i in range(6)]), ("Omega", ["- o%d xxxxxxxxxx" % i for i in range(10)])]
+
+    def page(self, running, cap=10**6, secs=None):
+        with mock.patch.object(hd, "lane_watcher_running", lambda *a, **k: running):
+            return hd.render(secs or self.secs(), NOW, "NX-01", cap)
+
+    def running(self, found, recycled=(), pid_file="/nonexistent/.lane_watch.pid"):
+        calls = []
+
+        def pgrep(pattern):
+            calls.append(pattern)
+            return list(recycled if "--recycle-once" in pattern else found)
+        return REAL_LANE_WATCHER_RUNNING(pid_file=pid_file, pgrep=pgrep, alive=lambda pid: False), calls
+
+    def test_warning_present_when_no_process_is_found(self):
+        state, _ = self.running(found=[])
+        self.assertIs(state, False)
+        page = self.page(state)
+        self.assertIn(self.WATCH, page)
+        lines = page.split("\n")
+        self.assertLess(lines.index(self.WATCH), lines.index("## Deadlines"))   # above Deadlines, in the header
+        self.assertLess(lines.index(self.WATCH), lines.index(""))               # before the first blank line
+
+    def test_warning_absent_when_a_process_is_found(self):
+        state, _ = self.running(found=[4242])
+        self.assertIs(state, True)
+        self.assertNotIn("lane_watch.sh is not running", self.page(state))
+
+    def test_a_recycle_once_pass_is_not_a_watcher(self):
+        state, _ = self.running(found=[4242, 4243], recycled=[4242, 4243])
+        self.assertIs(state, False)
+        state, _ = self.running(found=[4242, 4243], recycled=[4242])
+        self.assertIs(state, True)
+
+    def test_an_unknown_answer_is_no_warning(self):
+        self.assertNotIn("lane_watch.sh is not running", self.page(None))
+        self.assertIsNone(REAL_LANE_WATCHER_RUNNING(pid_file="/nonexistent/x", pgrep=lambda p: None, alive=lambda p: False))
+        with mock.patch.object(hd, "lane_watcher_running", side_effect=OSError("boom")):
+            self.assertIsNone(hd.lane_watcher_warning())   # a failed check never fails the page
+
+    def test_a_live_pid_file_counts_without_any_listing(self):
+        with tempfile.TemporaryDirectory() as d:
+            pf = Path(d) / ".lane_watch.pid"
+            pf.write_text("555 12345\n")
+            state = REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked although the pid file names a live watcher"),
+                                              alive=lambda pid: pid == 555)
+            self.assertIs(state, True)
+            state = REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: [], alive=lambda pid: False)   # dead pid, no process
+            self.assertIs(state, False)
+
+    def test_a_recycled_pid_with_another_start_time_is_not_the_watcher(self):
+        # alive is NOT injected here: the real path runs (os.kill on a live pid, this test process), with the start time read from /proc patched.
+        with tempfile.TemporaryDirectory() as d:
+            pf = Path(d) / ".lane_watch.pid"
+            pf.write_text("%d 111\n" % os.getpid())
+            with mock.patch.object(hd, "_start_ticks", return_value="222"):   # the pid is alive but started at another time: the pid was reused
+                self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: []), False)
+            with mock.patch.object(hd, "_start_ticks", return_value="111"):   # same pid, same start time: the watcher
+                self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked")), True)
+            with mock.patch.object(hd, "_start_ticks", return_value=None):    # start time unreadable: a live pid counts
+                self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked")), True)
+            pf.write_text("%d\n" % os.getpid())                                 # an old pid file with no start time: a live pid counts
+            self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked")), True)
+
+    def test_the_watcher_check_runs_once_per_page_even_when_the_cap_cuts_many_times(self):
+        calls = []
+        secs = [("Deadlines", ["- d%d xxxxxxxxxx" % i for i in range(6)]), ("Omega", ["- o%d xxxxxxxxxx" % i for i in range(40)])]
+        with mock.patch.object(hd, "lane_watcher_running", lambda *a, **k: calls.append(1) or False):
+            page = hd.render(secs, NOW, "NX-01", 700)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(self.WATCH, page)
+        self.assertIn("lines cut to fit the page", page)   # the cap did cut, more than once
+
+    def test_only_pids_are_read_never_a_command_line(self):
+        with mock.patch.object(hd.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="101\n202\n")
+            self.assertEqual(hd._pgrep_pids(hd.LANE_WATCH_PATTERN), [101, 202])
+            argv = run.call_args[0][0]
+            self.assertEqual(argv[:4], ["pgrep", "-u", str(os.geteuid()), "-f"])   # this user's processes only; plain pgrep: ids only, never -a / -l
+            self.assertNotIn("-a", argv)
+            self.assertNotIn("-l", argv)
+            run.return_value = mock.Mock(returncode=1, stdout="")
+            self.assertEqual(hd._pgrep_pids(hd.LANE_WATCH_PATTERN), [])
+            run.return_value = mock.Mock(returncode=2, stdout="")
+            self.assertIsNone(hd._pgrep_pids(hd.LANE_WATCH_PATTERN))
+            run.side_effect = OSError("no pgrep")
+            self.assertIsNone(hd._pgrep_pids(hd.LANE_WATCH_PATTERN))
+
+    def test_the_watcher_pattern_matches_a_watcher_and_nothing_else(self):
+        pat = re.compile(hd.LANE_WATCH_PATTERN)
+        rec = re.compile(hd.LANE_WATCH_RECYCLE_PATTERN)
+        for ok in ("bash /home/u/.claude/scripts/lane_watch.sh --max-min 60", "/usr/bin/bash /home/u/.claude/scripts/lane_watch.sh", "bash /x/.claude/scripts/lane_watch.sh --recycle-once"):
+            self.assertTrue(pat.match(ok), ok)
+        for no in ("vim /home/u/.claude/scripts/lane_watch.sh", "bash /tmp/test_lane_watch.sh", "claude -p read lane_watch.sh", "bash /home/u/.claude/scripts/lane_watch.sh.bak"):
+            self.assertFalse(pat.match(no), no)
+        self.assertTrue(rec.match("bash /x/.claude/scripts/lane_watch.sh --recycle-once"))
+        self.assertFalse(rec.match("bash /x/.claude/scripts/lane_watch.sh --max-min 60"))
+
+    def test_the_page_cap_never_cuts_the_warning(self):
+        secs = self.secs()
+        full = len(self.page(False, secs=secs).encode())
+        floor = len(self.page(False, secs=[(t, ls[:1]) for t, ls in secs]).encode())   # every section at its one-line floor
+        self.assertLess(floor, full)
+        for cap in (full - 60, (full + floor) // 2, floor):
+            page = self.page(False, cap=cap, secs=[(t, list(ls)) for t, ls in secs])
+            self.assertIn(self.WATCH, page, "cap %d" % cap)
+            self.assertLessEqual(len(page.encode()), cap)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+{"id": "g44-tar-oldstyle-ordinary-allow", "source": "guard-328 lane, issue 44", "tool": "Bash", "tool_input": {"command": "tar cCf __HOME__/work o.tgz x"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "allow", "why": "A tar that changes into an ordinary folder this way is not a read of the token folder.", "issue": 44}

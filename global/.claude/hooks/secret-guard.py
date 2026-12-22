@@ -356,12 +356,108 @@ def _separators_are_bare(text):
     return not q
 
 
+_GIT_OPTIONS_WITH_A_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env")
+_GIT_OPTIONS_PLAIN = ("--no-pager", "-P", "--paginate", "-p", "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+                      "--icase-pathspecs", "--no-optional-locks", "--no-advice")
+
+
+def _is_gits_own_diff(words, i):
+    """True when words[i] is the `diff` of `git [options] diff`: a `git` word before it with only options (and the values of -C, -c, --git-dir and the like) between.
+    `git -C ~/repos diff --stat f` is git's own diff exactly as `git diff --stat f` is. Not so with --no-index (or an abbreviation git takes for it), which makes git compare
+    two plain folders and print their files, so that one is read as the comparing tool."""
+    if any(a.startswith("--no-i") and "--no-index".startswith(a) for a in words[i + 1:]):
+        return False
+    if i and words[i - 1] == "git":
+        return True  # the old reading, kept as it was
+    # Security review of 07748784: with options between, `git` must be the command word of its segment (first, or after do, then, else, !, time, {), and every word between it and
+    # `diff` must be a known git global option or the value of one: an arbitrary dash word (`-exec`, `-o`) or another command's word does not make it git's own.
+    j = 0
+    # 21 Dec 2026 (guard-328, the hub's push loop): a variable assignment or the `$` of a `$(` / `"$(` that opens the substitution holding git (`n=$(git -C "$W" diff --name-only ...)`)
+    # stands before git without making it another command's argument, so those words are skipped like `do` and `then`.
+    while j < i and (words[j] in ("do", "then", "else", "!", "time", "{") or re.fullmatch(r"[A-Za-z_]\w*\+?=\S*|\"?\$", words[j])):
+        j += 1
+    if j >= i or os.path.basename(words[j].strip("'\"")) != "git":
+        return False
+    j += 1
+    while j < i:
+        w = words[j]
+        if w in _GIT_OPTIONS_WITH_A_VALUE:
+            j += 2  # the option and its value
+        elif w.partition("=")[0] in _GIT_OPTIONS_WITH_A_VALUE or w in _GIT_OPTIONS_PLAIN:
+            j += 1
+        else:
+            return False
+    return j == i
+
+
+def _single_cd_target(text):
+    """The absolute folder the one `cd` of text goes to, when it is named in plain words (no variable, glob, `-` or option), else None. A second cd, a pushd or a popd gives None."""
+    found = list(re.finditer(r"(^|[\s;|&(])(cd|pushd|popd)(?=[\s;|&)]|$)", text))
+    if len(found) != 1 or found[0].group(2) != "cd":
+        return None
+    if re.search(r"[({`|]", text[:found[0].start(2)]) or text[found[0].end():].lstrip(" \t").startswith(")"):
+        return None  # a cd inside a subshell, a group, a substitution or a pipe does not move the shell the compare runs in
+    # Security review of 07748784: the target is placed only when it is written absolutely (a leading / or ~), no CDPATH is in the command, and nothing in the command makes a link or
+    # copies or moves a file (a link made before the cd could point the folder at the real one). Otherwise the old fail-closed reading stands.
+    # The file-making words count only as the command word of a segment (first after a separator or newline, or after sudo, env, xargs, do, then and the like), so prose such as
+    # "the install line" in a heredoc body is not mistaken for a command.
+    # Security review of 1b3d38df: nothing may run before the cd (a shell or interpreter `-c` text, a function or an earlier command could have made a link the denylist below
+    # cannot see), and a hard link or `os.link` call is a link too. The target is resolved physically (realpath) so a folder that is itself a link is followed.
+    if text[:found[0].start(2)].strip() or re.search(r"os\.link|\.symlink|\blink\(|hardlink|/(?:ln|link|cp|mv|install|rsync|ditto|bindfs)(?=[\s;|&)`'\"]|$)", text):
+        return None
+    # Security review of 39b57953: a shell, eval, xargs, find or env anywhere can run a link-making text the words below cannot see, and a quoted file-making word (a python
+    # subprocess list, an os.system text) counts as a command word.
+    if re.search(r"(^|[\s;|&(`])(sh|bash|zsh|dash|ksh|busybox|eval|xargs|find|env)(?=[\s;|&)`]|$)", text):
+        return None
+    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+(?:-\S+[ \t]+(?:[\w.][\w.-]*[ \t]+)?)*)*(?:\\|/?(?:[\w.-]+/)*)?(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
+        return None
+    m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
+    resolved = _resolved_word(m.group(1)) if m else None
+    return os.path.realpath(resolved) if resolved else None
+
+
+_FOR_LOOP = re.compile(r"(?:^|[\s;|&(])for\s+([A-Za-z_]\w*)\s+in\s+([^;|&<>()$`\\\"'*?\[\]{}\n]*?)\s*(?:;|\n)\s*do(?=\s)")
+
+
+def _for_loop_expansions(text):
+    """Texts to look at in place of a `for f in a b; do ... $f ...` loop: the loop with $f and ${f} replaced by each listed name in turn, when every listed name is a plain file
+    name (letters, digits, . _ + -, not . or ..) and the rest of the command never sets or reads f again. Otherwise just [text]: a variable nobody placed keeps failing closed."""
+    m = _FOR_LOOP.search(text)
+    if not m:
+        return [text]
+    var, items, tail = m.group(1), m.group(2).split(), text[m.end():]
+    if not items or len(items) > 12 or any(not re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*", it) or it in (".", "..") for it in items):
+        return [text]
+    # Security review of 1b3d38df: a function, alias or trap anywhere in the command could change what the loop's words mean, so the loop is not expanded.
+    if re.search(r"(^|[\s;|&(`])(trap|alias|function)(?=[\s;|&)`]|$)|\w\s*\(\s*\)", text):
+        return [text]
+    # Security review of 07748784: the name must not be set, changed or read into by anything after the loop head, in any of the ways a shell has; any such word fails closed. This
+    # covers a second loop, a case, an assignment (also `+=`, `v[`, `((v=`, `let`), `read`, `eval`, `declare`, `typeset`, `export`, `readonly`, `unset`, `getopts`, `mapfile`, `printf -v`,
+    # and any `${v` form other than the bare `${v}` (which is the one form replaced below).
+    v = re.escape(var)
+    if (re.search(r"\b" + v + r"\s*(\+|\[|=)", tail) or re.search(r"\$\{" + v + r"[^}]", tail)
+            or re.search(r"(^|[\s;|&(`])(for|select|case|read|eval|declare|typeset|local|export|readonly|unset|getopts|let|mapfile|readarray|printf\s+-v|source|\.)(?=[\s;|&)`]|$)", tail)):
+        return [text]
+    return [text[:m.start()] + " ; " + re.sub(r"\$\{" + v + r"\}|\$" + v + r"(?!\w)", it, tail) for it in items]
+
+
 def _compares_the_real_claude_folder(text):
+    expansions = _for_loop_expansions(text)
+    if expansions != [text]:
+        # each listed name is also looked at as a name: a compare of ~/.claude/$f with f a credential file name is a read of that file
+        return any(_compares_the_real_claude_folder_once(t) or sensitive_in(t, allow_throwaway=False) for t in expansions)
+    return _compares_the_real_claude_folder_once(text)
+
+
+def _compares_the_real_claude_folder_once(text):
     bare = _separators_are_bare(text)
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
-            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
+            if (os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and _is_gits_own_diff(words, i)
+                    and any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in words[i + 1:] if not a.startswith("-"))):
+                return True  # security review of 1b3d38df: git diff of two paths outside a repository compares them as plain files (an implicit --no-index), so a word that IS the real .claude folder still counts
+            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not _is_gits_own_diff(words, i):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
                 if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
                         and bare and all(p in ("do", "then", "else", "!", "time", "{") for p in words[:i])  # cmp is the command, not an argument word (`cat cmp "$S"` reads $S; hub review of 74865b62)
@@ -381,7 +477,14 @@ def _compares_the_real_claude_folder(text):
                 # fail closed for any compare whose folder we cannot place: a word holding a variable, a glob or a ~user form, a command substitution,
                 # or a relative word after a cd, pushd or popd (a compare of FILE and DIR reads DIR/<name of FILE>, so this is not only for recursive ones)
                 after_cd = re.search(r"(^|[\s;|&(])(cd|pushd|popd)(?=[\s;|&)]|$)", text) is not None
-                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
+                # 20 Dec 2026 (guard-328, third false refusal): one `cd` to a folder named in plain words places every relative word after it, so a relative word is looked at where the
+                # shell will put it, not refused for being relative. Any other cd (a variable, `cd -`, a second cd, pushd, popd) cannot be placed and keeps failing closed.
+                base = _single_cd_target(text) if after_cd else None
+                # (joined and resolved physically, security review of 1b3d38df: `..` after a folder that is a link goes where the link's target goes, not where the words go)
+                if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and any(_word_is_real_claude_folder(j, recursive) or sensitive_in(j, allow_throwaway=False)
+                                                                                    for j in (os.path.normpath(os.path.join(base, a.strip("'\""))), os.path.realpath(os.path.join(base, a.strip("'\""))))) for a in paths):
+                    return True
+                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
                     return True
                 break
     return False
@@ -1363,6 +1466,8 @@ def _tar_only_extracts(words, lead, target=None):
                 extract = True
             elif TAR_LONG_OK[name] and not eq:
                 owed = 1
+        elif k == target and w.startswith("-C") and len(w) > 2:
+            continue  # -C$DIR: the folder glued on is the folder word itself (issue 44), as in -C $DIR
         elif w.startswith("-"):
             if not re.fullmatch(r"-[A-Za-z]+", w):
                 return False
@@ -1529,6 +1634,26 @@ def _split_with_subs_masked(seg):
         return None
 
 
+def _literal_vars_before(segs, ops, k, literal_vars):
+    """The part of literal_vars that is already assigned when segment k runs (issue 49, follow-up to the review of PR 415): a name counts only when an earlier segment is
+    a plain top-level assignment of it (NAME=.. alone, or after export/declare/local/readonly/typeset and other assignments) and everything between that segment and
+    k is ; a newline or && (a pipe, an &, || or a group start/end in between, or an assignment that stands in a subshell, a function body, a compound command or quoted
+    text, is not the shell that runs segment k). _literal_path_vars already limits the map to a name assigned once to a literal folder; this only places it."""
+    if not literal_vars:
+        return literal_vars
+    keep = {}
+    for name, value in literal_vars.items():
+        pat = re.compile(r"\s*(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?(?:[A-Za-z_]\w*=\S*\s+)*" + re.escape(name) + r"=")
+        for j in range(k - 1, -1, -1):
+            if not pat.match(segs[j]):
+                continue
+            between = "".join(ops[j + 1:k + 1])
+            if re.fullmatch(r"(?:;|\n|&&)+", between):
+                keep[name] = value
+            break
+    return keep
+
+
 def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_vars=None):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
@@ -1559,7 +1684,7 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
                 words = words[j + 1:]
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
-            if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i, literal_vars):
+            if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i, _literal_vars_before(segs, ops, k, literal_vars)):
                 # a shell script file named in a write of the same text (> f.sh, tee, cp, mv, ln, install, dd, sed -i, a heredoc) may be the very text an echo wrote:
                 # the shell keeps its strict reading then (python's file has always had the one hole noted above; a shell's is closed)
                 if not (os.path.basename(words[i]) in ("bash", "sh") and re.search(r">[^;&|\n]*\.sh\b|\b(?:tee|cp|mv|ln|install|dd|rsync|curl|wget)\b[^;&|\n]*\.sh\b|\bsed\s+(?:-\w*i|--in-place)|<<", text)):
@@ -1867,6 +1992,46 @@ def _all_copies_are_comments(line, cmd):
     return bool(found) and line in found and cmd.count(line) == found.count(line)
 
 
+# The short options that take a value differ by program: GNU tar has H and L as values where bsdtar has none, and bsdtar has s where GNU tar has none. A word is
+# read under each set and under their union, and every folder any reading finds is checked (security review of the issue 44 change).
+_TAR_VALUE_SETS = ("bCfFgHIKLNTVX", "bCfIOsTX", "bCfFgHIKLNOsTVX")
+
+
+def _tar_folders_inside_word(words, i, ai, alead):
+    """Every (folder, after, holder) that words[i], a tar word, names without a -C word of its own: -C/dir (the folder glued on), a cluster such as
+    -czCf DIR o.tgz or -czfC o.tgz DIR, and the old-style first word cCf DIR o.tgz or cfC o.tgz DIR (issue 44); an empty list when there is none. In a
+    dashed cluster the first option that takes a value takes the rest of the word when there is any, else the next word, and every later one the next
+    word after that; in the old-style word each takes a following word. Every C of the word counts, under every reading of which letters take a value.
+    after is the index just past the folder's word."""
+    if alead not in ("tar", "bsdtar", "gtar") or i <= ai:
+        return []
+    w = words[i]
+    if w.startswith("-") and not w.startswith("--") and len(w) > 2 and w != "-C":
+        letters, old_style = w[1:], False
+    elif i == ai + 1 and w.isalpha() and "C" in w:
+        letters, old_style = w, True
+    else:
+        return []
+    found = []
+    for value_letters in _TAR_VALUE_SETS:
+        used = 0
+        for k, ch in enumerate(letters):
+            if ch not in value_letters:
+                continue
+            rest = letters[k + 1:]
+            if rest and not old_style:
+                if ch == "C":
+                    found.append((rest, i + 1 + used, i))  # the rest of the word is this option's value: nothing is left to read
+                break
+            j = i + 1 + used
+            if j >= len(words):
+                break
+            used += 1
+            if ch == "C":
+                found.append((words[j], j + 1, j))
+    return list(dict.fromkeys(found))
+
+
 def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
     """True when a word of the segment, once globs are expanded and symlinks followed, is the token folder or lands inside it,
     or the segment is a cd/pushd into the folder or one of its parents (~/.config/afa, ~/.config). This looks at the real
@@ -2072,26 +2237,27 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         if word_group(i) == -1 and i < ai and (own_lead in ("git", "make", "gmake") or owner_before(i)):
             continue
         if w in ("-C", "--directory") and i + 1 < len(words):
-            start, after, holder = words[i + 1], i + 2, i + 1
+            folders = [(words[i + 1], i + 2, i + 1)]
         elif w.startswith("--directory="):
-            start, after, holder = w.split("=", 1)[1], i + 1, i
+            folders = [(w.split("=", 1)[1], i + 1, i)]
         else:
-            continue
-        if "$" in start or "`" in start:
-            # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
-            fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
-            if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
-                continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
-            return True  # a folder this text does not say
-        base_dir = os.path.expanduser(gmail_norm(start))
-        if not base_dir.startswith("/"):
-            continue  # a relative -C target is read from the working folder by the checks below
-        for rel_word in words[after:after + 200]:
-            if not rel_word or rel_word.startswith(("-", "/", "~")):
-                continue
-            joined = os.path.join(base_dir, rel_word)
-            if reaches_from(joined) or (GMAIL_GLOB.search(rel_word) and glob_inside(joined)):
-                return True
+            folders = _tar_folders_inside_word(words, i, ai, alead)  # every folder a word of tar's own spells (issue 44)
+        for start, after, holder in folders:
+            if "$" in start or "`" in start:
+                # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
+                fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
+                if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
+                    continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
+                return True  # a folder this text does not say
+            base_dir = os.path.expanduser(gmail_norm(start))
+            if not base_dir.startswith("/"):
+                continue  # a relative -C target is read from the working folder by the checks below
+            for rel_word in words[after:after + 200]:
+                if not rel_word or rel_word.startswith(("-", "/", "~")):
+                    continue
+                joined = os.path.join(base_dir, rel_word)
+                if reaches_from(joined) or (GMAIL_GLOB.search(rel_word) and glob_inside(joined)):
+                    return True
     for i, w in enumerate(words):
         if not w:
             continue
@@ -2099,6 +2265,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if inside(w):
                 return True
             if GMAIL_GLOB.search(w) and glob_inside(w):  # issue 257: cd ~/.?onfig/a?a/g?ail goes into the folder
+                return True
+            if _cd_target_var_under_config(w):  # issue 48: a variable inside a cd path under the config folder can name the token folder or a parent
                 return True
             if not w.startswith(("/", "~", "$")) and from_bases(w):  # a relative target starts wherever an earlier cd left the shell: try it from the folders that matter
                 return True
@@ -5052,6 +5220,34 @@ _CD_VAR_SUBPATH = r"(?:/[\w@%+=,.-]+)*"  # notes-brass, 2 Dec 2026: cd $L/work. 
 _CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+" + _CD_VAR_SUBPATH + r"|\$\{\w+\}" + _CD_VAR_SUBPATH + r")(?=\s*(?:;|&&|\|\||\n|\)|$))")
 
 
+def _cd_target_var_under_config(target):
+    """Issue 48: True when the cd target word has a $ after a literal start of ~/.config/, $HOME/.config/ or ${HOME}/.config/ whose text before the first $ is nothing,
+    a start of afa/, or afa/ and more (~/.config/$a/gmail, ~/.config/a$b, ~/.config/afa/$g). The variable can name afa or the mail folder, so the cd may end in the
+    token folder or in a folder above it: it is refused like a cd written out into ~/.config or ~/.config/afa (GMAIL_CD_CONFIG). _CD_TARGET takes no $ in the middle
+    of a path, so such a cd was never placed, and a bare word after it was judged only from the payload's own folder. A $ that starts the target (cd $d), or follows
+    another literal start (cd ~/repos/$p), is not read this way."""
+    if "$" not in target:
+        return False
+    home = os.path.expanduser("~").rstrip("/")
+    # the literal part up to the first $, with the home spellings written out (a security review of this change: a doubled slash, a . part or a .. part in front of the
+    # config folder must not hide it, so the part is normalized first and a .. part under home is read as possibly naming it)
+    literal = target.split("$")[0] if not target.startswith(("$HOME", "${HOME}")) else re.sub(r"^\$(?:HOME|\{HOME\})", home, target).split("$")[0]
+    if literal == "~" or literal.startswith("~/"):
+        literal = home + literal[1:]
+    if not literal.startswith(home + "/") and literal != home:
+        return False
+    if ".." in literal.split("/"):
+        return True
+    config = os.path.realpath(home + "/.config")
+    directory, partial = (literal, "") if literal.endswith("/") else os.path.split(literal)
+    directory = os.path.realpath(directory)
+    if directory == config:
+        return "afa".startswith(partial)  # ~/.config/$a, ~/.config/a$b: the variable can complete afa
+    if directory == os.path.join(config, "afa"):
+        return "gmail".startswith(partial)  # ~/.config/afa/$g, ~/.config/afa/g$x
+    return False
+
+
 def _in_quotes(text, pos):
     """True when position pos of text stands inside a single- or double-quoted string, or inside a heredoc text (any << makes it True: not read), or the quotes
     do not balance up to it. A backslash outside single quotes escapes the next character."""
@@ -5681,7 +5877,7 @@ def _blank_data_args(cmd, arith=False):
                 i += 1
             elif ch in ";&|\n":
                 end_word()
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == "(":
@@ -5689,7 +5885,7 @@ def _blank_data_args(cmd, arith=False):
                 end_word()
                 depth += 1
                 groups.append(plain_group)
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == ")":
@@ -5701,7 +5897,7 @@ def _blank_data_args(cmd, arith=False):
                     return None
                 depth -= 1
                 groups.pop()
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == "#" and not in_word:
@@ -8137,6 +8333,174 @@ def _without_grep_flags(segs):
     return "\n".join(out)
 
 
+def _unclosed_expansion(seg):
+    """Issue 483: True when a segment ends inside a `${`, a `$(` or a backtick that bash has not closed yet. Bash keeps reading for the closer on the lines
+    below, so a quoted heredoc that follows is never opened and its "body" runs as commands: a line with a closer, a `cat` of a credential file, then a line
+    with a lone quote pairs the two quotes for the splitter and for blank_quotes, which then read the `cat` as quoted prose. Text this walk cannot place is
+    not blanked: the caller keeps the refusal.
+    A small walk with a stack of what is open, the way bash reads it (reviews of the first two versions: a single quote inside double quotes is a letter, so
+    stripping `'...'` pairs could remove the `${` itself, and a lone `)` or `}` written inside quotes balances a plain count while the expansion stays open).
+    A quote opened inside an open `${` or `$(` is a quote again; a backslash skips the next character outside single quotes. Only an open expansion counts,
+    not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
+    `$'...'` is read to its own closing quote, a backslash inside it escaping the next character (issue 499); one that never closes, or that holds an escaped
+    quote (`\'`, where the splitter pairs quotes differently from bash), keeps the refusal.
+    The walk does not know two things, so the moment it meets one it stops trusting itself and keeps the refusal: a `#` that starts a word while a `$(` or
+    backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing).
+    Outside any substitution a `#` is read by where it stands. Plain letters: `$#`, `${#x}`, a `#` inside quotes, and a `#` inside a word (after a letter, an
+    escaped character or the closer of a substitution: `a#`, `a\\ #`, `$(true)#`). A `#` that starts a word (the start of the text, or after a blank or one of
+    ; & | < > ( ) is a comment: when it ends the segment the walk stops there (issue 499); with lines after it in the same segment the refusal is kept; and a `#`
+    after a `)` that closed no substitution (a subshell, a case pattern, an array) keeps the refusal, because the walk cannot tell comment from letter there.
+    (`((` is not read here at all: the splitter gives up at it earlier, so such a command is refused before this walk, case r502-arith-hash-refuse.)
+    `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
+    stack, i, n, escaped = [], 0, len(seg), -1  # escaped: the place of the last character a backslash escaped
+    last_close = -1  # the place where a `)` or backtick last closed a substitution (a `#` right after it is a letter of the same word)
+    pending = None  # issue 488: (delimiter word, strip leading tabs) of a quoted heredoc opened inside a `$(` or backtick, whose body starts at the next line break
+    while i < n:
+        c = seg[i]
+        top = stack[-1] if stack else None
+        j = i + 1
+        if c == "$" and top != "'":
+            while seg[j:j + 2] == "\\\n":
+                j += 2  # bash removes a backslash-newline before it reads what follows a dollar sign (fourth blind review: `$\<newline>{` is `${`)
+        nxt = seg[j:j + 1]
+        word_start = i == 0 or seg[i - 1] in " \t\n;&|()<>`"  # every shell metacharacter: a `#` after any of them starts a comment (`$#` and `${#` follow `$` and `{`)
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\n" and pending is not None:
+            if top not in (None, "(") or "`" in stack:
+                return True  # a line break inside a quote, a brace or a backtick while a heredoc waits: the walk cannot place the body
+            word, tabs = pending
+            pending = None
+            k = i + 1
+            while k <= n:
+                e = seg.find("\n", k)
+                e = n if e < 0 else e
+                line = seg[k:e].lstrip("\t") if tabs else seg[k:e]
+                if line == word:
+                    break
+                if e >= n:
+                    return True  # no delimiter line in this text: the walk cannot place the body
+                k = e + 1
+            else:
+                return True
+            if re.search(r"[\"']", seg[i + 1:k]):
+                # (security review of PR 506, finding a: bash skips the body, but the splitter and blank_quotes pair a quote in it with a later quote, so a lone `"` in the
+                # body and an `echo "` further down hid a `cat` of the credential file between them as quoted prose. A body that holds a quote keeps the refusal.)
+                return True
+            i = e - 1 if e < n else n  # the line break after the delimiter line is read next (or the text ends)
+        elif c == "\\":
+            escaped = i + 1
+            i += 1
+        elif c == "$" and nxt == "'" and top != '"':
+            # A `$'` outside quotes opens an ANSI string, where a backslash escapes the next character. Issue 499: the walk reads the string to its real closing quote
+            # and goes on after it, so `printf $'ok\n'` no longer refuses. Two shapes keep the refusal: a string that never closes in this text, and one that holds an
+            # escaped quote (`\'`): the splitter and blank_quotes end a quote at that quote, bash does not, so they pair the later quotes wrongly and can hide a real
+            # command as prose (`echo $'\''`, a line with a cat of the file, a line with a lone quote). (Inside double quotes `$'` is two letters, and `'^x$'` ends a quote,
+            # which the branch above handles.)
+            k = j + 1
+            while k < n and seg[k] != "'":
+                if seg[k] == "\\" and seg[k + 1:k + 2] == "'":
+                    return True
+                k += 2 if seg[k] == "\\" else 1
+            if k >= n:
+                return True
+            i = k
+        elif top in ("(", "`") and c == "<" and seg[i:i + 3] == "<<<":
+            i += 2  # a here-string reads one word, not a body
+        elif top in ("(", "`") and c == "<" and re.match(r"<<-?[ \t]*[\"'\\A-Za-z_]", seg[i:i + 40]):
+            # Issue 488: a heredoc inside an open `$(` or backtick. Bash reads its body as text up to the delimiter line, so a `)` in the body closes nothing; a walk that
+            # read the body as command text would close the expansion early. A quoted delimiter (`'EOF'`, `"EOF"`, `\EOF`) is read as bash does: the body is skipped at the
+            # next line break, up to the line that is only the delimiter. An unquoted delimiter (the body expands `$(` and backticks), one with no delimiter line in this
+            # text, or an odd shape keeps the refusal. (`$((1<<2))` has a digit after the `<<` and is plain arithmetic.)
+            m = re.match(r"<<(-?)[ \t]*(?:'([A-Za-z0-9_]+)'|\"([A-Za-z0-9_]+)\"|\\([A-Za-z0-9_]+))(?=[ \t\n;&|<>)`]|$)", seg[i:])
+            # (security review of PR 506: the word must end there. `<<'EOF'x` is the delimiter `EOFx` for bash, and a quoted part joined to another part is one word, so
+            # any such form keeps the refusal.)
+            if not m or pending is not None or "`" in stack:
+                return True  # (hub blind review of PR 506: bash ends a backtick substitution at the first unescaped backtick and tracks no heredocs or quotes there, so a backtick
+                # inside the body closes it and the lines after it run; a heredoc met while a backtick is anywhere in the stack keeps the refusal)
+            pending = (m.group(2) or m.group(3) or m.group(4), m.group(1) == "-")
+            i += m.end() - 1
+        elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
+            return True  # a comment or a case pattern inside a substitution: the walk cannot read either
+        elif top is None and c == "#" and seg[i - 1:i] == ")" and last_close != i - 1:
+            return True  # a `#` after a `)` that closed no substitution here (a subshell, a case pattern, an array or extglob): the walk cannot tell a comment from a letter (automated review of the PR 502 fix)
+        elif top is None and c == "#" and (i == 0 or seg[i - 1] in " \t\n;&|<>("):
+            # Hub blind review of PR 502: a `#` right after the closer of a `$(` or backtick (`$(true)#`) is still inside the same word for bash, so it is a letter, not a
+            # comment. A comment starts at index 0, or after a blank or one of ; & | < > (. The wider `word_start` set stays for the check inside a substitution, where a
+            # `#` that is not a comment only makes the walk refuse.
+            if "\n" in seg[i:]:
+                return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
+                # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`)
+            if i == 0 or escaped != i - 1:  # hub review of PR 502: escaped starts at -1, so at i == 0 the test alone was False and a comment at the very start did not stop the walk
+                break  # issue 499: a comment that ends the segment is plain text to the end, so a lone backtick or `${` in it opens nothing; the walk stops here
+            # (security review of PR 502: a `#` right after an escaped metacharacter, `a\ #`, is a letter in a word, not a comment; the walk goes on reading)
+        elif c == "'" and top != '"':
+            stack.append("'")
+        elif c == '"':
+            if top == '"':
+                stack.pop()
+            else:
+                stack.append('"')
+        elif c == "$" and nxt in ("{", "(", "["):
+            stack.append(nxt)
+            i = j  # j is the opener's own place, past any backslash-newline
+        elif c == "`":
+            if top == "`":
+                stack.pop()
+                last_close = i
+            else:
+                stack.append("`")
+        elif (c == "}" and top == "{") or (c == "]" and top == "["):
+            stack.pop()
+        elif c in "([{" and top == c:
+            stack.append(c)  # bash reads these with a matched-pair count: `$[a[1]`, `${x:-{y}` and `$((1))` each need their inner opener closed too (third blind review)
+        elif c == ")" and top == "(":
+            stack.pop()
+            last_close = i
+        i += 1
+    return any(s in "{[(`" for s in stack)
+
+
+def _without_continuations(cmd):
+    """The command with every backslash-newline taken out except inside single quotes (bash joins the two lines before it reads anything, in or out of double
+    quotes; inside single quotes the pair is two letters). An escaped backslash before a newline (`\\\\` then a line break) is not a continuation. Only the
+    unclosed-expansion check reads this text, never the splitter that decides the segments."""
+    out, i, n, q = [], 0, len(cmd), None
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            if cmd[i + 1:i + 2] == "\n":
+                i += 2
+                continue
+            out.append(c + cmd[i + 1:i + 2])
+            i += 2
+            continue
+        elif c == '"':
+            q = None if q == '"' else (q or '"')
+        elif c == "'" and q is None:
+            q = "'"
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _expansion_never_closes(segs, ops):
+    """Issue 483: True when an expansion opened in one segment is not closed by the end of the command. The splitter cuts at a pipe, a semicolon, an ampersand and
+    a newline even inside a `$(`, so `n=$(grep -c x f || echo 0)` is two segments and the first ends inside the open `$(`. The segments are joined again (each
+    with the separator that stood in front of it) until the walk finds the expansion closed, and only the joined text is judged; a run that never closes keeps
+    the refusal (review of the fifth version: a plain substitution with an or-or, a pipe, an and-and or a line break was refused, and main allowed it)."""
+    run = None
+    for seg, op in zip(segs, ops):
+        run = seg if run is None else run + op + seg
+        if not _unclosed_expansion(run):
+            run = None
+    return run is not None
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
@@ -8153,6 +8517,15 @@ def prints_sensitive(cmd):
         return None
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
+    if "\\\n" in cmd:
+        # Fifth blind review of PR 485: the splitter ends a segment at a backslash-newline, so an unquoted `$`, backslash-newline, `{` was cut between the dollar
+        # sign and its opener and the walk lost it. Bash joins the lines first, so for this one check the text is joined first too.
+        j_segs, j_ops = split_segments_ops(_without_continuations(cmd))
+        j_segs = [] if all(is_viewer_segment(seg) for seg in j_segs) else j_segs
+        if _expansion_never_closes(j_segs, j_ops):
+            return whole
+    if _expansion_never_closes(segs, all_ops):
+        return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
         label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
         if not label:
@@ -8317,6 +8690,24 @@ def _in_coop_scope(cmd, cwd):
 
 def _scope_warning(what):
     log_error("secret-guard scope: %s was allowed outside the co-op folders (the call could not be read; no command text kept)" % what)
+
+
+_PIECE_JOINERS = re.compile(r"""['"`+,()\[\]{}%\\$~.\s/]""")
+
+
+def _interpreter_joins_mail_folder(cmd):
+    """Issue 46 (gap A of the tower's notes): the program text an interpreter is given (python3 -c, node -e, perl -e, ruby -e, or a heredoc fed to one) can spell the
+    mail token's folder in pieces that are joined only when the program runs ('/.config/afa/gm' + 'ail/token.json', os.path.join(h, '.config', 'afa', 'gmail')), so no word of
+    the command names the folder and the word-by-word reading never sees it. True when an interpreter is named, the folder is NOT spelled whole anywhere in the text (a
+    whole spelling is judged by the rules above, which also know the harmless cases), and the text with every quote, plus, comma, bracket, dot, slash and blank taken out
+    holds `config` + `afa` followed by `gmail` or `token`: the folder's name cut into pieces. Prose that only talks about the folder is a whole spelling, so it never
+    reaches here; a program that names ~/.config/afa/ and no gmail or token piece (channel-watch.json) is not touched."""
+    if not _INTERPRETER.search(cmd):
+        return False
+    if re.search(r"\.config/afa/gmail|afa/gmail", gmail_norm(cmd)):
+        return False
+    squashed = _PIECE_JOINERS.sub("", cmd).lower()
+    return bool(re.search(r"configafa.*?(?:gmail|token)", squashed))
 
 
 def _names_mail_folder_raw(cmd):
@@ -8664,6 +9055,8 @@ def evaluate(payload):
             else:
                 _scope_warning("rule G (the operating system shows no open mail token folder)")
                 g = None
+        if not g and _interpreter_joins_mail_folder(cmd):
+            g = "folder"  # issue 46: an interpreter's program text that builds the mail folder's name from pieces (no word of the command names it)
         coop = _in_coop_scope(cmd, payload.get("cwd"))
         if g and g != "send" and not coop:
             g = _scoped_gmail_verdict(cmd, payload.get("cwd"), g)  # the guard re-scope: outside the co-op, only a proven read (or an unreadable call that names the folder)

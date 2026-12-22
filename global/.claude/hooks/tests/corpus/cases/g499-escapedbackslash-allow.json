@@ -1,0 +1,13 @@
+{
+  "id": "g499-escapedbackslash-allow",
+  "source": "guard-328, issue 499, sixth blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "grep -q hooks __HOME__/.claude/settings.json && echo $\\\\\n{x"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "Two backslashes before a line break are an escaped backslash, not a continuation: the dollar sign is followed by a backslash, so no expansion opens, and the brace starts a new line. A quiet search of the settings file with that echo must stay allowed.",
+  "issue": 499
+}

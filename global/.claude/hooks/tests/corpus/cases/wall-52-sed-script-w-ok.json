@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-script-w-ok", "source": "issue 52, 21 Dec 2026 (third round)", "tool": "Bash", "tool_input": {"command": "echo p > s.sed; sed -n -f s.sed in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "A script file written earlier in the same command with a harmless script stays allowed.", "issue": 52}

@@ -1,0 +1,1 @@
+{"id": "wall-52-tar-old-style-wall", "source": "issue 52, 21 Dec 2026 (third round, review)", "tool": "Bash", "tool_input": {"command": "tar cvf __HOME__/.claude/no-ai-wall/x.tar a"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "tar in the old style (no dash) names the archive it writes after its letters.", "issue": 52}

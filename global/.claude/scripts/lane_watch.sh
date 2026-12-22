@@ -385,10 +385,36 @@ recycle_line() {
   [[ "$k" =~ ^[0-9]+$ ]] || k=100
   echo "$k"
 }
+# headless_out_state <lane>: the one test for "has this headless lane already exited", read from index.tsv and the lane's out.log. Prints
+#   interactive  the lane's billing is not console, codex, copilot, agy, opencode or local (an interactive window; out.log says nothing about it)
+#   exited       headless, and the last line of out.log is "exit <code>"
+#   running      headless, out.log has no exit line yet
+#   unknown      headless, but the index row has no report or the lane has no out.log
+# ctx_unknown_check and recycle_due both use it (19 Dec 2026: a finished console lane over its line was recycled every 12 minutes, each try a FAILED
+# row in the recycle log and a hub wake).
+headless_out_state() {
+  local l=$1 billing report outlog code index_file="$HOME/.claude/state/lanes/index.tsv"
+  if [ -f "$index_file" ]; then
+    IFS=$'\t' read -r billing report < <(awk -F'\t' -v n="$l" '$2==n {print $5 "\t" $7; exit}' "$index_file" 2>/dev/null)
+  else
+    billing=; report=
+  fi
+  case "${billing:-subscription}" in
+    console|codex|copilot|agy|opencode|local)
+      [ -n "$report" ] && [ -e "$report" ] || { echo unknown; return 0; }
+      outlog="$(dirname "$report")/out.log"
+      [ -e "$outlog" ] || { echo unknown; return 0; }
+      code=$(tail -n 1 "$outlog" 2>/dev/null | sed -n 's/^exit \([0-9][0-9]*\)$/\1/p')
+      if [ -n "$code" ]; then echo exited; else echo running; fi ;;
+    *) echo interactive ;;
+  esac
+}
 # recycle_due <lane>, the lane's pane on stdin: 0 when its context is at or over its line, a working lane included.
+# A headless lane that has exited is never due: there is no window to recycle, and lane.sh --resume refuses it too.
 recycle_due() {
   local l=$1 pane c n; pane=$(cat)
   recycle_locked "$l" && return 1
+  [ "$(headless_out_state "$l")" = exited ] && return 1
   printf '%s\n' "$pane" | dialog_waiting && return 1
   c=$("$lane_sh" --ctx "$l" 2>/dev/null)
   # Count the readings that came back as exactly a question mark (ctx_unknown_check names the lane); a number or n/a ends the run.
@@ -408,23 +434,9 @@ recycle_due() {
 # The mark .ctxunknown-<lane>.named stops a second naming; recycle_due clears both files when a number or n/a is read.
 # Skips headless lanes (console, codex, copilot, agy, opencode, local) that have exited (out.log shows "exit <code>").
 ctx_unknown_check() {
-  local l=$1 lim=${LANE_WATCH_CTX_UNKNOWN:-10} n mark="$recycle_dir/.ctxunknown-$1.named" billing report outlog code index_file
+  local l=$1 lim=${LANE_WATCH_CTX_UNKNOWN:-10} n mark="$recycle_dir/.ctxunknown-$1.named"
   [[ "$lim" =~ ^[0-9]+$ ]] && [ "$lim" -gt 0 ] || return 0
-  index_file="$HOME/.claude/state/lanes/index.tsv"
-  if [ -f "$index_file" ]; then
-    IFS=$'\t' read -r billing report < <(awk -F'\t' -v n="$l" '$2==n {print $5 "\t" $7; exit}' "$index_file" 2>/dev/null)
-  else
-    billing=; report=
-  fi
-  case "${billing:-subscription}" in
-    console|codex|copilot|agy|opencode|local)
-      [ -n "$report" ] && [ -e "$report" ] || return 0
-      outlog="$(dirname "$report")/out.log"
-      [ -e "$outlog" ] || return 0
-      code=$(tail -n 1 "$outlog" 2>/dev/null | sed -n 's/^exit \([0-9][0-9]*\)$/\1/p')
-      [ -n "$code" ] && return 0
-      ;;
-  esac
+  case "$(headless_out_state "$l")" in exited|unknown) return 0 ;; esac
   n=$(cat "$recycle_dir/.ctxunknown-$l" 2>/dev/null) || n=0
   [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge "$lim" ] || return 0
   [ -e "$mark" ] && return 0
@@ -1751,6 +1763,39 @@ if [ "$recycle_once" = 1 ]; then
   exit 0
 fi
 
+# One watcher at a time (issue 543). 20 Dec 2026: a process that was not the hub started lane_watch.sh seconds after the hub stopped a stray copy, and
+# two watchers wake the hub twice for every report. The place is the pid file (.lane_watch.pid in the state folder, the file the dead-watcher alarm and the
+# stop hook read): a starting watcher reads it and takes it inside one short flock on .lane_watch.lock, so two that start together cannot both pass. The lock is held only
+# for the check and the write, never while watching, so a child the watcher leaves behind cannot keep it. A pid that is alive with the start time the file names
+# is a running watcher (the same test as watcher_running, never a command line); a dead pid or a recycled one is not, and its file is taken over. A second copy
+# prints ONE line and exits 3. Only a real watcher takes the place: --recycle-once exited above, --wake-counts and a sourcing test never get here.
+# No flock program, or a state folder that cannot be written: the check still runs and the watcher starts (it never fails closed on its own bookkeeping).
+claim_watcher_place() { # prints the pid of a running watcher and returns 3, or writes this one's pid and start time and returns 0
+  local pf="$recycle_dir/.lane_watch.pid" pid start now have_flock=0
+  command -v flock >/dev/null 2>&1 && have_flock=1
+  (
+    [ "$have_flock" = 1 ] && { flock -w 5 8 || true; }
+    if [ -f "$pf" ]; then
+      read -r pid start < "$pf" 2>/dev/null || { pid=; start=; }
+      if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+        now=$(process_start_time "$pid") || now=
+        if [ -z "$start" ] || [ -z "$now" ] || [ "$start" = "$now" ]; then printf '%s' "$pid"; exit 3; fi
+      fi
+    fi
+    printf '%s %s\n' "$$" "$(process_start_time $$)" > "$pf" 2>/dev/null || true
+    exit 0
+  ) 8>"$recycle_dir/.lane_watch.lock" 2>/dev/null
+}
+mkdir -p "$recycle_dir" 2>/dev/null || true
+claim_rc=0
+other_watcher=$(claim_watcher_place) || claim_rc=$?
+if [ "$claim_rc" = 3 ]; then
+  echo "lane_watch.sh: not started, a watcher is already running (pid $other_watcher); two would wake the hub twice. Leave it be, or stop that pid first."
+  exit 3
+fi
+# The lock file could not be opened (unwritable state folder): claim_watcher_place did not run, so write the pid file the old way.
+[ "$claim_rc" = 0 ] || printf '%s %s\n' "$$" "$(process_start_time $$)" > "$recycle_dir/.lane_watch.pid" 2>/dev/null || true
+
 # From here the watcher can wake the hub: hold its output in a file and let wake_exit print it behind a WAKE-REASON line (no trap: a watcher killed by a timeout stays as quiet as before).
 # Descriptor 3 keeps the real stdout; the background children below close it, so none holds the caller's pipe open.
 # The held copy is an unlinked temp file (nothing is left behind when a timeout kills the watcher): descriptor 1 writes it, 4 reads it back.
@@ -1761,9 +1806,25 @@ fi
 # A real watcher announces itself before it watches: the pid file is how a later pass (or the Stop hook) finds it without reading a
 # command line and without knowing which Claude Code session started it. Starting also ends any gap a previous pass marked, so a watcher
 # that ran between two 15-minute passes is never named as missing. A stale file is harmless because watcher_running checks the start time.
-mkdir -p "$recycle_dir" 2>/dev/null || true
-printf '%s %s\n' "$$" "$(process_start_time $$)" > "$recycle_dir/.lane_watch.pid" 2>/dev/null || true
 rm -f "$recycle_dir/.no-watcher" "$recycle_dir/.no-watcher-named" 2>/dev/null || true
+# The watcher's own log (issue 510): one row when a watcher starts and one when it ends because its hub session handed off, so "why was no watcher
+# running" is answered from this file and not rebuilt from the wake log and the hand-off files. Never fails the watcher.
+watcher_log_file="${LANE_WATCH_LOG:-$recycle_dir/watcher.log}"
+watcher_log() { printf '%s\t%s\t%s\n' "$(date -Is)" "$1" "$2" >> "$watcher_log_file" 2>/dev/null || true; }
+watcher_log armed "pid $$"
+# A hub that has run /handoff touches hub-handed-off.<session id> and answers no more wakes. A watcher that is still running after that spends events
+# nobody reads: it marks notes as seen and names a deadline once (19 Dec 4:59 PM and 20 Dec 8:20 AM: the watcher outlived the hand-off by 13 and 21
+# minutes). A marker newer than this watcher's start means its session has handed off: end quietly, before any check runs, so every event is still
+# unreported for the next session's watcher. An older marker belongs to an earlier session and is ignored.
+hub_handed_off_since_start() {
+  local f m
+  for f in "${AFA_STATE_DIR:-$HOME/.claude/state}"/hub-handed-off.*; do
+    [ -e "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null) || continue
+    [ "$m" -gt "$start_ts" ] && return 0
+  done
+  return 1
+}
 if [ "$auto" = 1 ]; then
   lanes=()
   while read -r n; do [ -n "$n" ] && { lanes+=("$n"); watch_lane "$n"; }; done < <(live_lanes)
@@ -2032,6 +2093,7 @@ all_idle() {
   return 0
 }
 while :; do
+  if hub_handed_off_since_start; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
   check_bridge
   check_calibrate
   check_deadlines

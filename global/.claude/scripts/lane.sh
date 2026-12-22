@@ -55,7 +55,7 @@
 # openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, then opencode/big-pickle (OpenCode's own keyless free tier). lane.sh only picks the model the
 # lane starts on: the one named when it is a google/, openrouter/ or opencode/ model, else the first, and when that provider's key file is missing the
 # first of the three whose key is present. The quota fall-back itself is opencode_lane.sh's: when a run hits a quota or rate limit it stops the run and
-# the next provider takes the same prompt, until none is left. Both keyed free tiers train on the input, so besides the client guard above it refuses ~/repos itself (which holds client repos). It works
+# the next provider takes the same prompt, until none is left. When none is left (exit 75) lane_quota_fallback.sh, run by lane.sh after the engine ends, puts "WORKING | engine switch" on line 1 of report.md and restarts the lane on Claude Sonnet (lane.sh --next-engine); LANE_QUOTA_FALLBACK=off keeps the old FAILED stop. Both keyed free tiers train on the input, so besides the client guard above it refuses ~/repos itself (which holds client repos). It works
 # like Codex/Copilot: git, tests and the report are the lane's own. Order for his own-repo code lanes: agy, codex, copilot, opencode, then Claude Sonnet.
 # --engine local runs local_lane.sh (beside this script): the same OpenCode, on an Ollama server on this machine (LOCAL_LANE_URL, default
 # http://127.0.0.1:11434), so no prompt, file or key leaves the machine and there is no quota. Model: ollama/<name> (default ollama/qwen3.5:9b);
@@ -4016,12 +4016,17 @@ if [ "$engine" != claude ]; then
   fi
   if [ "$container_run" = 1 ]; then
     cmd="bash -c '${cmd//\'/$sq}'"   # no lane_hide_secrets.sh: the container is the allowlist (its mounts hide every settings file outside the worktree)
+    # OpenCode out of free quota on every provider (exit 75): lane_quota_fallback.sh moves the lane to Claude Sonnet (see its header). Same call as below.
+    [ "$engine" != opencode ] || cmd+="; lane_wrc=\$?; bash $(printf %q "$SCRIPT_DIR/lane_quota_fallback.sh") $(printf %q "$name") $(printf %q "$hand") \"\$lane_wrc\"; exit \"\$lane_wrc\""
   else
     cmd="${hide_prefix}$(printf %q "$SCRIPT_DIR/lane_hide_secrets.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$lprompt") -- bash -c '${cmd//\'/$sq}'"
     # Run lane_finish.py outside lane_hide_secrets.sh so it can use the user's git and gh sign-ins
     # to commit, push and open the pull request when a free-engine lane ends cleanly (issue 131).
     # Keep lane_wrc and exit with it so the finish step never changes the lane's own exit code.
     case "$engine" in agy|codex|copilot|opencode) cmd+="; lane_wrc=\$?; python3 -I $(printf %q "$SCRIPT_DIR/lane_finish.py") --engine $engine --dir $(printf %q "$dir") --hand $(printf %q "$hand") --name $(printf %q "$name") --rc \"\$lane_wrc\" >/dev/null 2>&1; exit \"\$lane_wrc\"" ;; esac
+    # OpenCode out of free quota on every provider (exit 75): lane_quota_fallback.sh moves the lane to Claude Sonnet (see its header). It runs here,
+    # outside lane_hide_secrets.sh, because it starts lane.sh again; it never changes the lane's own exit code.
+    [ "$engine" != opencode ] || cmd="${cmd%; exit \"\$lane_wrc\"}; bash $(printf %q "$SCRIPT_DIR/lane_quota_fallback.sh") $(printf %q "$name") $(printf %q "$hand") \"\$lane_wrc\"; exit \"\$lane_wrc\""
   fi
   denv="$(lane_docker_env)"; [ -n "$denv" ] && cmd="export $denv; $cmd"
 elif [ "$headless" = 1 ]; then

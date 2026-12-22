@@ -1,0 +1,13 @@
+{
+  "id": "g499-commentbacktick-allow",
+  "source": "guard-328, issue 499, sixth blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "grep -q hooks __HOME__/.claude/settings.json # the note has a lone ` here"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "A quiet search of the settings file with a trailing comment that holds one backtick: the comment ends the line and bash never reads it, so nothing is left open. The walk now stops at a top-level comment that ends its segment.",
+  "issue": 499
+}

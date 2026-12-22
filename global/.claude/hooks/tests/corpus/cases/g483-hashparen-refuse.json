@@ -1,0 +1,13 @@
+{
+  "id": "g483-hashparen-refuse",
+  "source": "guard-328 follow-up, issue 483, security review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"$(X (a)# ' \" <<'EOF'\n)\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A hash right after a closing parenthesis (or an angle bracket, or a backtick) starts a comment in bash, so the quote after it is not a quote; the walk treats a hash after any shell metacharacter as the start of a word and keeps the refusal.",
+  "issue": 483
+}
