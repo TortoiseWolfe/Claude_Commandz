@@ -104,6 +104,159 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(a.owner_repo("/no/such/folder", run), "")
 
 
+def listed_nothing(case, root, lines=""):
+    """A readable no-AI list in the made-up home, read by the wall's own reader; the machine's root copy is never looked at."""
+    path = Path(root) / "no-ai-paths.txt"
+    path.write_text(lines)
+    wall = a.load_wall()
+    real_loader = a.load_wall
+    a.load_wall = lambda: wall          # one module for the whole test, so the made-up root list below holds
+    real_root_list = wall.ROOT_LIST
+    wall.ROOT_LIST = str(Path(root) / "no-root-copy")
+    os.environ["NO_AI_PATHS_FILE"] = str(path)
+
+    def undo():
+        wall.ROOT_LIST = real_root_list
+        a.load_wall = real_loader
+        os.environ.pop("NO_AI_PATHS_FILE", None)
+
+    case.addCleanup(undo)
+    return path
+
+
+class RefusalTest(unittest.TestCase):
+    """Issue 550: nothing on the no-AI list and nothing from a co-op or client lane is copied."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        os.environ["LANE_BOARD_HOME"] = str(self.root)
+        self.addCleanup(lambda: os.environ.pop("LANE_BOARD_HOME", None))
+        self.lanes = self.root / ".claude" / "state" / "lanes"
+        self.web = self.root / "web"
+        self.walled = self.root / "repos" / "demo" / "private"
+        self.walled.mkdir(parents=True)
+        (self.walled / "notes.txt").write_text("made up")
+        self.list = listed_nothing(self, self.root, str(self.walled) + "\n")
+        self.rows = []
+
+    def lane(self, name, repo, *files):
+        folder = self.lanes / ("2026-12-09-" + name)
+        folder.mkdir(parents=True)
+        (self.root / "repos" / repo).mkdir(parents=True, exist_ok=True)
+        (folder / "prompt.md").write_text("# Lane %s: made up\n" % name)
+        (folder / "report.md").write_text("WORKING | see %s\n" % " ".join(map(str, files)))
+        self.rows.append("\t".join(["2026-12-09", name, str(self.root / "repos" / repo), "sonnet", "-",
+                                    str(folder / "prompt.md"), str(folder / "report.md")]))
+        (self.lanes / "index.tsv").write_text("\n".join(self.rows) + "\n")
+        return folder
+
+    def plain(self, repo="demo", name="plain.txt"):
+        path = self.root / "repos" / repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("made up")
+        return path
+
+    def build(self, *names):
+        model = {"lanes": [{"name": n, "group": "working", "report_line1": "WORKING", "report_time": time.time()} for n in names]}
+        return a.build(model, self.web, self.root, git=lambda argv: SimpleNamespace(stdout=""), mail=None)
+
+    def copied(self):
+        files = self.web / "files"
+        return sorted(str(p.relative_to(files)) for p in files.rglob("*") if p.is_file()) if files.is_dir() else []
+
+    def test_ordinary_lane_file_is_still_copied(self):
+        self.lane("tidy", "demo", self.plain())
+        self.build("tidy")
+        self.assertEqual(self.copied(), ["tidy/plain.txt", "tidy/report.md"])
+
+    def test_listed_folder_inside_an_allowed_root_is_refused(self):
+        self.lane("tidy", "demo", self.walled / "notes.txt")
+        out = self.build("tidy")
+        self.assertEqual(self.copied(), ["tidy/report.md"])
+        self.assertEqual(out["tidy"]["files"], [])
+
+    def test_symlink_into_a_listed_folder_is_refused(self):
+        link = self.root / "repos" / "demo" / "innocent.txt"
+        link.symlink_to(self.walled / "notes.txt")
+        folder = self.root / "repos" / "demo" / "door"
+        folder.symlink_to(self.walled)
+        self.lane("tidy", "demo", link, folder / "notes.txt")
+        self.build("tidy")
+        self.assertEqual(self.copied(), ["tidy/report.md"])
+        gate = a.Gate(self.root)
+        repo = str(self.root / "repos" / "demo")
+        self.assertFalse(gate.may_copy(link, "tidy", repo))
+        self.assertFalse(gate.may_copy(folder / "notes.txt", "tidy", repo))
+
+    def test_coop_and_client_lanes_copy_nothing_not_even_the_report(self):
+        cases = [("coop-mail", "demo"), ("tidy", "Chattanooga-Digital"), ("tally", "CD"), ("sort", "CD/inner"),
+                 ("fold", ".worktrees/cd-thing--topic"), ("pack", ".worktrees/Chattanooga-Digital--topic"), ("he-mail", "demo")]
+        for name, repo in cases:
+            self.lane(name, repo, self.plain())
+        out = self.build(*[name for name, _ in cases])
+        self.assertEqual(self.copied(), [])
+        for name, _ in cases:
+            self.assertEqual((out[name]["report"], out[name]["files"]), ("", []), name)
+
+    def test_coop_file_named_by_another_lane_is_refused(self):
+        theirs = self.lane("coop-notes", "demo")
+        (theirs / "theirs.txt").write_text("made up")
+        client_file = self.plain("CD/inner", "theirs.md")
+        no_row = self.lanes / "2026-12-09-unknown" / "lost.txt"
+        no_row.parent.mkdir(parents=True)
+        no_row.write_text("made up")
+        self.lane("tidy", "demo", theirs / "theirs.txt", client_file, no_row)
+        self.rows[-1] = self.rows[-1].replace(str(self.root / "repos" / "demo") + "\t", str(self.root / "repos") + "\t")
+        (self.lanes / "index.tsv").write_text("\n".join(self.rows) + "\n")
+        self.build("tidy")
+        self.assertEqual(self.copied(), ["tidy/report.md"])
+
+    def test_scratch_file_is_copied_only_from_the_lanes_own_session_folder(self):
+        lane = ("tidy", "11111111-mine")
+        gate_row = ["2026-12-09", lane[0], str(self.root / "repos" / "demo"), "sonnet", "-", str(self.lanes / "2026-12-09-tidy" / "prompt.md"),
+                    str(self.lanes / "2026-12-09-tidy" / "report.md"), lane[1]]
+        self.lane("tidy", "demo")
+        (self.lanes / "index.tsv").write_text("\t".join(gate_row) + "\n")
+        gate = a.Gate(self.root)
+        repo = gate_row[2]
+        self.assertTrue(gate.may_copy(self.root / "scratch" / lane[1] / "shot.png", "tidy", repo))
+        self.assertFalse(gate.may_copy(self.root / "scratch" / "22222222-theirs" / "shot.png", "tidy", repo))
+        self.assertFalse(gate.may_copy(self.root / "scratch" / "shot.png", "tidy", repo))
+
+    def test_unreadable_list_copies_nothing(self):
+        self.lane("tidy", "demo", self.plain())
+        for bad in ("not an absolute path\n", None):
+            if bad is None:
+                self.list.unlink()   # no list at all
+            else:
+                self.list.write_text(bad)
+            self.build("tidy")
+            self.assertEqual(self.copied(), [], repr(bad))
+
+    def test_lane_of_unknown_kind_copies_nothing(self):
+        self.lane("tidy", "demo", self.plain())
+        self.rows[-1] = self.rows[-1].replace(str(self.root / "repos" / "demo") + "\t", "-\t")
+        (self.lanes / "index.tsv").write_text("\n".join(self.rows) + "\n")
+        self.build("tidy")
+        self.assertEqual(self.copied(), [])
+
+    def test_earlier_copies_are_neither_updated_nor_removed(self):
+        self.lane("coop-mail", "demo", self.plain())
+        old = self.web / "files" / "coop-mail"
+        old.mkdir(parents=True)
+        (old / "report.md").write_text("earlier")
+        (old / "earlier.txt").write_text("earlier")
+        self.build("coop-mail")
+        self.assertEqual(self.copied(), ["coop-mail/earlier.txt", "coop-mail/report.md"])
+        self.assertEqual((old / "report.md").read_text(), "earlier")
+
+    def test_copy_file_without_a_check_copies_nothing(self):
+        path = self.plain()
+        self.assertEqual(a.copy_file(str(path), self.web, [self.root], lambda t, n: (t, 0)), "")
+
+
 class CopyNoAiListTest(unittest.TestCase):
     """Issue 550: copy_file() must not copy out of a folder on the no-AI list (the copy lands where the wall's path rules no longer cover it)."""
 
@@ -131,7 +284,7 @@ class CopyNoAiListTest(unittest.TestCase):
         a.no_ai_list = lambda: wall.load_paths(path=str(path))
 
     def copy(self, src):
-        return a.copy_file(str(src), self.dest, [self.repo], self.scrub, {})
+        return a.copy_file(str(src), self.dest, [self.repo], self.scrub, {}, allow=lambda path: True)
 
     def test_a_file_inside_a_listed_folder_is_not_copied(self):
         self.use_list(self.listfile)
@@ -155,9 +308,9 @@ class CopyNoAiListTest(unittest.TestCase):
         self.assertEqual(self.copy(self.plain), "")
         self.assertFalse(self.dest.exists() and any(self.dest.iterdir()))
 
-    def test_a_missing_list_means_the_wall_is_off_and_copying_goes_on(self):
+    def test_a_missing_list_copies_nothing(self):
         self.use_list(self.root / "no-such-list.txt")
-        self.assertEqual(self.copy(self.plain), "notes.txt")
+        self.assertEqual(self.copy(self.plain), "")
 
 
 class BuildTest(unittest.TestCase):
@@ -177,6 +330,7 @@ class BuildTest(unittest.TestCase):
         (self.folder / "report.md").write_text("WORKING | PR 85 open, see %s\n" % shot)
         repo = self.root / "repos" / "demo"
         repo.mkdir(parents=True)
+        listed_nothing(self, self.root)
         (lanes / "index.tsv").write_text("\t".join(["2026-12-09", "demo", str(repo), "sonnet", "-", str(self.folder / "prompt.md"),
                                                      str(self.folder / "report.md")]) + "\n")
         self.web = self.root / "web"
