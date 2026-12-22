@@ -40,6 +40,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]")
 # has it mid-line or after other words and must not be failed for it.
 SANDBOX_DEAD_RE = re.compile(r"^bwrap: setting up uid map\b", re.I)
 SANDBOX_DEAD_CODE = "70"
+WRAPPER_REFUSED = ("97", "98")   # lane_hide_secrets.sh: could not set up (97), a real secret value in the prompt or hand-off folder (98)
 
 
 def last_error_line(text):
@@ -158,6 +159,10 @@ def main(argv):
                 note = "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines\n"
             elif why:
                 note = "FAILED exit %s | %s\n" % (num, why)
+            elif num in WRAPPER_REFUSED:
+                # Issue 74: lane_hide_secrets.sh exits 97 (could not set up) or 98 (a real secret value in the prompt or hand-off folder) before the engine
+                # runs, so there is no engine output; its own error line is the reason.
+                note = "FAILED exit %s | the engine never started: the secret wrapper refused it (%s)\n" % (num, last_error_line(text))
             else:
                 note = ("FAILED exit %s | %s\n" % (num, last_error_line(text))) if num != "0" else one_shot_note(outlog)
             fd = os.open(report, flags, 0o644)

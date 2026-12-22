@@ -206,4 +206,53 @@ assert_contains "$LAST_OUT" 'lane_fail_report.py' 'a headless Claude lane calls 
 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=1800000 lane --claude-because "fail report test" --dry-run --console --headless fr-hl2 "$OWN" sonnet "$P"
 assert_contains "$LAST_OUT" 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=1800000' 'a value already set is kept'
 
+# Issue 74, gap 4: a lane whose wrapper refuses to start (lane_hide_secrets.sh exit 97 or 98) ran no engine, so no report.md was written and the hub
+# found out only from the exit code. The helper turns the wrapper's own error line into a FAILED line 1.
+rm -f "$H/report.md"; printf 'lane_hide_secrets: no secret file for NOPE; the lane is not started\n' >"$H/out.log"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 97 agy "$STATE"
+assert_eq "$(head -1 "$H/report.md")" 'FAILED exit 97 | the engine never started: the secret wrapper refused it (lane_hide_secrets: no secret file for NOPE; the lane is not started)' 'a wrapper start failure (97) gets a FAILED line 1 that says so'
+rm -f "$H/report.md"; printf 'lane_hide_secrets: a real secret value is in the prompt or the hand-off folder (names above); the lane is not started\n' >"$H/out.log"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 98 codex "$STATE"
+assert_contains "$(head -1 "$H/report.md")" 'FAILED exit 98 | the engine never started: the secret wrapper refused it (lane_hide_secrets: a real secret value' 'a secret found in the prompt (98) is reported the same way'
+rm -f "$H/report.md"
+
+# The same through the real command lane.sh builds: the helper sits AFTER the wrapper (outside its write scope), the wrapper's own stderr goes to out.log,
+# and when the wrapper refuses to start, running that command leaves the FAILED line in report.md.
+for eng in agy codex; do
+  LANE_SECRET_ENV=NOPE lane --dry-run --engine "$eng" "fr-97-$eng" "$OWN" sonnet "$P"
+  assert_eq "$LAST_RC" 0 "a $eng lane builds its command"
+  line="$(printf '%s\n' "$LAST_OUT" | grep '^tmux send-keys' | head -1)"
+  eval "words=($line)"; cmdline="${words[4]}"
+  wpos="${cmdline%%lane_hide_secrets.sh*}"; fpos="${cmdline%%lane_fail_report.py*}"
+  [ "${#wpos}" -lt "${#fpos}" ] || fail "$eng: the failure helper must come after the wrapper in the command"; ok
+  inner="${cmdline#*-- bash -c \'}"; inner="${inner%%\' 2>>*}"
+  case "$inner" in *lane_fail_report*) fail "$eng: the failure helper must not run inside the wrapper" ;; esac; ok
+  assert_contains "$cmdline" '2>>' "$eng: the wrapper's own error lines go to out.log"
+done
+LANE_SECRET_ENV=NOPE lane --dry-run --engine agy fr-97-run "$OWN" sonnet "$P"
+line="$(printf '%s\n' "$LAST_OUT" | grep '^tmux send-keys' | head -1)"; eval "words=($line)"
+LDIR="$(printf '%s' "${words[4]}" | grep -o "$LANES/[0-9-]*fr-97-run" | head -1)"
+[ -n "$LDIR" ] || fail 'the lane folder is named in the command'; ok
+mkdir -p "$LDIR"; rm -f "$LDIR/report.md" "$LDIR/out.log"
+set +e; HOME="$HOME_T" PATH="$BIN:$PATH" LANE_SECRET_ENV=NOPE bash -c "${words[4]}" >"$TMP/run97.out" 2>&1; run_rc=$?; set -e
+assert_eq "$run_rc" 97 'the command ends with the wrapper refusal code'
+assert_eq "$(head -1 "$LDIR/report.md")" 'FAILED exit 97 | the engine never started: the secret wrapper refused it (lane_hide_secrets: no secret file for NOPE; the lane is not started)' 'a wrapper start failure leaves a FAILED report.md'
+assert_contains "$(cat "$LDIR/out.log")" 'lane_hide_secrets: no secret file for NOPE' "the wrapper's error line is in out.log"
+
+# Gap 5: the quota marker lives in the user's state folder, which the write scope makes read-only. Run inside the scope the helper cannot write it; run after
+# the wrapper, as lane.sh now does, it can. (A stand-in engine that prints a quota error; made-up folders only.)
+if unshare -Urm true 2>/dev/null && command -v setpriv >/dev/null; then
+  W="$TMP/scope"; mkdir -p "$W/home/.claude/state" "$W/hand" "$W/co"; : >"$W/prompt.md"
+  printf '#!/usr/bin/env bash\necho "Error: 429 RESOURCE_EXHAUSTED: quota exceeded. Resets in 5h"\nexit 3\n' >"$W/engine.sh"; chmod +x "$W/engine.sh"
+  scope() { HOME="$W/home" LANE_SCAN_REPOS="$TMP/none" LANE_HIDE_REPOS="$W/co" LANE_WRITE_ROOTS="$W/hand" bash "$SCRIPTS/lane_hide_secrets.sh" "$W/co" "$W/hand" "$W/prompt.md" -- "$@"; }
+  set +e
+  scope bash -c "$W/engine.sh >$W/hand/out.log 2>&1; python3 -I $HELPER $W/hand/report.md $W/hand/out.log 3 codex $W/home/.claude/state $W/co" >/dev/null 2>&1
+  [ ! -e "$W/home/.claude/state/engine-out/codex.until" ] || { set -e; fail 'inside the scope the state folder must be read-only (the premise of gap 5)'; }
+  scope bash -c "$W/engine.sh >$W/hand/out.log 2>&1" >/dev/null 2>&1
+  python3 -I "$HELPER" "$W/hand/report.md" "$W/hand/out.log" 3 codex "$W/home/.claude/state" "$W/co"
+  set -e
+  ok
+  [ -s "$W/home/.claude/state/engine-out/codex.until" ] || fail 'run after the wrapper, the helper writes the quota marker'; ok
+fi
+
 echo "ok - $checks checks passed"
