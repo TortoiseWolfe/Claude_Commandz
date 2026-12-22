@@ -1001,8 +1001,9 @@ class Shell:
                 if re.fullmatch(r"[A-Za-z_]\w*", a):
                     self.vars[a] = None
             return None
-        if prog == "printf" and "-v" in plain[:-1]:  # printf -v NAME ...: NAME gets a value this reader does not compute
-            self.vars[plain[plain.index("-v") + 1]] = None
+        if prog == "printf" and plain[:1] and plain[0].startswith("-v"):  # printf -v NAME or -vNAME [i]: NAME gets a value this reader does not compute
+            tgt = plain[0][2:] or (plain[1] if len(plain) > 1 else "")
+            self.vars[tgt.split("[")[0]] = None
         if prog in ("set", "shift") and (clause or self.may_not_run):  # it may not have run, or ran in a subshell: the words after it are not trusted
             if prog == "shift" or set_operands(plain) is not None:
                 self.unknown_positionals()
@@ -1122,7 +1123,10 @@ class Shell:
             if m.group(1):  # a command substitution: fine only for the programs people use to set a shell up
                 # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
                 gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start(1):])
-                lost = lost or not gen or (gen.group(1) or gen.group(3)) not in SETUP_PROGRAMS
+                name, words = (gen.group(1) or gen.group(3), (gen.group(2) or gen.group(4) or "").split()) if gen else (None, [])
+                # a shell function or a changed PATH can stand behind the name; these programs run another command when given one (ssh-agent CMD, mise x, direnv exec)
+                lost = lost or name not in SETUP_PROGRAMS or name in self.funcs or "PATH" in self.vars
+                lost = lost or bool(set(words) & {"exec", "run", "x", "--"}) or (name == "ssh-agent" and any(w not in ("-s", "-c", "-k") for w in words))
             else:
                 lost = True
         return text, lost
