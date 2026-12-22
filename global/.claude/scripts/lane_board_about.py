@@ -24,6 +24,7 @@ opens the Deck card only when ~/.claude/state/lane-board/deck-card-url.txt holds
 Files are copied, never served from where they live: only from the lanes' folders, the lane's repo and its worktrees and the per-user scratch
 folder, never through a symlink, never a dotfile folder such as .git or a .env file, by extension (png, jpg, gif, webp, pdf, html, md, txt, log,
 json, csv) with the first bytes checked (a text file goes through secret_scrubber, and is not copied at all if the scrubber is missing).
+Nothing on the no-AI path list is copied (the wall's own reader, root copy first; a list that cannot be read or a reader that cannot be loaded copies nothing).
 The copied report.md goes through secret_scrubber first and is not copied at all if the scrubber is missing. Set LANE_BOARD_HOME to run
 against a made-up home.
 """
@@ -266,6 +267,48 @@ def scrubber():
             sys.path.pop(0)
 
 
+def load_wall():
+    """The no-AI wall's own module (the list reader), from the OS-locked folder first, then the wall folder beside this script's
+    folder (~/.claude/no-ai-wall live, global/.claude/no-ai-wall in the repo). None when it cannot be loaded."""
+    import importlib.util
+    for folder in (Path("/usr/local/lib/afa-wall"), HERE.parent / "no-ai-wall"):
+        src = folder / "no_ai_wall.py"
+        try:
+            if not src.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("lane_board_no_ai_wall", str(src))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if callable(getattr(mod, "load_paths", None)):
+                return mod
+        except Exception:  # noqa: BLE001 - no reader, no copy
+            continue
+    return None
+
+
+def no_ai_list():
+    """The no-AI path list as the wall reads it (root copy first), or None when the wall's reader cannot be loaded or run."""
+    wall = load_wall()
+    if wall is None:
+        return None
+    try:
+        return wall.load_paths()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def on_no_ai_list(path):
+    """True when path is, or sits under, a listed entry, and also when that cannot be told (fail closed). A missing list means the
+    wall is off on this machine, so nothing is listed."""
+    try:
+        lst = no_ai_list()
+        if lst is None or lst.status not in ("ok", "missing"):
+            return True
+        return lst.match(str(path)) is not None
+    except Exception:  # noqa: BLE001
+        return True
+
+
 IMAGE_MAGIC = {
     ".png": (b"\x89PNG\r\n\x1a\n",),
     ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",),
@@ -311,6 +354,8 @@ def copy_file(src, dest_dir, roots, scrub=None, taken=None):
         if any(part in NEVER_PARTS or part.startswith(".env") for part in path.parts):
             return ""
         if not any(path == r or r in path.parents for r in roots):
+            return ""
+        if on_no_ai_list(path):  # a copy would leave the wall's path rules behind (issue 550)
             return ""
         limit = PDF_MAX if ext == ".pdf" else IMAGE_MAX if ext in IMAGE_MAGIC else TEXT_FILE_MAX
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
