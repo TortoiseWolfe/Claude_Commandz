@@ -689,7 +689,7 @@ _XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--del
 
 _POSITIONAL = frozenset("@*#")
 _SUBSHELL_AFTER = re.compile(r"(?<![|])[|](?![|])|(?<![&|>])&(?!&)")  # a lone | (a pipeline) or a lone & (a background job) after the command
-_EVAL_COMMAND_START = re.compile(r"(?:^|[;&|(\n]|&&|\|\|)\s*(?:(\$\(|`)|\$\{?[A-Za-z_])")  # eval text where a command starts with a variable or a command substitution
+_EVAL_COMMAND_START = re.compile(r"(?:^|[;&|(\n]|&&|\|\|)\s*(?:(\$\(|`)|\$\{?[!A-Za-z_0-9@*#])")  # eval text where a command starts with a variable or a command substitution
 SETUP_PROGRAMS = {"ssh-agent", "pyenv", "rbenv", "nodenv", "direnv", "fnm", "starship", "zoxide", "dircolors", "brew", "mise", "asdf", "opam"}
 
 
@@ -996,11 +996,13 @@ class Shell:
                     name, val = a.split("=", 1)
                     self.vars[name] = self.word(val)
             return None
-        if prog in ("for", "read", "select"):
+        if prog in ("for", "read", "select", "mapfile", "readarray", "getopts"):
             for a in plain:
                 if re.fullmatch(r"[A-Za-z_]\w*", a):
                     self.vars[a] = None
             return None
+        if prog == "printf" and "-v" in plain[:-1]:  # printf -v NAME ...: NAME gets a value this reader does not compute
+            self.vars[plain[plain.index("-v") + 1]] = None
         if prog in ("set", "shift") and (clause or self.may_not_run):  # it may not have run, or ran in a subshell: the words after it are not trusted
             if prog == "shift" or set_operands(plain) is not None:
                 self.unknown_positionals()
@@ -1118,8 +1120,9 @@ class Shell:
         lost = False
         for m in _EVAL_COMMAND_START.finditer(text):
             if m.group(1):  # a command substitution: fine only for the programs people use to set a shell up
-                gen = re.match(r"\$\(\s*(?:\S*/)?([\w.-]+)|`\s*(?:\S*/)?([\w.-]+)", text[m.start(1):])
-                lost = lost or not gen or (gen.group(1) or gen.group(2)) not in SETUP_PROGRAMS
+                # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
+                gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start(1):])
+                lost = lost or not gen or (gen.group(1) or gen.group(3)) not in SETUP_PROGRAMS
             else:
                 lost = True
         return text, lost
