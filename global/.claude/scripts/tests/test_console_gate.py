@@ -102,21 +102,48 @@ class Gate(unittest.TestCase):
         with open(os.path.join(os.path.dirname(SCRIPT), "lane.sh"), encoding="utf-8") as f:
             sh = f.read()
         funcs = "".join(re.search(r"^%s\(\) \{\n.*?^\}\n" % n, sh, re.M | re.S).group(0)
-                        for n in ("gate_dirs_record", "console_gate_start"))
-        stubs = 'set -euo pipefail\nindex_row() { cat "$ROW"; }\nconsole_gate() { printf "%s\\n" "$@"; }\n'
+                        for n in ("gate_dirs_file", "gate_dirs_unknown", "gate_dirs_record", "console_gate_start"))
+        stubs = 'set -euo pipefail\nindex_row() { [ ! -f "$ROW" ] || cat "$ROW"; }\nconsole_gate() { printf "%s\\n" "$@"; }\n'
         r = subprocess.run(["bash", "-c", stubs + funcs + script], capture_output=True, text=True, timeout=60,
                            env={"HOME": self.h, "PATH": os.environ["PATH"], "ROW": os.path.join(self.h, "row")})
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.splitlines()
 
     def test_lane_sh_remembers_the_folders_the_index_row_drops(self):
-        hand = self.folder("hand")
-        self.put("row", "\t".join(["-"] * 6 + [hand + "/report.md"] + ["-"] * 9) + "\n")
-        record = 'dry=%d; add_dirs_new=(/x/repos/.worktrees/cd-a--b); read_dirs_new=(/x/read); gate_dirs_record "%s"\n'
-        ask = 'add_dirs_new=(); read_dirs_new=(); console_gate_start job /main /p.md\n'
-        self.assertNotIn("/x/read", self.shell_functions(record % (1, hand) + ask), "a dry run records nothing")
-        got = self.shell_functions(record % (0, hand) + ask)
-        self.assertEqual([got[i + 1] for i, x in enumerate(got) if x == "--dir"], ["/main", "/x/repos/.worktrees/cd-a--b", "/x/read"])
+        record = 'dry=%d; add_dirs_new=(/x/repos/.worktrees/cd-a--b); read_dirs_new=(/x/read); gate_dirs_record job\n'
+        ask = 'add_dirs_new=(); read_dirs_new=(); restart_opt=%d; mode=%s; console_gate_start job /main /p.md || echo REFUSED\n'
+        dirs = lambda got: [got[i + 1] for i, x in enumerate(got) if x == "--dir"]
+        given = ["/main", "/x/read", "/x/repos/.worktrees/cd-a--b"]
+        self.assertEqual(dirs(self.shell_functions(record % 1 + ask % (0, "start"))), ["/main"], "a dry run records nothing")
+        self.shell_functions(record % 0)
+        self.put("row", "\t".join(["-"] * 16) + "\n")
+        for how in ((1, "start"), (0, "resume")):
+            self.assertEqual(sorted(dirs(self.shell_functions(ask % how))), given, how)
+        self.shell_functions('dry=0; add_dirs_new=(/x/later); read_dirs_new=(); restart_opt=1; gate_dirs_record job\n')
+        self.assertEqual(sorted(dirs(self.shell_functions(ask % (1, "start")))), sorted(given + ["/x/later"]))
+
+    def test_a_restart_with_no_record_of_its_folders_is_refused(self):
+        self.put("row", "\t".join(["-"] * 16) + "\n")
+        record = os.path.join(self.h, ".claude/state/lanes/.deny/job.gate-dirs")
+        ask = 'add_dirs_new=(); read_dirs_new=(); restart_opt=%d; mode=%s; console_gate_start job /main /p.md || echo REFUSED\n'
+        for how in ((1, "start"), (0, "resume")):
+            got = self.shell_functions('dry=0; add_dirs_new=(); read_dirs_new=(); restart_opt=%d; mode=%s; gate_dirs_record job\n' % how + ask % how)
+            self.assertEqual(got[-1], "REFUSED", how)
+            self.assertFalse(os.path.exists(record), "what it was given before is still unknown")
+        got = self.shell_functions('dry=0; add_dirs_new=(); read_dirs_new=(); gate_dirs_record job\n' + ask % (1, "start"))
+        self.assertNotIn("REFUSED", got, "a fresh start begins the record")
+
+    def test_a_link_left_at_the_record_is_replaced_not_written_through(self):
+        victim = self.put("victim", "keep\n")
+        record = os.path.join(self.h, ".claude/state/lanes/.deny/job.gate-dirs")
+        os.makedirs(os.path.dirname(record))
+        os.symlink(os.path.join(self.h, "victim"), record)
+        self.shell_functions('dry=0; add_dirs_new=(/x/added); read_dirs_new=(); gate_dirs_record job\n')
+        with open(os.path.join(self.h, "victim")) as f:
+            self.assertEqual(f.read(), "keep\n")
+        self.assertFalse(os.path.islink(record))
+        with open(record) as f:
+            self.assertEqual(f.read(), "/x/added\n")
 
     def test_a_mail_lane_is_refused(self):
         self.assertEqual(self.why(name="acme-mail"), "a mail lane")
