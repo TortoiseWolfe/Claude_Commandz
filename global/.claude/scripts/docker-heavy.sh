@@ -35,6 +35,9 @@
 # - Every run is named by a tag (--tag NAME, else <pid>-<nanoseconds>) and writes a job file under ~/.cache/docker-heavy/jobs/ with its pid, so
 #   --list and --cancel find it without pgrep -f or pkill -f: a process pattern also matches the claude lane whose prompt contains the words
 #   (28 Oct 2026: a lane killed its own claude that way).
+# - A job counts as running when its pid is a live process here or when it still holds a flock on its identity file (<tag>.job.alive), which
+#   every lane sees even from another process-id space (a lane's engine runs under unshare --pid; a /proc check alone read it as dead, PR 595
+#   review, 22 Dec 2026). --cancel signals only a pid it can verify here; a job in another space is named, never signalled.
 # - Waits for the local Ollama model to unload when the machine is short of memory (2 Dec 2026: Ollama held qwen3:8b-ctx16k, 7.8 GB of RAM, while
 #   a capture and render ran beside it: 1 GB free, swap full, load 54). After the job has taken its slot and before it starts, it asks Ollama
 #   (http://127.0.0.1:11434/api/ps) which models are loaded and reads MemAvailable from /proc/meminfo. It waits only when a model is loaded AND
@@ -80,15 +83,29 @@ if [ "$LIGHT" = 1 ]; then : "${MEM:=4g}" "${CPUS:=4}"; SLOT=light LOCK="$DIR/lig
 job_field() { cut -f"$2" "$1" 2>/dev/null; }
 # proc_start <pid>: the process's start time in clock ticks since boot (/proc/PID/stat field 22); the text after the last ")" skips a command name with spaces.
 proc_start() { local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "${20}"; }
-# job_alive <file>: the job file's pid still holds the unique identity file open. A SIGKILL leaves the file behind and the pid can be reused;
-# the recorded start time and open file descriptor distinguish this job without reading a process command line.
-job_alive() {
+# job_pid_here <file>: the job file's pid is a process in THIS process-id space that still holds the unique identity file open. A SIGKILL leaves the
+# file behind and the pid can be reused; the recorded start time and open file descriptor distinguish this job without reading a process command
+# line. It is false for a job that runs in another process-id space (a lane whose engine runs under unshare --pid has its own pids, so the pid in
+# the file names nothing here, or somebody else), and it is the only check that may be followed by a kill.
+job_pid_here() {
   local pid start identity_fd held; pid=$(job_field "$1" 1); start=$(job_field "$1" 6); identity_fd=$(job_field "$1" 9)
   [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$start" =~ ^[0-9]+$ ]] && [[ "$identity_fd" =~ ^[0-9]+$ ]] || return 1
   [ "$(proc_start "$pid")" = "$start" ] || return 1
   held=$(readlink "/proc/$pid/fd/$identity_fd" 2>/dev/null) || return 1
   [ "$held" = "$1.alive" ]
 }
+# job_lock_held <file>: the job still holds its flock on the identity file. A lock belongs to the open file, not to a process-id space, so every
+# lane sees it, and it goes the moment the job dies (a SIGKILL included; the job's children do not inherit the descriptor, see below). The file is
+# only opened for reading (never created) and the lock tried shared: 99 means "held by the job", 0 means nobody holds it. PR 595 review, 22 Dec 2026:
+# with every engine in its own process-id space, a /proc check alone read live jobs as dead, so --list deleted their files and the queue skipped them.
+job_lock_held() {
+  local af="$1.alive" rc=0
+  [ -f "$af" ] && [ ! -L "$af" ] || return 1
+  ( exec {lfd}<"$af" && flock -n -s -E 99 "$lfd" ) 2>/dev/null || rc=$?
+  [ "$rc" = 99 ]
+}
+# job_alive <file>: the job is running, whichever process-id space it is in. The pid check first (a job from before this change holds no lock).
+job_alive() { job_pid_here "$1" || job_lock_held "$1"; }
 # ticket_of <file>: the job's place in the queue (nanoseconds since the epoch).
 ticket_of() {
   local t; t=$(job_field "$1" 8)
@@ -141,8 +158,11 @@ if [ "$ACTION" = cancel ]; then
   fi
   f="$JOBS/$CANCEL_TAG.job"
   if [ -e "$f" ]; then
-    if job_alive "$f"; then
+    if job_pid_here "$f"; then
       pid=$(job_field "$f" 1); kill -TERM "$pid" 2>/dev/null && { echo "stopped docker-heavy.sh pid $pid ($(job_field "$f" 2))"; stopped=1; }
+    elif job_lock_held "$f"; then
+      # alive but in another process-id space: its pid means nothing here, and a kill could hit an unrelated process, so it is never signalled.
+      echo "docker-heavy.sh: job $CANCEL_TAG runs in another process-id space; it cannot be signalled from here (its containers were killed above, and it ends when its docker command does)" >&2
     else rm -f "$f"; fi
   fi
   [ "$stopped" = 1 ] && exit 0
@@ -167,6 +187,7 @@ JOB="$JOBS/$TAG.job"
 [ ! -e "$JOB" ] || ! job_alive "$JOB" || { echo "docker-heavy.sh: a job tagged $TAG is already running or waiting" >&2; exit 2; }
 ALIVE_FILE="$(cd "$(dirname "$JOB")" && pwd -P)/$(basename "$JOB").alive"
 exec {ALIVE_FD}>"$ALIVE_FILE"
+flock -x -w 10 "$ALIVE_FD" || { echo "docker-heavy.sh: could not lock its own identity file $ALIVE_FILE" >&2; exit 1; }   # held to the end: job_lock_held reads it from any process-id space
 WAIT_LIMIT="${DOCKER_HEAVY_WAIT:-3600}"
 [[ "$WAIT_LIMIT" =~ ^[0-9]+$ ]] || { echo "docker-heavy.sh: DOCKER_HEAVY_WAIT must be a number of seconds" >&2; exit 2; }
 now=$(date +%s)
@@ -229,10 +250,10 @@ while :; do
     # while a light job holds it waits for that job to end (its flock queue, first come first served, is unchanged).
     if flock -n 9; then break; fi
     if [ "$SLOT" = light ] && ! heavy_waiting && flock -n 8; then RUN_SLOT=heavy RUN_LOCK="$DIR/lock"; break; fi
-    flock -w 5 9 & fpid=$!
+    flock -w 5 9 {ALIVE_FD}>&- & fpid=$!   # a child never holds the identity lock: a SIGKILLed job must read as dead at once
     if wait "$fpid"; then fpid=""; break; fi
   else
-    sleep 1 & fpid=$!
+    sleep 1 {ALIVE_FD}>&- & fpid=$!
     wait "$fpid" || true
   fi
   fpid=""
@@ -280,7 +301,7 @@ if [ "$OLLAMA_WAIT" -gt 0 ]; then
       echo "docker-heavy.sh: gave up: after ${OLLAMA_WAIT} s Ollama still holds ${loaded} MB and only ${avail} MB is available for a job that may use ${need} MB plus a ${OLLAMA_RESERVE} MB reserve (${need_all} MB). Nothing was started. Run it again later, or set DOCKER_HEAVY_OLLAMA_WAIT=0 if you know the memory is free." >&2
       exit 75
     fi
-    sleep "$OLLAMA_POLL"
+    sleep "$OLLAMA_POLL" {ALIVE_FD}>&-
   done
 fi
 outside_notice >&2   # a notice only: the job starts either way
@@ -288,5 +309,5 @@ outside_notice >&2   # a notice only: the job starts either way
 # trap until a foreground child ends); stdin passed on explicitly (a background job gets /dev/null).
 # The timeout starts here, after the slot is taken: it counts run time only.
 exec 3<&0
-nice -n 10 timeout --kill-after=30 "$TIMEOUT" "${cmd[@]}" <&3 &
+nice -n 10 timeout --kill-after=30 "$TIMEOUT" "${cmd[@]}" <&3 {ALIVE_FD}>&- &   # the docker client must not hold the identity lock after a SIGKILL of this script
 wait $!
