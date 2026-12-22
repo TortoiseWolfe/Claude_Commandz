@@ -2,7 +2,8 @@
 // axe-core accessibility test for the lane board - runs in CI
 // Usage: node test-a11y.js                          run axe on the drawn board, dark and light
 //        node test-a11y.js --selftest-empty-page    prove an empty page FAILS (exit 0 only when the check refuses it)
-//        node test-a11y.js --print-known            print the violations found now, in the known-list format
+//        node test-a11y.js --selftest-measure       prove the pixel contrast measure fails poor contrast on a gradient
+//        node test-a11y.js --print-known           print the violations found now, in the known-list format
 // Known violations: test-a11y-known.txt lists the board's real violations that are still open (one per line: theme, rule,
 // element, tab-separated; each has a ticket). The run fails on any violation NOT on the list, and fails on a listed one that
 // is gone, so a fix has to take its line out and the list can only get shorter.
@@ -66,14 +67,106 @@ async function assertBoardDrawn(page, names) {
   if (!names.some((n) => text.includes(n))) throw new Error(`none of the fixture lanes (${names.join(', ')}) is on the page`);
 }
 
+// axe cannot decide the colour contrast of text over a gradient, over drawn shapes (the gauges) or of a single character, and
+// files it under "incomplete". A check that could not decide is a skipped check, so decide it here, from the rendered pixels:
+// draw the element with its text and again with its text hidden. The pixels that differ are the glyphs; the same pixels in the
+// hidden drawing are what sits behind them. The worst contrast ratio of the text colour against those pixels must reach 4.5
+// (3 for large text, WCAG 1.4.3). Returns { ok: false, why } when it cannot measure, so the node stays incomplete.
+const HIDE_TEXT_CSS = '[data-measure-hide], [data-measure-hide] * { color: transparent !important; fill: transparent !important; '
+  + 'stroke: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; }';
+
+function luminance([r, g, b]) {
+  const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+async function measureContrast(page, selector) {
+  const info = await page.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return { error: 'the element is gone' };
+    const svg = el instanceof SVGElement;
+    const cs = getComputedStyle(el);
+    const m = (svg ? cs.fill : cs.color).match(/^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/);
+    if (!m) return { error: 'the text colour is not a plain colour: ' + (svg ? cs.fill : cs.color) };
+    let opacity = svg ? parseFloat(cs.fillOpacity) : 1;
+    for (let e = el; e; e = e.parentElement) opacity *= parseFloat(getComputedStyle(e).opacity);
+    const scale = svg && el.getScreenCTM() ? Math.abs(el.getScreenCTM().a) : 1;
+    const r = el.getBoundingClientRect();
+    return {
+      fg: [+m[1], +m[2], +m[3]], alpha: (m[4] === undefined ? 1 : +m[4]) * opacity,
+      px: parseFloat(cs.fontSize) * scale, bold: parseInt(cs.fontWeight, 10) >= 700,
+      clip: { x: Math.floor(r.x + scrollX) - 1, y: Math.floor(r.y + scrollY) - 1, width: Math.ceil(r.width) + 2, height: Math.ceil(r.height) + 2 }
+    };
+  }, selector);
+  if (info.error) return { ok: false, why: info.error };
+  if (info.clip.width < 3 || info.clip.height < 3) return { ok: false, why: 'the element has no size' };
+  const shot = () => page.screenshot({ clip: info.clip, fullPage: true, animations: 'disabled' });
+  await page.evaluate((css) => {
+    if (document.getElementById('measure-hide-css')) return;
+    const s = document.createElement('style');
+    s.id = 'measure-hide-css';
+    s.textContent = css;
+    document.head.appendChild(s);
+  }, HIDE_TEXT_CSS);
+  const withText = await shot();
+  await page.evaluate((sel) => document.querySelector(sel).setAttribute('data-measure-hide', ''), selector);
+  const withoutText = await shot();
+  await page.evaluate((sel) => document.querySelector(sel).removeAttribute('data-measure-hide'), selector);
+  const behind = await page.evaluate(async ([a, b]) => {
+    const load = async (s) => {
+      const bmp = await createImageBitmap(await (await fetch('data:image/png;base64,' + s)).blob());
+      const c = new OffscreenCanvas(bmp.width, bmp.height), x = c.getContext('2d');
+      x.drawImage(bmp, 0, 0);
+      return x.getImageData(0, 0, bmp.width, bmp.height).data;
+    };
+    const on = await load(a), off = await load(b), seen = new Set();
+    for (let i = 0; i < on.length; i += 4) {
+      if (Math.abs(on[i] - off[i]) + Math.abs(on[i + 1] - off[i + 1]) + Math.abs(on[i + 2] - off[i + 2]) >= 24) {
+        seen.add(off[i] + ',' + off[i + 1] + ',' + off[i + 2]);
+      }
+    }
+    return [...seen].slice(0, 3000);
+  }, [withText.toString('base64'), withoutText.toString('base64')]);
+  if (!behind.length) return { ok: false, why: 'no pixel of the text could be told apart from what is behind it' };
+  const need = info.px >= 24 || (info.px >= 18.66 && info.bold) ? 3 : 4.5;
+  let worst = Infinity;
+  for (const s of behind) {
+    const bg = s.split(',').map(Number);
+    const mixed = info.fg.map((c, i) => info.alpha * c + (1 - info.alpha) * bg[i]);
+    const [hi, lo] = [luminance(mixed), luminance(bg)].sort((p, q) => q - p);
+    worst = Math.min(worst, (hi + 0.05) / (lo + 0.05));
+  }
+  return { ok: true, ratio: worst, need };
+}
+
 // Axe skips what is not shown, so scan once with the page as drawn, then once with each state panel (Blocked, Working...)
 // opened in turn, and merge what was found (the same rule on the same element counts once).
 async function scanAllPanels(page) {
   const found = new Map();
-  let passes = 0, incomplete = 0, inapplicable = 0;
+  const undecided = new Map();   // rule id -> the nodes neither axe nor measureContrast could decide
+  const measured = new Map();    // element -> its measureContrast answer, so a node axe leaves open in every scan is measured once
+  let passes = 0, inapplicable = 0;
   const scan = async (first) => {
     const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-    if (first) { passes = r.passes.length; incomplete = r.incomplete.length; inapplicable = r.inapplicable.length; }
+    if (first) { passes = r.passes.length; inapplicable = r.inapplicable.length; }
+    for (const rule of r.incomplete) {
+      for (const n of rule.nodes) {
+        const where = n.target.join(' ');
+        if (!measured.has(where)) {
+          measured.set(where, rule.id === 'color-contrast' && n.target.length === 1 ? await measureContrast(page, n.target[0]) : { ok: false, why: 'axe could not decide' });
+        }
+        const m = measured.get(where);
+        if (!m.ok) {
+          const list = undecided.get(rule.id) || new Map();
+          list.set(where, m.why);
+          undecided.set(rule.id, list);
+        } else if (m.ratio < m.need) {
+          const entry = found.get(rule.id) || { id: rule.id, impact: rule.impact, description: rule.description, nodes: new Map() };
+          entry.nodes.set(where, n);
+          found.set(rule.id, entry);
+        }
+      }
+    }
     for (const v of r.violations) {
       const entry = found.get(v.id) || { id: v.id, impact: v.impact, description: v.description, nodes: new Map() };
       for (const n of v.nodes) entry.nodes.set(n.target.join(' '), n);
@@ -88,7 +181,8 @@ async function scanAllPanels(page) {
     await scan(false);
   }
   const violations = [...found.values()].map((e) => ({ id: e.id, impact: e.impact, description: e.description, nodes: [...e.nodes.values()] }));
-  return { violations, passes: { length: passes }, incomplete: { length: incomplete }, inapplicable: { length: inapplicable } };
+  const open = [...undecided].flatMap(([id, nodes]) => [...nodes].map(([where, why]) => id + ' | ' + where + ' | ' + why));
+  return { violations, passes: { length: passes }, incomplete: { length: undecided.size, open }, inapplicable: { length: inapplicable } };
 }
 
 async function runAxe(browser, base, theme, label, emptyPage) {
@@ -119,12 +213,34 @@ async function selftestEmptyPage(browser, base) {
   process.exit(0);
 }
 
+// Proves measureContrast can fail: white text on a white-to-grey gradient (poor), and on a white-to-black gradient with the
+// text where it is dark enough (good). Exit 0 only when the poor one is below 4.5 and the good one is above it.
+async function selftestMeasure(browser) {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    const html = (fg) => '<body style="margin:0"><div id="t" style="width:200px;height:60px;font:700 20px sans-serif;color:' + fg
+      + ';background:linear-gradient(90deg,#fff,#bbb)">Hello</div>';
+    await page.setContent(html('#fff'));
+    const poor = await measureContrast(page, '#t');
+    await page.setContent(html('#000'));
+    const good = await measureContrast(page, '#t');
+    const ok = poor.ok && good.ok && poor.ratio < poor.need && good.ratio >= good.need;
+    console.log((ok ? 'ok' : 'FAIL') + ': measureContrast on a gradient: white text ' + (poor.ok ? poor.ratio.toFixed(2) : poor.why)
+      + ' (must be under ' + poor.need + '), black text ' + (good.ok ? good.ratio.toFixed(2) : good.why) + ' (must reach ' + good.need + ')');
+    process.exit(ok ? 0 : 1);
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const server = await serveSite();
   const base = 'http://127.0.0.1:' + server.address().port;
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   try {
     if (process.argv.includes('--selftest-empty-page')) await selftestEmptyPage(browser, base);
+    if (process.argv.includes('--selftest-measure')) await selftestMeasure(browser);
 
     console.log('Running axe-core WCAG 2.2 AA tests...\n');
     const [dark, light] = await Promise.all([
@@ -133,12 +249,14 @@ async function main() {
     ]);
 
     const found = new Set();
+    const open = [];
     for (const { theme, results } of [dark, light]) {
       console.log(`=== ${theme} Theme ===`);
       console.log(`Violations: ${results.violations.length}`);
       console.log(`Passes: ${results.passes.length}`);
       console.log(`Incomplete: ${results.incomplete.length}`);
       console.log(`Inapplicable: ${results.inapplicable.length}\n`);
+      for (const o of results.incomplete.open) open.push(theme + ' | ' + o);
       for (const v of results.violations) for (const n of v.nodes) found.add([theme, v.id, n.target.join(' ')].join('\t'));
     }
     if (process.argv.includes('--print-known')) { console.log([...found].sort().join('\n')); return; }
@@ -150,10 +268,15 @@ async function main() {
     const show = (k) => '  - ' + k.split('\t').join('  |  ');
     if (fresh.length) console.log('NEW VIOLATIONS (not on the known list):\n' + fresh.map(show).join('\n') + '\n');
     if (fixed.length) console.log('FIXED, REMOVE FROM test-a11y-known.txt:\n' + fixed.map(show).join('\n') + '\n');
+    if (open.length) console.log('NOT DECIDED (axe could not tell, and neither could the pixel measure):\n' + open.map((o) => '  - ' + o).join('\n') + '\n');
+    if (open.length) {
+      console.log('FAIL: a check that cannot decide is a skipped check');
+      process.exitCode = 1;
+    }
     if (fresh.length || fixed.length) {
       console.log('FAIL: the board\'s WCAG 2.2 AA violations differ from the known list');
       process.exitCode = 1;
-    } else {
+    } else if (!open.length) {
       console.log(`PASS: no new WCAG 2.2 AA violation on the drawn board (${known.size} known, each with a ticket)`);
     }
   } finally {

@@ -1,5 +1,5 @@
 # Open WCAG 2.2 AA violations on the lane board that test-a11y.js already sees. One per line: theme, axe rule, element (tab-separated).
-# Light-theme contrast: issue 555. Dark-theme flags and the Past-runs link, and #engine's name: issue 562. The machines strip label: issue 556 (the fixture draws no machines yet).
+# Light-theme contrast: issue 555. Light-theme muted text and priority counts that axe left undecided and the pixel measure decided: issue 609. Dark-theme flags and the Past-runs link, and #engine's name: issue 562. The machines strip label: issue 556 (the fixture draws no machines yet).
 # test-a11y.js fails on a violation that is not here, and on a line here that no longer happens: a fix deletes its lines, so this list only gets shorter.
 Dark	color-contrast	a[href$="#past"]
 Dark	color-contrast	article[data-key="t:he-12"] > .t-top > .flag
@@ -32,4 +32,16 @@ Light	color-contrast	section[data-key="f:P1"] > h3 > .flag
 Light	color-contrast	section[data-key="f:P2"] > h3 > .flag
 Light	color-contrast	section[data-key="f:P4"] > h3 > .flag
 Light	color-contrast	.tot-change
+Light	color-contrast	.about > dt:nth-child(1)
+Light	color-contrast	.f-P3 > h3 > .n
+Light	color-contrast	article[data-key="epsilon"] > .age
+Light	color-contrast	article[data-key="epsilon"] > .meta
+Light	color-contrast	article[data-key="epsilon"] > dl > dt
+Light	color-contrast	article[data-key="gamma"] > .age
+Light	color-contrast	article[data-key="gamma"] > .meta
+Light	color-contrast	dt:nth-child(3)
+Light	color-contrast	dt:nth-child(5)
+Light	color-contrast	dt:nth-child(7)
+Light	color-contrast	section[data-key="f:P1"] > h3 > .n
+Light	color-contrast	section[data-key="f:P4"] > h3 > .n
 Light	label-content-name-mismatch	#engine
