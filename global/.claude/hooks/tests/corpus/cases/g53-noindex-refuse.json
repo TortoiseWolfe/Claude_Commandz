@@ -1,0 +1,1 @@
+{"id": "g53-noindex-refuse", "source": "Claude_Commandz issue 53, 21 Dec 2026; lane guard-328", "tool": "Bash", "tool_input": {"command": "git grep --no-index -n 'api-key-rotation' __HOME__/.config"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "--no-index searches plain folders outside any repository.", "issue": 53}
