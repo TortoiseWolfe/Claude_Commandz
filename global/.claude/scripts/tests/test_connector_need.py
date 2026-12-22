@@ -23,7 +23,7 @@ MENTIONS = [
     "Scope: pages, form, calendar, Nextcloud.",
     "How often does the web calendar refresh?",
     "No API does it and no browser you can drive does it.",
-    "The account is someone@gmail.com; Message-ID <x@mail.gmail.com>.",
+    "The account is someone@gmail.example.org on gmail.com; Message-ID <x@mail.gmail.example.org>.",
     "Gmail's forward keeps the original sender.",
     "The C: drive is filling up.",
     "Count how many prompts needed Gmail, Calendar or Drive.",

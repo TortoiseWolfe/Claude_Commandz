@@ -24,7 +24,7 @@ GOAL_LINE = ("Jonathan's standing goal for the fleet (keep all five lane slots w
 SAFETY = ("redact_view.py", "scrub_known_secrets.py", "coop_scrubber.py", "secret-guard.py",   # tools_catalog.SAFETY: its fallback
           "ps_redacted.sh", "redact_process.py", "secret_scrubber.py", "output-scrubber.py")    # lines are a path and nothing else
 
-# Gmail in any case, but not the domain of an address (someone@gmail.com, mail.gmail.com). "Drive" only with its capital, or as Google's or
+# Gmail in any case, but not the domain of an address (someone@gmail.example.org, mail.gmail.com). "Drive" only with its capital, or as Google's or
 # a person's: "drive the browser" and "the C: drive" are other words.
 OWNER = r"(?:his|her|my|their|your|jonathan['’]s)(?:\s+own)?"
 PRODUCT = (r"(?:(?<![@.\w/-])(?i:gmail)(?!\w|\.com|_)|(?i:google\s+(?:drive|calendar))(?!\w)|(?<![\w/-])Drive(?![\w'’/-])"
