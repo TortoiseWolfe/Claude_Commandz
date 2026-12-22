@@ -3695,15 +3695,18 @@ console_gate() {
 # gate_dirs_record <name>: every folder asked for with --add-dir or --read-dir, one per line, for console_gate_start. The index row's own list
 # is shortened (ad_drop_covered drops the worktrees), so it cannot answer what a lane was given. The record sits beside the --deny lists, which
 # lanes are denied edits to, not in the lane's own folder, and is replaced by rename so a link left there is never written through. A lane
-# restarted or resumed with no record never gets one (what it was given before is unknown): it stays off the Console until it starts afresh.
+# restarted, resumed or started again the same day with no record never gets one (what it was given before is unknown): it stays off the Console.
 gate_dirs_file() {
   printf '%s/.claude/state/lanes/.deny/%s.gate-dirs' "$HOME" "$1"
 }
-# True on a restart or resume of lane <name> when it has an index row and no record.
+# True when this start continues lane <name> (restart, resume, or again on the day of its row, in the same hand-off folder) and it has no record.
 gate_dirs_unknown() {
-  local f
+  local f row
   f="$(gate_dirs_file "$1")"
-  { [ "${mode:-start}" = resume ] || [ "${restart_opt:-0}" = 1 ]; } && [ -n "$(index_row "$1")" ] && { [ ! -f "$f" ] || [ -L "$f" ]; }
+  [ ! -f "$f" ] || [ -L "$f" ] || return 1
+  row="$(index_row "$1")"
+  [ -n "$row" ] || return 1
+  [ "${mode:-start}" = resume ] || [ "${restart_opt:-0}" = 1 ] || [ "$(cut -f7 <<<"$row")" = "$HOME/.claude/state/lanes/$(date +%F)-$1/report.md" ]
 }
 gate_dirs_record() {
   local f t d
@@ -3725,7 +3728,7 @@ console_gate_start() {
   local -a a=(start --name "$1" --dir "$2" --prompt "$3") rec=()
   local old row d f
   if gate_dirs_unknown "$1"; then
-    echo "there is no record of the extra folders this lane was given before; start it afresh to use the Console"
+    echo "there is no record of the extra folders this lane was given before; a new lane name, or a new start on a later day, can use the Console"
     return 1
   fi
   row="$(index_row "$1")"

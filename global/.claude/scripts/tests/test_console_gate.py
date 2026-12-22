@@ -1,6 +1,7 @@
 """console_gate.py: which lanes may spend on the Console key. Each refusal is proved against the same lane that passes without it."""
 import json
 import os
+import time
 import re
 import shutil
 import subprocess
@@ -130,8 +131,14 @@ class Gate(unittest.TestCase):
             got = self.shell_functions('dry=0; add_dirs_new=(); read_dirs_new=(); restart_opt=%d; mode=%s; gate_dirs_record job\n' % how + ask % how)
             self.assertEqual(got[-1], "REFUSED", how)
             self.assertFalse(os.path.exists(record), "what it was given before is still unknown")
+        today = os.path.join(self.h, ".claude/state/lanes", time.strftime("%Y-%m-%d") + "-job", "report.md")
+        self.put("row", "\t".join(["-"] * 6 + [today] + ["-"] * 9) + "\n")
+        got = self.shell_functions('dry=0; add_dirs_new=(); read_dirs_new=(); gate_dirs_record job\n' + ask % (0, "start"))
+        self.assertEqual(got[-1], "REFUSED", "a second start the same day keeps the same hand-off folder")
+        self.assertFalse(os.path.exists(record))
+        self.put("row", "\t".join(["-"] * 16) + "\n")
         got = self.shell_functions('dry=0; add_dirs_new=(); read_dirs_new=(); gate_dirs_record job\n' + ask % (1, "start"))
-        self.assertNotIn("REFUSED", got, "a fresh start begins the record")
+        self.assertNotIn("REFUSED", got, "a start on a later day begins the record")
 
     def test_a_link_left_at_the_record_is_replaced_not_written_through(self):
         victim = self.put("victim", "keep\n")
