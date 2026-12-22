@@ -70,6 +70,22 @@ GH_PROGRAM = "gh"
 # The root-owned folder LOCK_DIR (issue 474) holds the two lists and this script once a person has locked them; with no such
 # folder at import the old home-folder paths stay in use. There is no environment variable for the folder.
 _LOCKED = os.path.isdir(LOCK_DIR)
+
+
+def _lock_problem():
+    """Why the locked folder cannot be trusted (issue 66), or None. It must belong to root and be closed to group and others."""
+    if not _LOCKED:
+        return None
+    try:
+        st = os.stat(LOCK_DIR)
+    except OSError as e:
+        return "%s cannot be read (%s)" % (LOCK_DIR, type(e).__name__)
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        return "%s is not owned by root or can be written by group or others, so the lists in it cannot be trusted" % LOCK_DIR
+    return None
+
+
+LOCK_UNSAFE = _lock_problem()
 OWN_REVIEW_PATH = LOCK_DIR + "/own-review-repos.txt" if _LOCKED else "~/.config/afa/own-review-repos.txt"
 MERGE_REPOS_PATH = LOCK_DIR + "/merge-repos.txt" if _LOCKED else "~/.config/afa/merge-repos.txt"
 STATE_DIR = "~/.claude/state"
@@ -124,6 +140,8 @@ def read_patterns(path, what):
 
 def check_repo(repo):
     """Refuse unless the repo is named on the list of repos we merge in, and is not on the own-review list. Both lists must exist."""
+    if LOCK_UNSAFE:
+        refuse("%s; a person with root fixes the folder first" % LOCK_UNSAFE)
     low = repo.lower()
     for pat in read_patterns(own_review_path(), "own-review list"):
         if fnmatch.fnmatchcase(low, pat.lower()):

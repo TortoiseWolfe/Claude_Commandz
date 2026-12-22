@@ -7951,6 +7951,8 @@ def _names_producer(seg):
         words = shlex.split(seg, posix=True)
     except ValueError:
         return False
+    if (len(words) >= 2 and words[0] == "git" and words[1] in ("ls-tree", "ls-files")):
+        return True  # issue 53: both print names of tracked files and never a file's content; no -C or -c before the word, so no other program is named
     if not words or words[0] not in NAMES_PRODUCERS or "=" in words[0]:
         return False
     return not (words[0] == "find" and any(FIND_ACTIONS.match(w) for w in words[1:]))
@@ -7997,6 +7999,76 @@ def _names_pattern_grep(seg):
     if len(rest) != 1 or rest[0] == "" or not all(NAME_GREP_FLAGS.match(w) for w in flags):
         return False
     return True
+
+
+# Issue 53: the flags a git grep may carry and still only search tracked text. None reads a pattern or a path from a file (-f, -e), opens an extra file (--no-index,
+# --untracked, -O, --open-files-in-pager) or runs a program; -A, -B and -C take a count as the next word, matched by NAME_GREP_CONTEXT.
+GIT_GREP_FLAGS = re.compile(r"^-[EFGivwxnhHqcIlLaP]+$|^-[EFGivwxnhHqcIlLaP]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|invert-match|line-number"
+                            r"|files-with-matches|count|quiet|no-color|full-name)$")
+_API_MODULE_NAME = re.compile(r"api-(key|token)-(?=\w)")
+
+
+def _git_grep_pattern_only(seg):
+    """Issue 53: True for a plain `git [-C dir] grep [safe flags] PATTERN [ref] [-- pathspec...]` whose credential-file word, if any, stands only inside the pattern
+    as the start of a longer name (api-key-rotation, a module in the repo). git grep prints the matching lines of tracked files; a name in its pattern is a search for
+    a name and reads no key file. The bare key word as the pattern, and any other word of the command (a ref, a path, the -C folder) that names a credential file,
+    leave the segment refused as before, and so does every shell sign outside single quotes (a substitution, redirect, glob, ~ or =) and every flag outside the list
+    (--no-index, -f, -O, -c config): none of those can be read as a name search."""
+    q = None
+    for c in seg:  # the quote walk of _names_pattern_grep: nothing is active inside single quotes, a sign anywhere else refuses
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c in "$`<>(){}\\":
+            return False
+        elif q is None and c in "*?[~=":
+            return False
+    if q:
+        return False
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    if len(words) < 3 or words[0] != "git":
+        return False
+    others, i = [], 1
+    if words[1] == "-C":
+        if len(words) < 5 or words[2].startswith("-"):
+            return False
+        others.append(words[2])
+        i = 3
+    if words[i] != "grep":
+        return False
+    pattern, after_dashes = None, False
+    k = i + 1
+    while k < len(words):
+        w = words[k]
+        if after_dashes:
+            others.append(w)
+        elif w == "--":
+            if pattern is None:
+                return False
+            after_dashes = True
+        elif NAME_GREP_CONTEXT.match(w):
+            if k + 1 >= len(words) or not re.fullmatch(r"\d{1,4}", words[k + 1]):
+                return False
+            k += 1
+        elif w.startswith("-"):
+            if not GIT_GREP_FLAGS.match(w):
+                return False
+        elif pattern is None:
+            pattern = w
+        else:
+            others.append(w)
+        k += 1
+    if not pattern:
+        return False
+    if any(sensitive_in(w, allow_throwaway=False) for w in others):
+        return False
+    return not sensitive_in(_API_MODULE_NAME.sub(lambda m: "api" + m.group(1) + "_", pattern), allow_throwaway=False)
 
 
 STDIN_FILTERS = {  # Claude_Commandz issue 351: filters that read standard input only, with the only flags each may carry
@@ -8666,6 +8738,10 @@ def prints_sensitive(cmd):
         # segment could make ls or grep run something else (security review of PR 268)
         if (k > 0 and all_ops[k] == "|" and len([s for s in all_segs if s.strip()]) == 2
                 and _names_producer(segs[k - 1]) and _names_pattern_grep(seg)):
+            continue
+        # issue 53: a git grep that searches for a module's name (api-key-rotation) prints lines of tracked files and reads no key file. Skipped only when
+        # nothing in the command can have made `git` another program (a function, alias, search-path change or a planted file: the same test the notes use)
+        if _git_grep_pattern_only(seg) and _names_cannot_change(cmd) and not _path_shadows_tool({"git"}):
             continue
         scan = seg if SHELL_C.search(seg) else blank_quotes(seg)
         if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):
