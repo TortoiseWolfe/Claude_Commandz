@@ -1134,7 +1134,7 @@ class HeldRows(unittest.TestCase):
 
     def test_held_rows_are_counted_as_held_not_as_waiting_on_a_person(self):
         # 18 Dec 2026: P1 read "0 ready, 13 waiting on a person" with every row owned by a lane; the page needs the held count to tell them apart
-        out = self.build_with(self.held_rows() + [dict(row("person-1", days=2), owner="Jonathan", next_step="Say yes")], [])
+        out = self.build_with(self.held_rows() + [dict(row("person-1", days=2), owner="hub", next_step="Say yes")], [])
         p1 = out["counts"]["P1"]
         self.assertEqual((p1["all"], p1["ready"], p1["held"]), (5, 1, 4))
 
@@ -1145,9 +1145,25 @@ class HeldRows(unittest.TestCase):
         self.assertNotIn("held", t)
         self.assertEqual(len(out["next_jobs"]), 1)
 
-    def test_a_person_owner_does_not_hold_a_row(self):
-        out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Decide")], [])
+    def test_the_hub_as_owner_does_not_hold_a_row(self):
+        out = self.build_with([dict(row("mine-1", days=2), owner="hub", next_step="Decide")], [])
         self.assertTrue(out["tickets"][0]["ready"])
+
+    # Issue 410, case 1 (21 Dec 2026): a row whose owner is Jonathan or Hatch was offered as a P1 filler job though no lane can do it.
+    def test_a_row_owned_by_jonathan_or_hatch_is_held_by_that_person_and_not_listed_as_a_job(self):
+        for owner in ("Jonathan", "jonathan", "Hatch", " HATCH "):
+            out = self.build_with([dict(row("mine-1", days=2), owner=owner, next_step="Talk to the client")], [])
+            t = out["tickets"][0]
+            self.assertFalse(t["ready"], owner)
+            self.assertTrue(t["held"], owner)
+            self.assertIn(owner.strip().capitalize(), t["held_why"])
+            self.assertEqual(out["next_jobs"], [], owner)
+            self.assertEqual(out["counts"]["P1"]["ready"], 0, owner)
+            self.assertEqual(out["counts"]["P1"]["held"], 1, owner)
+
+    def test_start_list_prints_nothing_when_the_only_dated_row_is_owned_by_jonathan(self):
+        out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Call them")], [])
+        self.assertEqual(out["next_jobs"], [])
 
 
 # Dated holds on issues: an issue is not ready when (a) an open deadline row references it,

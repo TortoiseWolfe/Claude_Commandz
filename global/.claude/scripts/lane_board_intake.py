@@ -1193,8 +1193,12 @@ WINDOW_PHRASE = re.compile(r"\b(?:production|co-?op|first|next|(?:mon|tues?|wedn
 def held_reason(row):
     """-> (who, why) for a dated row that no new lane may start, else ('', ''). 13 Dec 2026, issue 278: four rows that a lane already owned or
     that wait for a production window filled every free slot, so the ready tickets behind them never reached a lane. An owner other than
-    Jonathan, the hub or Hatch is a lane that already holds the row; the owners that are people stay startable by the hub's own list."""
+    Jonathan, the hub or Hatch is a lane that already holds the row. 21 Dec 2026, issue 410: a row owned by Jonathan or Hatch is held by that
+    person (the next step is theirs, no lane can do it); only the hub's own rows stay startable."""
     owner = str(row.get("owner", "")).strip()
+    if owner.lower() in ("jonathan", "hatch"):
+        name = owner.capitalize()
+        return name, "owned by " + name + ": the next step is theirs, no lane can take it"
     if owner and owner.lower() not in ("jonathan", "hub", "hatch"):
         name = re.sub(r"\s*\([^()]*\)\s*$", "", owner)
         return "lane " + name, "owned by lane " + name
