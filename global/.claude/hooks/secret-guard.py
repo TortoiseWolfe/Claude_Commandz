@@ -449,7 +449,20 @@ def _compares_the_real_claude_folder(text):
     return _compares_the_real_claude_folder_once(text)
 
 
+_QUOTED_GREP_PATTERN = re.compile(
+    r"(^|[;&|\n])([ \t]*(?:grep|egrep|fgrep|rg)(?:[ \t]+-[^\s\"'$`;|&<>()\\]*)*[ \t]+)"  # a grep at the head of its command, and its option words
+    r"(\"(?:[^\"$`\\]|\\[^$`])*\"|'[^']*')(?=[ \t]|$)")  # then a quoted pattern with no expansion in it: data, never run
+
+
+def _without_quoted_grep_patterns(text):
+    """`text` with the quoted pattern word of a plain grep (grep, egrep, fgrep, rg at the head of a command) replaced by PAT. 21 Dec 2026 (guard-328, item 3, hub refusal): the
+    pattern `"diff -r\\|cmp -r\\|diff .*X/.claude"` was cut at its own `\\|` and the last piece read as a compare of a glob. A grep never runs its pattern, so the words in it name no
+    compare. A pattern with a `$` or backtick in it, an unquoted pattern, and every file word and later command stay as written, so a read of a settings file still counts."""
+    return _QUOTED_GREP_PATTERN.sub(lambda m: m.group(1) + m.group(2) + "PAT", text)
+
+
 def _compares_the_real_claude_folder_once(text):
+    text = _without_quoted_grep_patterns(text)
     bare = _separators_are_bare(text)
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
@@ -484,10 +497,22 @@ def _compares_the_real_claude_folder_once(text):
                 if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and any(_word_is_real_claude_folder(j, recursive) or sensitive_in(j, allow_throwaway=False)
                                                                                     for j in (os.path.normpath(os.path.join(base, a.strip("'\""))), os.path.realpath(os.path.join(base, a.strip("'\""))))) for a in paths):
                     return True
-                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
+                # 21 Dec 2026 (guard-328, item 3): the substitution that counts is one among the compare's OWN operands (its error names a missing operand, and `diff a $(cat x)` reads x),
+                # not the one the compare itself sits in: `n=$(diff a.md b.md | wc -l)` has a `$(` in the segment, in front of the tool, and names no operand that is a substitution
+                operand_text = _text_after_compare_tool(seg, w, words[:i])
+                if "`" in operand_text or "$(" in operand_text or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
                     return True
                 break
     return False
+
+
+def _text_after_compare_tool(seg, tool_word, words_before):
+    """The text of seg after the comparing tool's own word (the n-th one, n counted from the words before it), so a `$(` or backtick in front of the tool (the substitution
+    the compare sits in) is not read as one among its operands. The whole segment when the word cannot be placed: fails closed."""
+    name = os.path.basename(tool_word.strip("'\""))
+    nth = sum(1 for x in words_before if os.path.basename(x.strip("'\"")) == name)
+    found = list(re.finditer(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", seg))
+    return seg[found[nth].end():] if nth < len(found) else seg
 
 
 def _variable_then_a_file_name(word):

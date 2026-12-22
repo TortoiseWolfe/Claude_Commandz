@@ -1,0 +1,1 @@
+{"id": "g3b-diff-count-substitution-allow", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "[ $(diff a.md b.md | grep -c '^[<>]') -eq 2 ] && echo ok"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "allow", "why": "the same count of changed lines, alone", "issue": null}

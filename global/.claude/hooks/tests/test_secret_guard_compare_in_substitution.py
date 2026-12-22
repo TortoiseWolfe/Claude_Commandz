@@ -1,0 +1,67 @@
+"""test_secret_guard_compare_in_substitution.py: direct tests of secret-guard's prints_sensitive on a diff or cmp (guard-328, item 3).
+
+Use when: you change how rule B reads a diff or cmp. The corpus (test_guard_corpus.py) proves the whole hook with the co-op re-scope; these prove the compare reading on its own,
+the same on any machine: (1) a compare that sits INSIDE `$( )` (to count changed lines) is not refused for that `$(`, (2) the words of a grep pattern are data, (3) a compare
+whose own operands hold a substitution, name the settings file or name the real .claude folder is still read.
+"""
+import importlib.util
+import os
+from pathlib import Path
+
+import pytest
+
+HOOK = Path(__file__).resolve().parents[1] / "secret-guard.py"
+_spec = importlib.util.spec_from_file_location("secret_guard_under_test_cmpsub", HOOK)
+sg = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sg)
+
+HOME = os.path.expanduser("~")
+SETTINGS = os.path.join(HOME, ".claude", "settings.json")  # built here, never typed inline
+CLAUDE = os.path.join(HOME, ".claude")
+
+
+@pytest.mark.parametrize("cmd", [
+    "n=$(diff a.md b.md | wc -l); echo $n",
+    "n=$(diff a.md b.md)",
+    "[ $(diff a.md b.md | grep -c '^[<>]') -eq 2 ] && echo ok",
+    "if [ $(diff a.md b.md | wc -l) -eq 2 ]; then echo ok; fi",
+    "echo $(cmp a.md b.md)",
+    "n=$(cmp a.md b.md | wc -l); echo $n",
+    "echo `diff a.md b.md | wc -l`",
+    # the words of a grep pattern are data, even when the pattern holds a | that cuts it into pieces that start with diff
+    'grep -ln "diff -r\\|cmp -r\\|diff .*/x/.claude" cases/*.json | head',
+    "grep -c 'diff -r' cases/*.json",
+    'egrep "diff|cmp" notes.txt',
+    "rg -n 'diff .*x' notes.txt | head",
+])
+def test_a_compare_inside_a_substitution_or_a_grep_pattern_is_not_read(cmd):
+    assert not sg.prints_sensitive(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "n=$(diff %s b.md | wc -l); echo $n" % SETTINGS,  # the settings file itself, inside $( )
+    "n=$(diff b.md %s | wc -l)" % SETTINGS,
+    "n=$(diff a.md $(cat %s) | wc -l); echo $n" % SETTINGS,  # a substitution among the compare's own operands
+    "n=$(diff a.md `cat %s`)" % SETTINGS,
+    "n=$(diff -r %s /tmp/x | wc -l); echo $n" % CLAUDE,  # the real folder, walked into by a recursive compare
+    "echo $(diff a.md b.md) $(diff c.md $(cat %s))" % SETTINGS,  # the second compare of the command
+    "n=$(cmp -l %s b.md | wc -l)" % SETTINGS,
+    "diff %s b.md" % SETTINGS,  # not in a substitution at all
+    # a grep ahead of it does not hide a real compare after it
+    'grep -c "diff a b" notes.txt; diff %s b.md' % SETTINGS,
+    "grep -c 'diff' notes.txt | wc -l; diff -r %s /tmp/x" % CLAUDE,
+    # a pattern with an expansion in it is not blanked: it is run
+    'grep "$(diff a.md %s)" notes.txt' % SETTINGS,
+])
+def test_a_compare_that_reads_the_settings_file_or_the_real_folder_is_still_read(cmd):
+    assert sg.prints_sensitive(cmd)
+
+
+def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern():
+    f = sg._without_quoted_grep_patterns
+    assert f('grep -c "diff a b" notes.txt') == "grep -c PAT notes.txt"
+    assert f("echo hi | grep 'x|y' f") == "echo hi | grep PAT f"
+    assert f('grep "$(date)" f') == 'grep "$(date)" f'  # an expansion: kept as written
+    assert f("grep `echo x` f") == "grep `echo x` f"
+    assert f('echo "diff a b"') == 'echo "diff a b"'  # not a grep
+    assert f("cat grep 'diff a b'") == "cat grep 'diff a b'"  # grep is an argument here, not the command

@@ -1,0 +1,1 @@
+{"id": "g3b-diff-real-folder-in-substitution-refuse", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "n=$(diff -r __HOME__/.claude /tmp/x | wc -l); echo $n"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "a recursive compare of the real .claude folder inside $( ) stays refused", "issue": null}
