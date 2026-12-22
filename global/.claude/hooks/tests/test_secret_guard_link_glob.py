@@ -76,6 +76,18 @@ _spec.loader.exec_module(sg)
     "ln -s ~ q; cd work/q*; cat .c*/a*/g*/t*",
     "ln -s ~ q; cd {q,r}; cat .c*/a*/g*/t*",
     "ln -s ~ q; pushd -n q; cat .c*/a*/g*/t*",
+    # third round: the cd and the glob in different words, a redirection before the folder, `..` after a link, a variable or brace spelling of the link in a glob word
+    "ln -s ~ q; eval 'cd q'; cat .c*/a*/g*/t*",
+    "ln -s ~ q; bash -c 'cd q' ; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd >/dev/null q; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd 2>/dev/null q; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd q/..; cat q/.c*/a*/g*/t*",
+    "ln -s ~ q; cd work/../q; cat .c*/a*/g*/t*",
+    "ln -s ~/.config q; cd q/../afa; cat g*/t*",
+    "ln -s ~ q; X=q; cat $X/.c*/a*/g*/t*",
+    "ln -s ~ q; cat {q,r}/.c*/a*/g*/t*",
+    "ln -s ~ q; cat /tmp/{q,r}/.c*/a*/g*/t*",
+    "ln -s ~ q; cat /tmp/$X/.c*/a*/g*/t*",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True

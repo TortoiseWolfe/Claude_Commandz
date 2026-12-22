@@ -7478,12 +7478,13 @@ def _link_word_globs(w, name):
     comps = w.split("/")
     if w[0] in "/~$":
         # an absolute, ~ or $VAR (the working folder as $PWD/q/*/...) word: only a named link counts, found as any folder part of it (security review of PR 578)
-        return name is None or any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[1:])  # (a name that could not be placed: any glob word counts)
+        first = [comps[0]] if comps[0].startswith("$") and comps[0].strip("${}") not in ("PWD", "HOME") else []  # (a variable that may hold the name: X=q; $X/.c*)
+        return name is None or any(_part_may_be(c, name) for c in first + comps[1:])  # (a name that could not be placed: any glob word counts)
     while comps and comps[0] == ".":
         comps.pop(0)  # ./q/*/.. is q/*/..
     if not comps:
         return False
-    return name is None or any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[:-1])
+    return name is None or any(_part_may_be(c, name) for c in comps[:-1])
 
 
 def _link_name(name):
@@ -7495,12 +7496,16 @@ def _link_name(name):
     return n
 
 
+def _part_may_be(part, name):
+    """Issue 55: True when one folder part of a word may be the link called name: it is the name, a glob that matches it, or it holds a variable, a substitution or a brace."""
+    return part == name or bool(re.search(r"[$`{]", part)) or (bool(re.search(r"[*?\[]", part)) and fnmatch.fnmatchcase(name, part))
+
+
 def _cd_target_may_be(target, name):
     """Issue 55: True when a cd to target may go into the link called name: a part of the target (after ./, .. and a trailing /. are folded away) is the name or a glob that
     matches it, or the target cannot be placed (a variable, a substitution or a brace)."""
-    if re.search(r"[$`{]", target):
-        return True
-    return any(c == name or fnmatch.fnmatchcase(name, c) for c in os.path.normpath(target).split("/"))
+    # the parts as written, with `..` NOT folded: q/.. through a link goes where the link's target goes, so any target that passes through the name counts
+    return any(_part_may_be(c, name) for c in target.split("/") if c and c != ".")
 
 
 def _word_pieces(w):
@@ -7592,13 +7597,15 @@ def _link_made_then_glob(cmd):
                 if any(_link_word_globs(p, name) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
                     return True
                 # (blind review of PR 578, second round: a quoted program that holds a cd and a glob word is read as going into the link, since its inner words are not parsed here)
-                if re.search(r"\s", w) and re.search(r"(?<![\w./-])(?:cd|pushd)(?![\w-])", w) and re.search(r"[*?\[]", w):
-                    return True
+                if (re.search(r"\s", w) and re.search(r"(?<![\w./-])(?:cd|pushd)(?![\w-])", w)
+                        and any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later)):
+                    return True  # (the glob may sit in the same quoted program or in a later word: eval 'cd q'; cat a*/g*)
                 if w in ("cd", "pushd"):
                     t = j + 1
                     while t < len(words) and words[t].startswith("-") and words[t] != "-":
                         t += 1  # cd -P q, cd -- q, pushd -n q: the options are not the folder
-                    if t < len(words) and (name is None or _cd_target_may_be(words[t], name)):
+                    # (every word after the options is looked at, so a redirection before the folder, cd >/dev/null q, does not hide it)
+                    if t < len(words) and (name is None or any(_cd_target_may_be(x, name) for x in words[t:] if x not in ("&&", "||"))):
                         if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
                             return True
     return False
