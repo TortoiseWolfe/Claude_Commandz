@@ -458,7 +458,36 @@ def _without_quoted_grep_patterns(text):
     """`text` with the quoted pattern word of a plain grep (grep, egrep, fgrep, rg at the head of a command) replaced by PAT. 21 Dec 2026 (guard-328, item 3, hub refusal): the
     pattern `"diff -r\\|cmp -r\\|diff .*X/.claude"` was cut at its own `\\|` and the last piece read as a compare of a glob. A grep never runs its pattern, so the words in it name no
     compare. A pattern with a `$` or backtick in it, an unquoted pattern, and every file word and later command stay as written, so a read of a settings file still counts."""
-    return _QUOTED_GREP_PATTERN.sub(lambda m: m.group(1) + m.group(2) + "PAT", text)
+    # Security review of the first version of this helper (21 Dec 2026): (1) a grep word INSIDE an earlier quoted string (`echo "; grep "; diff -r ~/.claude x; echo " "`) is not a command,
+    # and its "pattern" reaches the real diff behind it, so a match counts only when the text before the grep word closes all its quotes (a backslash skips the next character outside
+    # single quotes); an apostrophe in a comment or heredoc prose leaves a quote open and so keeps the text as written. (2) Anything that could make `grep` another command (a function,
+    # an alias, a trap, eval, source, hash, enable, a PATH change) keeps the text as written.
+    if re.search(r"(^|[\s;|&(`])(function|alias|unalias|trap|eval|source|hash|enable|builtin|command)(?=[\s;|&)`]|$)|\w\s*\(\s*\)|\bPATH\s*\+?=", text):
+        return text
+
+    def outside_quotes(prefix):
+        q, i = "", 0
+        while i < len(prefix):
+            c = prefix[i]
+            if q:
+                if c == q:
+                    q = ""
+                elif c == "\\" and q == '"':
+                    i += 1
+            elif c == "\\":
+                i += 1
+            elif c in "\"'":
+                q = c
+            i += 1
+        return not q
+
+    out, last = [], 0
+    for m in _QUOTED_GREP_PATTERN.finditer(text):
+        if outside_quotes(text[:m.start(2)]):
+            out.append(text[last:m.start(3)] + "PAT")
+            last = m.end(3)
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _compares_the_real_claude_folder_once(text):

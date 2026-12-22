@@ -52,6 +52,14 @@ def test_a_compare_inside_a_substitution_or_a_grep_pattern_is_not_read(cmd):
     "grep -c 'diff' notes.txt | wc -l; diff -r %s /tmp/x" % CLAUDE,
     # a pattern with an expansion in it is not blanked: it is run
     'grep "$(diff a.md %s)" notes.txt' % SETTINGS,
+    # security review of the first version: a grep word inside an earlier quoted string is not a command, and its "pattern" must not swallow the real diff behind it
+    'echo "; grep "; diff -r %s /tmp/x; echo " "' % CLAUDE,
+    "echo '; grep '; diff -r %s /tmp/x; echo ' '" % CLAUDE,
+    'echo "; grep "; diff %s b.md; echo " "' % SETTINGS,
+    # grep made into another command first
+    'grep() { diff "$@"; }; grep "x" %s b.md' % SETTINGS,
+    'alias grep=diff; grep "x" %s b.md' % SETTINGS,
+    'PATH=/tmp/x:$PATH grep "x" notes.txt; diff %s b.md' % SETTINGS,
 ])
 def test_a_compare_that_reads_the_settings_file_or_the_real_folder_is_still_read(cmd):
     assert sg.prints_sensitive(cmd)
@@ -65,3 +73,7 @@ def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern():
     assert f("grep `echo x` f") == "grep `echo x` f"
     assert f('echo "diff a b"') == 'echo "diff a b"'  # not a grep
     assert f("cat grep 'diff a b'") == "cat grep 'diff a b'"  # grep is an argument here, not the command
+    assert f('echo "; grep "; diff x y; echo " "') == 'echo "; grep "; diff x y; echo " "'  # the grep word is inside a quote: not blanked
+    assert f("echo 'it'; grep \"diff\" f") == "echo 'it'; grep PAT f"  # earlier quotes that close: still blanked
+    assert f('grep() { :; }; grep "diff" f') == 'grep() { :; }; grep "diff" f'  # a function: kept as written
+    assert f('alias grep=x; grep "diff" f') == 'alias grep=x; grep "diff" f'
