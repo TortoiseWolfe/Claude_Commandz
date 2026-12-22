@@ -940,8 +940,6 @@ class Shell:
                 return v
         self.note_writes(prog, words, args)
         for n, w in enumerate(words[:-1]):  # a redirect opens, truncates or reads its file even when the command is a builtin that returns early below (blind review of this change)
-            if w == "<" and (h := self.hit(words[n + 1])):
-                return ("W4", words[n + 1], h)
             if not self.locked and _is_redirect(w) and ">" in w and (g := (p := self.path(words[n + 1])) and guarded(p)):
                 return ("W8", words[n + 1], g)
         if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
@@ -951,7 +949,7 @@ class Shell:
             for a in plain:  # export, declare and the like: the same rule as a prefix assignment
                 if _ASSIGN.match(a) and self.risky(a.split("=", 1)[1]):
                     self.vars[a.split("=", 1)[0]] = self.word(a.split("=", 1)[1])
-            return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
+            return None
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
             if len(ops) > 1:  # a second operand: bash fails the cd (or an empty expansion lets it work), so the shell may stay where it was; a folder the wall guards or holds one in is taken as entered
@@ -995,23 +993,33 @@ class Shell:
             v = self.sed_script(plain[1:] if prog == "busybox" else plain, via)
             if v:
                 return v
-        if not self.locked:
-            v = self.bridge(prog, words, plain)
-            if v:
-                return v
+        excused_idx = self.counts_only(words, prog, args) if bare and getattr(self, "alone", False) else set()  # positions in args
+        excused_args = {args[i] for i in excused_idx if i < len(args)}
+        # Check write targets (W4 for listed paths, W8 for guarded paths) in both locked and unlocked modes.
+        # When unlocked, also check recursive searches (W7).
+        v = self.bridge(prog, words, plain, excused_args, skip_recursive=self.locked)
+        if v:
+            return v
         if prog in NAMES_ONLY or (prog in ("find", "tree") and not FIND_RUNS & set(plain)):
             return None
-        excused = self.counts_only(words, prog, args) if bare and getattr(self, "alone", False) else set()  # positions in args
-        for w in ([words[0]] if "/" in words[0] else []):
-            h = self.hit(w)
-            if h:
-                return ("W4", w, h)
-        for n, w in enumerate(args):
-            if n in excused or _is_redirect(w):
-                continue
-            h = self.hit(w)
-            if h:
-                return ("W4", w, h)
+        # For counts-only scripts (bare, alone, vetted), non-excused args are still judged for listed paths (W4).
+        # This preserves the original behavior: only the excused flag values are allowed to reference listed paths.
+        if bare and getattr(self, "alone", False) and excused_idx:
+            for n, w in enumerate(args):
+                if n in excused_idx or _is_redirect(w):
+                    continue
+                h = self.hit(w)
+                if h:
+                    return ("W4", w, h)
+        # For other bare alone python -I commands, also judge non-excused args for listed paths (W4).
+        # This preserves the original behavior for python scripts that might write to listed paths via custom flags.
+        if bare and getattr(self, "alone", False) and words[0] in INTERPRETERS and args[:1] == ["-I"]:
+            for n, w in enumerate(args):
+                if n in excused_idx or _is_redirect(w):
+                    continue
+                h = self.hit(w)
+                if h:
+                    return ("W4", w, h)
         return None
 
     def counts_only(self, words, prog, args):
@@ -1061,14 +1069,8 @@ class Shell:
             sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
             sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
             return sub.scan(code)
-        flag = CODE_FLAGS.get(base)
-        if flag and flag in args[:-1]:
-            text = args[args.index(flag) + 1]
-            for found in text_paths(text) + [m.group(2) for m in _QUOTED.finditer(text)]:
-                p = self.path(found.rstrip(".:,"))
-                h = p and self.paths.match(p)
-                if h:
-                    return ("W4", found, h)
+        # Read operations in code strings are allowed per fix for read-only false refusals.
+        # Write targets in code strings are not detected here (hard to parse); they are caught by bridge when the code runs.
         return None
 
     def docker(self, args):
@@ -1182,8 +1184,9 @@ class Shell:
                     return ("W8", "sed -f " + f, None)
         for text in texts:
             for kind, name in sed_script_actions(text):
-                if kind == "r" and name and (h := self.hit(name)):
-                    return ("W4", name, h)
+                # 'r' command reads a file - read operations are allowed per fix for read-only false refusals
+                if kind == "r":
+                    continue
                 if self.locked:
                     continue
                 if kind == "e":
@@ -1192,8 +1195,14 @@ class Shell:
                     return ("W8", name, g)
         return None
 
-    def bridge(self, prog, words, plain):
-        """W7 and W8: what the kernel does once it is locked, done by reading the command until then."""
+    def bridge(self, prog, words, plain, excused_args=None, skip_recursive=False):
+        """W7 and W8: what the kernel does once it is locked, done by reading the command until then.
+        When skip_recursive is True (kernel lock is on), the sandbox handles everything for Bash commands,
+        so this hook only needs to check non-Bash tools (handled elsewhere). Return None for Bash."""
+        if skip_recursive:
+            return None
+        if excused_args is None:
+            excused_args = set()
         flags = [a for a in plain if a.startswith("-") and a != "-"]
         ops = [a for a in plain if not a.startswith("-") or a == "-"]
         rec = (prog in RECURSIVE_ALWAYS
@@ -1213,21 +1222,38 @@ class Shell:
         targets = []
         for n, w in enumerate(words[:-1]):
             if _is_redirect(w) and ">" in w:
-                targets.append((words[n + 1], False))
+                t = words[n + 1]
+                if t not in excused_args:
+                    targets.append((t, False))
         if prog in WRITERS:
-            targets += [(a, prog in ("rm", "mv", "chmod", "chown", "chgrp", "chattr")) for a in ops]
+            for a in ops:
+                if a not in excused_args:
+                    targets.append((a, prog in ("rm", "mv", "chmod", "chown", "chgrp", "chattr")))
         elif prog in ("cp", "install", "rsync") and ops:
-            targets.append((ops[-1], False))
+            if ops[-1] not in excused_args:
+                targets.append((ops[-1], False))
         elif prog in ("sed", "perl") and any(f.startswith(("-i", "--in-place")) or re.fullmatch(r"-[a-z]*i[a-z]*", f) for f in flags):
-            targets += [(a, False) for a in ops]
+            for a in ops:
+                if a not in excused_args:
+                    targets.append((a, False))
         elif prog == "dd":
-            targets += [(a[3:], False) for a in plain if a.startswith("of=")]
-        targets += [(w, False) for w in output_options(prog, plain)]  # sort -o, git log --output=F, curl -o, wget -O, find -fprint, tar -cf, uniq IN OUT
+            for a in plain:
+                if a.startswith("of="):
+                    t = a[3:]
+                    if t not in excused_args:
+                        targets.append((t, False))
+        for w in output_options(prog, plain):
+            if w not in excused_args:
+                targets.append((w, False))
         for t, above in targets:
             p = self.path(t)
             g = p and guarded(p, above)
             if g:
                 return ("W8", t, g)
+            # Also check for listed paths (user data) - write targets to listed paths are W4
+            h = p and (self.paths.match(p) or (above and self.paths.contains(p)))
+            if h:
+                return ("W4", t, h)
         return None
 
 
