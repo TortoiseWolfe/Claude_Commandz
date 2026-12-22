@@ -239,6 +239,29 @@ assert_eq "$run_rc" 97 'the command ends with the wrapper refusal code'
 assert_eq "$(head -1 "$LDIR/report.md")" 'FAILED exit 97 | the engine never started: the secret wrapper refused it (lane_hide_secrets: no secret file for NOPE; the lane is not started)' 'a wrapper start failure leaves a FAILED report.md'
 assert_contains "$(cat "$LDIR/out.log")" 'lane_hide_secrets: no secret file for NOPE' "the wrapper's error line is in out.log"
 
+# Out of the wrapper, out.log is untrusted: the engine can write the hand-off folder. A link, a pipe or a second hard link in its place is never followed,
+# neither by the helper (read) nor by the exit line lane.sh appends. Made-up files only.
+printf 'made-up-private-line\n' >"$TMP/private.txt"
+rm -f "$H/report.md" "$H/out.log"; ln -s "$TMP/private.txt" "$H/out.log"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 1 agy "$STATE"
+assert_eq "$(cat "$H/report.md")" 'FAILED exit 1 | no output' 'an out.log that is a link is read as no output'
+rm -f "$H/report.md" "$H/out.log"; ln "$TMP/private.txt" "$H/out.log"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 1 agy "$STATE"
+assert_eq "$(cat "$H/report.md")" 'FAILED exit 1 | no output' 'an out.log with a second hard link is read as no output'
+rm -f "$H/report.md" "$H/out.log"; mkfifo "$H/out.log"
+timeout 20 python3 -I "$HELPER" "$H/report.md" "$H/out.log" 1 agy "$STATE" || fail 'a pipe in place of out.log must not hang the helper'
+assert_eq "$(cat "$H/report.md")" 'FAILED exit 1 | no output' 'an out.log that is a pipe is read as no output'
+rm -f "$H/report.md" "$H/out.log"
+# The exit line: run the tail of the real command with out.log swapped for a link to a made-up file.
+run_cmd="${words[4]}"; post="; lane_rc=${run_cmd#*"; lane_rc="}"
+printf 'keep\n' >"$TMP/victim.txt"; rm -f "$LDIR/report.md" "$LDIR/out.log"; ln -s "$TMP/victim.txt" "$LDIR/out.log"
+HOME="$HOME_T" PATH="$BIN:$PATH" bash -c "(exit 3)$post" >/dev/null 2>&1 || true
+assert_eq "$(cat "$TMP/victim.txt")" keep 'the exit line is not appended through a link in place of out.log'
+rm -f "$LDIR/out.log" "$LDIR/report.md"; printf 'engine said hi\n' >"$LDIR/out.log"
+HOME="$HOME_T" PATH="$BIN:$PATH" bash -c "(exit 3)$post" >/dev/null 2>&1 || true
+assert_contains "$(cat "$LDIR/out.log")" 'exit 3' 'the exit line is still appended to a plain out.log'
+rm -f "$LDIR/report.md"
+
 # Gap 5: the quota marker lives in the user's state folder, which the write scope makes read-only. Run inside the scope the helper cannot write it; run after
 # the wrapper, as lane.sh now does, it can. (A stand-in engine that prints a quota error; made-up folders only.)
 if unshare -Urm true 2>/dev/null && command -v setpriv >/dev/null; then

@@ -3927,9 +3927,11 @@ if [ "$engine" != claude ]; then
   # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), a local run that exits 0 without
   # a model-written report gets BLOCKED (not DONE), the helper runs on every exit and never touches a report the engine wrote, and an engine that
   # says it is out of quota with a reset time is refused at the next start until then (#234: agy sat dead for 70 minutes unnoticed).
+  # Out of the wrapper, out.log is untrusted (the engine can write the hand-off folder and may have swapped it for a link, a pipe or a hard link to a
+  # file it could not write): the exit line is appended only to a missing file or a plain one with a single name, and the helper reads it the same way.
   # Issue 74: kept apart from the engine command. In a container run it still ends the command; behind the wrapper it is added after the wrapper (below), so the
   # helper runs outside the write scope and also when the wrapper itself refuses to start.
-  lane_post="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" >>$out_cmd; python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") $(printf %q "$dir"); lane_fr=\$?; [ \"\$lane_rc\" = 0 ] && [ \"\$lane_fr\" = 70 ] && lane_rc=70"
+  lane_post="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" | { [ -L $out_cmd ] || { [ -e $out_cmd ] && [ ! -f $out_cmd ]; } || [ \"\$(stat -c %h $out_cmd 2>/dev/null)\" -gt 1 ] 2>/dev/null || cat >>$out_cmd; }; python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") $(printf %q "$dir"); lane_fr=\$?; [ \"\$lane_rc\" = 0 ] && [ \"\$lane_fr\" = 70 ] && lane_rc=70"
   [ "$container_run" != 1 ] || cmd+="$lane_post; exit \"\$lane_rc\""
   # Issue 540 (6 Dec 2026): the helper answers 70 when an engine that exited 0 shows the "setting up uid map" sandbox failure in out.log, or Codex
   # left no report.md; the lane then ends with 70 instead of passing as a clean exit with nothing written. Any other helper answer is ignored, as before.
