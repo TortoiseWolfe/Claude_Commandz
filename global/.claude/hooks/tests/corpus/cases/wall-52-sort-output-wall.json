@@ -1,0 +1,1 @@
+{"id": "wall-52-sort-output-wall", "source": "issue 52, 21 Dec 2026 (third round)", "tool": "Bash", "tool_input": {"command": "sort -o __HOME__/.claude/no-ai-wall/x in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "sort -o writes the file it names: a program's output option is read like a redirect.", "issue": 52}

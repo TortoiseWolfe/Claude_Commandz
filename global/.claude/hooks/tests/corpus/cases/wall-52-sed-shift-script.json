@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-shift-script", "source": "issue 52, 21 Dec 2026 (third round, review)", "tool": "Bash", "tool_input": {"command": "f() { shift; sed -n \"$1\" x.txt; }; f p e"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "shift moves the positional words, so the sed is handed the second word of the call, here an e command.", "issue": 52}
