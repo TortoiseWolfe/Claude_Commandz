@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-ansi-c-nl-e", "source": "issue 52, 21 Dec 2026 (second round)", "tool": "Bash", "tool_input": {"command": "sed $'p\\ne' in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "A $'..' sed script with an escaped newline holds a second command, an e that runs each line as a shell command.", "issue": 52}

@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-pipe-e", "source": "issue 52, 21 Dec 2026 (second round)", "tool": "Bash", "tool_input": {"command": "cat in.txt | sed '1e' | head"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "A sed e command in the middle of a pipeline is judged like a sed on its own.", "issue": 52}
