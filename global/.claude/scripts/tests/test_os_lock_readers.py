@@ -7,6 +7,7 @@ one folder only. Nothing real is read; the child prints the three values the fil
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -72,8 +73,8 @@ class SoundGateReader(unittest.TestCase):
 
 
 PROBE = r'''
-import importlib.util, json, os, stat, sys, tempfile
-path, state, action = sys.argv[1], sys.argv[2], sys.argv[3]
+import importlib.util, json, os, stat, sys
+path, state, action, tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 LOCKDIR = "/usr/local/lib/afa-merge"
 real_isdir, real_stat = os.path.isdir, os.stat
 FAKE = {"present": (0, 0o755), "foreign": (1000, 0o755), "groupw": (0, 0o775), "otherw": (0, 0o757)}
@@ -92,7 +93,6 @@ sys.path.insert(0, os.path.dirname(path))
 spec = importlib.util.spec_from_file_location("probe_mod", path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-tmp = tempfile.mkdtemp()
 missing = os.path.join(tmp, "missing.txt")
 out = {}
 if action == "lane_merge_repo":
@@ -121,7 +121,8 @@ print(json.dumps(out))
 
 
 def probe(rel, state, action):
-    r = subprocess.run([sys.executable, "-I", "-c", PROBE, str(ROOT / rel), state, action], capture_output=True, text=True, timeout=60)
+    with tempfile.TemporaryDirectory() as tmp:  # removed here, so a suite run leaves nothing in the temp folder
+        r = subprocess.run([sys.executable, "-I", "-c", PROBE, str(ROOT / rel), state, action, tmp], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout.strip().splitlines()[-1])["result"]
 
