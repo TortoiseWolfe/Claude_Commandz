@@ -113,6 +113,14 @@ _spec.loader.exec_module(sg)
     "ln -s ~ q; cat @(q|r)/.c*/a*/g*/t*",
     "ln -s ~ q; cd @(q|r); cat .c*/a*/g*/t*",
     "ln -s ~ q; cd q; cat @(.c*)/a*/g*/t*",  # the glob after the cd is an extglob group
+    # sixth round: a quoted redirect character in the name, a bare cd with a redirection, ~+ ~- ~N and OLDPWD
+    "ln -s ~ 'q>r'; cat 'q>r'/.c*/a*/g*/t*",
+    "ln -s ~ q; HOME=q; cd >/dev/null; cat .c*/a*/g*/t*",
+    "ln -s ~ q; HOME=q; cd 2>/dev/null; cat .c*/a*/g*/t*",
+    "ln -s ~ q; HOME=q; cd>/dev/null; cat .c*/a*/g*/t*",
+    "ln -s ~ q; OLDPWD=q; cat ~-/.c*/a*/g*/t*",
+    "ln -s ~ q; OLDPWD=q; cd -; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cat ~+/q/.c*/a*/g*/t*",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True

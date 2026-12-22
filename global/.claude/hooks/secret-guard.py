@@ -7478,15 +7478,15 @@ def _link_word_globs(w, name, assigns=False):
     """Issue 55: True when the word w starts with the name of a link made by the same call (name None: any name) and has a glob character in it, as q/*/a*/g* does for q.
     assigns: the call sets PWD or HOME itself, so $PWD, $HOME and ~ may hold the link's name (security review, fourth and fifth rounds)."""
     # a redirection glued on, in front or behind another word (cat <q/.c*/a*/g*/t*, cat 0<q/.c*/a*, cat<q/.c*/a*): every piece between the operators is read
-    return any(_link_word_glob_piece(p, name, assigns) for p in re.split(r"\d*[<>]+&?", w or ""))
+    return any(_link_word_glob_piece(p, name, assigns) for p in [w or ""] + re.split(r"\d*[<>]+&?", w or ""))
 
 
 def _link_word_glob_piece(w, name, assigns):
     if not w or w[0] == "-" or "/" not in w or not _GLOB_CH.search(w):
         return False
     comps = w.split("/")
-    if assigns and w[0] == "~":
-        return True  # (HOME=q; cat ~/.c*/a*: the tilde is the link)
+    if (assigns and w[0] == "~") or re.match(r"~[+\-\d]", w):
+        return True  # (HOME=q; cat ~/.c*/a*: the tilde is the link; ~+ ~- ~N are the working, the old and a stacked folder, which text cannot place)
     if w[0] in "/~$":
         # an absolute, ~ or $VAR (the working folder as $PWD/q/*/...) word: only a named link counts, found as any folder part of it (security review of PR 578)
         first = [comps[0]] if comps[0].startswith("$") and (assigns or comps[0].strip("${}") not in ("PWD", "HOME")) else []  # (a variable that may hold the name: X=q; $X/.c*)
@@ -7502,7 +7502,7 @@ def _link_name(name):
     """Issue 55 (blind review of PR 578): the name a later word walks through: the last part of the written name (./q is q, /tmp/q is q, a/b/q is q). A last part that holds a
     variable, a substitution, a glob character, a brace, a ~ or a backslash cannot be placed, so the name is None: any glob word after it counts, absolute ones too."""
     n = os.path.basename(name.rstrip("/"))
-    if not n or n in (".", "..") or re.search(r"[$`*?\[{}\\~]", n):
+    if not n or n in (".", "..") or re.search(r"[$`*?\[{}\\~<>]", n):
         return None
     return n
 
@@ -7551,7 +7551,7 @@ def _link_made_then_glob(cmd, _assigns=None):
         return True
     if _assigns is None:
         # (fourth review round: $PWD and $HOME are the real folders only while the call never sets them: PWD=q, export HOME=q, declare PWD=q, read PWD, printf -v HOME, for PWD in q)
-        _assigns = bool(re.search(r"(?<![\w$])(?:PWD|HOME)\s*\+?=|(?<![\w$])(?:read|declare|typeset|export|local|readonly|printf|for|unset|getopts|mapfile|readarray)\b[^;|&\n]*(?<![\w])(?:PWD|HOME)\b", cmd))
+        _assigns = bool(re.search(r"(?<![\w$])(?:PWD|OLDPWD|HOME)\s*\+?=|(?<![\w$])(?:read|declare|typeset|export|local|readonly|printf|for|unset|getopts|mapfile|readarray)\b[^;|&\n]*(?<![\w])(?:PWD|OLDPWD|HOME|DIRSTACK)\b", cmd))
     folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
     makers = []  # (segment index, link name or None, wanted: True when the target reaches the folder or cannot be told)
     parsed = []
@@ -7617,13 +7617,13 @@ def _link_made_then_glob(cmd, _assigns=None):
                 if (re.search(r"\s", w) and re.search(r"(?<![\w./-])(?:cd|pushd)(?![\w-])", w)
                         and any(_GLOB_CH.search(x) for later in parsed[k + 1:] for x in later)):
                     return True  # (the glob may sit in the same quoted program or in a later word: eval 'cd q'; cat a*/g*)
-                if w in ("cd", "pushd"):
+                if re.split(r"\d*[<>]", w)[0] in ("cd", "pushd"):  # (cd>/dev/null, cd 2>/dev/null: a redirection glued on the word)
                     t = j + 1
                     while t < len(words) and words[t].startswith("-") and words[t] != "-":
                         t += 1  # cd -P q, cd -- q, pushd -n q: the options are not the folder
                     # (every word after the options is looked at, so a redirection before the folder, cd >/dev/null q, does not hide it)
                     # (a bare cd, or cd ~, goes to HOME: the link when the call sets HOME; fifth review round)
-                    if (_assigns and (t >= len(words) or any(x.startswith("~") for x in words[t:]))) or t < len(words) and (name is None or any(_cd_target_may_be(x, name) for x in words[t:] if x not in ("&&", "||"))):
+                    if _assigns or t < len(words) and (name is None or any(_cd_target_may_be(x, name) for x in words[t:] if x not in ("&&", "||"))):
                         if any(_GLOB_CH.search(x) for later in parsed[k + 1:] for x in later):
                             return True
     return False
