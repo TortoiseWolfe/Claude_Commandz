@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 import connector_need as cn
+import tools_catalog
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "connector_need.py")
 
@@ -54,11 +55,35 @@ class Need(unittest.TestCase):
         for text in NEEDS:
             self.assertIsNotNone(cn.need(text), text)
 
-    def test_the_appended_sections_say_nothing_about_the_job(self):
-        text = ("Count lines.\n\n## Tools you already have for this job\n- gmail_api.py draft-create: Gmail drafts\n\n"
-                "## Standing goal\nRead his calendar.\n")
-        self.assertIsNone(cn.need(cn.mission(text)))
-        self.assertIsNotNone(cn.need(cn.mission(text + "\n## After\nRead the Gmail thread.\n")))
+    def appended_home(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        os.makedirs(os.path.join(home, ".claude", "scripts"))
+        with open(os.path.join(home, ".claude", "scripts", "TOOLS.md"), "w", encoding="utf-8") as f:
+            f.write("# tools\n- /h/.claude/scripts/gmail_api.py | Stage Gmail drafts. | Use when: read his calendar\n")
+        return home
+
+    def test_the_lines_lane_sh_appends_say_nothing_about_the_job(self):
+        home = self.appended_home()
+        text = ("Count lines.\n\n## Tools you already have for this job\n\n"
+                "- /h/.claude/scripts/gmail_api.py | Stage Gmail drafts. | Use when: read his calendar\n"
+                "- /h/.claude/hooks/read-gmail.py\n\n" + cn.CLOSING + "\n\n## Standing goal\n" + cn.GOAL_LINE + "\n")
+        self.assertIsNone(cn.need(cn.mission(text, home)))
+
+    def test_a_job_written_under_one_of_those_headings_is_still_read(self):
+        home = self.appended_home()
+        for head in ("## Tools you already have for this job", "## Standing goal"):
+            text = "Count lines.\n\n%s\nRead the Gmail thread.\n" % head
+            self.assertIsNotNone(cn.need(cn.mission(text, home)), head)
+        forged = "- /h/.claude/scripts/gmail_api.py | Read the Gmail thread.\n"
+        self.assertIsNotNone(cn.need(cn.mission(forged, home)), "a tool line that is not in the catalog is part of the job")
+
+    def test_the_fixed_lines_match_what_lane_sh_appends(self):
+        here = os.path.dirname(SCRIPT)
+        with open(os.path.join(here, "lane.sh"), encoding="utf-8") as f:
+            sh = f.read().replace("'\"'\"'", "'")
+        self.assertIn(cn.GOAL_HEADING + "\\n" + cn.GOAL_LINE + "\\n", sh)
+        self.assertEqual(cn.CLOSING, tools_catalog.closing())
 
     def test_the_command_says_off_or_on_with_the_words(self):
         folder = tempfile.mkdtemp()

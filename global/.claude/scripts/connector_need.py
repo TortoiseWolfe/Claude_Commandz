@@ -10,11 +10,18 @@ sign in to them." A need is a tool that signs in, something done TO the product 
 ("send no Gmail", "do not change Gmail settings"), and neither does a bare name. A file that cannot be read is "on".
 Local file only: no network, stdlib only.
 """
+import os
 import re
 import sys
 
 # lane.sh appends these two sections to every prompt; they name tools and words that say nothing about the job.
-ADDED = ("## Tools you already have for this job", "## Standing goal")
+TOOLS_HEADING = "## Tools you already have for this job"   # tools_catalog.py match, appended by lane.sh
+CLOSING = "The full list is ~/.claude/scripts/TOOLS.md. Write a new helper only when nothing there fits."
+GOAL_HEADING = "## Standing goal"                          # and lane.sh's own two lines
+GOAL_LINE = ("Jonathan's standing goal for the fleet (keep all five lane slots working, ready work in board order) is in "
+             "~/.claude/projects/-home-TurtleWolfe-repos/memory/project_standing_goal_five_lanes.md. Read it only if your job starts, "
+             "fills or reports on lanes.")
+BARE_TOOL = re.compile(r"^- /\S+/\.claude/(?:scripts|hooks)/[\w.-]+$")   # the catalog's fallback: a path and nothing else
 
 # Gmail in any case, but not the domain of an address (someone@gmail.com, mail.gmail.com). "Drive" only with its capital, or as Google's or
 # a person's: "drive the browser" and "the C: drive" are other words.
@@ -45,18 +52,22 @@ NEGATED = re.compile(r"\b(?:no|not|never|nothing|without|don['’]t|doesn['’]t
 GONE = re.compile(r"^[^.;\n]{0,20}?\b(?:is|are)\s+not\s+available\b", re.I)
 
 
-def mission(text):
-    """The prompt without the sections lane.sh appends to it."""
-    out, skip = [], False
-    for line in text.splitlines():
-        if line.startswith(ADDED):
-            skip = True
-            continue
-        if skip and line.startswith("## "):
-            skip = False
-        if not skip:
-            out.append(line)
-    return "\n".join(out)
+def appended(h=None):
+    """Every line lane.sh can append to a prompt: the two headings, the catalog's own tool lines and the two fixed sentences."""
+    out = {TOOLS_HEADING, CLOSING, GOAL_HEADING, GOAL_LINE}
+    try:
+        with open(os.path.join(h or os.path.expanduser("~"), ".claude", "scripts", "TOOLS.md"), encoding="utf-8", errors="replace") as f:
+            out.update(x for x in f.read().splitlines() if x.startswith("- /"))
+    except OSError:
+        pass                              # no catalog: its lines are read as part of the job, which only ever refuses more
+    return out
+
+
+def mission(text, h=None):
+    """The prompt without the lines lane.sh appends to it. Only a line that is word for word one of those is dropped, never a whole section,
+    so nothing a caller writes can be hidden under a heading (22 Dec 2026, security review)."""
+    drop = appended(h)
+    return "\n".join(x for x in text.splitlines() if x not in drop and not BARE_TOOL.match(x))
 
 
 def need(text):

@@ -3692,11 +3692,17 @@ console_gate() {
   timeout 120 python3 -I "$SCRIPT_DIR/console_gate.py" "$@" 2>/dev/null
 }
 # console_gate_start <name> <dir> <prompt-file>: the gate over this start's prompt and, when the lane already has a mission file, that too, so a
-# short restart note cannot hide what the lane's job is.
+# short restart note cannot hide what the lane's job is. Every extra folder goes with it (--add-dir, --read-dir, and the ones its index row
+# records), so client or co-op files cannot come in beside an ordinary main folder.
 console_gate_start() {
-  local -a a=(start --name "$1" --dir "$2" --prompt "$3")
-  local old
-  for old in "$(cut -f6 <<<"$(index_row "$1")")" "$HOME/.claude/state/lanes/$(date +%F)-$1/prompt.md"; do
+  local -a a=(start --name "$1" --dir "$2" --prompt "$3") rec=()
+  local old row d
+  row="$(index_row "$1")"
+  IFS=: read -r -a rec <<<"$(cut -f15 <<<"$row"):$(cut -f16 <<<"$row")"
+  for d in ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"} ${rec[@]+"${rec[@]}"}; do
+    [[ "$d" == /* ]] && a+=(--dir "$d")
+  done
+  for old in "$(cut -f6 <<<"$row")" "$HOME/.claude/state/lanes/$(date +%F)-$1/prompt.md"; do
     [[ "$old" == /* ]] && [ -r "$old" ] && a+=(--prompt "$old")
   done
   console_gate "${a[@]}"

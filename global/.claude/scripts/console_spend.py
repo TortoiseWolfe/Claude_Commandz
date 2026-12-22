@@ -218,14 +218,17 @@ def spend_by_session(now_ts, h=None, lo=None):
     for sid, replies, _routed in files:
         if any(c == "key" for _u, _t, c in replies.values()):
             keyed.add(sid)
-    seen, out = set(), {}
-    for sid, replies, routed in sorted(files, key=lambda f: not f[2]):
+    # A resumed session repeats its earlier replies, so one message id can sit in several files. All copies are read before anything is
+    # summed: it counts once, at its largest, when any copy was on the key (the order of the files must not decide; 22 Dec 2026, security review).
+    owner, cost = {}, {}
+    for sid, replies, routed in sorted(files, key=lambda f: (not f[2], f[0])):
         for mid, (usd, _ts, cred) in replies.items():
-            if mid in seen:               # a resumed session repeats its earlier replies
-                continue
-            seen.add(mid)
+            cost[mid] = max(usd, cost.get(mid, 0.0))
             if cred == "key" or (not routed and sid in keyed):
-                out[sid] = out.get(sid, 0.0) + usd
+                owner.setdefault(mid, sid)
+    out = {}
+    for mid, sid in owner.items():
+        out[sid] = out.get(sid, 0.0) + cost[mid]
     return out
 
 

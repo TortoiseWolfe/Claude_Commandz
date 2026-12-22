@@ -183,13 +183,18 @@ NO_AI_PATHS_FILE="$TMP/no-ai.txt" lane --dry-run walled-1 "$WORK" sonnet "$P"
 [ "$LAST_RC" != 0 ] || fail "a listed folder started: $LAST_OUT"; ok
 kept "a no-AI folder never reaches the Console"
 
-# 14. The appended tools list and standing goal name Gmail; the job does not, so the lane needs no connector.
+# 14. The appended tools list and standing goal name Gmail; the job does not, so the lane needs no connector. Only the lines lane.sh really
+# appends are passed over: the catalog's own tool lines and the two fixed sentences.
+mkdir -p "$HOME_T/.claude/scripts"
+TL='- /h/.claude/scripts/gmail_api.py | Stage Gmail drafts.'
+printf '%s\n' "$TL" >"$HOME_T/.claude/scripts/TOOLS.md"
 PT="$TMP/appended-task.md"
-printf 'Count the lines in README.md.\n\n## Tools you already have for this job\n- gmail_api.py: Gmail drafts\n\n## Standing goal\nWatch the Calendar.\n' >"$PT"
-lane --dry-run tools-1 "$WORK" sonnet "$PT"; routed "words in the appended sections do not count"
+{ printf 'Count the lines in README.md.\n\n## Tools you already have for this job\n\n%s\n\n' "$TL"
+  printf 'The full list is ~/.claude/scripts/TOOLS.md. Write a new helper only when nothing there fits.\n'; } >"$PT"
+lane --dry-run tools-1 "$WORK" sonnet "$PT"; routed "words in the appended lines do not count"
 has "$LAST_OUT" "connectors off" "and the lane gets no connectors"
-printf '\n## After\nThen read the Gmail thread.\n' >>"$PT"
-lane --dry-run tools-2 "$WORK" sonnet "$PT"; kept "a job that reads Gmail below the appended sections still counts"
+printf '\n## Standing goal\nThen read the Gmail thread.\n' >>"$PT"
+lane --dry-run tools-2 "$WORK" sonnet "$PT"; kept "a job written under one of those headings still counts"
 
 # 15. A prompt that only mentions Gmail, Calendar or Drive is routed; one that signs in to them is not (Jonathan, 22 Dec 2026).
 i=0
@@ -205,5 +210,18 @@ for text in 'Search Gmail for the receipt.' 'Check his calendar for open slots.'
   lane --dry-run --console --headless "hand-$i" "$WORK" sonnet "$PX"
   [ "$LAST_RC" != 0 ] || fail "an explicit --console took a job that signs in: $text"; ok
 done
+
+# 16. Extra folders are held to the same rules as the main one: given now (--add-dir), or recorded on the lane's index row.
+COOP_DIR="$HOME_T/repos/CD/cd-hubzilla"; CLIENT_DIR="$HOME_T/repos/some-client"; mkdir -p "$COOP_DIR" "$CLIENT_DIR"
+PR="$TMP/rotate-task.md"; printf 'Rotate the API key.\n' >"$PR"
+lane --dry-run extra-1 "$WORK" sonnet "$PR"; routed "a secret job with no client folder"
+lane --dry-run --add-dir "$CLIENT_DIR" extra-2 "$WORK" sonnet "$PR"; kept "a client --add-dir on a secret job"
+lane --dry-run --add-dir "$COOP_DIR" extra-3 "$WORK" sonnet "$P"; kept "a co-op --add-dir"
+lane --dry-run --console --add-dir "$COOP_DIR" extra-4 "$WORK" sonnet "$P"
+[ "$LAST_RC" != 0 ] || fail "--console started with a co-op --add-dir: $LAST_OUT"; ok
+mkdir -p "$LANES/old-extra"; : >"$LANES/old-extra/prompt.md"
+printf '2026-12-16\told-extra\t%s\tsonnet\tconsole\t%s/prompt.md\t%s/report.md\t-\t1\t-\toff\t-\t-\t-\t%s\t-\n' \
+  "$WORK" "$LANES/old-extra" "$LANES/old-extra" "$COOP_DIR" >>"$INDEX"
+lane --dry-run --restart old-extra "$WORK" sonnet "$P"; kept "a recorded co-op folder on a restart"
 
 echo "ok: $checks checks"

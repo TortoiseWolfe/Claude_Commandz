@@ -54,11 +54,11 @@ def client_list(h):
     return out or None
 
 
-def coop_reason(name, folder, text, h):
+def coop_reason(name, folders, text, h):
     if COOP_NAME.search(name):
         return "co-op work (the lane's name)"
-    if COOP_REPO.match(repo_of(folder, h)) or "/meetings/chattanooga" in os.path.realpath(folder):
-        return "co-op work (the lane's folder)"
+    if any(COOP_REPO.match(repo_of(f, h)) or "/meetings/chattanooga" in os.path.realpath(f) for f in folders):
+        return "co-op work (one of the lane's folders)"
     m = COOP_WORDS.search(text)
     return "co-op work (the prompt says %r)" % m.group(0) if m else None
 
@@ -70,14 +70,18 @@ def mail_reason(name, text):
     return "it has to sign in to Gmail, Calendar or Drive (the prompt says %r)" % need if need else None
 
 
-def secret_reason(name, folder, text, h):
+def client_folder(folder, listed, names, h):
+    real = os.path.realpath(folder)
+    return (repo_of(folder, h) in names
+            or any(real == os.path.realpath(p) or real.startswith(os.path.realpath(p) + os.sep) for p in listed))
+
+
+def secret_reason(name, folders, text, h):
     listed = client_list(h)
     if listed is None:
         return "cannot check client work: ~/repos/hub/client-repos.txt is missing or unreadable"
-    real, repo = os.path.realpath(folder), repo_of(folder, h)
     names = {os.path.basename(p.rstrip("/")) for p in listed}
-    client = (blocked_lanes.is_client(name, repo) or repo in names
-              or any(real == os.path.realpath(p) or real.startswith(os.path.realpath(p) + os.sep) for p in listed)
+    client = (any(blocked_lanes.is_client(name, repo_of(f, h)) or client_folder(f, listed, names, h) for f in folders)
               or any(len(n) > 2 and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(n), text, re.I) for n in names))
     m = SECRET_WORDS.search(text) if client else None
     return "client work that touches a secret (the prompt says %r)" % m.group(0) if m else None
@@ -96,20 +100,21 @@ def budget_reason(now_ts, h):
     return None
 
 
-def lane_reason(name, folder, prompt_files, h=None, now_ts=None):
-    """Why this lane may not start on the Console key, or None."""
+def lane_reason(name, folders, prompt_files, h=None, now_ts=None):
+    """Why this lane may not start on the Console key, or None. `folders` is its own folder, or a list of that and every extra one."""
     h = h or console_spend.home()
+    folders = [folders] if isinstance(folders, str) else list(folders)
     texts = []
     for path in prompt_files:
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                texts.append(connector_need.mission(f.read()))
+                texts.append(connector_need.mission(f.read(), h))
         except OSError:
             return "the prompt cannot be read"
     if not texts:
         return "the prompt cannot be read"
     text = "\n".join(texts)
-    return (coop_reason(name, folder, text, h) or mail_reason(name, text) or secret_reason(name, folder, text, h)
+    return (coop_reason(name, folders, text, h) or mail_reason(name, text) or secret_reason(name, folders, text, h)
             or budget_reason(time.time() if now_ts is None else now_ts, h))
 
 
@@ -117,8 +122,8 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="console_gate.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
     start = sub.add_parser("start")
-    for flag in ("--name", "--dir"):
-        start.add_argument(flag, required=True)
+    start.add_argument("--name", required=True)
+    start.add_argument("--dir", required=True, action="append")   # the lane's folder, then each extra one
     start.add_argument("--prompt", required=True, action="append")
     sub.add_parser("cap")
     args = ap.parse_args(argv)

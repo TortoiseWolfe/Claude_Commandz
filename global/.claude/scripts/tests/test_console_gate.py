@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 
+import connector_need as cn
 import console_gate as cg
 import console_spend as cs
 
@@ -60,10 +61,27 @@ class Gate(unittest.TestCase):
     def test_a_word_that_only_contains_coop_is_not_coop(self):
         self.assertIsNone(self.why("Fix the cooperative scheduler and the scoop feed.\n", name="scoop-feed"))
 
-    def test_words_in_the_sections_lane_sh_appends_are_not_the_job(self):
-        self.assertIsNone(self.why("Job.\n\n## Tools you already have for this job\n- co-op board tool; rotate tokens\n"
-                                   "\n## Standing goal\nServe the co-op.\n"))
-        self.assertIn("co-op", self.why("Job.\n\n## Standing goal\nx\n\n## Also\nThen fix the co-op page.\n"))
+    def test_only_the_lines_lane_sh_appends_are_not_the_job(self):
+        tool = "- /h/.claude/scripts/board.py | The co-op board tool; rotate tokens. | Use when: never"
+        self.put(".claude/scripts/TOOLS.md", "# tools\n%s\n" % tool)
+        appended = "Job.\n\n## Tools you already have for this job\n\n%s\n\n## Standing goal\n%s\n"
+        self.assertIsNone(self.why(appended % (tool, cn.GOAL_LINE)))
+        for head in ("## Tools you already have for this job", "## Standing goal"):
+            self.assertIn("co-op", self.why("Job.\n\n%s\nThen fix the co-op page.\n" % head), head)
+
+    def test_an_extra_folder_is_checked_like_the_main_one(self):
+        coop, client = self.folder("repos/CD/cd-hubzilla"), self.folder("repos/some-client")
+        text = "Rotate the Stripe API key.\n"
+        self.assertIsNone(self.why(text, folder=[self.work]))
+        self.assertIn("co-op", self.why(folder=[self.work, coop]))
+        self.assertIn("secret", self.why(text, folder=[self.work, client]))
+        task = self.put("task.md", text)
+        ok = ("start", "--name", "job", "--dir", self.work)
+        self.assertEqual(self.cli(*ok, "--prompt", task), (0, ""))
+        for extra, word in ((coop, "co-op"), (client, "secret")):
+            code, out = self.cli(*ok, "--dir", extra, "--prompt", task)
+            self.assertEqual(code, 1, extra)
+            self.assertIn(word, out)
 
     def test_a_mail_lane_is_refused(self):
         self.assertEqual(self.why(name="acme-mail"), "a mail lane")

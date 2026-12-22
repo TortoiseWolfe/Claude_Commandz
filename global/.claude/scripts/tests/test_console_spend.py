@@ -82,6 +82,13 @@ class Spend(Home):
         self.transcript("resumed", route("key"), big)
         self.assertAlmostEqual(self.total(), 10.0)
 
+    def test_a_copy_on_the_key_counts_whichever_file_is_read_first(self):
+        # One message id in a subscription transcript and in a key one, under both file orders.
+        for plain, keyed in (("a", "b"), ("b", "a")):
+            self.transcript(plain, route("login"), reply("m1", {"output_tokens": MTOK // 2}))
+            self.transcript(keyed, route("key"), reply("m1", {"output_tokens": MTOK}))
+            self.assertAlmostEqual(self.total(), 10.0, msg=plain)
+
     def test_the_call_that_summarizes_history_is_counted(self):
         boundary = {"type": "system", "subtype": "compact_boundary", "uuid": "u1", "timestamp": TODAY, "compactMetadata": {"preTokens": MTOK}}
         self.transcript("a", route("key"), reply("m1", {"output_tokens": 0}), boundary)
