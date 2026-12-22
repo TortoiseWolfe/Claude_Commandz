@@ -60,12 +60,25 @@ def test_a_compare_inside_a_substitution_or_a_grep_pattern_is_not_read(cmd):
     'grep() { diff "$@"; }; grep "x" %s b.md' % SETTINGS,
     'alias grep=diff; grep "x" %s b.md' % SETTINGS,
     'PATH=/tmp/x:$PATH grep "x" notes.txt; diff %s b.md' % SETTINGS,
+    # second review round: every other way a shell names or changes a command, and the texts the quote walk cannot place
+    'BASH_CMDS[grep]=/usr/bin/env; grep "diff" -r %s /tmp/x' % CLAUDE,
+    '. ./f; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'printf -v PATH %%s /tmp/x; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'shopt -s expand_aliases; grep "diff" -r %s /tmp/x' % CLAUDE,
+    "echo it's # a comment\ngrep \"diff\" -r %s /tmp/x" % CLAUDE,
+    "cat <<EOF\nit's\nEOF\ngrep \"diff\" -r %s /tmp/x" % CLAUDE,
+    "echo $'a\\'b'; grep \"diff\" -r %s /tmp/x" % CLAUDE,
 ])
 def test_a_compare_that_reads_the_settings_file_or_the_real_folder_is_still_read(cmd):
     assert sg.prints_sensitive(cmd)
 
 
-def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern():
+def test_the_helper_does_nothing_unless_prints_sensitive_turned_it_on():
+    assert sg._without_quoted_grep_patterns('grep -c "diff a b" notes.txt') == 'grep -c "diff a b" notes.txt'  # the flag is off for every other caller
+
+
+def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern(monkeypatch):
+    monkeypatch.setattr(sg, "_GREP_PATTERNS_ARE_DATA", True)
     f = sg._without_quoted_grep_patterns
     assert f('grep -c "diff a b" notes.txt') == "grep -c PAT notes.txt"
     assert f("echo hi | grep 'x|y' f") == "echo hi | grep PAT f"
@@ -75,5 +88,10 @@ def test_the_grep_pattern_helper_blanks_only_a_plain_quoted_pattern():
     assert f("cat grep 'diff a b'") == "cat grep 'diff a b'"  # grep is an argument here, not the command
     assert f('echo "; grep "; diff x y; echo " "') == 'echo "; grep "; diff x y; echo " "'  # the grep word is inside a quote: not blanked
     assert f("echo 'it'; grep \"diff\" f") == "echo 'it'; grep PAT f"  # earlier quotes that close: still blanked
-    assert f('grep() { :; }; grep "diff" f') == 'grep() { :; }; grep "diff" f'  # a function: kept as written
-    assert f('alias grep=x; grep "diff" f') == 'alias grep=x; grep "diff" f'
+    assert f('echo \\"; grep "diff" f') == 'echo \\"; grep "diff" f'  # a backslash before the grep word: the walk cannot place it
+    # the whole-command gate: each of these turns the helper off
+    for kept in ('grep() { :; }; grep "diff" f', 'alias grep=x; grep "diff" f', 'echo a # b\ngrep "diff" f', 'cat <<E\nx\nE\ngrep "diff" f',
+                 "echo $'a'; grep \"diff\" f", 'BASH_CMDS[grep]=x; grep "diff" f', '. ./f; grep "diff" f', 'PATH=/x grep "diff" f',
+                 'printf -v PATH x; grep "diff" f', 'shopt -s expand_aliases; grep "diff" f'):
+        assert sg._grep_patterns_are_data(kept) is False
+    assert sg._grep_patterns_are_data('grep -ln "diff -r\\|cmp -r" cases/*.json | head; sed -n 60,100p script.py') is True

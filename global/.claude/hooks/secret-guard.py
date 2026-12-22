@@ -454,6 +454,18 @@ _QUOTED_GREP_PATTERN = re.compile(
     r"(\"(?:[^\"$`\\]|\\[^$`])*\"|'[^']*')(?=[ \t]|$)")  # then a quoted pattern with no expansion in it: data, never run
 
 
+_GREP_PATTERNS_ARE_DATA = False  # set by prints_sensitive for the length of one command, from _grep_patterns_are_data(the whole command)
+
+
+def _grep_patterns_are_data(cmd):
+    """True when a quoted pattern after a plain grep may be read as data in this whole command. False when the text holds what the quote walk of _without_quoted_grep_patterns cannot
+    place (a comment, a heredoc, `$'..'`, `$".."`), or anything that could make `grep` another command: a function, an alias, a trap, eval, source or `.`, hash, enable, builtin, a
+    command that sets names or reads a file of commands, BASH_CMDS, BASH_ALIASES, BASH_ENV, expand_aliases, or any PATH (security review rounds 1 and 2 of PR 593)."""
+    if re.search(r"#|<<|\$['\"]|BASH_|expand_aliases|PATH", cmd):
+        return False
+    return not re.search(r"(^|[\s;|&(`])(function|alias|unalias|trap|eval|source|\.|hash|enable|builtin|command|declare|typeset|local|export|readonly|printf|read|mapfile|readarray|let|set|shopt|env|exec|exit)(?=[\s;|&)`]|$)|\w\s*\(\s*\)", cmd)
+
+
 def _without_quoted_grep_patterns(text):
     """`text` with the quoted pattern word of a plain grep (grep, egrep, fgrep, rg at the head of a command) replaced by PAT. 21 Dec 2026 (guard-328, item 3, hub refusal): the
     pattern `"diff -r\\|cmp -r\\|diff .*X/.claude"` was cut at its own `\\|` and the last piece read as a compare of a glob. A grep never runs its pattern, so the words in it name no
@@ -462,7 +474,9 @@ def _without_quoted_grep_patterns(text):
     # and its "pattern" reaches the real diff behind it, so a match counts only when the text before the grep word closes all its quotes (a backslash skips the next character outside
     # single quotes); an apostrophe in a comment or heredoc prose leaves a quote open and so keeps the text as written. (2) Anything that could make `grep` another command (a function,
     # an alias, a trap, eval, source, hash, enable, a PATH change) keeps the text as written.
-    if re.search(r"(^|[\s;|&(`])(function|alias|unalias|trap|eval|source|hash|enable|builtin|command)(?=[\s;|&)`]|$)|\w\s*\(\s*\)|\bPATH\s*\+?=", text):
+    # Second review round: the gate (_grep_patterns_are_data) is read from the WHOLE command, which prints_sensitive sets before it looks at one segment at a time: a segment on its own
+    # cannot see a `BASH_CMDS[grep]=...` or a `. file` in another segment. Every other caller leaves the flag off, so it keeps the text as written.
+    if not _GREP_PATTERNS_ARE_DATA:
         return text
 
     def outside_quotes(prefix):
@@ -483,7 +497,8 @@ def _without_quoted_grep_patterns(text):
 
     out, last = [], 0
     for m in _QUOTED_GREP_PATTERN.finditer(text):
-        if outside_quotes(text[:m.start(2)]):
+        prefix = text[:m.start(2)]
+        if "\\" not in prefix and outside_quotes(prefix):  # a backslash before the grep word (an escaped quote, a continued line) is a text the walk cannot place
             out.append(text[last:m.start(3)] + "PAT")
             last = m.end(3)
     out.append(text[last:])
@@ -8556,6 +8571,15 @@ def _expansion_never_closes(segs, ops):
 
 
 def prints_sensitive(cmd):
+    global _GREP_PATTERNS_ARE_DATA
+    _GREP_PATTERNS_ARE_DATA = _grep_patterns_are_data(cmd)
+    try:
+        return _prints_sensitive(cmd)
+    finally:
+        _GREP_PATTERNS_ARE_DATA = False
+
+
+def _prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
     if viewer_output_only(cmd) or _viewer_with_inert_statements(cmd):
