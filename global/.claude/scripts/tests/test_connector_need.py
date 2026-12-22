@@ -1,0 +1,79 @@
+"""connector_need.py: a job that signs in to Gmail, Calendar or Drive is told apart from one that only mentions them."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import connector_need as cn
+
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "connector_need.py")
+
+MENTIONS = [
+    "Fix the typo and send no Gmail.",
+    "Report in the file. Send nothing: no Gmail, no Discord.",
+    "Never Gmail; ask in a board issue.",
+    "Write the ask in a file in this folder (not a Gmail draft).",
+    "Do not change Gmail settings yourself.",
+    "Don't search Gmail for it.",
+    "Google Drive is NOT available to you; do not wait on it.",
+    "Do not read his calendar.",
+    "Scope: pages, form, calendar, Nextcloud.",
+    "How often does the web calendar refresh?",
+    "No API does it and no browser you can drive does it.",
+    "The account is someone@gmail.com; Message-ID <x@mail.gmail.com>.",
+    "Gmail's forward keeps the original sender.",
+    "The C: drive is filling up.",
+    "Count how many prompts needed Gmail, Calendar or Drive.",
+]
+
+NEEDS = [
+    "Read the Gmail thread about the invoice.",
+    "Search Gmail for the receipt.",
+    "Read each message in full (`get_thread`, plain text).",
+    "Stage it with `gmail_api.py draft-create`.",
+    "Upload the zip to Google Drive.",
+    "Find the notes file on his Drive.",
+    "Check his calendar for open slots.",
+    "Save it as a Gmail draft.",
+    "Use the Drive connector.",
+    "# Absorb lane: the client",
+    "Send nothing. Then read the Gmail thread.",
+    "Do not send anything, read the Gmail thread.",
+    "Never change Gmail settings, but search Gmail for the alert.",
+]
+
+
+class Need(unittest.TestCase):
+    def test_a_mention_is_not_a_need(self):
+        for text in MENTIONS:
+            self.assertIsNone(cn.need(text), text)
+
+    def test_signing_in_is_a_need(self):
+        for text in NEEDS:
+            self.assertIsNotNone(cn.need(text), text)
+
+    def test_the_appended_sections_say_nothing_about_the_job(self):
+        text = ("Count lines.\n\n## Tools you already have for this job\n- gmail_api.py draft-create: Gmail drafts\n\n"
+                "## Standing goal\nRead his calendar.\n")
+        self.assertIsNone(cn.need(cn.mission(text)))
+        self.assertIsNotNone(cn.need(cn.mission(text + "\n## After\nRead the Gmail thread.\n")))
+
+    def test_the_command_says_off_or_on_with_the_words(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        path = os.path.join(folder, "p.md")
+        for text, want in (("Send no Gmail.\n", "off"), ("Read the Gmail thread.\n", "on\tRead the Gmail")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            r = subprocess.run([sys.executable, "-I", SCRIPT, path], capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), text)
+
+    def test_a_prompt_that_cannot_be_read_counts_as_a_need(self):
+        r = subprocess.run([sys.executable, "-I", SCRIPT, "/nonexistent/p.md"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.split("\t")[0], "on")
+
+
+if __name__ == "__main__":
+    unittest.main()

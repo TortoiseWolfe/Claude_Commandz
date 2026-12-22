@@ -17,6 +17,11 @@
 # stay on the subscription. lane.sh --console starts a hub lane through --inner.
 set -euo pipefail
 KEY="$HOME/.config/anthropic/worker-key"
+# The money rules, for every way in: no daily cap set, today's spend at the cap, or spend that cannot be read starts nothing.
+if ! why="$(python3 -I "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/console_gate.py" cap 2>&1)"; then
+  echo "console_worker: not starting on the Console key: ${why:-console_gate.py did not run}" >&2
+  exit 1
+fi
 
 if [ "${1:-}" = "--inner" ]; then
   shift; dir="$1"; shift

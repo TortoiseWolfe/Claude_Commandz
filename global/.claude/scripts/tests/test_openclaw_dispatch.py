@@ -1823,10 +1823,11 @@ class MainSessionOnly(Base):
         p.write_text(text)
         return p
 
-    def _recording_host(self, ready=True):
+    def _recording_host(self, ready=True, allowed=True):
         seen = {}
         host = dp.LaneHost()
         host.console_ready = ready if callable(ready) else (lambda: ready)
+        host.console_allowed = lambda name, dirpath, prompt_path: allowed
         host._run = lambda argv, timeout, cwd=None, stdin=None, env=None: seen.update(argv=argv, env=env) or type(
             "R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         return host, seen
@@ -1840,6 +1841,35 @@ class MainSessionOnly(Base):
         self.assertIn("--headless", seen["argv"])
         self.assertIn("--no-connectors", seen["argv"])
         self.assertIn("--claude-because", seen["argv"])
+
+    def test_start_lane_keeps_the_subscription_when_the_gate_refuses(self):
+        # lane.sh refuses an explicit --console the gate turns down, so asking for it here would lose the lane.
+        p = self._prompt_file()
+        host, seen = self._recording_host(ready=True, allowed=False)
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p), (True, "started"))
+        self.assertNotIn("--console", seen["argv"])
+        self.assertNotIn("--headless", seen["argv"])
+
+    def test_start_lane_routes_a_mention_and_not_a_job_that_signs_in(self):
+        for text, routed in (("Fix the typo and send no Gmail.\n", True), ("Do not read his calendar.\n", True),
+                             ("Check his calendar for open slots.\n", False), ("Upload the zip to Google Drive.\n", False)):
+            host, seen = self._recording_host()
+            host.start_lane("oc-x", self.tmp, "claude", "sonnet", self._prompt_file(text))
+            self.assertEqual("--console" in seen["argv"], routed, text)
+
+    def test_console_allowed_is_the_gates_exit_code_and_nothing_else(self):
+        host, calls = dp.LaneHost(), []
+
+        def answer(code):
+            def run(argv, timeout, cwd=None, stdin=None, env=None):
+                calls.append(argv)
+                return None if code is None else type("R", (), {"returncode": code, "stdout": "", "stderr": ""})()
+            return run
+
+        for code, want in ((0, True), (1, False), (2, False), (None, False)):
+            host._run = answer(code)
+            self.assertIs(host.console_allowed("oc-x", "/d", "/p"), want, code)
+        self.assertEqual(calls[0][2:], [str(dp.CONSOLE_GATE), "start", "--name", "oc-x", "--dir", "/d", "--prompt", "/p"])
 
     def test_start_lane_skips_console_when_probe_not_ready(self):
         p = self._prompt_file()

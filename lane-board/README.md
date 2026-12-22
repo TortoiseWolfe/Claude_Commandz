@@ -15,6 +15,22 @@ Only a lane with a live window can be reused, so Done and Idle show only those. 
 
 A blocked tile says **Moves it** (the next action the lane's own report names), **Takes it** (who: Jonathan, Hatch, William, Greg or the hub) and **Link** (the first GitHub address in the report). When the report names none of these the tile says "unknown (the report does not say)"; nothing is guessed from the cause. The Blocked section groups lanes by what blocks them (a guard refusal, an engine out of usage, a model too small, an input missing).
 
+## Console key dial
+
+The dial shows today's spend on the Console API key as a percentage of the daily cap, this week's spend, the credit left, and the name, job and cost of each lane that used the key today. It says `idle` when no lane is running on the key.
+
+Two small private files feed it. Neither is in git.
+
+| File | Holds | Without it |
+|---|---|---|
+| `~/.config/afa/console-daily-cap` | one positive number, the dollars allowed per day | the dial says "no cap" and no new lane starts on the key |
+| `~/.config/afa/console-credit` | `<dollars> <YYYY-MM-DD>[ HH:MM+-hh:mm\|Z]`, the credit left and when it was read | the dial says "not read yet" |
+
+- **A day is a UTC day**, the day Anthropic's cost report counts. In the Eastern winter it starts at 7 PM, and the dial says when the current one began.
+- **Today's number is an estimate** made by `console_spend.py` from this PC's Claude Code transcripts at the published prices, because the cost report shows a day only after it ends. It does not see use of the key from anywhere else.
+- **The week** runs from Monday (UTC): the cost report's earlier days plus today's estimate.
+- **The cap is checked when a lane starts** (`console_gate.py`). It does not stop a lane that is already running, so a day can end over the cap. Co-op, mail and client-secret lanes are refused the key.
+
 ## How it runs
 
 - `site/` is the page (plain HTML, CSS and JavaScript, no build step). It reads `data/model.json` and `data/next.json` every minute (the data itself is rebuilt every 5 minutes by the Windows task) and draws them. It also reads again the moment a hidden or sleeping tab is shown, gives up a read that gets no answer in 15 seconds, and reloads itself when `board.js` on the server changes (the server tells the browser to re-check the page files on every load); text from the data is only ever inserted as text.

@@ -20,10 +20,15 @@
 #
 # Console routing (17 Dec 2026): a Claude lane that needs no connector goes to --console --headless by itself, when the Console probe
 # (console_probe.py, answer cached 5 minutes in ~/.claude/state/console-probe-cache) says the key has credit. "No connector" is the same test
-# lane_connectors applies: not named *-mail, no Gmail, Calendar or Drive words in the prompt, no --connectors. Not routed: --console or --headless
+# lane_connectors applies: not named *-mail, a job that does not have to sign in to Gmail, Calendar or Drive (connector_need.py), no --connectors. Not routed: --console or --headless
 # given, --interactive (a lane the hub will type into), --engine other than claude, cc-local, a --restart of a lane whose last row was
 # subscription. AFA_CONSOLE_ROUTE=off (or 0) turns it off. Nothing in lane.sh paces subscription starts: that rule is the hub's, so a
 # Console lane is outside it by running on the Console key.
+#
+# Console gate (22 Dec 2026): the key is billed per use, so every way onto it asks console_gate.py first. Refused: co-op work, a mail lane,
+# client work that mentions a secret, no daily cap in ~/.config/afa/console-daily-cap, today's estimated spend (UTC day) at or over it, or
+# anything that cannot be read. The routing then stays on the subscription and says why; an explicit --console is refused; a --resume of a
+# Console lane comes back on the subscription; console_worker.sh checks the money rules again. The cap stops new starts, not a running lane.
 #
 # --headless (only with --console): no interactive session; interactive Claude Code on Console
 # credits gets a 400, but claude -p works. The window runs
@@ -365,8 +370,10 @@ repository run inside lane_container.sh (a container with only the worktree and 
 and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
 --headless is only for Claude with --console.
 --interactive keeps a Claude lane in a window on the subscription, for a lane the hub will type into. Without it, a Claude lane that needs no connector (not named
-*-mail, no Gmail, Calendar or Drive in the prompt, no --connectors) is started as --console --headless when the Console key answers (console_probe.py, cached 5 minutes);
+*-mail, a job that does not sign in to Gmail, Calendar or Drive, no --connectors) is started as --console --headless when the Console key answers (console_probe.py, cached 5 minutes);
 AFA_CONSOLE_ROUTE=off turns that off. A --restart of a lane whose last row was on the subscription stays there.
+The Console gate (console_gate.py) comes first on every way onto the key: never co-op, mail or client-secret work; no cap in ~/.config/afa/console-daily-cap,
+or today's spend at it, starts nothing there. An explicit --console is then refused; the routing and a --resume stay on the subscription.
 No-AI wall (issue 228): every engine, claude and --console included, is refused when the folder, any --add-dir or the prompt file sits under a path in
 ~/.config/afa/no-ai-paths.txt (private list; a missing list means the wall is off, an unreadable one refuses everything). --allow-client does not
 override it. --clean-room <scratch-dir> starts the lane in that scratch folder instead of <dir>, and only when the scratch folder and the prompt file
@@ -1545,13 +1552,14 @@ lane_effort() {  # <model> [recorded]
   else default_effort "$1"; fi
 }
 
-# Whether a new lane keeps the claude.ai connectors: --connectors, a -mail name, or a prompt that mentions
-# Gmail, Calendar or Drive (or their tool names), unless --no-connectors overrides them. Prints on or off.
+# Whether a new lane keeps the claude.ai connectors: --connectors, a -mail name, or a prompt whose job really needs to sign in to Gmail,
+# Calendar or Drive (connector_need.py beside this file; a bare or negated mention is not a need), unless --no-connectors overrides them.
+# Prints on or off. Anything but a plain "off" from the helper, a missing helper included, is on.
 lane_connectors() {  # <name> <prompt-file>
   if [ "$no_connectors" = 1 ]; then
     echo off
   elif [ "$connectors_opt" = 1 ] || [[ "$1" == *-mail ]] \
-     || grep -qiE '\b(gmail|calendar|drive)\b|get_thread|create_draft|list_drafts' -- "$2" 2>/dev/null; then
+     || [ "$(python3 -I "$SCRIPT_DIR/connector_need.py" "$2" 2>/dev/null)" != off ]; then
     echo on
   else echo off; fi
 }
@@ -3468,6 +3476,10 @@ if [ "$mode" = resume ]; then
     echo "$name is a headless lane (out.log beside its report); there is no interactive session to resume. Read $(dirname "$rep")/out.log" >&2; exit 1
   fi
   [ "$b" = console ] && console=1
+  if [ "$console" = 1 ] && ! why="$(console_gate_start "$name" "$dir" "${p:-/nonexistent}")"; then
+    console=0
+    echo "# resuming on the subscription, not the Console key: ${why:-console_gate.py gave no reason}"
+  fi
   [ "$b" = cc-local ] && cc_local=1
   site_tier_ok "$m" "${p:-}" || exit 1
   mail_tier_ok "$m" "$name" "${p:-}" || exit 1
@@ -3498,6 +3510,8 @@ if [ "$mode" = resume ]; then
     [ "$engine" != claude ] || ad="$(ad_drop_covered "$dir" "$ad")"
     [ "$dry" = 1 ] || [ "$ad" = "$_ad_old" ] || index_set "$name" 15 "$ad"
   fi
+  # The row says what the lane bills to now, so a lane the gate moved off the Console is not listed as on it.
+  [ "$dry" = 1 ] || [ "$b" != console ] || [ "$console" = 1 ] || index_set "$name" 5 subscription
   adf="$(ad_flags "${ad:--}")$(shared_read_flags "$dir" "${ad:--}")"
   flags="$(claude_lane_flags "$eff" "$conn" "$name" "$rk" "$dir" "$pm" "$(deny_rules "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" write)" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" "${p:-}" 1)"
   uenv="$(lane_env_prefix "$name" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")")"
@@ -3671,6 +3685,22 @@ console_probe_ok() {
   if [ "$dry" != 1 ]; then mkdir -p "$(dirname "$cache")" 2>/dev/null && printf '%s %s\n' "$now" "$ok" >"$cache" 2>/dev/null; fi
   [ "$ok" = 1 ]
 }
+# console_gate <console_gate.py arguments>: the rules for spending on the Console key (never co-op, mail or client-secret work; a daily cap must
+# be set and today's spend under it). 0 = allowed; else it prints the one reason. A missing helper refuses.
+console_gate() {
+  [ -r "$SCRIPT_DIR/console_gate.py" ] || { echo "console_gate.py is not beside lane.sh"; return 1; }
+  timeout 120 python3 -I "$SCRIPT_DIR/console_gate.py" "$@" 2>/dev/null
+}
+# console_gate_start <name> <dir> <prompt-file>: the gate over this start's prompt and, when the lane already has a mission file, that too, so a
+# short restart note cannot hide what the lane's job is.
+console_gate_start() {
+  local -a a=(start --name "$1" --dir "$2" --prompt "$3")
+  local old
+  for old in "$(cut -f6 <<<"$(index_row "$1")")" "$HOME/.claude/state/lanes/$(date +%F)-$1/prompt.md"; do
+    [[ "$old" == /* ]] && [ -r "$old" ] && a+=(--prompt "$old")
+  done
+  console_gate "${a[@]}"
+}
 # console_autoroute <name> <prompt-file> <previous index row or empty>: sets console=1 headless=1 when this start qualifies.
 console_autoroute() {
   [ "$engine" = claude ] && [ "$cc_local" != 1 ] && [ "$mode" = start ] || return 0
@@ -3679,6 +3709,11 @@ console_autoroute() {
   [ "$(lane_connectors "$1" "$2")" = off ] || return 0
   # A restart of a lane that was a subscription window keeps its window: the hub may be typing into it.
   if [ "$restart_opt" = 1 ] && [ -n "${3:-}" ] && [ "$(cut -f5 <<<"$3")" = subscription ]; then return 0; fi
+  local why
+  if ! why="$(console_gate_start "$1" "$dir" "$2")"; then
+    echo "# not routed to the Console: ${why:-console_gate.py gave no reason}"
+    return 0
+  fi
   console_probe_ok || return 0
   console=1; headless=1
   echo "# routed to the Console key, headless: $1 needs no connector and the Console answered. --interactive keeps the subscription window; AFA_CONSOLE_ROUTE=off turns this off."
@@ -3725,6 +3760,11 @@ fi
 guard_external_engine || exit 1
 agy_default_ok "$name" "$dir" "$model" "$prompt" || exit 1
 own_worktree "$name" || exit 1
+# An explicit --console is held to the same rules as the routing; it refuses instead of falling back, because the caller asked for it.
+if [ "$console" = 1 ] && ! why="$(console_gate_start "$name" "$dir" "$prompt")"; then
+  echo "refusing --console: ${why:-console_gate.py gave no reason}" >&2
+  exit 1
+fi
 
 # A start gets today's dated folder, and its prompt.md is write-once (see lprompt below). A lane name is reused for new work (a client's mail
 # batch starts "<client>-mail" again each time), so a later day without --restart is a new lane: a fresh folder with its own prompt.md and no

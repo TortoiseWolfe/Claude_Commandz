@@ -10,10 +10,13 @@
 #  - the probe answer is cached for 5 minutes in ~/.claude/state/console-probe-cache (a fresh "ok" is used with the server down, a fresh "no"
 #    with the server up, a stale one is asked again); a --dry-run never writes the cache;
 #  - --interactive with --headless is refused.
+# And the gate on a per-use key (22 Dec 2026, console_gate.py): no cap, a cap already reached, co-op work and client-secret work never reach the
+# Console; an explicit --console is refused; a --resume comes back on the subscription; console_worker.sh itself starts nothing without a cap.
+# The words "Gmail" in the tools list lane.sh appends to a prompt do not give a lane the connectors.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 export AFA_ENGINES_AVAILABLE="*"
-unset AFA_CONSOLE_ROUTE AFA_LANE AFA_LANE_NAME LANE_STATUS_INNER
+unset AFA_CONSOLE_ROUTE AFA_LANE AFA_LANE_NAME LANE_STATUS_INNER NO_AI_PATHS_FILE
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-console-route.XXXXXX")"
@@ -21,7 +24,10 @@ SRV_PID=
 trap '[ -z "$SRV_PID" ] || kill "$SRV_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; WORK="$HOME_T/repos/proj"; LANES="$HOME_T/.claude/state/lanes"; STATE="$HOME_T/.claude/state"
 CACHE="$STATE/console-probe-cache"; INDEX="$LANES/index.tsv"
-mkdir -p "$BIN" "$WORK" "$LANES"
+mkdir -p "$BIN" "$WORK" "$LANES" "$HOME_T/.config/afa" "$HOME_T/repos/hub" "$HOME_T/.claude/projects"
+CAP="$HOME_T/.config/afa/console-daily-cap"
+printf '10\n' >"$CAP"
+printf '~/repos/some-client\n' >"$HOME_T/repos/hub/client-repos.txt"
 printf '#!/usr/bin/env bash\ncase "$1" in has-session) exit 0 ;; esac\nexit 0\n' >"$BIN/tmux"; chmod +x "$BIN/tmux"
 
 # The stand-in Console API: answers every POST with the status in $TMP/mode (200 by default, or any code), and says nothing else.
@@ -123,5 +129,81 @@ has "$LAST_OUT" "--interactive and --headless contradict" "the refusal says why"
 # 9. Another engine is never routed to the Console (it has no Console form).
 lane --dry-run --engine opencode auto-19 "$WORK" sonnet "$P"
 hasnt "$LAST_OUT" "routed to the Console key" "an opencode lane is not routed"
+
+# 10. No cap: nothing goes to the Console, by any door.
+rm -f "$CACHE" "$CAP"
+lane --dry-run cap-1 "$WORK" sonnet "$P"; kept "with no daily cap"
+[ "$LAST_RC" = 0 ] || fail "a lane with no cap did not start on the subscription: $LAST_OUT"; ok
+has "$LAST_OUT" "not routed to the Console: no daily cap is set" "the reason is said"
+lane --dry-run --console cap-2 "$WORK" sonnet "$P"
+[ "$LAST_RC" != 0 ] || fail "--console started with no daily cap: $LAST_OUT"; ok
+has "$LAST_OUT" "refusing --console: no daily cap is set" "the refusal says why"
+lane --dry-run --console --headless cap-3 "$WORK" sonnet "$P"
+[ "$LAST_RC" != 0 ] || fail "--console --headless started with no daily cap: $LAST_OUT"; ok
+rid="00000000-0000-4000-8000-000000000001"
+printf '2026-12-16\told-window\t%s\tsonnet\tconsole\t%s/prompt.md\t%s/report.md\t%s\t1\t-\toff\t-\t-\t-\t-\t-\n' "$WORK" "$LANES/old-con" "$LANES/old-con" "$rid" >>"$INDEX"
+mkdir -p "$HOME_T/.claude/projects/-proj"; : >"$HOME_T/.claude/projects/-proj/$rid.jsonl"
+lane --dry-run --resume old-window
+hasnt "$LAST_OUT" "console_worker.sh" "a resume with no cap stays off the Console"
+has "$LAST_OUT" "resuming on the subscription, not the Console key: no daily cap is set" "the resume says why"
+has "$LAST_OUT" "billing subscription" "the resume bills the subscription"
+set +e; OUT="$(HOME="$HOME_T" bash "$(dirname "$SCRIPT")/console_worker.sh" "$WORK" 2>&1)"; RC=$?; set -e
+[ "$RC" != 0 ] || fail "console_worker.sh started with no daily cap"; ok
+has "$OUT" "no daily cap is set" "console_worker.sh says why"
+
+# 11. The cap is reached: a priced reply on the key, stamped now, takes today's spend past a $1 cap.
+printf '1\n' >"$CAP"
+{ printf '{"type":"api-request-route","provider":"anthropic","credential":"key"}\n'
+  printf '{"type":"assistant","timestamp":"%s","message":{"id":"m1","model":"claude-sonnet-5-6","usage":{"input_tokens":0,"output_tokens":200000}}}\n' "$(date -u +%FT%T.000Z)"
+} >"$HOME_T/.claude/projects/-proj/spent.jsonl"
+lane --dry-run cap-4 "$WORK" sonnet "$P"; kept "over the cap"
+has "$LAST_OUT" "has reached the \$1.00 cap" "the reason names the cap"
+lane --dry-run --console cap-5 "$WORK" sonnet "$P"
+[ "$LAST_RC" != 0 ] || fail "--console started over the cap: $LAST_OUT"; ok
+printf '10\n' >"$CAP"
+lane --dry-run cap-6 "$WORK" sonnet "$P"; routed "under the cap again"
+
+# 12. Co-op work and client-secret work never go there; client work with no secret may.
+PC="$TMP/coop-task.md"; printf 'Fix the co-op member signup form.\n' >"$PC"
+PS="$TMP/secret-task.md"; printf 'Rotate the API key for some-client.\n' >"$PS"
+PK="$TMP/client-task.md"; printf 'Fix a typo on the some-client landing page.\n' >"$PK"
+lane --dry-run coop-1 "$WORK" sonnet "$P"; kept "a co-op lane name"
+lane --dry-run job-1 "$WORK" sonnet "$PC"; kept "a co-op prompt"
+lane --dry-run --console job-2 "$WORK" sonnet "$PC"
+[ "$LAST_RC" != 0 ] || fail "--console started co-op work: $LAST_OUT"; ok
+has "$LAST_OUT" "co-op work" "the refusal says co-op"
+lane --dry-run job-3 "$WORK" sonnet "$PS"; kept "a client secret"
+lane --dry-run --console job-4 "$WORK" sonnet "$PS"
+[ "$LAST_RC" != 0 ] || fail "--console started client-secret work: $LAST_OUT"; ok
+lane --dry-run job-5 "$WORK" sonnet "$PK"; routed "client work with no secret"
+
+# 13. The wall comes first: a listed folder is refused outright, cap set and Console up.
+printf '%s\n' "$WORK" >"$TMP/no-ai.txt"
+NO_AI_PATHS_FILE="$TMP/no-ai.txt" lane --dry-run walled-1 "$WORK" sonnet "$P"
+[ "$LAST_RC" != 0 ] || fail "a listed folder started: $LAST_OUT"; ok
+kept "a no-AI folder never reaches the Console"
+
+# 14. The appended tools list and standing goal name Gmail; the job does not, so the lane needs no connector.
+PT="$TMP/appended-task.md"
+printf 'Count the lines in README.md.\n\n## Tools you already have for this job\n- gmail_api.py: Gmail drafts\n\n## Standing goal\nWatch the Calendar.\n' >"$PT"
+lane --dry-run tools-1 "$WORK" sonnet "$PT"; routed "words in the appended sections do not count"
+has "$LAST_OUT" "connectors off" "and the lane gets no connectors"
+printf '\n## After\nThen read the Gmail thread.\n' >>"$PT"
+lane --dry-run tools-2 "$WORK" sonnet "$PT"; kept "a job that reads Gmail below the appended sections still counts"
+
+# 15. A prompt that only mentions Gmail, Calendar or Drive is routed; one that signs in to them is not (Jonathan, 22 Dec 2026).
+i=0
+for text in 'Fix the typo and send no Gmail.' 'Do not read his calendar. Google Drive is not needed.' 'No browser you can drive does it.'; do
+  i=$((i + 1)); PX="$TMP/mention-$i.md"; printf '%s\n' "$text" >"$PX"
+  lane --dry-run "mention-$i" "$WORK" sonnet "$PX"; routed "only a mention: $text"
+  has "$LAST_OUT" "connectors off" "and it gets no connectors: $text"
+done
+for text in 'Search Gmail for the receipt.' 'Check his calendar for open slots.' 'Upload the zip to Google Drive.'; do
+  i=$((i + 1)); PX="$TMP/need-$i.md"; printf '%s\n' "$text" >"$PX"
+  lane --dry-run "need-$i" "$WORK" sonnet "$PX"; kept "signs in: $text"
+  has "$LAST_OUT" "connectors on" "and it gets the connectors: $text"
+  lane --dry-run --console --headless "hand-$i" "$WORK" sonnet "$PX"
+  [ "$LAST_RC" != 0 ] || fail "an explicit --console took a job that signs in: $text"; ok
+done
 
 echo "ok: $checks checks"
