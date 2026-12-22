@@ -68,6 +68,19 @@ def test_a_compare_inside_a_substitution_or_a_grep_pattern_is_not_read(cmd):
     "echo it's # a comment\ngrep \"diff\" -r %s /tmp/x" % CLAUDE,
     "cat <<EOF\nit's\nEOF\ngrep \"diff\" -r %s /tmp/x" % CLAUDE,
     "echo $'a\\'b'; grep \"diff\" -r %s /tmp/x" % CLAUDE,
+    # third review round: a substitution opens a nested quoting context the flat walk cannot place
+    'echo "$(echo "; grep ")"; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'echo `echo "; grep "`; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'echo "${x:-"; grep "}"; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'cat <(echo "; grep "); grep "diff" -r %s /tmp/x' % CLAUDE,
+    # third review round: the words that rename a command, written with quotes or a backslash in them
+    'ha""sh -p /usr/bin/env grep; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'h\\ash -p /usr/bin/env grep; grep "diff" -r %s /tmp/x' % CLAUDE,
+    '"source" ./f; grep "diff" -r %s /tmp/x' % CLAUDE,
+    "'.' ./f; grep \"diff\" -r %s /tmp/x" % CLAUDE,
+    '\\. ./f; grep "diff" -r %s /tmp/x' % CLAUDE,
+    'ev""al "grep() { diff \\"\\$@\\"; }"; grep "x" %s b.md' % SETTINGS,
+    'P""ATH=/tmp/x; grep "diff" -r %s /tmp/x' % CLAUDE,
 ])
 def test_a_compare_that_reads_the_settings_file_or_the_real_folder_is_still_read(cmd):
     assert sg.prints_sensitive(cmd)

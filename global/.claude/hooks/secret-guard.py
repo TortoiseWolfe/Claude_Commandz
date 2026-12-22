@@ -461,9 +461,14 @@ def _grep_patterns_are_data(cmd):
     """True when a quoted pattern after a plain grep may be read as data in this whole command. False when the text holds what the quote walk of _without_quoted_grep_patterns cannot
     place (a comment, a heredoc, `$'..'`, `$".."`), or anything that could make `grep` another command: a function, an alias, a trap, eval, source or `.`, hash, enable, builtin, a
     command that sets names or reads a file of commands, BASH_CMDS, BASH_ALIASES, BASH_ENV, expand_aliases, or any PATH (security review rounds 1 and 2 of PR 593)."""
-    if re.search(r"#|<<|\$['\"]|BASH_|expand_aliases|PATH", cmd):
+    # Round 3: (1) a substitution (`$(`, a backtick, `${`, `<(`, `>(`) opens a nested quoting context the flat quote walk cannot place, so any of them keeps the text as written;
+    # (2) the word list is read from the raw text AND from a copy with every quote and backslash removed, so `ha""sh`, `h\ash`, `"."` and `'source'` count as the words they run.
+    if re.search(r"#|<<|\$['\"(]|\$\{|[`]|[<>]\(|BASH_|expand_aliases|PATH", cmd):
         return False
-    return not re.search(r"(^|[\s;|&(`])(function|alias|unalias|trap|eval|source|\.|hash|enable|builtin|command|declare|typeset|local|export|readonly|printf|read|mapfile|readarray|let|set|shopt|env|exec|exit)(?=[\s;|&)`]|$)|\w\s*\(\s*\)", cmd)
+    words = (r"(^|[\s;|&(`])(function|alias|unalias|trap|eval|source|\.|hash|enable|builtin|command|declare|typeset|local|export|readonly|printf|read|mapfile|readarray|let|set|shopt|env|exec|exit)"
+             r"(?=[\s;|&)`]|$)|\w\s*\(\s*\)")
+    plain = re.sub(r"['\"\\]", "", cmd)
+    return not (re.search(words, cmd) or re.search(words, plain) or re.search(r"BASH_|expand_aliases|PATH", plain))
 
 
 def _without_quoted_grep_patterns(text):
