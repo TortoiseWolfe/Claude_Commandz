@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-set-positional", "source": "issue 52, 21 Dec 2026 (third round)", "tool": "Bash", "tool_input": {"command": "set -- 'w __HOME__/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "A script held in a positional word set by set -- is read as the script, as a variable is.", "issue": 52}
