@@ -1,0 +1,1 @@
+{"id": "wall-52-sort-output-elsewhere", "source": "issue 52, 21 Dec 2026 (third round)", "tool": "Bash", "tool_input": {"command": "sort -o out.txt in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "sort -o into an ordinary file stays allowed.", "issue": 52}

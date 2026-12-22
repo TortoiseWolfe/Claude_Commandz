@@ -159,6 +159,32 @@ class Section(Lanes):
         lines = bl.blocked_section(self.lanes, NOW.timestamp(), is_open=lambda name: True)
         self.assertEqual(sum(1 for l in lines if l.startswith("WARNING")), 1)
 
+    def old_and_recent(self, recent):
+        """`recent` lanes blocked over 48 h inside the 14 days, and 12 blocked longer ago than the 14 days."""
+        for i in range(recent):
+            self.lane("2026-12-05-new%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=100 + i)
+        for i in range(12):
+            self.lane("2026-11-01-old%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=24 * 30 + i)
+        return self.rows()
+
+    def test_the_warning_counts_the_same_rows_as_the_head_line(self):
+        rows = self.old_and_recent(11)
+        lines = bl.section_lines(rows)
+        self.assertTrue(lines[0].startswith("Blocked lanes: 11 | over 48 h: 11 |"), lines[0])
+        self.assertIn("12 older than 14 days not listed", lines[0])
+        self.assertTrue(lines[1].startswith("WARNING: 11 lanes have been blocked over 48 h"), lines[1])
+        everything = bl.section_lines(rows, days=None)
+        self.assertTrue(everything[0].startswith("Blocked lanes: 23 | over 48 h: 23 |"), everything[0])
+        self.assertTrue(everything[1].startswith("WARNING: 23 lanes have been blocked over 48 h"), everything[1])
+
+    def test_old_reports_alone_never_reach_the_warning_limit(self):
+        rows = self.old_and_recent(10)
+        lines = bl.section_lines(rows)
+        self.assertFalse(any(l.startswith("WARNING") for l in lines), lines[:2])
+        self.assertIn("12 older than 14 days not listed", lines[0])
+        self.assertEqual(len(lines), 11)
+        self.assertTrue(bl.section_lines(rows, days=None)[1].startswith("WARNING: 22 lanes"))
+
     def test_none_is_a_head_line_with_zero(self):
         lines = bl.section_lines([])
         self.assertEqual(len(lines), 1)

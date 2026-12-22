@@ -173,6 +173,21 @@ class Posting(Base):
         self.assertEqual(self.run_main(server=server), talk_post.EXIT_UNPROVEN)
         self.assertEqual(self.log_rows()[0][1], "unproven")
 
+    def test_a_timeout_after_the_post_is_not_proven_and_never_retried_as_a_failure(self):
+        # issue 551: urlopen's timeout while reading the answer used to read as "failed before anything was sent" (exit 1)
+        def server(method, path, body):
+            raise TimeoutError("timed out")
+        self.assertEqual(self.run_main(server=server), talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.log_rows()[0][1], "unproven")
+        self.assertIn("NOT PROVEN", self.out)
+        self.assertNotIn("before anything was sent", self.err)
+
+    def test_a_dropped_connection_after_the_post_is_not_proven(self):
+        def server(method, path, body):
+            raise ConnectionResetError("reset")
+        self.assertEqual(self.run_main(server=server), talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.log_rows()[0][1], "unproven")
+
     def test_never_prints_the_password(self):
         self.run_main(server=good_server(text="different"))
         self.run_main(server=good_server())
@@ -268,6 +283,33 @@ class Approval(Base):
     def test_a_failed_read_back_still_spends_the_record(self):
         code = self.post(server=good_server(mid=92, text=self.fx.APPROVED, in_room=False))
         self.assertEqual(code, talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.used()["message"], "unproven")
+
+    def test_a_timeout_after_the_post_is_not_proven_and_spends_the_record(self):
+        def server(method, path, body):
+            raise TimeoutError("timed out")
+        self.assertEqual(self.post(server=server), talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.used()["message"], "unproven")
+        self.calls.clear()
+        self.assertNotEqual(self.post(), 0)   # the same record cannot post it a second time
+        self.assertEqual(self.calls, [])
+
+    def test_a_2xx_answer_that_is_not_json_is_not_proven_and_spends_the_record(self):
+        # call() itself, with the HTTP opener mocked: a 201 whose body is a web page
+        opener = mock.Mock()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"<html>bad gateway page</html>"
+        opener.open.return_value = resp
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--env", "unused.env", "--room", ROOM, "--text-file", self.text_file, "--on-word", "go ahead",
+                "--approval", self.rec_id]
+        Path(self.text_file).write_text(self.fx.APPROVED)
+        with mock.patch.object(talk_post, "read_env", return_value=dict(CREDS)), \
+                mock.patch.object(talk_post.urllib.request, "build_opener", return_value=opener), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = talk_post.main(argv)
+        self.assertEqual(code, talk_post.EXIT_UNPROVEN, out.getvalue() + err.getvalue())
+        self.assertEqual(opener.open.call_count, 1)   # one POST, no retry, no read-back
         self.assertEqual(self.used()["message"], "unproven")
 
     def test_a_refusal_before_the_post_keeps_the_record(self):

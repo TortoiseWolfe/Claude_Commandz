@@ -787,6 +787,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         record["group"] = _aged_group(record, now_ts)
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
+        record["window"] = None if window_problem else name in windows
         record["live"] = _is_live(_line1_word(record.get("report_line1")), window, table)
         here = _window_folder(window, table)
         if here:
@@ -1210,6 +1211,8 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
     lane_rows = lanes or []
     names_by_card = {}
     for row in lane_rows:
+        if not intake.lane_on_card(row):
+            continue
         for card_id in row.get("cards", []):
             names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
     for card in cards:
