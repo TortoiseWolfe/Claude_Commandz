@@ -1,0 +1,1 @@
+{"id": "wall-52-eval-ssh-agent-ok", "source": "issue 52, 21 Dec 2026 (fourth round)", "tool": "Bash", "tool_input": {"command": "eval \"$(ssh-agent -s)\""}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "eval of a shell-setup program's output stays allowed; a computed string from any other command is refused.", "issue": 52}

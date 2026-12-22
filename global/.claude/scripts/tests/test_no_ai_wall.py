@@ -251,6 +251,25 @@ CASES = [
     ("S97-shift-past-the-count", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; shift 5; sed -n \"$1\" x.txt"), "W8", None),
     ("S98-positional-past-nine", "Bash", H + "/repos", dict(command="set -- a b c d e f g h i 'w ~/.claude/no-ai-wall/x'; sed -n \"${10}\" x.txt"), "W8", None),
     ("S99-positional-in-range-allowed", "Bash", H + "/repos", dict(command="set -- a 'p'; shift; sed -n \"$1\" x.txt"), None, None),
+    ("S100-set-after-and-may-not-run", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; false && set -- p; sed -n \"$1\" x.txt"), "W8", None),
+    ("S101-set-in-then-clause-may-not-run", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x'; if false; then set -- p; fi; sed -n \"$1\" x.txt"), "W8", None),
+    ("S102-shift-after-and-may-not-run", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x' p; false && shift; sed -n \"$1\" x.txt"), "W8", None),
+    ("S103-shift-in-loop-body", "Bash", H + "/repos", dict(command="set -- p p 'w ~/.claude/no-ai-wall/x'; for a in 1 2; do shift; done; sed -n \"$1\" x.txt"), "W8", None),
+    ("S104-set-before-and-allowed", "Bash", H + "/repos", dict(command="set -- p && sed -n \"$1\" x.txt"), None, None),
+    ("S105-xargs-echo-hands-sed-a-file-option", "Bash", H + "/repos", dict(command="echo -f x | xargs sed -n p"), "W8", None),
+    ("S106-xargs-echo-hands-sed-a-script-option", "Bash", H + "/repos", dict(command="echo '-e w ~/.claude/no-ai-wall/x' | xargs sed -n p"), "W8", None),
+    ("S107-xargs-printf-hands-sed-an-option", "Bash", H + "/repos", dict(command="printf '%s\\n' -f x | xargs sed -n p"), "W8", None),
+    ("S108-xargs-echo-file-names-allowed", "Bash", H + "/repos", dict(command="echo a.txt b.txt | xargs sed -i 's/a/b/'"), None, None),
+    ("S109-xargs-find-allowed", "Bash", H + "/repos", dict(command="find . -name '*.txt' | xargs sed -i 's/a/b/'"), None, None),
+    ("S110-eval-of-a-variable-holding-a-sed-write", "Bash", H + "/repos", dict(command="c='sed -n \"w ~/.claude/no-ai-wall/x\" in.txt'; eval \"$c\""), "W8", None),
+    ("S111-eval-of-an-unknown-variable", "Bash", H + "/repos", dict(command="eval \"$c\""), "W8", None),
+    ("S112-eval-of-a-computed-string", "Bash", H + "/repos", dict(command="eval \"$(printf 'sed -n \"w ~/.claude/no-ai-wall/x\" in.txt')\""), "W8", None),
+    ("S113-eval-of-a-lost-command-word", "Bash", H + "/repos", dict(command="eval \"$prog -n p in.txt\""), "W8", None),
+    ("S116-eval-with-a-lost-argument-allowed", "Bash", H + "/repos", dict(command="eval \"echo $USER\""), None, None),
+    ("S117-eval-with-a-substitution-argument-allowed", "Bash", H + "/repos", dict(command="eval \"echo $(date)\""), None, None),
+    ("S118-eval-after-a-separator-with-a-lost-command", "Bash", H + "/repos", dict(command="eval \"echo hi; $prog in.txt\""), "W8", None),
+    ("S114-eval-of-an-init-generator-allowed", "Bash", H + "/repos", dict(command="eval \"$(ssh-agent -s)\""), None, None),
+    ("S115-eval-of-a-known-plain-string-allowed", "Bash", H + "/repos", dict(command="x=hello; eval \"echo $x\""), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
@@ -794,7 +813,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1270)  # 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1330)  # 1270 until issue 52's fourth round (a set or shift that may not run, words xargs is handed by echo or printf, eval of a string built at run time) took about 45 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
