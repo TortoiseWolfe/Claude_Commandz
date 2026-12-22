@@ -52,6 +52,17 @@ _spec.loader.exec_module(sg)
     "ln -s ~ q; bash -c 'cat \"q\"/.c*/a*/g*/t*'",  # quotes inside the quoted program
     "ln -s ~ q; bash -c \"cat 'q'/.c*/a*/g*/t*\"",
     "eval ln -s ~ q '&&' cat q/.c*/a*/g*/t*",
+    # blind review of PR 578 (22 Dec 2026): the link's name or the cd target written another way
+    "ln -s ~ ./q; cat q/.c*/a*/g*/t*",  # ./q is q
+    "ln -s ~ q; cd ./q; cat .c*/a*/g*/t*",  # cd ./q is cd q
+    "X=q; ln -s ~ $X; cat q/.c*/a*/g*/t*",  # a name from a variable cannot be told
+    "ln -s ~ /tmp/q; cd /tmp; cat q/.c*/a*/g*/t*",  # a link named by a path: walked through by its last part
+    "ln -s ~ \"$X\"; cat q/.c*/a*/g*/t*",
+    "ln -s ~ `echo q`; cat q/.c*/a*/g*/t*",
+    "ln -s ~ q*; cat q/.c*/a*/g*/t*",
+    "ln -s ~ ././q; cat q/.c*/a*/g*/t*",
+    "ln -s ~ q; cd $PWD/q; cat .c*/a*/g*/t*",
+    "ln -s ~ q; cd work/q; cat .c*/a*/g*/t*",
 ])
 def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
     assert sg._link_made_then_glob(cmd) is True

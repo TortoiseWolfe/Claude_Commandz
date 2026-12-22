@@ -7486,6 +7486,28 @@ def _link_word_globs(w, name):
     return name is None or any(c == name or (re.search(r"[*?\[]", c) and fnmatch.fnmatchcase(name, c)) for c in comps[:-1])
 
 
+def _link_name(name):
+    """Issue 55 (blind review of PR 578): the name a later word walks through, with a leading ./ taken off. A name that holds a variable, a substitution, a glob character, a
+    ~ or a slash (a path such as /tmp/q, whose last part a later cd or word reaches by another route) cannot be placed, so it is None: any glob word after it counts."""
+    n = name.rstrip("/")
+    while n.startswith("./"):
+        n = n[2:].lstrip("/")
+    if not n or n == "." or re.search(r"[$`*?\[{}\\/~]", n):
+        return None
+    return n
+
+
+def _cd_target_may_be(target, name):
+    """Issue 55: True when a cd to target may go into the link called name: the same name written with ./ in front, a path ending in it, a glob that matches it, or a target
+    the guard cannot place (a variable or a substitution)."""
+    t = target.rstrip("/")
+    if re.search(r"[$`]", t):
+        return True
+    while t.startswith("./"):
+        t = t[2:].lstrip("/")
+    return t == name or os.path.basename(t) == name or fnmatch.fnmatchcase(name, t)
+
+
 def _word_pieces(w):
     """Issue 55: the word itself, and when it holds blanks (a quoted program) its pieces read two ways: split on blanks, and as a shell reads them (quotes taken off)."""
     pieces = [w]
@@ -7566,7 +7588,7 @@ def _link_made_then_glob(cmd):
                 reaches = (real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
                            or any(c in made for c in target.split("/")) or any(m[1] is None for m in makers))
             if reaches:
-                makers.append((k, name.rstrip("/") if name else None, True))
+                makers.append((k, _link_name(name) if name else None, True))
         elif re.fullmatch(r"python[\d.]*|node|perl|ruby", head) and re.search(r"symlink", seg, re.I):
             makers.append((k, None, True))
     for k, name, _ in makers:
@@ -7574,7 +7596,7 @@ def _link_made_then_glob(cmd):
             for j, w in enumerate(words):
                 if any(_link_word_globs(p, name) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
                     return True
-                if w in ("cd", "pushd") and j + 1 < len(words) and (name is None or fnmatch.fnmatchcase(name, words[j + 1].rstrip("/")) or words[j + 1].rstrip("/") == name):
+                if w in ("cd", "pushd") and j + 1 < len(words) and (name is None or _cd_target_may_be(words[j + 1], name)):
                     if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
                         return True
     return False
