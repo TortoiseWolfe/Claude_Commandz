@@ -186,7 +186,10 @@ async function scanAllPanels(page) {
 }
 
 async function runAxe(browser, base, theme, label, emptyPage) {
-  const context = await browser.newContext({ colorScheme: theme });
+  // reducedMotion: the gauge needles swing for over a second (board.css .needle), and a scan that lands mid-swing sees the needle
+  // over a readout; on a slow runner that flagged readouts a fast machine does not. The board's own reduced-motion rule makes the
+  // needles jump to their place, so every run measures the same picture.
+  const context = await browser.newContext({ colorScheme: theme, reducedMotion: 'reduce' });
   try {
     const page = await context.newPage();
     await routeFixtures(page, emptyPage);
@@ -249,6 +252,7 @@ async function main() {
     ]);
 
     const found = new Set();
+    const detail = new Map();
     const open = [];
     for (const { theme, results } of [dark, light]) {
       console.log(`=== ${theme} Theme ===`);
@@ -257,7 +261,15 @@ async function main() {
       console.log(`Incomplete: ${results.incomplete.length}`);
       console.log(`Inapplicable: ${results.inapplicable.length}\n`);
       for (const o of results.incomplete.open) open.push(theme + ' | ' + o);
-      for (const v of results.violations) for (const n of v.nodes) found.add([theme, v.id, n.target.join(' ')].join('\t'));
+      for (const v of results.violations) {
+        for (const n of v.nodes) {
+          const key = [theme, v.id, n.target.join(' ')].join('\t');
+          found.add(key);
+          // what axe measured, so a violation that shows only on another machine can be read from its log
+          const d = ((n.any || [])[0] || {}).data || {};
+          if (d.fgColor || d.bgColor) detail.set(key, ' [fg ' + d.fgColor + ' on ' + d.bgColor + ', ratio ' + d.contrastRatio + ', ' + d.fontSize + ', ' + (d.messageKey || '') + ']');
+        }
+      }
     }
     if (process.argv.includes('--print-known')) { console.log([...found].sort().join('\n')); return; }
 
@@ -265,7 +277,7 @@ async function main() {
       ? fs.readFileSync(KNOWN_FILE, 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith('#')) : []);
     const fresh = [...found].filter((k) => !known.has(k)).sort();
     const fixed = [...known].filter((k) => !found.has(k)).sort();
-    const show = (k) => '  - ' + k.split('\t').join('  |  ');
+    const show = (k) => '  - ' + k.split('\t').join('  |  ') + (detail.get(k) || '');
     if (fresh.length) console.log('NEW VIOLATIONS (not on the known list):\n' + fresh.map(show).join('\n') + '\n');
     if (fixed.length) console.log('FIXED, REMOVE FROM test-a11y-known.txt:\n' + fixed.map(show).join('\n') + '\n');
     if (open.length) console.log('NOT DECIDED (axe could not tell, and neither could the pixel measure):\n' + open.map((o) => '  - ' + o).join('\n') + '\n');
