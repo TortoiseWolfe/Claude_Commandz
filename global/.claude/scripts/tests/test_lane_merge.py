@@ -1282,7 +1282,7 @@ class CoopNextcloudCounts(Base):
         self.refused(self.run_in(self.CD, tests="0 passed, 0 failed\n"), "zero skips is not proven")
 
     def test_the_same_lines_prove_nothing_in_another_repo(self):
-        self.refused(self.run_in("example-org/other-app"), "could not find a test summary")
+        self.refused(self.run_in(REPO), "could not find a test summary")   # other-* is on the own-review list, refused earlier
 
 
 if __name__ == "__main__":
