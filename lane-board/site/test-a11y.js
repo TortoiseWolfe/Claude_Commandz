@@ -122,8 +122,11 @@ async function measureContrast(page, selector) {
     s.textContent = css;
     document.head.appendChild(s);
   }, HIDE_TEXT_CSS);
+  const settle = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await settle();
   const withText = await shot();
   await page.evaluate((sel) => document.querySelector(sel).setAttribute('data-measure-hide', ''), selector);
+  await settle();
   const withoutText = await shot();
   await page.evaluate((sel) => document.querySelector(sel).removeAttribute('data-measure-hide'), selector);
   const behind = await page.evaluate(async ([a, b]) => {
@@ -266,10 +269,9 @@ async function main() {
     if (process.argv.includes('--selftest-measure')) await selftestMeasure(browser);
 
     console.log('Running axe-core WCAG 2.2 AA tests...\n');
-    const [dark, light] = await Promise.all([
-      runAxe(browser, base, 'dark', 'Dark', false),
-      runAxe(browser, base, 'light', 'Light', false)
-    ]);
+    // one after the other: with both themes drawing at once, the Dark Spent today label was measured in some runs and not in others
+    const dark = await runAxe(browser, base, 'dark', 'Dark', false);
+    const light = await runAxe(browser, base, 'light', 'Light', false);
 
     const found = new Set();
     const detail = new Map();
