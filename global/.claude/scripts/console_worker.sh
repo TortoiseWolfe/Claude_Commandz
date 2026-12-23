@@ -18,14 +18,31 @@
 set -euo pipefail
 KEY="$HOME/.config/anthropic/worker-key"
 # The money rules, for every way in: no daily cap set, today's spend at the cap, or spend that cannot be read starts nothing.
-if ! why="$(python3 -I "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/console_gate.py" cap 2>&1)"; then
-  echo "console_worker: not starting on the Console key: ${why:-console_gate.py did not run}" >&2
-  exit 1
-fi
+GATE="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/console_gate.py"
+refuse() { echo "console_worker: not starting on the Console key: ${1:-console_gate.py did not run}" >&2; exit 1; }
+why="$(python3 -I "$GATE" cap 2>&1)" || refuse "$why"
+
+# The folder and wording rules lane.sh asks, so running this by hand is no way round them.
+# gate <words> <folder> [claude args...]: every --add-dir folder is checked too; <words>=1 also reads the other arguments.
+gate() {
+  local words="$1" d="$2" a take=0 why; shift 2
+  local dirs=(--dir "$d") said=()
+  for a in "$@"; do
+    case "$a" in
+      --add-dir) take=1; continue ;;
+      --add-dir=*) dirs+=(--dir "${a#*=}"); continue ;;
+      -*) take=0 ;;
+    esac
+    if [ "$take" = 1 ] && [ -d "$a" ]; then dirs+=(--dir "$a"); else said+=("$a"); fi
+  done
+  [ "$words" = 1 ] || said=()
+  why="$(printf '%s\n' "${said[@]}" | python3 -I "$GATE" start --name "$(basename -- "$d")" "${dirs[@]}" --prompt /dev/stdin 2>&1)" || refuse "$why"
+}
 
 if [ "${1:-}" = "--inner" ]; then
   shift; dir="$1"; shift
   cd "$dir"
+  gate 0 "$PWD" "$@"   # folders only: lane.sh has already read the prompt, and its launch line repeats the fleet's own rules
   ANTHROPIC_API_KEY="$(<"$KEY")"
   export ANTHROPIC_API_KEY CONSOLE_WORKER=1
   exec claude "$@"
@@ -36,6 +53,7 @@ dir="${1:?usage: console_worker.sh <repo-dir> [claude args...]}"; shift
 [ -r "$KEY" ] || { echo "no key at $KEY. Create one in a capped Console workspace and save it there (mode 600)." >&2; exit 1; }
 [ "$(stat -c %a "$KEY")" = 600 ] || { echo "$KEY must be mode 600 (chmod 600 $KEY)" >&2; exit 1; }
 dir="$(cd "$dir" && pwd)"
+gate 1 "$dir" "$@"
 args=("$@")
 [[ " ${args[*]:-} " == *" --model "* ]] || args=(--model sonnet "${args[@]}")
 

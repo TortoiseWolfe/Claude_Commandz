@@ -22,12 +22,15 @@ import console_spend  # noqa: E402
 
 COOP_NAME = re.compile(r"(^|-)coop(-|$)|^cd(-|$)", re.I)
 COOP_REPO = re.compile(r"^(CD|Chattanooga-Digital.*|cd-.*|Eduity.*)$", re.I)
-COOP_WORDS = re.compile(r"\bco-?op\b|chattanooga[.\- ]?digital|\bcd-(hubzilla|nextcloud|civicrm|status|stack)\b"
-                        r"|meetings/chattanooga|\beduity\b", re.I)
+COOP_WORDS = re.compile(r"\bco[- ]?op\b|chattanooga[.\- ]?digital|\bcd[- ](hubzilla|nextcloud|civicrm|status|stack)\b"
+                        r"|meetings/chattanooga|\beduity\b|\bhubzilla\b", re.I)
 # The same two tests as mail_lane() in lane.sh.
 MAIL_HEADER = re.compile(r"^# *absorb lane:", re.I | re.M)
 MAIL_WORDS = re.compile(r"\b(draft|redraft|answer|reply|respond|proof-?\s?read|polish)[a-z]*\b[^.?!\n]{0,60}\be-?mails?\b"
                         r"|\be-?mails?\b[^.?!\n]{0,30}\b(draft|reply|replies|thread)\b", re.I)
+# Wider than lane.sh's on purpose: here a wrong "mail" costs a subscription turn, a wrong "not mail" puts his mail on the key.
+MAIL_ACTS = re.compile(r"\b(check|read|search|send|write|find|forward|triage|sort|summari[sz]e|go(es|ing)? through)[a-z]*\b"
+                       r"[^.?!\n]{0,60}\b(e-?mails?|inbox)\b", re.I)
 SECRET_WORDS = re.compile(r"\b(secrets?|tokens?|passwords?|credentials?|api[ _-]?keys?|signing[ _-]?keys?|private[ _-]?keys?"
                           r"|rotat(e|es|ed|ing|ion)|sealed|service[ _-]?role)\b|\.env\b", re.I)
 
@@ -73,7 +76,7 @@ def coop_reason(name, folders, text, h):
 
 
 def mail_reason(name, text):
-    if name.endswith("-mail") or MAIL_HEADER.search(text) or MAIL_WORDS.search(text):
+    if name.endswith("-mail") or MAIL_HEADER.search(text) or MAIL_WORDS.search(text) or connector_need.unnegated(MAIL_ACTS, text):
         return "a mail lane"
     need = connector_need.need(text)   # asked for by hand (--console) too: a job that signs in does not go on the key
     return "it has to sign in to Gmail, Calendar or Drive (the prompt says %r)" % need if need else None

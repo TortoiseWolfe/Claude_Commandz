@@ -57,7 +57,8 @@ class Gate(unittest.TestCase):
         self.assertIn("co-op", self.why(name="cd-deck"))
         for rel in ("repos/CD/cd-hubzilla", "repos/.worktrees/cd-nextcloud--fix", "repos/Chattanooga-Digital"):
             self.assertIn("co-op", self.why(folder=self.folder(rel)), rel)
-        for text in ("Fix the co-op signup form.", "Read meetings/chattanooga-digital.", "Check cd-civicrm.", "Ask on the coop board."):
+        for text in ("Fix the co-op signup form.", "Read meetings/chattanooga-digital.", "Check cd-civicrm.", "Ask on the coop board.",
+                     "Update the co op page.", "Check CD Nextcloud.", "Restart Hubzilla."):
             self.assertIn("co-op", self.why(text), text)
 
     def test_a_word_that_only_contains_coop_is_not_coop(self):
@@ -166,6 +167,9 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.why(name="acme-mail"), "a mail lane")
         self.assertEqual(self.why("Draft a reply to the landlord's email.\n"), "a mail lane")
         self.assertEqual(self.why("# Absorb lane: inbox\nSort it.\n"), "a mail lane")
+        for text in ("Check my email for the invoice.", "Send an email to the vendor with the numbers.", "Triage the inbox."):
+            self.assertEqual(self.why(text), "a mail lane", text)
+        self.assertIsNone(self.why("Fix the typo. Do not send any email."))
 
     def test_client_work_that_mentions_a_secret_is_refused(self):
         client = self.folder("repos/some-client")
@@ -227,6 +231,25 @@ class Gate(unittest.TestCase):
         code, out = self.cli("cap")
         self.assertEqual(code, 1)
         self.assertIn("no daily cap is set", out)
+
+    def test_running_the_worker_by_hand_meets_the_same_folder_and_wording_rules(self):
+        worker = os.path.join(os.path.dirname(SCRIPT), "console_worker.sh")
+        os.chmod(self.put(".config/anthropic/worker-key", "not-a-real-key\n"), 0o600)
+        os.chmod(self.put("bin/claude", "#!/bin/sh\necho STARTED\n"), 0o755)
+        coop = self.folder("repos/CD/cd-hubzilla")
+        env = {"HOME": self.h, "PATH": os.path.join(self.h, "bin") + os.pathsep + os.environ["PATH"]}
+
+        def run(*args):
+            r = subprocess.run(["bash", worker, *args], env=env, capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stdout + r.stderr
+
+        self.assertEqual(run(self.work, "Count the lines."), (0, "STARTED\n"))
+        self.assertEqual(run("--inner", self.work, "Count the lines."), (0, "STARTED\n"))
+        for args in ((coop,), ("--inner", coop), (self.work, "--add-dir", coop), (self.work, "Check my email for the invoice.")):
+            code, out = run(*args)
+            self.assertEqual(code, 1, args)
+            self.assertIn("not starting on the Console key", out)
+            self.assertNotIn("STARTED", out)
 
 
 if __name__ == "__main__":

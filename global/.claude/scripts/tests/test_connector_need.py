@@ -32,6 +32,8 @@ MENTIONS = [
     "Use no Gmail for this.",
     "Do not read the Gmail thread until Monday.",
     "Do not use his calendar.",
+    "Never go through Gmail.",
+    "Nothing is in Google Drive for this.",
 ]
 
 NEEDS = [
@@ -61,6 +63,14 @@ NEEDS = [
     "Don't answer unless you have searched Gmail.",
     "Do not reply without first reading the Gmail thread.",
     "Do NOT answer UNTIL you have read the Gmail thread.",
+    "Go through Gmail and list unpaid invoices.",
+    "Make a calendar event for Friday at 3.",
+    "The contract is in Google Drive. Summarize it.",
+    "Reschedule the calendar entry.",
+    "Updating his calendar is the job.",
+    "Getting the receipt out of Gmail.",
+    "Don't forget to check Gmail for the reply.",
+    "Never fail to search Gmail first.",
 ]
 
 

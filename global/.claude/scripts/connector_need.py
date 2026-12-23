@@ -31,7 +31,11 @@ PRODUCT = (r"(?:(?<![@.\w/-])(?i:gmail)(?!\w|\.com|_)|(?i:google\s+(?:drive|cale
            r"|(?<![@.\w/-])(?i:calendars?)(?![\w/-])|(?i:" + OWNER + r"\s+drive)(?!\w))")
 VERB = (r"(?i:\b(?:read|search|check|open|list|find|look|fetch|pull|get|download|upload|save|saving|stage|create|creating|put|add|copy|move"
         r"|share|sharing|attach|absorb|scan|update|edit|delete|write|writing|draft|redraft|book|schedule|reply|answer|send|sent|triage"
-        r"|label|view|confirm|verify|query|sweep|invite|use|using|sign(?:s|ed|ing)?[\s-]+in(?:to)?|log(?:s|ged|ging)?[\s-]+in(?:to)?)"
+        r"|label|view|confirm|verify|query|sweep|invite|use|using|sign(?:s|ed|ing)?[\s-]+in(?:to)?|log(?:s|ged|ging)?[\s-]+in(?:to)?"
+        r"|make|reschedule|review|summari[sz]e|cancel|accept|decline|go(?:es|ing|ne)?[\s-]+through"
+        # the spellings a plain ending does not reach: updating, getting, replied
+        r"|(?:updat|creat|sav|shar|writ|mov|delet|mak|stag|schedul|reschedul|triag|invit|summari[sz]|declin)ing"
+        r"|(?:get|putt?)ting|(?:repl|cop|quer)(?:ies|ied))"
         r"(?:s|es|d|ed|ing)?\b)")
 SIGNS = [
     # a tool that signs in
@@ -41,6 +45,8 @@ SIGNS = [
     r"\bgmail_api\.py[\s`]+(?:[a-z]+-[a-z-]+|labels\b|whoami\b)",
     # something done to the product
     VERB + r"(?:\W+[\w'’-]+){0,5}?\W+" + PRODUCT,
+    # something said to be kept there: "the contract is in Google Drive", "the reply from Gmail"
+    r"(?i:\b(?:in|from)\s+(?:" + OWNER + r"\s+|the\s+)?)(?:(?i:gmail|google\s+drive|google\s+calendar)(?!\w|\.com|_)|Drive(?![\w'’/-]))",
     # a thing only a signed-in lane can use
     r"(?<![@.\w/-])(?i:gmail)\s+(?i:drafts?|threads?|messages?|ids?|inbox|connector|search|sent|attachments?)\b",
     r"(?:(?i:google\s+drive)|(?<![\w/-])Drive)\s+(?i:connector|file|folder|copy|doc)s?\b",
@@ -53,6 +59,7 @@ SIGN_RES = [re.compile(s) for s in SIGNS]
 # "until", "unless", "before" and "without first": "do not reply until you have read the Gmail thread" asks for the read.
 BOUNDARY = re.compile(r"[.;:!?](?=\s|$)|[,()\[\]\n—]|(?i:\bbut\b|\bthen\b|\buntil\b|\bunless\b|\bbefore\b|\bwithout\s+first\b)")
 NEGATED = re.compile(r"\b(?:no|not|never|nothing|without|don['’]t|doesn['’]t|cannot|can['’]t|isn['’]t|neither|nor)\b", re.I)
+REMINDER = re.compile(r"\b(?:(?:do\s+not|don['’]t|never)\s+(?:forget|fail|neglect)\s+to|not\s+only)\b", re.I)
 GONE = re.compile(r"^[^.;\n]{0,20}?\b(?:is|are)\s+not\s+available\b", re.I)
 
 
@@ -76,16 +83,24 @@ def mission(text, h=None):
     return "\n".join(x for x in text.splitlines() if x not in drop)
 
 
+def unnegated(rx, text):
+    """The first match of `rx` whose own thought does not say no to it, or None. "Don't forget to" asks for the thing."""
+    for m in rx.finditer(text):
+        start = 0
+        for b in BOUNDARY.finditer(text, 0, m.start()):
+            start = b.end()
+        if NEGATED.search(REMINDER.sub(" ", text[start:m.end()])) or GONE.search(text[m.end():m.end() + 60]):
+            continue
+        return " ".join(m.group(0).split())
+    return None
+
+
 def need(text):
     """The words that show the job signs in to Gmail, Calendar or Drive, or None."""
     for sign in SIGN_RES:
-        for m in sign.finditer(text):
-            start = 0
-            for b in BOUNDARY.finditer(text, 0, m.start()):
-                start = b.end()
-            if NEGATED.search(text[start:m.end()]) or GONE.search(text[m.end():m.end() + 60]):
-                continue
-            return " ".join(m.group(0).split())
+        why = unnegated(sign, text)
+        if why:
+            return why
     return None
 
 
