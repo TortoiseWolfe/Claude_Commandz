@@ -181,6 +181,12 @@ class Gate(unittest.TestCase):
         self.assertIn("secret", self.why("Check some-client's service role setting.\n"))
         self.assertIsNone(self.why(text), "a secret in his own repo is not client-secret work")
 
+    def test_a_secret_written_as_a_variable_name_is_refused(self):
+        client = self.folder("repos/some-client")
+        for name in ("STRIPE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY", "RESEND_TOKEN", "DB_PASSWORD"):
+            self.assertIn("touches a secret", str(self.why("Set %s in Vercel.\n" % name, folder=client)), name)
+        self.assertIsNone(self.why("Fix the tokenizer and the secretary page.\n", folder=client))
+
     def test_no_client_list_is_a_refusal(self):
         os.remove(os.path.join(self.h, "repos/hub/client-repos.txt"))
         self.assertIn("client-repos.txt", self.why())
@@ -193,9 +199,9 @@ class Gate(unittest.TestCase):
 
     def test_spend_at_or_over_the_cap_is_a_refusal(self):
         self.put(".config/afa/console-daily-cap", "1\n")
-        self.spend(99999)                       # $0.99999
+        self.spend(76000)                       # estimate $0.76, a bill of about $0.99
         self.assertIsNone(self.why())
-        self.spend(100000)                      # $1.00
+        self.spend(77000)                       # estimate $0.77, a bill of about $1.00
         self.assertIn("has reached the $1.00 cap", self.why())
 
     def test_yesterdays_spend_does_not_count_against_today(self):
@@ -231,6 +237,52 @@ class Gate(unittest.TestCase):
         code, out = self.cli("cap")
         self.assertEqual(code, 1)
         self.assertIn("no daily cap is set", out)
+
+    def sleeper(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_two_starts_cannot_be_handed_more_than_the_cap(self):
+        one, two = self.sleeper(), self.sleeper()
+        code, out = self.cli("grant", "--pid", str(one.pid))
+        self.assertEqual((code, out), (0, "7.69\n"))         # $10 cap / 1.3, rounded down
+        code, out = self.cli("grant", "--pid", str(two.pid))
+        self.assertEqual(code, 1, out)
+        self.assertIn("held by a running start", out)
+        self.assertIn("held by a running start", str(self.why()))
+        self.assertEqual(self.cli("cap")[0], 1)
+        one.kill()
+        one.wait()                                          # a session that ended gives its hold back
+        self.assertIsNone(self.why())
+        self.assertEqual(self.cli("grant", "--pid", str(two.pid)), (0, "7.69\n"))
+
+    def test_a_holds_file_that_cannot_be_read_is_a_refusal(self):
+        self.put(".claude/state/console-budget-holds.json", "not json\n")
+        self.assertIn("cannot tell", str(self.why()))
+        code, out = self.cli("grant", "--pid", str(os.getpid()))
+        self.assertEqual(code, 1)
+        self.assertIn("cannot tell", out)
+
+    def test_a_headless_start_is_given_a_dollar_limit(self):
+        worker = os.path.join(os.path.dirname(SCRIPT), "console_worker.sh")
+        os.chmod(self.put(".config/anthropic/worker-key", "not-a-real-key\n"), 0o600)
+        os.chmod(self.put("bin/claude", "#!/bin/sh\nprintf '%s ' \"$@\"\n"), 0o755)
+        env = {"HOME": self.h, "PATH": os.path.join(self.h, "bin") + os.pathsep + os.environ["PATH"]}
+
+        def run(*args):
+            r = subprocess.run(["bash", worker, "--inner", self.work, *args], env=env, capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stdout + r.stderr
+
+        self.assertEqual(run("Count."), (0, "Count. "), "an interactive session has no limit to give")
+        for flag in ("-p", "--print"):
+            code, out = run(flag, "Count.")
+            self.assertEqual((code, out), (0, "--max-budget-usd 7.69 %s Count. " % flag))
+        for own in (("-p", "--max-budget-usd", "500", "x"), ("-p", "--max-budget-usd=500", "x")):
+            code, out = run(*own)
+            self.assertEqual(code, 1, own)
+            self.assertIn("not starting on the Console key", out)
 
     def test_running_the_worker_by_hand_meets_the_same_folder_and_wording_rules(self):
         worker = os.path.join(os.path.dirname(SCRIPT), "console_worker.sh")

@@ -4,12 +4,18 @@ Use when: lane.sh, console_worker.sh or openclaw_dispatch.py is about to put a l
 
   console_gate.py start --name N --dir D --prompt F     every rule (--prompt repeats; every file is checked)
   console_gate.py cap                                   only the money rules (cap set, today's spend under it)
+  console_gate.py grant --pid N                         hold what is left of the cap for process N, print its --max-budget-usd
+
+A hold covers the whole remainder, so while one headless session runs no other start gets the key. It ends with that process.
 
 Exit 0 allowed, 1 refused with one line saying why. It fails closed: anything it cannot read is a refusal.
 The no-AI list is not repeated here: lane.sh's no-AI wall refuses those folders for every engine and key.
 Local files only: no network, no key, stdlib only.
 """
 import argparse
+import fcntl
+import json
+import math
 import os
 import re
 import sys
@@ -31,8 +37,9 @@ MAIL_WORDS = re.compile(r"\b(draft|redraft|answer|reply|respond|proof-?\s?read|p
 # Wider than lane.sh's on purpose: here a wrong "mail" costs a subscription turn, a wrong "not mail" puts his mail on the key.
 MAIL_ACTS = re.compile(r"\b(check|read|search|send|write|find|forward|triage|sort|summari[sz]e|go(es|ing)? through)[a-z]*\b"
                        r"[^.?!\n]{0,60}\b(e-?mails?|inbox)\b", re.I)
-SECRET_WORDS = re.compile(r"\b(secrets?|tokens?|passwords?|credentials?|api[ _-]?keys?|signing[ _-]?keys?|private[ _-]?keys?"
-                          r"|rotat(e|es|ed|ing|ion)|sealed|service[ _-]?role)\b|\.env\b", re.I)
+# Not \b on the outside: "_" counts as a word character, so STRIPE_SECRET_KEY would get through.
+SECRET_WORDS = re.compile(r"(?<![A-Za-z0-9])(secrets?|tokens?|passwords?|credentials?|api[ _-]?keys?|signing[ _-]?keys?|private[ _-]?keys?"
+                          r"|rotat(e|es|ed|ing|ion)|sealed|service[ _-]?role)(?![A-Za-z0-9])|\.env\b", re.I)
 
 
 def repo_of(folder, h):
@@ -99,17 +106,83 @@ def secret_reason(name, folders, text, h):
     return "client work that touches a secret (the prompt says %r)" % m.group(0) if m else None
 
 
-def budget_reason(now_ts, h):
+def holds_path(h):
+    return os.path.join(h, ".claude", "state", "console-budget-holds.json")
+
+
+def process_start(pid):
+    """When the running process `pid` started (clock ticks since boot), or None when it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            fields = f.read().rsplit(b")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return None if fields[0] == b"Z" else int(fields[19])
+
+
+def live_holds(h):
+    """The dollars held for sessions that still run. A file that is there but cannot be read raises Unreadable."""
+    try:
+        try:
+            with open(holds_path(h), encoding="utf-8") as f:
+                rows = json.load(f)
+        except FileNotFoundError:
+            return []
+        for r in rows:
+            if not (math.isfinite(r["usd"]) and r["usd"] > 0 and r["pid"] > 0):
+                raise ValueError("a hold is not a positive number")
+        return [r for r in rows if process_start(r["pid"]) == r["start"]]
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        raise console_spend.Unreadable("the budget holds cannot be read (%s)" % type(e).__name__)
+
+
+def budget(now_ts, h):
+    """-> (why nothing may start or None, billed dollars left under the cap, the live holds)."""
     cap = console_spend.read_cap(h)
     if cap is None:
-        return "no daily cap is set (%s holds one positive number)" % console_spend.cap_path(h)
+        return "no daily cap is set (%s holds one positive number)" % console_spend.cap_path(h), 0.0, []
     try:
         spent = sum(console_spend.spend_by_session(now_ts, h).values())
+        rows = live_holds(h)
     except Exception as e:   # anything that stops the sum is a refusal, never $0
-        return "cannot tell today's Console spend (%s)" % (e if isinstance(e, console_spend.Unreadable) else type(e).__name__)
-    if spent >= cap:
-        return "today's Console spend, about $%.2f (UTC day), has reached the $%.2f cap" % (spent, cap)
-    return None
+        why = e if isinstance(e, console_spend.Unreadable) else type(e).__name__
+        return "cannot tell today's Console spend (%s)" % why, 0.0, []
+    billed = spent * console_spend.BILL_OVER_ESTIMATE
+    held = sum(r["usd"] for r in rows)
+    left = cap - billed - held
+    if left > 0:
+        return None, left, rows
+    also = " and $%.2f held by a running start" % held if held else ""
+    return ("today's Console spend, about $%.2f billed (UTC day)%s, has reached the $%.2f cap" % (billed, also, cap)), 0.0, rows
+
+
+def budget_reason(now_ts, h):
+    return budget(now_ts, h)[0]
+
+
+def grant(pid, now_ts, h):
+    """-> (why not, None) or (None, the --max-budget-usd for process `pid`). The lock makes two starts take turns."""
+    try:
+        os.makedirs(os.path.dirname(holds_path(h)), exist_ok=True)
+        with open(holds_path(h) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            why, left, rows = budget(now_ts, h)
+            if why:
+                return why, None
+            start = process_start(pid)
+            if start is None:
+                return "process %d is not running" % pid, None
+            usd = math.floor(left / console_spend.BILL_OVER_ESTIMATE * 100 + 1e-9) / 100   # claude counts by the estimate, not the bill
+            if usd < 0.01:
+                return "less than a cent is left under today's cap", None
+            rows.append({"pid": pid, "start": start, "usd": left})
+            tmp = "%s.%d" % (holds_path(h), os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(rows, f)
+            os.replace(tmp, holds_path(h))
+    except OSError as e:
+        return "cannot hold today's budget (%s)" % type(e).__name__, None
+    return None, "%.2f" % usd
 
 
 def lane_reason(name, folders, prompt_files, h=None, now_ts=None):
@@ -138,9 +211,14 @@ def main(argv):
     start.add_argument("--dir", required=True, action="append")   # the lane's folder, then each extra one
     start.add_argument("--prompt", required=True, action="append")
     sub.add_parser("cap")
+    sub.add_parser("grant").add_argument("--pid", required=True, type=int)
     args = ap.parse_args(argv)
     h = console_spend.home()
-    if args.cmd == "cap":
+    if args.cmd == "grant":
+        why, usd = grant(args.pid, time.time(), h)
+        if not why:
+            print(usd)
+    elif args.cmd == "cap":
         why = budget_reason(time.time(), h)
     else:
         why = lane_reason(args.name, args.dir, args.prompt, h)

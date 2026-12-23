@@ -29,7 +29,9 @@ Two small private files feed it. Neither is in git.
 - **A day is a UTC day**, the day Anthropic's cost report counts. In the Eastern winter it starts at 7 PM, and the dial says when the current one began.
 - **Today's number is an estimate** made by `console_spend.py` from this PC's Claude Code transcripts at the published prices, because the cost report shows a day only after it ends. It does not see use of the key from anywhere else.
 - **The week** runs from Monday (UTC): the cost report's earlier days plus today's estimate.
-- **The cap is checked when a lane starts** (`console_gate.py`). It does not stop a lane that is already running, so a day can end over the cap. Co-op, mail and client-secret lanes are refused the key.
+- **The cap is held against what the bill is likely to be** (`console_gate.py`): the estimate times 1.3, because the bill ran 9 to 29 percent over the estimate from 18 to 22 December 2026. So new starts stop when the estimate reaches the cap divided by 1.3. Co-op, mail and client-secret lanes are refused the key.
+- **A headless lane gets a dollar limit** (`--max-budget-usd`): all that is left under the cap, held until that session ends, so other lanes stay on the subscription meanwhile.
+- **An interactive `--console` session has no dollar limit**, because Claude Code has one in print mode only. The cap is checked when it starts, so a day can still end over the cap.
 
 ## How it runs
 

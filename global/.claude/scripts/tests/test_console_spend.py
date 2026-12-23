@@ -135,6 +135,26 @@ class Spend(Home):
         self.assertAlmostEqual(other, 10.0)
 
 
+class Damaged(Home):
+    def write(self, *parts):
+        with open(os.path.join(self.proj, "a.jsonl"), "wb") as f:
+            f.write(b"".join(parts))
+
+    def line(self, obj):
+        return json.dumps(obj).encode() + b"\n"
+
+    def test_a_damaged_line_is_unreadable_not_skipped(self):
+        bad = self.line(reply("m2", {"output_tokens": MTOK}))[:-20] + b"\n"
+        self.write(self.line(route("key")), bad, self.line(reply("m1", {"output_tokens": MTOK})))
+        with self.assertRaises(cs.Unreadable):
+            self.total()
+
+    def test_an_unfinished_last_line_is_left_for_next_time(self):
+        self.write(self.line(route("key")), self.line(reply("m1", {"output_tokens": MTOK})),
+                   self.line(reply("m2", {"output_tokens": MTOK}))[:-20])
+        self.assertAlmostEqual(self.total(), 10.0)
+
+
 class Cap(Home):
     def test_one_positive_number_is_the_cap(self):
         for text, want in (("5\n", 5.0), ("$12.50", 12.5), (".5", 0.5)):

@@ -43,6 +43,19 @@ if [ "${1:-}" = "--inner" ]; then
   shift; dir="$1"; shift
   cd "$dir"
   gate 0 "$PWD" "$@"   # folders only: lane.sh has already read the prompt, and its launch line repeats the fleet's own rules
+  # A headless session gets a dollar limit: what is left of today's cap, held for this process so no other start gets it too.
+  # Claude Code has the limit in print mode only, so an interactive session still has none.
+  headless=0
+  for a in "$@"; do
+    case "$a" in
+      -p|--print|-[a-z]p|-p[a-z]) headless=1 ;;
+      --max-budget-usd|--max-budget-usd=*) refuse "the dollar limit comes from the daily cap, not from --max-budget-usd" ;;
+    esac
+  done
+  if [ "$headless" = 1 ]; then
+    usd="$(python3 -I "$GATE" grant --pid $$ 2>&1)" || refuse "$usd"
+    set -- --max-budget-usd "$usd" "$@"
+  fi
   ANTHROPIC_API_KEY="$(<"$KEY")"
   export ANTHROPIC_API_KEY CONSOLE_WORKER=1
   exec claude "$@"

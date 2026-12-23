@@ -273,7 +273,9 @@ def load(now_ts, cache, lanes, console, full=False, script=None, runner=None, h=
         tip.append("Spent today: %s, an estimate from this PC's transcripts, UTC day since %s, read %s" % (money(total), day_began, when(today.get("at"))))
     else:
         tip.append("Spent today: cannot be told (%s)" % (today.get("error") or "not read"))
-    tip.append("Daily cap: %s, set %s" % (money(cap), when(cap_at)) if cap else "Daily cap: not set, so nothing new starts on the key")
+    tip.append("Daily cap: %s, set %s. New starts stop when the estimate reaches %s, because the bill runs higher than the estimate"
+               % (money(cap), when(cap_at), money(cap / cs.BILL_OVER_ESTIMATE))
+               if cap else "Daily cap: not set, so nothing new starts on the key")
     if week is not None:
         tip.append("This week (from Monday, UTC): %s, the cost report as of %s plus today's estimate" % (money(week), when(report.get("as_of"))))
     else:

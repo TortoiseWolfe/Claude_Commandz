@@ -55,6 +55,8 @@ WEB_SEARCH_USD = 0.01                         # $10 per 1,000 searches
 # The call that summarizes a long history is billed but written as no reply, only a "compact_boundary" line with the history's size.
 # Priced as that history read from cache plus this many output tokens (measured on 22 Dec: about 9,000; rounded up).
 COMPACT_OUTPUT_TOKENS = 10000
+# The bill ran 9 to 29 percent over this estimate (18 to 22 Dec 2026), so the cap is held against the estimate times this.
+BILL_OVER_ESTIMATE = 1.3
 CAP_FILE = (".config", "afa", "console-daily-cap")
 
 
@@ -136,7 +138,9 @@ def scan_transcript(path, lo):
             try:
                 o = json.loads(line)
             except ValueError:
-                continue                  # a half-written last line
+                if line.endswith(b"\n"):  # a finished line that cannot be read may hide spend
+                    raise Unreadable("a transcript has a damaged line")
+                continue                  # a last line still being written
             if not isinstance(o, dict):
                 continue
             if o.get("type") == "api-request-route":
