@@ -1,0 +1,13 @@
+{
+  "id": "g483-contparen-refuse",
+  "source": "guard-328 follow-up, issue 483, fifth blind review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > $\\\n(X <<'EOF'\nx\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "Without quotes, a dollar, a backslash-newline and an open parenthesis is still a command substitution that keeps reading: bash joins the lines first. The splitter cut the command between the dollar sign and the parenthesis, so the opener was lost and the lone quote hid the cat; the unclosed-expansion check now reads the command with its continuations joined. The previous head allowed this. Note (issue 499): this body has no closing parenthesis, so bash stops on a syntax error and runs nothing; the case proves the check fires on the joined text, not that a working bypass is closed (the closer-bearing case g483-contline-refuse covers that).",
+  "issue": 483
+}

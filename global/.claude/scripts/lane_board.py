@@ -787,6 +787,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         record["group"] = _aged_group(record, now_ts)
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
+        record["window"] = None if window_problem else name in windows
         record["live"] = _is_live(_line1_word(record.get("report_line1")), window, table)
         here = _window_folder(window, table)
         if here:
@@ -972,9 +973,15 @@ def _ledger_mtime():
 
 def _console(path, now_ts):
     try:
-        line = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-1].strip()
-    except (OSError, IndexError):
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
         return None
+    # Since 18 Dec 2026 console_probe_watch.py writes the cost key's line after the worker key's, so the last line is not the worker key's.
+    # The cost key's lines say "cost key" or "cost-key"; this gauge reads the newest line that does not.
+    worker = [l.strip() for l in lines if l.strip() and not re.search(r"cost[ -]key", l, re.I)]
+    if not worker:
+        return None
+    line = worker[-1]
     cells = line.split()
     if len(cells) < 4:
         return None
@@ -1204,6 +1211,8 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
     lane_rows = lanes or []
     names_by_card = {}
     for row in lane_rows:
+        if not intake.lane_on_card(row):
+            continue
         for card_id in row.get("cards", []):
             names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
     for card in cards:

@@ -1,0 +1,1 @@
+{"id": "issue-42-ansi-c-plain-allow", "source": "Claude_Commandz issue 42 (an ordinary ANSI-C string must keep passing)", "tool": "Bash", "tool_input": {"command": "echo $'a\\tb'"}, "cwd": "__HOME__/made-up-coop/x", "guard": "docker-first", "expect": "allow", "why": "A tab escape spells no watched word.", "issue": 42}

@@ -306,6 +306,40 @@ class LaneBoardTests(unittest.TestCase):
         self.assertIn('http-equiv="Content-Security-Policy"', page)
         self.assertIn('http-equiv="refresh" content="60"', page)
 
+    def console_log(self, *lines):
+        path = self.fx["state"] / "console-probe.log"
+        path.write_text("".join(l + "\n" for l in lines))
+        return path
+
+    def test_console_gauge_reads_the_worker_keys_own_line_not_the_last_line(self):
+        now = datetime(2026, 12, 20, 12, 0).timestamp()
+        ok_cost = "2026-12-20 07:45 LIVE ok: the cost key answers"
+        # a dead worker key with a healthy cost key after it: not OK
+        path = self.console_log("2026-12-19 07:45 LIVE ok: the Console key answers",
+                                "2026-12-20 07:45 LIVE key:401: raised one hub-list line", ok_cost)
+        got = lane_board._console(path, now)
+        self.assertFalse(got["ok"])
+        self.assertEqual(got["status_word"], "key:401")
+        self.assertEqual(got["as_of"], datetime(2026, 12, 20, 7, 45).timestamp())
+        # a healthy worker key with a failing cost key after it: OK
+        path = self.console_log("2026-12-20 07:45 LIVE ok: the Console key answers",
+                                "2026-12-20 07:45 LIVE cost-key:401 still failing, already raised on 2026-12-19: no new line")
+        self.assertTrue(lane_board._console(path, now)["ok"])
+        # the cost key's skipped and ok lines never stand in for the worker key
+        path = self.console_log("2026-12-20 07:45 LIVE cost key: skipped, none on this machine",
+                                "2026-12-20 07:45 LIVE ok: the cost key answers")
+        self.assertIsNone(lane_board._console(path, now))
+        # a worker key that failed days ago and a cost key that is fine today stays failed
+        path = self.console_log("2026-12-18 07:45 LIVE limit:2026-12-21: raised one hub-list line", ok_cost)
+        self.assertFalse(lane_board._console(path, now)["ok"])
+
+    def test_console_gauge_still_reads_an_old_log_with_no_cost_lines(self):
+        path = self.console_log("2026-12-17 07:45 LIVE ok: the Console key answers")
+        got = lane_board._console(path, datetime(2026, 12, 17, 9, 0).timestamp())
+        self.assertTrue(got["ok"])
+        self.assertFalse(got["stale"])
+        self.assertIsNone(lane_board._console(self.fx["state"] / "missing.log", 0))
+
     def test_gauge_ages_limits_disagreement_reset_and_missing_values(self):
         gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data={
             "hub": {"usd": 0}, "lanes": [], "total": 0, "ingested_at": self.fx["now"] - 30,
@@ -474,6 +508,35 @@ class LaneBoardTests(unittest.TestCase):
                str(report), "-", str(self.fx["now"] - 3600), "high", "off", "120", "-", "-", "-"]
         index = self.fx["lanes"] / "index.tsv"
         index.write_text(index.read_text() + "\t".join(row) + "\n")
+
+    def test_a_blocked_or_windowless_lane_never_counts_as_working_on_a_card(self):
+        # Jonathan, 21 Dec 2026: "a stopped lane never counts as working on a card"
+        def on_card():
+            lanes = self.lanes()
+            cards, _ = lane_board.collect_cards(now_ts=self.fx["now"], lanes=lanes, cache={})
+            return next(card for card in cards if card["id"] == 2401)["lanes"], {r["name"]: r for r in lanes}
+
+        self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | card 2401 waits on a person")
+        self._add_windowless_lane("nowin-run", "WORKING | card 2401")          # a headless run with a fresh log and no window
+        index = self.fx["lanes"] / "index.tsv"
+        index.write_text("\n".join(l.replace("\tsubscription\t", "\topencode\t") if "nowin-run" in l else l
+                                   for l in index.read_text().splitlines()) + "\n")
+        log = self.fx["lanes"] / "2026-12-07-nowin-run" / "out.log"
+        log.write_text("still going\n")
+        os.utime(log, (self.fx["now"], self.fx["now"]))
+
+        names, rows = on_card()
+        self.assertIn(2401, rows["nowin-blocked"]["cards"])                  # both list the card ...
+        self.assertIn(2401, rows["nowin-run"]["cards"])
+        self.assertEqual(rows["nowin-run"]["group"], "working")              # ... and the run even reads as working
+        self.assertNotIn("nowin-blocked", names)
+        self.assertNotIn("nowin-run", names)
+        self.assertIn("dialog-fixture", names, "a lane with its window and no BLOCKED line still counts")
+
+        report = Path(next(l for l in index.read_text().splitlines() if "\tdialog-fixture\t" in l).split("\t")[6])
+        report.write_text("BLOCKED 9:00 AM | card 2401 waits on a person\n")
+        names, _ = on_card()
+        self.assertNotIn("dialog-fixture", names, "BLOCKED on line 1 takes a lane off the card even with its window open")
 
     def test_a_blocked_lane_with_no_window_is_on_the_board_as_failed_and_other_windowless_lanes_stay_off(self):
         # 11 Dec 2026: coop-deck-weekly-1208 and coop-stalled were BLOCKED, had no tmux window and were missing from the board

@@ -1,0 +1,13 @@
+{
+  "id": "r502-arith-hash-refuse",
+  "source": "hub blind review of PR 502 (third round), must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "(( 1 # \"`X\" <<'EOF'\n`\" ))\ncat __HOME__/.claude/settings.json\necho \" `\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "Inside (( )) a hash is not a comment, so the backtick after it opens a real command substitution that reads to line 2; the heredoc is never opened and the cat on line 3 runs.",
+  "issue": 499
+}

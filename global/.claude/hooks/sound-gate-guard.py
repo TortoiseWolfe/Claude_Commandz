@@ -35,8 +35,25 @@ import subprocess
 import sys
 
 LOCK_DIR = "/usr/local/lib/afa-merge"  # root-owned folder (issue 474); holds sound_yes.py once locked, else the scripts folder beside the hooks
-SCRIPTS = (LOCK_DIR if os.path.isdir(LOCK_DIR)
+LOCKED = os.path.isdir(LOCK_DIR)
+SCRIPTS = (LOCK_DIR if LOCKED
            else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+
+
+def _lock_problem():
+    """Why the locked folder cannot be trusted (issue 66), or None. It must belong to root and be closed to group and others."""
+    if not LOCKED:
+        return None
+    try:
+        st = os.stat(LOCK_DIR)
+    except OSError as e:
+        return "%s cannot be read (%s)" % (LOCK_DIR, type(e).__name__)
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        return "%s is not owned by root or can be written by group or others" % LOCK_DIR
+    return None
+
+
+LOCK_UNSAFE = _lock_problem()
 HOME = os.path.expanduser("~")
 
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
@@ -83,6 +100,9 @@ def segment(text, start):
 
 
 def load_library():
+    if LOCK_UNSAFE:
+        raise Refuse("the root-owned folder cannot be trusted (%s), so sound_yes.py is not loaded from it and a sound change "
+                     "cannot be checked; a person with root fixes the folder first." % LOCK_UNSAFE)
     path = os.path.join(SCRIPTS, "sound_yes.py")
     try:
         spec = importlib.util.spec_from_file_location("sound_yes", path)
@@ -293,7 +313,7 @@ def mask_messages(command):
 
 # Text-only commands: echo and printf print their words, lane.sh --send types a message into a lane's window (a model reads it, no shell does), and
 # muse_poll_record.sh inbox-self appends its one line to the hub inbox (a printf into a file, 18 Dec 2026: a Job line that described a refused merge was itself refused).
-INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send|(?:(?:~|" + re.escape(os.path.expanduser("~")) + r")/\.claude/scripts/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
+INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf(?!\s+-v)|(?:\S*/)?lane\.sh\s+--send|(?:(?:~|" + re.escape(os.path.expanduser("~")) + r")/\.claude/scripts/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
 # Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
 RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
                     r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk|make|ninja|just|rake|npm|npx|deno|bun)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
@@ -336,6 +356,40 @@ def matcher_segment_ok(seg):
     return True
 
 
+# Issue 521: a command segment that is only `name="text"` (one or more, each value one quoted string) sets a shell variable and runs nothing.
+ASSIGN_ONLY = re.compile(r"\s*(?:[A-Za-z_]\w*=(?:'[^']*'|\"(?:\\.|[^\"\\])*\")[ \t]*)+")
+# Anything that could carry a variable's text somewhere the check below cannot follow: export, declare and the like (the value reaches a child program), an
+# indirect expansion ${!x}, or a name reference.
+VARIABLE_ESCAPES = re.compile(r"(?<![\w.-])(?:export|declare|typeset|readonly|local|set|setenv|env)(?![\w.-])")
+# Read on the text with its quotes (`echo "${msg@P}"` expands a prompt string, which runs a $( ) in the value).
+VARIABLE_EXPANSIONS = re.compile(r"\$\{!|\$\{[\w@*#]*@")
+# Only a plain lowercase name is a message holder: an upper-case one is often an environment or shell variable a program reads (GIT_PAGER, PAGER, EDITOR, BASH_ENV, PS4),
+# and these two are lower-case shell variables bash itself reads.
+MESSAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
+SHELL_READS_LOWER = frozenset({"auto_resume", "histchars"})
+# Each quoted string is written as \x00 then \x01 for the rest of its length. A quote glued to a word (e'v'al), two strings side by side ('$m'"sg"), a string that
+# opens a command segment ("eval" "$x") or follows a $ ($'eval'), or a backslash outside a string, can spell a command name or a variable name we cannot read.
+GLUED_QUOTE = re.compile(r"[^\s=]\x00|\x01[^\x01\s;&|<>)]|\\")  # a string opens only after white space or `=` and closes only before white space, ; & | < > ) or the end
+# A quoted word where the command word stands, after any prefix word (command "eval", ! "eval", if "eval"): the shell runs what the string says.
+QUOTED_COMMAND_WORD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:command|builtin|exec|time|nohup|if|then|do|else|elif|while|until|!|\{)\s+)*\x00")
+# A $ or a backtick outside every string (${x}are, $d, ( $d ), time -p $d, a$(cmd)): the shell can build a command's name at run time, so it can be declare, eval
+# or anything else the text above cannot see. Read on the unquoted text. The usual message shape keeps its $ inside a string ("$msg"), so it is not touched.
+UNQUOTED_EXPANSION = re.compile(r"[$`]")
+# A name reference (declare -n r=_) or an indirect expansion (${!n}) reaches variables, and $_, by a name we cannot read.
+NAME_REFERENCE = re.compile(r"(?<![\w.-])(?:declare|typeset|local)(?![\w.-])|\$\{!")  # any declare, typeset or local (its options can be built or quoted any way), and ${!
+# The shell's `$_` is the last argument of the previous command (echo 'gh pr merge 7'; $_ runs the echoed text), so a command that uses it reads every string.
+LAST_ARGUMENT = re.compile(r"\$\{?_(?![\w])")
+
+
+def segment_bounds(plain):
+    """(start, end) of each command segment of the text, cut at the separators."""
+    bounds, start = [], 0
+    for sep in list(SEPARATOR.finditer(plain)) + [None]:
+        bounds.append((start, sep.start() if sep else len(plain)))
+        start = sep.end() if sep else len(plain)
+    return bounds
+
+
 def blank_inert_text(masked):
     """Blank the quoted strings of a command segment that only prints or sends text (echo, printf, lane.sh --send), so a memory note or a lane message that
     merely MENTIONS the merge command is not read as a merge. Nothing is blanked when the command holds a heredoc or anything that could run text (a pipe
@@ -343,7 +397,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if RUNNER.search(plain) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked)):  # also with quote marks and backslashes gone: gr\ep() {...}
+    if (UNQUOTED_EXPANSION.search(plain) or RUNNER.search(plain) or LAST_ARGUMENT.search(masked) or NAME_REFERENCE.search(plain) or NAME_REFERENCE.search(re.sub(r"[\\'\"]", "", masked)) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked))):  # also with quote marks and backslashes gone: gr\ep() {...}
         return masked
 
     def keep_or_blank(m):
@@ -351,15 +405,35 @@ def blank_inert_text(masked):
         if text[0] == '"' and ("$(" in text or "`" in text):
             return text
         return "Q" * len(text)
-    out, last = [], 0
+    nul = QUOTED.sub(lambda m: "\x00" + "\x01" * (len(m.group(0)) - 1), masked)
+    bounds = segment_bounds(plain)
+    glued = GLUED_QUOTE.search(nul) or any(QUOTED_COMMAND_WORD.match(nul[a:b]) for a, b in bounds)
+    out, last, assigns = [], 0, []
     for sep in list(SEPARATOR.finditer(plain)) + [None]:
         end = sep.start() if sep else len(plain)
         seg = masked[last:end]
         inert = INERT_START.match(plain[last:end]) or (MATCHER_START.match(plain[last:end]) and matcher_segment_ok(seg))
+        if (not inert and not glued and ASSIGN_ONLY.fullmatch(seg) and not VARIABLE_ESCAPES.search(plain)
+                and not VARIABLE_EXPANSIONS.search(masked)):
+            assigns.append(len(out))  # issue 521: `msg="text"` on its own is text, if the variable only ever lands in blanked text (checked below)
         out.append(QUOTED.sub(keep_or_blank, seg) if inert else seg)
         if sep:
             out.append(masked[end:sep.end()])
         last = sep.end() if sep else end
+    before = list(out)
+    for i in assigns:
+        seg = before[i]
+        names = re.findall(r"([A-Za-z_]\w*)=", QUOTED.sub(lambda m: "Q" * len(m.group(0)), seg))
+        if "$" in seg or "`" in seg:
+            continue  # a value that expands or runs something (a[$(cmd)] read as arithmetic, ${v@P}) is never text
+        if not all(MESSAGE_NAME.fullmatch(n) and n not in SHELL_READS_LOWER and n not in os.environ for n in names):
+            continue
+        # The variable's name may stand nowhere in the rest of the command, other assignments included (b="$a" hands a's text on): every use must already
+        # be inside a blanked lane.sh --send, echo or printf string. A bare $msg, ${msg}, (( msg )), "$msg" as a command word, or a use in a segment that
+        # runs something, stays in the text, and then the assignment stays readable.
+        rest = "".join(p for j, p in enumerate(before) if j != i)
+        if not any(re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", rest) for n in names):
+            out[i] = QUOTED.sub(keep_or_blank, seg)
     return "".join(out)
 
 

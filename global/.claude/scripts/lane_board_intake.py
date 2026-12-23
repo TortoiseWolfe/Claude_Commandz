@@ -14,6 +14,9 @@ CLI: lane_board_intake.py start-wake [--model FILE] [--state FILE] [--gap-min N]
      Machine scope (issue 309): a source in lane_board_priorities.json may carry "machine": "nx-01"; its jobs belong to that machine's lanes. Both commands read this
      machine from $AFA_MACHINE or ~/.config/afa/machine and leave out every job of a source that belongs to the other machine (or, when this machine is unknown,
      to any machine): a peer machine's job is asked about, never taken, so it must not wake this hub as filler.
+     Already handled (issue 539): a job is held, never ready, when an open pull request links its issue (its branch is in this repo, not a fork; closing word, "issue N", a bare #N in the title or the
+     number in the branch name; ONE `gh pr list` per repo, cached 5 minutes), when a working lane's report line 1 names it, or when it carries a waiting label
+     or is on an open line of Jonathan's list (workspace#234). A failed gh read is "unknown": the job is listed as before.
 """
 import argparse
 import json
@@ -171,6 +174,91 @@ def issues_for(repo, now_ts, cache, full=False, runner=None):
         store[repo] = dict(cached, checked_at=now_ts)
         return cached["issues"], cached["as_of"]
     return None, None
+
+
+PR_INTERVAL = 300              # open pull requests are asked at most every 5 minutes per repo: a new one must stop its issue being offered soon
+PR_KEEP = 3600                 # a failed read keeps the last good list this long; after that the answer is "unknown"
+JONATHAN_LIST = ("TortoiseWolfe/workspace", 234)    # the one place the hub keeps what waits on Jonathan
+LIST_INTERVAL = 600
+
+
+def run_pr_list(repo, runner=None):
+    """Open pull requests of a repo as [{number, title, body, headRefName}] from ONE gh call, or None when gh fails (unknown, never an error)."""
+    cmd = ["gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,body,headRefName,isCrossRepository"]
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+        if result.returncode:
+            return None
+        data = json.loads(result.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return [p for p in data if isinstance(p, dict) and isinstance(p.get("number"), int)]
+
+
+def prs_for(repo, now_ts, cache, full=False, runner=None):
+    """-> the repo's open pull requests or None (unknown). Cached PR_INTERVAL; a failed read keeps the last good list for PR_KEEP."""
+    store = cache.setdefault("intake_prs", {}) if isinstance(cache, dict) else {}
+    entry = store.get(repo)
+    cached = entry if isinstance(entry, dict) else {}
+    good = isinstance(cached.get("prs"), list) and _number(cached.get("as_of")) is not None
+    checked = _number(cached.get("checked_at"))
+    if not full and good and checked is not None and 0 <= now_ts - checked < PR_INTERVAL:
+        return cached["prs"]
+    prs = run_pr_list(repo, runner)
+    if prs is not None:
+        store[repo] = {"prs": prs, "as_of": now_ts, "checked_at": now_ts}
+        return prs
+    if good and 0 <= now_ts - cached["as_of"] < PR_KEEP:
+        store[repo] = dict(cached, checked_at=now_ts)
+        return cached["prs"]
+    return None
+
+
+LIST_ISSUE_LINK = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/issues/(\d+)(?!\d)", re.I)
+LIST_SHORT_REF = re.compile(r"(?<![\w/.-])([A-Za-z][\w.-]*)#(\d+)(?!\d)")
+
+
+def jonathan_list_issues(body):
+    """{(owner/repo lower, number)} named on the open ("- [ ]") lines of Jonathan's list body: issues that wait on him."""
+    found = set()
+    for line in str(body or "").splitlines():
+        if not re.match(r"\s*[-*]\s*\[ \]", line):
+            continue
+        for owner, name, number in LIST_ISSUE_LINK.findall(line):
+            found.add(("%s/%s" % (owner, name)).lower() + "\0" + number)
+        for name, number in LIST_SHORT_REF.findall(line):
+            found.add(("tortoisewolfe/%s" % name).lower() + "\0" + number)
+    return {(k.split("\0")[0], int(k.split("\0")[1])) for k in found}
+
+
+def run_jonathan_list(runner=None):
+    repo, number = JONATHAN_LIST
+    cmd = ["gh", "issue", "view", str(number), "-R", repo, "--json", "body", "-q", ".body"]
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None if result.returncode else jonathan_list_issues(result.stdout)
+
+
+def jonathan_list_for(now_ts, cache, full=False, runner=None):
+    """-> the set of issues on Jonathan's list, or None (unknown). Cached LIST_INTERVAL; a failed read keeps the last good set for an hour."""
+    store = cache.setdefault("intake_jlist", {}) if isinstance(cache, dict) else {}
+    checked, saved = _number(store.get("checked_at")), store.get("items")
+    good = isinstance(saved, list)
+    if not full and good and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL:
+        return {(str(a), int(b)) for a, b in saved}
+    got = run_jonathan_list(runner)
+    if got is not None:
+        store.update(items=sorted([a, b] for a, b in got), checked_at=now_ts, as_of=now_ts)
+        return got
+    asof = _number(store.get("as_of"))
+    if good and asof is not None and 0 <= now_ts - asof < PR_KEEP:
+        store["checked_at"] = now_ts
+        return {(str(a), int(b)) for a, b in saved}
+    return None
 
 
 # ---------------------------------------------------------------- weekly movement of each backlog pool
@@ -855,6 +943,55 @@ PROMPT_TITLE_REF = re.compile(r"(?<![\w/&])#(\d+)(?!\d)")
 PROMPT_BYTES = 20000
 
 
+# 21 Dec 2026 (issue 539): an issue that an open pull request links, or that a running lane's report line names, is handled. A reference is a closing or
+# linking word (closes, fixes, resolves, refs, part of, issue, issues) and the numbers after it ("closes #47, #48 and 49"), or a link to the issue.
+# A bare "#47" is read only in a pull request title (a body mentions other pull requests); a number never matches by being inside another number.
+REF_WORD = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|part of|issues?)\b\s*:?\s*((?:#?\d+(?![\w-])(?:\s*(?:,|and|&)\s*)?)+)")
+TITLE_BARE_REF = re.compile(r"(?<![\w/&])#(\d+)(?!\w)")
+
+
+def _ref_numbers(text, repo, plain=True):
+    """Issue numbers of GitHub repo "owner/name" that the text names with a link to the issue and, when plain, with a linking word and numbers.
+    plain is False for text written in another repo, where "issue 47" means that repo's issue."""
+    found = set()
+    text = str(text or "")
+    for group in (REF_WORD.findall(text) if plain else ()):
+        found.update(int(n) for n in re.findall(r"\d+", group))
+    for owner, name, number in PROMPT_ISSUE_LINK.findall(text):
+        if ("%s/%s" % (owner, name)).casefold() == str(repo or "").casefold():
+            found.add(int(number))
+    return found
+
+
+PR_ISSUE_CAP = 20              # one pull request holds at most this many issues
+
+
+def pr_trusted(pr):
+    """A pull request counts only when its branch lives in this repo: that takes push rights. Public repos accept a pull request from anyone's fork, and its
+    text is outside text: a stranger's "Closes #47" must not hide issue 47. A pull request without the field is not trusted."""
+    return pr.get("isCrossRepository") is False
+
+
+def pr_issue_numbers(pr, repo):
+    """The issue numbers an open pull request links: its title and body by _ref_numbers, a bare #n in the title, and a number in its branch name."""
+    own = pr.get("number")
+    title = str(pr.get("title") or "")
+    found = _ref_numbers(title, repo) | _ref_numbers(pr.get("body"), repo)
+    found.update(int(n) for n in TITLE_BARE_REF.findall(title))
+    found.update(int(n) for n in LANE_TOKEN_NUMBER.findall(str(pr.get("headRefName") or "")))
+    found.discard(own)
+    return found
+
+
+def pr_owners(prs, repo):
+    """{issue number: pull request number} for the open pull requests of this repo (the lowest pull request number wins)."""
+    owners = {}
+    for pr in sorted((p for p in prs or [] if isinstance(p, dict) and isinstance(p.get("number"), int) and pr_trusted(p)), key=lambda p: p["number"]):
+        for number in sorted(pr_issue_numbers(pr, repo))[:PR_ISSUE_CAP]:
+            owners.setdefault(number, pr["number"])
+    return owners
+
+
 def lane_issue_numbers(lane, repo, lanes_dir):
     """The issue numbers of GitHub repo "owner/name" that this lane works, read from its name and its prompt.md. Numbers only, never text."""
     repo_l = str(repo or "").casefold()
@@ -876,24 +1013,44 @@ def lane_issue_numbers(lane, repo, lanes_dir):
         if same_repo:
             first = text.split("\n", 1)[0]
             found.update(int(n) for n in PROMPT_TITLE_REF.findall(first))
+    # The lane's own report line 1 (it is in the lane record): a lane whose worktree repo is "Claude_Commandz--cc-52" is a Claude_Commandz lane.
+    lane_repo = str(lane.get("repo") or "").casefold()
+    line1 = str(lane.get("report_line1") or "")
+    mine = bool(short) and (lane_repo == short or lane_repo.startswith(short + "--"))
+    found.update(_ref_numbers(line1, repo, plain=mine))
+    if mine:
+        found.update(int(n) for n in re.findall(r"(?<![\w/&])#(\d+)(?!\w)", line1))
     return found
 
 
+def lane_on_card(lane):
+    """Can this lane count as working on a card or an issue? Jonathan, 21 Dec 2026: "a stopped lane never counts as working on a card". No when its
+    report line 1 is BLOCKED, its window is gone (window False; None means tmux could not be asked), or its run has stopped or ended."""
+    import lane_brief
+    state = str(lane.get("state") or "")
+    if lane.get("window") is False or state in ("no window", "stopped", "done") or re.fullmatch(r"exit\d+", state):
+        return False
+    return lane_brief.line1_reading(str(lane.get("report_line1") or ""))[0] != "BLOCKED"
+
+
 def issue_owners(lanes, repo, lanes_dir=None):
-    """{issue number: lane name} for the lanes working issues of this repo (only a lane in the working group owns anything)."""
+    """{issue number: lane name} for the lanes working issues of this repo (only a lane in the working group that lane_on_card() allows)."""
     lanes_dir = Path.home() / ".claude" / "state" / "lanes" if lanes_dir is None else lanes_dir
     owners = {}
     for lane in lanes or []:
-        if not isinstance(lane, dict) or lane.get("group") != "working":
+        if not isinstance(lane, dict) or lane.get("group") != "working" or not lane_on_card(lane):
             continue
         for number in lane_issue_numbers(lane, repo, lanes_dir):
             owners.setdefault(number, str(lane.get("name") or "a lane"))
     return owners
 
 
-def issue_tickets(source, issues, now_ts, rules, deadline_rows=None, lanes=None, lanes_dir=None):
+def issue_tickets(source, issues, now_ts, rules, deadline_rows=None, lanes=None, lanes_dir=None, open_prs=None, jonathan_list=None):
+    """open_prs: this repo's open pull requests, or None when unknown; jonathan_list: {(owner/repo lower, number)} on his list, or None when unknown."""
     hd = _hd()
     owners = issue_owners(lanes, source.get("repo", ""), lanes_dir) if lanes else {}
+    pr_by_issue = pr_owners(open_prs, source.get("repo", "")) if open_prs else {}
+    his = jonathan_list or set()
     # Build a set of issue refs from open deadline rows
     deadline_refs = _deadline_issue_refs(deadline_rows) if deadline_rows is not None else set()
     # Parse the source repo to match against deadline refs
@@ -930,6 +1087,11 @@ def issue_tickets(source, issues, now_ts, rules, deadline_rows=None, lanes=None,
             extra["held_why"] = "worked by lane " + lane_name
             extra["lane"] = lane_name
             tip_extra.append("Worked by lane " + lane_name)
+        elif number in pr_by_issue:
+            extra["held"] = True
+            extra["held_why"] = "open pull request %d" % pr_by_issue[number]
+            extra["pr"] = pr_by_issue[number]
+            tip_extra.append("Open pull request %d links this issue" % pr_by_issue[number])
         elif held:
             extra["held"] = True
             extra["held_why"] = reason
@@ -941,7 +1103,8 @@ def issue_tickets(source, issues, now_ts, rules, deadline_rows=None, lanes=None,
         out.append(_ticket("%s-%d" % (source["key"], number), source["key"], "#%d" % number,
                            hd.plain_title(str(it.get("title", "")), TITLE_KEPT), it.get("url", ""),
                            bool(source.get("client")), labels, "", _age_days(it.get("created_at"), now_ts), rules, now_ts,
-                           waiting_extra=("lane " + lane_name) if lane_name else ("dated hold" if held else ""),
+                           waiting_extra=("lane " + lane_name) if lane_name else ("pull request %d" % pr_by_issue[number]) if number in pr_by_issue
+                           else ("Jonathan" if (str(source.get("repo", "")).lower(), number) in his else "dated hold" if held else ""),
                            extra=extra,
                            tip_lines=tip_lines))
     return out
@@ -1040,8 +1203,12 @@ WINDOW_PHRASE = re.compile(r"\b(?:production|co-?op|first|next|(?:mon|tues?|wedn
 def held_reason(row):
     """-> (who, why) for a dated row that no new lane may start, else ('', ''). 13 Dec 2026, issue 278: four rows that a lane already owned or
     that wait for a production window filled every free slot, so the ready tickets behind them never reached a lane. An owner other than
-    Jonathan, the hub or Hatch is a lane that already holds the row; the owners that are people stay startable by the hub's own list."""
+    Jonathan, the hub or Hatch is a lane that already holds the row. 21 Dec 2026, issue 410: a row owned by Jonathan or Hatch is held by that
+    person (the next step is theirs, no lane can do it); only the hub's own rows stay startable."""
     owner = str(row.get("owner", "")).strip()
+    if owner.lower() in ("jonathan", "hatch"):
+        name = owner.capitalize()
+        return name, "owned by " + name + ": the next step is theirs, no lane can take it"
     if owner and owner.lower() not in ("jonathan", "hub", "hatch"):
         name = re.sub(r"\s*\([^()]*\)\s*$", "", owner)
         return "lane " + name, "owned by lane " + name
@@ -1230,9 +1397,11 @@ def _deck_left_out_why(cards):
     return ", ".join(bits) or "cards no lane can take"
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None, card_waits=None):
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None, card_waits=None,
+                 open_prs=None, jonathan_list=None):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
-    hist: the cache's snapshot dict; card_waits: {(board, id): who} from card_wait_marks(). -> the model's intake block."""
+    hist: the cache's snapshot dict; card_waits: {(board, id): who} from card_wait_marks();
+    open_prs: {source key: open pull requests or None}; jonathan_list: {(owner/repo lower, number)} or None. -> the model's intake block."""
     flows = flows or {}
     today = today or {}
     sources, tickets = [], []
@@ -1242,7 +1411,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
         kind, key = src.get("kind"), src.get("key")
         if kind == "issues":
             issues, as_of = issue_lists.get(key, (None, None))
-            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows, lanes, lanes_dir) if issues is not None else []
+            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows, lanes, lanes_dir, (open_prs or {}).get(key), jonathan_list) if issues is not None else []
             repo = src.get("repo", "")
             sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
                             "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),
@@ -1305,9 +1474,10 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
 
 def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None):
     rules = rules or load_rules(problems=problems)
-    issue_lists, flows, today = {}, {}, {}
+    issue_lists, flows, today, open_prs = {}, {}, {}, {}
     for src in rules.get("sources", []):
         if src.get("kind") == "issues":
+            open_prs[src["key"]] = prs_for(src["repo"], now_ts, cache, full=full, runner=runner)       # one gh call per repo; None = unknown, jobs listed as before
             issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
             if issues is None:
                 problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
@@ -1329,7 +1499,9 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     if owner and not out_in["gh"]:
         problems.append("Out read failed: %s finished work unavailable" % owner)
     card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
+    his = jonathan_list_for(now_ts, cache, full=full, runner=runner) if any(s.get("kind") == "issues" for s in rules.get("sources", [])) else None
     return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
+                        open_prs=open_prs, jonathan_list=his,
                         hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
 
 

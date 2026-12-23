@@ -1,0 +1,13 @@
+{
+  "id": "g499-ansi-allow",
+  "source": "guard-328, issue 499, sixth blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "test -f __HOME__/.claude/settings.json\nprintf $'ok\\n'"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "A file test on the settings file, then a printf of a dollar-quote string with a closed quote, prints nothing from the file and was allowed before PR 485; the unclosed-expansion walk now reads the string to its own closing quote instead of refusing at the dollar-quote.",
+  "issue": 499
+}

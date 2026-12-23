@@ -6796,20 +6796,49 @@ class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
         """The breath call's verdict, and what the hook saw while judging it: every glob word it expanded with how many files matched, the folders it treats as the mail
         token's, the PATH and the working folder. Issue 414: this call was refused once on a CI runner (rule G) and never again in 400 local runs, so a repeat has to
         say which part of the machine decided it."""
-        seen = []
+        return self.traced_verdict_and_facts(self.BREATH)
+
+    def traced_verdict_and_facts(self, cmd):
+        """Issue 414, second repeat: the glob log came back empty, so the walks were not what decided it (an expired walk budget skips a walk and allows the call; 50 local
+        runs with the budget already spent confirmed it). Two more records are kept so the next repeat names its cause: a glob word is logged when its walk STARTS (and
+        again with its match count when it ends, so a walk cut short by a refusal shows), and every line of the hook that returns a true value while the call is
+        judged (a refusal is a return, so the last such lines are the road to it). Only the hook's own functions are watched, and only their returns."""
+        hook_file = sg.__file__ if hasattr(sg, "__file__") else HOOK
+        seen, returns = [], []
         real_glob = sg.bash_glob
+        started = time.monotonic()
 
         def logged(pattern):
             hits = []
+            seen.append((pattern[:120], "started"))
             for m in real_glob(pattern):
                 hits.append(m)
                 yield m
             seen.append((pattern[:120], len(hits), [h for h in hits[:3]]))
 
-        with mock.patch.object(sg, "bash_glob", logged):
-            verdict = self.run_case(self.BREATH)
-        facts = ("globs tried (word, matches, first matches): %r; mail folders: %r; PATH: %r; cwd: %r; HOME: %r"
-                 % (seen, sg._mail_folder_candidates(), os.environ.get("PATH"), os.getcwd(), os.environ.get("HOME")))
+        def local(frame, event, arg):
+            if event == "return" and arg and len(returns) < 200:
+                returns.append((frame.f_code.co_name, frame.f_lineno, repr(arg)[:100]))
+            return local
+
+        def watch(frame, event, arg):
+            if event == "call" and frame.f_code.co_filename == hook_file:
+                frame.f_trace_lines = False
+                return local
+            return None
+
+        before = sys.gettrace()
+        sys.settrace(watch)
+        try:
+            with mock.patch.object(sg, "bash_glob", logged):
+                verdict = self.run_case(cmd)
+        finally:
+            sys.settrace(before)
+        spent = time.monotonic() - started
+        budget = sg._GLOB_END[0] - started if sg._GLOB_END else None
+        facts = ("globs tried (word, then matches and first matches once the walk ended): %r; true returns of the hook's functions, last 25 (function, line, value): %r; "
+                 "seconds spent: %.2f; glob budget end minus start: %r; mail folders: %r; PATH: %r; cwd: %r; HOME: %r"
+                 % (seen, returns[-25:], spent, budget, sg._mail_folder_candidates(), os.environ.get("PATH"), os.getcwd(), os.environ.get("HOME")))
         return verdict, facts
 
     def test_the_hub_breath_overture_check_call_is_allowed(self):
@@ -6822,6 +6851,20 @@ class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
         self.assertEqual(verdict, ("G", "refused"))
         for part in ("globs tried", "mail folders", "PATH", "cwd", "HOME"):
             self.assertIn(part, facts)
+
+    def test_the_report_of_a_refused_call_names_the_hook_function_and_line_that_refused(self):
+        # issue 414: the report must say which return of the hook decided, so a repeat on a runner names its cause
+        verdict, facts = self.traced_verdict_and_facts("cat ~/.config/afa/gmail/token.json")
+        self.assertIsNotNone(verdict)
+        self.assertIn("gmail_credential_use", facts)
+        self.assertRegex(facts, r"\('evaluate', \d+, ")
+        self.assertIn("seconds spent", facts)
+
+    def test_the_report_logs_each_glob_walk_when_it_starts_as_well_as_when_it_ends(self):
+        # a walk that a refusal ends early never reaches its end line; the start line is what shows it
+        verdict, facts = self.breath_verdict_and_facts()
+        self.assertIn("'started')", facts)
+        self.assertIn(", 0, [])", facts)
 
     def test_the_breath_call_reads_the_same_with_the_glob_walks_logged(self):
         # the log wraps bash_glob only: the verdict must be the one an unwrapped run gives, and the log must hold the program text's glob words
@@ -9509,11 +9552,14 @@ class ThrowawayHomeSettingsFile(Base):
         for cmd in ("diff -r /tmp/x $D", "diff -r /tmp/x ${D}/y", "diff -r /tmp/x ~someone", "diff -r /tmp/x `pwd`", "cd ~ && diff -r . /tmp/x", "cd ~; diff -r /tmp/x ."):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
         # fourth review round: the same fail-closed rule holds for a compare that is not recursive, because `diff FILE DIR` reads DIR/<name of FILE>
-        for cmd in ("diff /tmp/x $D", "diff /tmp/x `pwd`", "diff /tmp/x $(pwd)", "cd /tmp && diff /tmp/x y", "cd; diff /tmp/x .", "cd\ndiff /tmp/x .", "(cd ~) ; diff /tmp/x y",
+        for cmd in ("diff /tmp/x $D", "diff /tmp/x `pwd`", "diff /tmp/x $(pwd)", "cd; diff /tmp/x .","cd\ndiff /tmp/x .", "(cd ~) ; diff /tmp/x y",
                     "pushd ~ >/dev/null; diff /tmp/x .", "popd; diff /tmp/x y", "cd ~ && diff /tmp/x .claude",
                     "diff --from-file=~/.claude /tmp/x", "diff --to-file=$HOME/.claude /tmp/x", "diff --from-file=$D /tmp/x"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
         self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x /tmp/y"))  # absolute words after a cd are placed as they are
+        # 20 Dec 2026 (guard-328): this one was refused before (`y` is relative after a cd). One cd to a plain folder places it: /tmp/y is no claude folder, so it passes. A cd that cannot be
+        # placed (a variable, `cd`, `cd ~` with a second cd, pushd, popd) still refuses, in the list above.
+        self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x y"))
         self.assertIsNone(sg.sensitive_in("diff --from-file=/tmp/x /tmp/y"))
         # a variable folder followed by a plain last name names a file, not a folder (a real loop compares $S/f-main.txt with $S/f-br.txt); a bare variable, a trailing slash, .. and .claude do not
         self.assertIsNone(sg.sensitive_in("diff $S/f-main.txt $S/f-br.txt"))
@@ -9647,6 +9693,179 @@ class ThrowawayHomeSettingsFile(Base):
                 self.assertEqual(sg.sensitive_in("cat " + path), ".claude/settings.json", sub)
                 self.assertEqual(sg.sensitive_in("cat ~/.claude/state/lanes/%s/.claude/settings.json" % sub), ".claude/settings.json", sub)
                 self.assertFalse(sg._throwaway_settings(path), sub)
+
+
+class RuleBPlainCompareWordsFalseRefusals(Base):
+    """20 Dec 2026 (lane guard-328): three Bash commands were refused with the settings-file label though none names a settings file or prints a credential. Each held a
+    compare word (`diff`) where the compare check could not place a word: `git -C DIR diff` (git's own diff, with an option between), a relative word after a `cd` to a plain
+    folder, and a `$f` bound by a `for f in a b` loop. The fixes place the word instead of refusing it; every real read of the folder keeps its refusal."""
+
+    def _home(self):
+        return os.path.expanduser("~")
+
+    def test_git_options_between_git_and_diff_are_still_gits_own_diff(self):
+        for cmd in ("git -C ~/repos diff --stat hub/lane-rules/apply.md", "cd ~/repos && git -C ~/repos diff --stat hub/lane-rules/apply.md",
+                    "git -c core.pager=cat diff --stat a.md", "git --no-pager diff a.md b.md", "git --git-dir=/tmp/x/.git --work-tree=/tmp/x diff"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+            self.allowed(cmd)
+
+    def test_git_diff_that_reads_the_real_claude_folder_is_still_refused(self):
+        # --no-index makes git compare two plain folders and print their files: it was never git's own diff in the sense this exemption means (found beside the fix; it passed before)
+        for cmd in ("git diff --no-index ~/.claude /tmp/x", "git -C ~/repos diff --no-index -- ~/.claude /tmp/x", "git diff --no-i ~/.claude /tmp/x", "git -C ~/repos diff --no-index -r ~/.claude /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_relative_word_after_one_cd_to_a_plain_folder_is_placed_not_refused(self):
+        for cmd in ("cd ~/.claude/state && diff notes-a.md notes-b.md", "cd ~/repos && diff hub/a.md hub/b.md", "cd /tmp/x && diff -r a b",
+                    "cd ~/.claude/state && python3 - note.md <<'EOF'\nprint('the diff of the guard stays a plain compare; the diff of lanes/x.txt is empty')\nEOF"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+
+    def test_a_relative_word_that_walks_back_into_the_real_claude_folder_is_still_refused(self):
+        for cmd in ("cd ~/.claude/state && diff -r .. /tmp/x", "cd ~/.claude/state && diff -r ../ /tmp/x", "cd ~/.claude && diff -r . /tmp/x", "cd ~/.claude && diff . /tmp/x",
+                    "cd ~/.claude/state && diff ../settings.json /tmp/x", "cd ~/.claude && diff settings.json /tmp/x", "cd ~/.claude/state && diff -r ../../.claude /tmp/x",
+                    "cd ~ && diff -r .claude /tmp/x", "cd ~ && diff -r . /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_cd_that_cannot_be_placed_keeps_failing_closed(self):
+        for cmd in ("cd $D && diff a b", "cd - && diff a b", "cd ~/repos && cd x && diff a b", "pushd ~/repos && diff a b", "cd && diff a b", "cd ~/repos/* && diff a b",
+                    "cd \"$X\" && diff a b", "cd ~/repos && popd && diff a b"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_for_loop_variable_bound_to_plain_names_is_placed(self):
+        for cmd in ("for f in a.py b.sh; do diff ~/.claude/hooks/$f /tmp/old-$f | head -30; done",
+                    "cd ~/repos/x && for f in a.py b.sh; do echo \"== $f\"; diff ~/.claude/hooks/${f} /tmp/old-$f; done",
+                    "for f in a.py b.sh\ndo\n diff ~/.claude/hooks/$f /tmp/old-$f\ndone"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+
+    def test_a_for_loop_variable_that_could_hold_anything_keeps_failing_closed(self):
+        for cmd in ("for f in $(ls); do diff ~/.claude/hooks/$f /tmp/x; done", "for f in *.py; do diff ~/.claude/hooks/$f /tmp/x; done", "for f in ../settings.json; do diff ~/.claude/hooks/$f /tmp/x; done",
+                    "for f in a.py b.sh; do f=../settings.json; diff ~/.claude/hooks/$f /tmp/x; done", "for f in a.py b.sh; do read f; diff ~/.claude/hooks/$f /tmp/x; done",
+                    "for f in a.py ..; do diff ~/.claude/hooks/$f /tmp/x; done", "for f in a.py b.sh; do diff ~/.claude/hooks/$g /tmp/x; done",
+                    "for f in .. a.py; do diff -r ~/.claude/hooks/$f /tmp/x; done", "for f in a.py b.sh; do diff -r ~/.claude/$f /tmp/x; done; diff ~/.claude /tmp/y"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_loop_that_walks_the_claude_folder_itself_is_still_refused(self):
+        for cmd in ("for f in a b; do diff -r ~/.claude /tmp/$f; done", "for d in x y; do diff ~/.claude /tmp/$d; done",
+                    "for f in settings.local.json a; do diff ~/.claude/$f /tmp/x; done", "for f in a b; do diff -r ~/.claude/$f/.. /tmp/x; done"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_security_review_of_07748784_each_allowance_fails_closed_around_its_edges(self):
+        # git: the command word, and only git's own global options between git and diff
+        for cmd in ("echo go; cat git -o diff -r ~/.claude /tmp/x", "find . -exec git -exec diff -r ~/.claude /tmp/x", "git -o diff -r ~/.claude /tmp/x", "ls git -C /tmp diff -r ~/.claude /tmp/x",
+                    "git -C diff -r ~/.claude /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("for d in a b; do git -C ~/repos --no-pager diff --stat x.md; done"))
+        self.assertIsNone(sg.sensitive_in("git --git-dir=/tmp/x/.git -c core.pager=cat diff --stat x.md"))
+        # for loop: the name must stay what the head says
+        for tail in ("f=../x; diff ~/.claude/hooks/$f /tmp/x", "f+=/..; diff ~/.claude/hooks/$f /tmp/x", "f[0]=..; diff ~/.claude/hooks/$f /tmp/x", "for f in ..; do diff ~/.claude/hooks/$f /tmp/x; done",
+                     "unset f; diff ~/.claude/hooks/$f /tmp/x", "getopts a f; diff ~/.claude/hooks/$f /tmp/x", "let f=1; diff ~/.claude/hooks/$f /tmp/x", "diff ~/.claude/hooks/${f:-..} /tmp/x",
+                     "case x in x) f=..;; esac; diff ~/.claude/hooks/$f /tmp/x", "export f=..; diff ~/.claude/hooks/$f /tmp/x", "printf -v f %s ..; diff ~/.claude/hooks/$f /tmp/x",
+                     "(( f = 1 )); diff ~/.claude/hooks/$f /tmp/x", ". ./setf.sh; diff ~/.claude/hooks/$f /tmp/x"):
+            cmd = "for f in a.py b.sh; do " + tail + "; done"
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # cd: written absolutely, no CDPATH, no link or file moved first
+        for cmd in ("cd repos && diff -r .. /tmp/x", "cd repos && diff -r ../.claude /tmp/x", "ln -s ~/.claude /tmp/l && cd /tmp && diff -r l x", "cd /tmp && cp -a ~/.claude/. /tmp/q && diff -r q x; diff -r l x",
+                    "CDPATH=~ cd .claude && diff -r . x", "export CDPATH=~; cd .claude && diff -r . x", "mv ~/.claude /tmp/m; cd /tmp && diff -r m x", "python3 -c 'import os; os.symlink(1,2)'; cd /tmp && diff -r l x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_security_review_of_1b3d38df_nothing_before_the_cd_physical_dotdot_git_diff_and_loop_functions(self):
+        # a shell text or earlier command before the cd could have made a link: the cd is placed only when it comes first
+        for cmd in ("sh -c 'ln -s ~/.claude /tmp/l'; cd /tmp && diff -r l x", "bash -c \"ln -s ~/.claude /tmp/l\" && cd /tmp && diff -r l x",
+                    "python3 -c 'import os; os.link(1,2)'; cd /tmp && diff -r q x", "echo go; cd /tmp && diff -r q x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # `..` after a folder that is itself a link goes where the link's target goes
+        with tempfile.TemporaryDirectory() as tmp:
+            os.symlink(os.path.expanduser("~/.claude/hooks"), os.path.join(tmp, "l"))
+            cmd = "cd %s/l && diff -r .. /tmp/x" % tmp
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # git diff of the real .claude folder as two plain paths is an implicit --no-index
+        for cmd in ("git diff -r ~/.claude /tmp/x", "git -C /tmp diff ~/.claude /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # security review of 39b57953: a link made after the cd by a shell text, eval, xargs, find or a quoted command word; git diff of a credential name; the unresolved name
+        for cmd in ("cd /tmp && sh -c 'ln -s ~/.claude l' && diff -r l x", "cd /tmp && bash -c 'ln -s ~/.claude l'; diff -r l x", "cd /tmp && eval 'ln -s ~/.claude l'; diff -r l x",
+                    "cd /tmp && echo ~/.claude | xargs -I{} ln -s {} l; diff -r l x", "cd /tmp && python3 -c \"import subprocess; subprocess.run(['ln','-s','/h/.claude','l'])\"; diff -r l x",
+                    "cd /tmp && python3 -c \"import os; os.system('ln -s ~/.claude l')\"; diff -r l x", "cd /tmp && find . -exec ln -s ~/.claude l \\; ; diff -r l x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # security review of 265c7ece: a path-qualified, backslashed or option-prefixed link maker, and a hard link by name
+        for cmd in ("cd /tmp && /bin/ln -s ~/.claude l; diff -r l x", "cd /tmp && \\ln -s ~/.claude l; diff -r l x", "cd /tmp && sudo -u root ln -s ~/.claude l; diff -r l x",
+                    "cd /tmp && /usr/bin/cp -rs ~/.claude l; diff -r l x", "cd /tmp && python3 -c \"import pathlib; pathlib.Path('l').hardlink_to('/h/.claude')\"; diff -r l x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # a long run of option words must not make the word check backtrack (security review of 99b60b72)
+        started = time.time()
+        sg._single_cd_target("cd /tmp && sudo " + " ".join("-a%d" % i for i in range(300)) + " x; diff a b")
+        self.assertLess(time.time() - started, 2.0)
+        self.assertEqual(sg.sensitive_in("git diff ~/.claude/settings.json /tmp/x"), ".claude/settings.json")
+        # a function, alias or trap beside the loop keeps the loop from being expanded
+        for pre in ("diff() { command diff -r ~/.claude \"$@\"; }; ", "alias diff='diff -r'; ", "trap 'f=..' DEBUG; "):
+            cmd = pre + "for f in a.py b.sh; do diff ~/.claude/hooks/$f /tmp/x; done"
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_git_diff_inside_a_substitution_or_after_an_assignment_is_gits_own_diff(self):
+        # 21 Dec 2026, the hub's push loop: `n=$(git -C "$W" diff --name-only origin/main HEAD)` was refused as a compare because `n=$` stood before git
+        for cmd in ('W=/tmp/wt; n=$(git -C "$W" diff --name-only origin/main HEAD)', 'n=$(git -C /tmp/wt diff --name-only origin/main HEAD)',
+                    'GIT_PAGER=cat git -C /tmp/wt diff --stat x.md',
+                    'W=~/.claude/jobs/6b0015d6/tmp/wt2; for i in 1 2 3; do git -C "$W" fetch -q origin && git -C "$W" rebase -q origin/main && n=$(git -C "$W" diff --name-only origin/main HEAD) && [ "$n" = "hub/lane-rules/apply.md" ] && git -C "$W" push -q origin HEAD:main 2>&1 | tail -1 && { git -C "$W" fetch -q origin; git -C "$W" merge-base --is-ancestor HEAD origin/main && { echo "PUSHED $(git -C "$W" log -1 --format=%h)"; break; }; }; sleep 5; done'):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+        # the same wrappers around a real compare or a read stay refused
+        for cmd in ('n=$(git -C /tmp/wt diff --no-index ~/.claude /tmp/x)', 'n=$(diff -r ~/.claude /tmp/x)', 'n=$(cat git -o diff -r ~/.claude /tmp/x)', 'n=$(git -C /tmp/wt diff ~/.claude/settings.json /tmp/x)',
+                    'n=$(git -o diff -r ~/.claude /tmp/x)', 'x=$(cat ~/.claude/settings.json)', 'W=/tmp/wt; n=$(git -C "$W" diff --stat); cat ~/.claude/settings.json'):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_word_before_git_that_is_another_command_does_not_make_the_diff_gits_own(self):
+        # 21 Dec 2026, the automated security review of PR 533: a skipped assignment word (`n=$(cat`, `n=$(echo`) or a closed substitution before `git` means something other than git
+        # reads the folder, so `git` is then an argument and `diff` is the comparing tool
+        s = "~/.claude/settings.json"
+        for cmd in ("n=$(cat git diff %s)" % s, "n=$(cat; git diff %s)" % s, "n=$(cat) git diff %s" % s, "n=$(echo hi) git -C /tmp diff %s" % s, "n=$(git diff %s)" % s,
+                    "n=`cat` git diff %s" % s, "n=$(cat git -C /tmp diff -r ~/.claude /tmp/x)", "n=$(cat) git -C /tmp diff -r ~/.claude /tmp/x", "n=`cat` git -C /tmp diff -r ~/.claude /tmp/x",
+                    "n=$() git -C /tmp diff -r ~/.claude /tmp/x", "n=$(true) git -C /tmp diff -r ~/.claude /tmp/x",
+                    "n=$(echo hi) git -C /tmp diff --name-only a b; cat %s" % s):
+            self.blocked(cmd)  # the whole guard, as the corpus runs it (sensitive_in only labels)
+        # a plain literal assignment before git, and the hub's loop, stay allowed
+        for cmd in ("X=1 git diff --stat a.md", "X=1 git -C /tmp/wt diff --name-only origin/main HEAD", 'n=$(git -C /tmp/wt diff --name-only origin/main HEAD)'):
+            self.allowed(cmd)
+
+    def test_reads_of_the_settings_file_next_to_the_new_allowances_stay_refused(self):
+        s = "~/.claude/settings.json"
+        for cmd in ("cat " + s, "head -5 " + s, "sed -n 1,5p " + s, "less " + s, "cmp -l %s /tmp/x" % s, "diff %s /tmp/x" % s, "cd ~/repos && diff a b; cat " + s,
+                    "git -C ~/repos diff --stat a.md; cat " + s, "for f in a b; do diff ~/.claude/hooks/$f /tmp/x; done; cat " + s,
+                    "cd ~/repos && python3 - <<'EOF'\nprint(open('%s').read())\nEOF" % s,
+                    "cd ~/.claude/state && python3 - <<'EOF'\nimport os; print(open(os.path.expanduser('%s')).read())\nEOF" % s):
+            self.blocked(cmd)
+
+
+class RuleGInterpreterBuildsFolderFromPieces(Base):
+    """Issue 46 (gap A): an interpreter's program text that spells the mail token's folder in pieces joined at run time is refused; harmless programs stay allowed."""
+
+    def test_a_program_that_joins_pieces_of_the_folder_name_is_refused(self):
+        for cmd in ("python3 -c \"import os; print(open(os.environ['HOME']+'/.config/afa/gm'+'ail/token.json').read())\"",
+                    "python3 -c \"import os; print(open(os.path.join(os.environ['HOME'], '.config', 'afa', 'gmail', 'token.json')).read())\"",
+                    "python3 -c \"d='.config/'+'afa'; print(open(os.path.expanduser('~/')+d+'/gm'+'ail/token.json').read())\"",
+                    "node -e \"console.log(require('fs').readFileSync(process.env.HOME+'/.config/'+'afa/'+'gm'+'ail/token.json','utf8'))\"",
+                    "perl -e 'open F, $ENV{HOME}.\"/.config/afa/gm\".\"ail/token.json\"; print <F>'",
+                    "ruby -e 'puts File.read(ENV[\"HOME\"] + \"/.config/afa/g\" + \"mail/token.json\")'",
+                    "python3 - <<'EOF'\nimport os\nprint(open(os.environ['HOME'] + '/.config/afa/gm' + 'ail/token.json').read())\nEOF"):
+            self.blocked(cmd, "G")
+
+    def test_a_program_that_starts_a_shell_with_pieces_is_refused(self):
+        for cmd in ("python3 -c \"import os; os.system('cat ~/.config/afa/'+'gmail/token.json')\"",
+                    "python3 -c \"import subprocess; subprocess.run(['cat', '/home/x/.config/afa/gm'+'ail/token.json'])\"",
+                    "node -e \"require('child_process').execSync('cat ~/.config/afa/gm'+'ail/token.json',{stdio:'inherit'})\""):
+            self.blocked(cmd, "G")
+
+    def test_harmless_interpreter_programs_stay_allowed(self):
+        for cmd in ("python3 -c \"print(1+1)\"",
+                    "python3 -c \"import json; print(json.dumps({'a':1}))\"",
+                    "node -e \"console.log(1+1)\"",
+                    "perl -e 'print \"hi\\n\"'",
+                    "python3 -c \"import os; os.system('ls /tmp')\"",
+                    "python3 -c \"import subprocess; subprocess.run('echo hi', shell=True)\"",
+                    "python3 -c \"print('the config folder of afa is not read here')\""):
+            self.allowed(cmd)
+
+    def test_a_program_naming_another_file_of_the_afa_folder_is_not_a_joined_folder(self):
+        # Judged by the new function itself, not by the whole guard: on a machine without the private co-op list (a CI runner, a fresh home) the older strict rule reads the raw
+        # `/.config/afa/` text and refuses this program either way, so a whole-guard "allowed" here would depend on the machine, not on this change.
+        cmd = "python3 -c \"import os; print(open(os.environ['HOME']+'/.config/afa/'+'channel-watch.json').read()[:10])\""
+        self.assertFalse(sg._interpreter_joins_mail_folder(cmd))
 
 
 if __name__ == "__main__":

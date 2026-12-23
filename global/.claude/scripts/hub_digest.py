@@ -335,6 +335,83 @@ def hub_context_warning():
     return None
 
 
+# The lane watcher check (20 Dec 2026). lane_watch.sh was not running at /prep three sessions in a row (19 Dec 5:37 PM and 8:36 PM, 20 Dec 7:43 AM) and nothing
+# on the page said so. Same match as lane_watch.sh's watcher_running (and hooks/lane-watch-guard.py): a bash running .claude/scripts/lane_watch.sh that is not the
+# 15-minute --recycle-once pass. pgrep -f prints process ids only, so no command line is read into the page, let alone printed.
+LANE_WATCH_PATTERN = r'^(/usr/bin/|/bin/)?bash [^ ]*/\.claude/scripts/lane_watch\.sh( |$)'
+LANE_WATCH_RECYCLE_PATTERN = r'^(/usr/bin/|/bin/)?bash [^ ]*/\.claude/scripts/lane_watch\.sh --recycle-once( |$)'
+LANE_WATCH_WARNING = ("WARNING: lane_watch.sh is not running: arm it before anything else "
+                      "(~/.claude/scripts/lane_watch.sh --max-min 60, run in the background)")
+
+
+def _pgrep_pids(pattern):
+    """The process ids whose command line matches pattern (pgrep -f: ids only, nothing else is read back), or None when pgrep could not answer.
+    -u: only this user's processes, so another user's watcher is never counted as the hub's (a watcher wakes only its own user's session)."""
+    try:
+        r = subprocess.run(["pgrep", "-u", str(os.geteuid()), "-f", pattern], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode == 1:
+        return []
+    if r.returncode != 0:
+        return None
+    return [int(w) for w in r.stdout.split() if w.isdigit()]
+
+
+def _start_ticks(pid):
+    """Field 22 of /proc/<pid>/stat (the clock tick the process started at), or None."""
+    try:
+        rest = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return rest[19] if len(rest) >= 20 else None
+
+
+def lane_watcher_running(pid_file=None, pgrep=None, alive=None):
+    """True when a hub lane watcher is alive, False when none is, None when the answer is unknown (pgrep failed: no warning on a guess).
+    The pid file the watcher writes at start (pid and start time; the same file lane_watch.sh's own dead-watcher alarm reads) is tried first, then
+    pgrep. pgrep(pattern) -> list of ids or None and alive(pid) -> bool are the injectable parts (tests); the real ones read the process table."""
+    pgrep = pgrep or _pgrep_pids
+    if pid_file is None:
+        pid_file = Path(os.environ.get("LANE_RECYCLE_DIR") or HOME / ".claude/state/lanes") / ".lane_watch.pid"
+    try:
+        parts = Path(pid_file).read_text().split()
+    except OSError:
+        parts = []
+    if parts and parts[0].isdigit():
+        pid = int(parts[0])
+        if alive is None:
+            try:
+                os.kill(pid, 0)
+                up = True
+            except ProcessLookupError:
+                up = False
+            except OSError:
+                up = True   # exists, not ours to signal
+            now = _start_ticks(pid) if up else None
+            up = up and (len(parts) < 2 or now is None or parts[1] == now)   # a recycled pid has another start time
+        else:
+            up = alive(pid)
+        if up:
+            return True
+    found = pgrep(LANE_WATCH_PATTERN)
+    if found is None:
+        return None
+    recycled = pgrep(LANE_WATCH_RECYCLE_PATTERN)
+    if recycled is None:
+        return None
+    return any(p not in recycled for p in found)
+
+
+def lane_watcher_warning(running=None):
+    """The one WARNING line when no lane watcher is alive, else None. A running check that could not answer is not a sighting of "no watcher"."""
+    try:
+        state = lane_watcher_running() if running is None else running
+    except Exception:  # noqa: BLE001  (a status page: a failed check is a missing line, never a failed page)
+        return None
+    return LANE_WATCH_WARNING if state is False else None
+
+
 # ---------------------------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------------------------
@@ -478,15 +555,8 @@ _WD = r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?"
 LATER_DATE_FLAG = "[date is the lane's plan, not Jonathan's; check it against his ask before relaying]"
 
 
-def later_date(line, now):
-    """True when a lane report's line 1 names a finish day or date LATER than today: 'Mon 7 Dec', 'Dec 10', '2026-12-09', '12/8',
-    'by Friday', 'tomorrow', 'next week'. Today's own date and past dates are not flagged. 2 Dec 2026: band-review's 'Mon 7 Dec' was relayed
-    as settled when Jonathan's words were 'we need them all done tonight'. A bare weekday counts only after by, until, till, on, before, due,
-    ETA, done, ready, finish or lands, and only when it is not today's weekday ('sat idle' and 'Monitor' are no dates)."""
-    today = now.date()
-    text = line or ""
-    if re.search(r"\b(tomorrow|next (week|month))\b", text, re.I):
-        return True
+def _explicit_dates(text, today):
+    """The (year, month, day) triples a line names: 2026-12-09, 12/8, 7 Dec, Dec 10 (no year means this year). Not checked for being real dates."""
     dates = []
     for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
         dates.append((int(m[1]), int(m[2]), int(m[3])))
@@ -496,7 +566,19 @@ def later_date(line, now):
         dates.append((today.year, _MONTHS[m[2].lower()], int(m[1])))
     for m in re.finditer(r"\b" + _MON + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b", text, re.I):
         dates.append((today.year, _MONTHS[m[1].lower()], int(m[2])))
-    for y, mo, d in dates:
+    return dates
+
+
+def later_date(line, now):
+    """True when a lane report's line 1 names a finish day or date LATER than today: 'Mon 7 Dec', 'Dec 10', '2026-12-09', '12/8',
+    'by Friday', 'tomorrow', 'next week'. Today's own date and past dates are not flagged. 2 Dec 2026: band-review's 'Mon 7 Dec' was relayed
+    as settled when Jonathan's words were 'we need them all done tonight'. A bare weekday counts only after by, until, till, on, before, due,
+    ETA, done, ready, finish or lands, and only when it is not today's weekday ('sat idle' and 'Monitor' are no dates)."""
+    today = now.date()
+    text = line or ""
+    if re.search(r"\b(tomorrow|next (week|month))\b", text, re.I):
+        return True
+    for y, mo, d in _explicit_dates(text, today):
         try:
             if datetime(y, mo, d).date() > today:
                 return True
@@ -508,6 +590,35 @@ def later_date(line, now):
         if _DAYS[m[1].lower()] != today.weekday():
             return True
     return False
+
+
+STAGED_DATE_FLAG = "[staged change with a date: if the date was promised to a client, keep it or ask the owner before moving it]"
+_STAGED_RX = re.compile(r"\bstag(?:ed|ing|es)\b", re.I)
+_DAY_NAME_RX = re.compile(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?\b")   # capitalised only: "sat idle" is no date
+_WHEN_RX = re.compile(r"\b(?:tonight|today|tomorrow|this weekend|next week|next month)\b", re.I)
+
+
+def staged_client_date(line, now):
+    """Issue 217: True when a lane report's line 1 says a change is staged AND names a day or date (today or later; a weekday name; tonight,
+    tomorrow, this weekend and so on). A staged production change usually waits for a window a client was promised, so the hub keeps that date or
+    asks the owner before moving it. The digest cannot read which client was promised what, so it flags the pattern and says so. A staged line with
+    no day or date, and a past date, are left alone."""
+    text = line or ""
+    if not _STAGED_RX.search(text):
+        return False
+    today = now.date()
+    named = False
+    for y, mo, d in _explicit_dates(text, today):
+        try:
+            named = True
+            if datetime(y, mo, d).date() >= today:
+                return True
+        except ValueError:
+            continue
+    if _WHEN_RX.search(text):
+        return True
+    # A weekday beside a written date ("Mon 30 Nov") is part of that date, and the date decides.
+    return not named and bool(_DAY_NAME_RX.search(text))
 
 
 def lane_reports(lanes_dir, now, hours):
@@ -1569,7 +1680,7 @@ def lane_cards(lane_dir):
             continue
         text.append(body)
         if name == "report.md":
-            line1 = body.split("\n", 1)[0]
+            line1 = first_line(root / name)  # lane_brief.first_line, the one reader of a report's opening line (issue 20)
     # numbers listed bare on the report's line 1 count too ('173 production updates')
     return card_numbers("".join(text)) | line1_cards(line1, re.sub(r"^\d{4}-\d{2}-\d{2}-", "", root.name))
 
@@ -1993,7 +2104,8 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 
     reps = lane_reports(lanes_dir, now, report_hours)
     rl = [scrub(f"- {mt.strftime('%a %-I:%M %p')} {name}: {one_line(first, 105) or 'report written'}"
-                + (" " + LATER_DATE_FLAG if later_date(first, now) else "")) for mt, name, first in reps[:8]]
+                + (" " + LATER_DATE_FLAG if later_date(first, now) else "")
+                + (" " + STAGED_DATE_FLAG if staged_client_date(first, now) else "")) for mt, name, first in reps[:8]]
     if len(reps) > 8:
         rl.append(f"- and {len(reps) - 8} more reports in the last {report_hours} h")
     sections.append((f"Lane reports, last {report_hours} h (first line; the file has the rest)", rl or ["- none"]))
@@ -2122,12 +2234,19 @@ def render(sections, now, machine, cap):
     def held(t):  # the size cap does not cut these sections' lines: it narrows them, and only as the last step before the byte cut folds the last line into "(N more: <file>)"
         return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes")
 
+    # The watcher check (pid file plus two pgrep calls) runs once per page, here, and not inside text(), which reruns on every cut pass.
+    watch = lane_watcher_warning()
+
     def text():
         out = [f"# Hub status, built {_stamp(now)} on {machine}",
                "Private: stays on this machine, never sent to OpenClaw. A script built it with no model; the sources are "
                "lane.sh, lane reports, the muse inbox, the roadmap issue, git, tidy-report and the budget report. "
                "Read this instead of the roadmap body; open a source only for the item you are working on. "
                "A lane report does not end its lane: lanes stay open until their context is full."]
+        # The lane watcher warning goes first, above every section and above the context warning: /prep arms it before anything else. It sits in the
+        # header, which the cut loop below never touches (it only cuts section lines), and the page cap is counted with it.
+        if watch:
+            out.append(watch)
         # Hub context warning (Change 4): if the newest hub session is at/over the hand-off line (150K by default), add a line under the title.
         warn = hub_context_warning()
         if warn:

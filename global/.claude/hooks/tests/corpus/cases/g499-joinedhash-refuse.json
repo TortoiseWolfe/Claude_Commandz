@@ -1,0 +1,13 @@
+{
+  "id": "g499-joinedhash-refuse",
+  "source": "guard-328, issue 499, hub blind review of PR 502 (second round), must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "echo a\\\n# \"${X/note.txt\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A backslash-newline joins the two lines, so bash reads a#, and the hash is a letter in that word, not the start of a comment. The open brace after it is real and keeps reading across the lines, the quoted heredoc is never opened and the cat on line 4 runs. After the continuation is removed the hash can sit at the very start of a segment: it must stop the comment walk only when nothing escaped the place before it (the start of the text counts as nothing).",
+  "issue": 499
+}

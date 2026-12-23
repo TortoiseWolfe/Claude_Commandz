@@ -173,6 +173,21 @@ class Posting(Base):
         self.assertEqual(self.run_main(server=server), talk_post.EXIT_UNPROVEN)
         self.assertEqual(self.log_rows()[0][1], "unproven")
 
+    def test_a_timeout_after_the_post_is_not_proven_and_never_retried_as_a_failure(self):
+        # issue 551: urlopen's timeout while reading the answer used to read as "failed before anything was sent" (exit 1)
+        def server(method, path, body):
+            raise TimeoutError("timed out")
+        self.assertEqual(self.run_main(server=server), talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.log_rows()[0][1], "unproven")
+        self.assertIn("NOT PROVEN", self.out)
+        self.assertNotIn("before anything was sent", self.err)
+
+    def test_a_dropped_connection_after_the_post_is_not_proven(self):
+        def server(method, path, body):
+            raise ConnectionResetError("reset")
+        self.assertEqual(self.run_main(server=server), talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.log_rows()[0][1], "unproven")
+
     def test_never_prints_the_password(self):
         self.run_main(server=good_server(text="different"))
         self.run_main(server=good_server())
@@ -197,6 +212,110 @@ class DryRun(Base):
         self.assertNotEqual(self.run_main("--dry-run", text="**Furthermore**, a robust, seamless solution — truly.",
                                           server=good_server()), 0)
         self.assertEqual(self.calls, [])
+
+
+class Approval(Base):
+    """--approval: words a person typed, recorded once for this room; everything else gets the full check."""
+
+    def setUp(self):
+        super().setUp()
+        import approved_fixtures as fx
+        import approved_text
+        self.fx, self.approved_text = fx, approved_text
+        self.root = fresh_dir(self)
+        p = mock.patch.dict(os.environ, fx.set_env(self.root))
+        p.start()
+        self.addCleanup(p.stop)
+        self.dest = f"talk:{ROOM}"
+        fx.write_transcript(self.root, [fx.line("typed", fx.APPROVED)])
+        rec, why = approved_text.add(fx.APPROVED, self.dest, fx.SESSION)
+        self.assertEqual(why, "")
+        self.rec_id = rec["id"]
+
+    def post(self, *extra, text=None, server=None):
+        return self.run_main("--approval", self.rec_id, *extra, text=self.fx.APPROVED if text is None else text,
+                             server=server or good_server(mid=91, text=self.fx.APPROVED))
+
+    def used(self):
+        return self.approved_text.get_record(self.rec_id)[0]["used"]
+
+    def test_an_approved_text_posts_logs_the_id_and_spends_the_record(self):
+        code = self.post()
+        self.assertEqual(code, 0, self.out + self.err)
+        self.assertIn("POSTED 91", self.out)
+        self.assertIn(f"APPROVED TEXT {self.rec_id}", self.out)
+        row = self.log_rows()[0]
+        self.assertEqual(row[1], "posted")
+        self.assertEqual(row[7], "approval=" + self.rec_id)
+        self.assertEqual(self.used()["message"], "91")
+
+    def test_the_same_record_does_not_post_twice(self):
+        self.assertEqual(self.post(), 0)
+        self.calls.clear()
+        self.assertNotEqual(self.post(), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_without_the_flag_the_same_text_is_refused(self):
+        code = self.run_main(text=self.fx.APPROVED, server=good_server(text=self.fx.APPROVED))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.used())
+
+    def test_changed_text_gets_the_full_check_and_the_record_stays_unspent(self):
+        code = self.post(text=self.fx.APPROVED.replace("Tuesday", "Wednesday"))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.used())
+        self.assertIn("APPROVAL NOT USED", self.out)
+
+    def test_a_record_for_another_room_is_not_used(self):
+        rec, _ = self.approved_text.add(self.fx.APPROVED, "talk:other999", self.fx.SESSION)
+        self.rec_id = rec["id"]
+        self.assertNotEqual(self.post(), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_a_dry_run_spends_nothing_and_sends_nothing(self):
+        self.assertEqual(self.post("--dry-run"), 0)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.used())
+        self.assertEqual(self.log_rows(), [])
+
+    def test_a_failed_read_back_still_spends_the_record(self):
+        code = self.post(server=good_server(mid=92, text=self.fx.APPROVED, in_room=False))
+        self.assertEqual(code, talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.used()["message"], "unproven")
+
+    def test_a_timeout_after_the_post_is_not_proven_and_spends_the_record(self):
+        def server(method, path, body):
+            raise TimeoutError("timed out")
+        self.assertEqual(self.post(server=server), talk_post.EXIT_UNPROVEN)
+        self.assertEqual(self.used()["message"], "unproven")
+        self.calls.clear()
+        self.assertNotEqual(self.post(), 0)   # the same record cannot post it a second time
+        self.assertEqual(self.calls, [])
+
+    def test_a_2xx_answer_that_is_not_json_is_not_proven_and_spends_the_record(self):
+        # call() itself, with the HTTP opener mocked: a 201 whose body is a web page
+        opener = mock.Mock()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"<html>bad gateway page</html>"
+        opener.open.return_value = resp
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--env", "unused.env", "--room", ROOM, "--text-file", self.text_file, "--on-word", "go ahead",
+                "--approval", self.rec_id]
+        Path(self.text_file).write_text(self.fx.APPROVED)
+        with mock.patch.object(talk_post, "read_env", return_value=dict(CREDS)), \
+                mock.patch.object(talk_post.urllib.request, "build_opener", return_value=opener), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = talk_post.main(argv)
+        self.assertEqual(code, talk_post.EXIT_UNPROVEN, out.getvalue() + err.getvalue())
+        self.assertEqual(opener.open.call_count, 1)   # one POST, no retry, no read-back
+        self.assertEqual(self.used()["message"], "unproven")
+
+    def test_a_refusal_before_the_post_keeps_the_record(self):
+        code = self.run_main("--approval", self.rec_id, text=self.fx.APPROVED, on_word=None, server=good_server())
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(self.used())
 
 
 class HttpLayer(unittest.TestCase):

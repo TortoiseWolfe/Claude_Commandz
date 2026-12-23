@@ -70,6 +70,22 @@ GH_PROGRAM = "gh"
 # The root-owned folder LOCK_DIR (issue 474) holds the two lists and this script once a person has locked them; with no such
 # folder at import the old home-folder paths stay in use. There is no environment variable for the folder.
 _LOCKED = os.path.isdir(LOCK_DIR)
+
+
+def _lock_problem():
+    """Why the locked folder cannot be trusted (issue 66), or None. It must belong to root and be closed to group and others."""
+    if not _LOCKED:
+        return None
+    try:
+        st = os.stat(LOCK_DIR)
+    except OSError as e:
+        return "%s cannot be read (%s)" % (LOCK_DIR, type(e).__name__)
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        return "%s is not owned by root or can be written by group or others, so the lists in it cannot be trusted" % LOCK_DIR
+    return None
+
+
+LOCK_UNSAFE = _lock_problem()
 OWN_REVIEW_PATH = LOCK_DIR + "/own-review-repos.txt" if _LOCKED else "~/.config/afa/own-review-repos.txt"
 MERGE_REPOS_PATH = LOCK_DIR + "/merge-repos.txt" if _LOCKED else "~/.config/afa/merge-repos.txt"
 STATE_DIR = "~/.claude/state"
@@ -124,6 +140,8 @@ def read_patterns(path, what):
 
 def check_repo(repo):
     """Refuse unless the repo is named on the list of repos we merge in, and is not on the own-review list. Both lists must exist."""
+    if LOCK_UNSAFE:
+        refuse("%s; a person with root fixes the folder first" % LOCK_UNSAFE)
     low = repo.lower()
     for pat in read_patterns(own_review_path(), "own-review list"):
         if fnmatch.fnmatchcase(low, pat.lower()):
@@ -197,6 +215,25 @@ PA11Y_URL = re.compile(r"^\s*> \S+ - (\d+) errors?\s*$")
 # no summary refuses, because a test job that ran nothing looks the same as a lint job. Compared in lower case, whole name.
 QUIET_JOBS = frozenset({"gitleaks", "email-guard", "shell"})
 
+# Non-test jobs of one repo only, so a test job with the same name somewhere else still has to show its summary. Keys and names in
+# lower case. A name counts only when it is the one check of that name on the pull request.
+# ScriptHammer (read from .github/workflows and every job log of its PR 1599, 22 Dec 2026): a secrets-present check, a change
+# detector, two builds, two static checks and five roll-up verdicts, none of which runs a test suite. When the first two switch work
+# off, the jobs they switch off show as SKIPPED, which refuses before any log is read, so a quiet job here hides no skipped test.
+REPO_QUIET_JOBS = {"tortoisewolfe/scripthammer": frozenset({
+    "is a supabase project configured?",
+    "does this change need e2e?",
+    "build the app once for every shard",
+    "build with band overlay",
+    "validate component structure",
+    "live auth config matches the repo",
+    "auth config drift result",
+    "component structure result",
+    "conformance result",
+    "signup mailer result",
+    "e2e (local) result",
+})}
+
 # A roll-up (gate) job runs no tests: it only checks that the jobs it needs ended in success, and prints one line such as
 # "pytest suite: success; pytest hooks: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
 # line, every result on it is success, and every job it names showed a test summary in this same pull request. A name with no
@@ -224,6 +261,15 @@ BUILD_RUN = [re.compile(p + r"$") for p in (
     r"go build(?: [\w./-]+)*",
     r"cargo (?:build|check|fetch)(?: --[a-z-]+)*",
 )]
+# The workspace heal step (harmonic-egg, 14 Dec 2026, in every job of its ci.yml): hands root-owned files in the runner's workspace back
+# from an alpine container. It runs no test and builds nothing, but it holds `$`, quotes and a pipe, so BUILD_RUN can never match it, and
+# it kept "infrastructure - compile" (PR 714, 20 Dec 2026) refused as an unknown job. It is recognised by its exact text, never by the
+# step's name: the whole `run:` block must be these three lines, so a test command added to the block, or a changed container command,
+# is not this step.
+HEAL_STEP = re.compile(
+    r'if \[ -d "\$GITHUB_WORKSPACE" \] && find "\$GITHUB_WORKSPACE" -not -user "\$\(id -u\)" -print -quit \| grep -q \.; then\n'
+    r'docker run --rm -v "\$GITHUB_WORKSPACE:/w" alpine:[0-9.]+ chown -R "\$\(id -u\):\$\(id -g\)" /w\n'
+    r'fi')
 WORKFLOW_FILES_MAX = 40
 WORKFLOW_BYTES_MAX = 300000
 
@@ -393,6 +439,12 @@ def build_commands_only(run_lines):
     return bool(parts) and all(any(rx.match(part) for rx in BUILD_RUN) for part in parts)
 
 
+def is_workspace_heal(run_lines):
+    """True when the whole `run:` block is the workspace heal step (HEAL_STEP), comment lines aside."""
+    text = "\n".join(l.strip() for l in run_lines if l.strip() and not l.strip().startswith("#"))
+    return HEAL_STEP.fullmatch(text) is not None
+
+
 def job_is_build_only(facts):
     if facts["uses_job"] or facts["odd"] or not facts["steps"]:
         return False
@@ -401,6 +453,8 @@ def job_is_build_only(facts):
         if step["uses"] is not None:
             if step["run"] or not step["uses"].split("@")[0] in SETUP_ACTIONS:
                 return False
+            continue
+        if step["run"] and is_workspace_heal(step["run"]):
             continue
         if not step["run"] or not build_commands_only(step["run"]):
             return False
@@ -654,8 +708,13 @@ def check_logs(repo, pr):
         parts = rollup_names(log)
         return bool(parts) and own_name.strip().lower() not in parts and all(part_proved(part) for part in parts)
 
-    unknown = [name for name, log in quiet_logs
-               if name.strip().lower() not in QUIET_JOBS and not rolls_up(log, name)]
+    of_repo = REPO_QUIET_JOBS.get(repo.lower(), frozenset())
+
+    def known_quiet(name):
+        low = name.strip().lower()
+        return low in QUIET_JOBS or (low in of_repo and name_count.get(low) == 1)
+
+    unknown = [name for name, log in quiet_logs if not known_quiet(name) and not rolls_up(log, name)]
     if unknown and pr.get("headRefOid"):
         # a build-only job (the workflow at the checked commit shows no test command in it) is quiet on purpose
         build_only = build_only_jobs(repo, pr["headRefOid"], {n.strip().lower() for n in unknown})
@@ -663,7 +722,7 @@ def check_logs(repo, pr):
     if unknown:
         refuse("job %r is green but its log shows no test summary, and it is not a known non-test job (%s); it may be a test "
                "job that ran nothing, so zero skips is not proven; the hub checks this one"
-               % (unknown[0], ", ".join(sorted(QUIET_JOBS))))
+               % (unknown[0], ", ".join(sorted(QUIET_JOBS | of_repo))))
     return jobs, unreadable, quiet
 
 

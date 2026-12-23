@@ -18,6 +18,9 @@
     "blocked:client": "the client",
     "blocked:vendor": "a vendor",
     "needs-jonathan": "Jonathan",
+    "needs-decision": "Jonathan",
+    "question": "Jonathan",
+    "waiting": "someone else",
     "latent": "a later trigger",
     "banked": "a later date"
   },

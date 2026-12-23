@@ -722,6 +722,46 @@ class LogSkips(Base):
                      "2 skipped")
 
 
+class RepoQuietJobs(Base):
+    SH = "TortoiseWolfe/ScriptHammer"
+    NAMES = ("Is a Supabase project configured?", "Does this change need E2E?", "Build the app once for every shard",
+             "Build with band overlay", "Validate Component Structure", "Live auth config matches the repo",
+             "Auth Config Drift result", "Component Structure result", "Conformance result", "Signup Mailer result",
+             "E2E (local) result")
+
+    def run_in(self, repo, names):
+        self.allowfile.write_text("example-org/*\nTortoiseWolfe/ScriptHammer\n")
+        rollup = [job("pytest", 101)] + [job(n, 102 + i) for i, n in enumerate(names)]
+        logs = {"101": PYTEST_OK}
+        logs.update({str(102 + i): "Supabase project configured\n" for i in range(len(names))})
+        return self.go(scenario(pr=pr_json(rollup), logs=logs), "--check", repo=repo)
+
+    def test_scripthammers_own_non_test_jobs_may_be_quiet_there(self):
+        r = self.run_in(self.SH, self.NAMES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no test summary in: " + ", ".join(self.NAMES), r.stdout)
+
+    def test_the_same_names_are_refused_in_any_other_repo(self):
+        for name in self.NAMES:
+            r = self.run_in(REPO, (name,))
+            self.refused(r, "job %r is green but its log shows no test summary" % name, "email-guard, gitleaks, shell)")
+
+    def test_a_job_that_is_not_listed_is_still_refused_there(self):
+        for name in ("Test", "chromium-gen 1/6", "Conformance result 2"):
+            r = self.run_in(self.SH, (name,))
+            self.refused(r, "job %r is green but its log shows no test summary" % name)
+
+    def test_two_checks_sharing_a_listed_name_are_refused(self):
+        r = self.run_in(self.SH, ("Conformance result", "Conformance result"))
+        self.refused(r, "job 'Conformance result' is green but its log shows no test summary")
+
+    def test_a_skip_in_a_listed_job_still_refuses(self):
+        self.allowfile.write_text("TortoiseWolfe/ScriptHammer\n")
+        rollup = [job("pytest", 101), job("Conformance result", 102)]
+        r = self.go(scenario(pr=pr_json(rollup), logs={"101": PYTEST_OK, "102": "  3 skipped\n"}), "--check", repo=self.SH)
+        self.refused(r, "job 'Conformance result' shows 3 skipped")
+
+
 class Diff(Base):
     def named(self, path, diff=DIFF_OK):
         return self.go(scenario(names=path, diff=diff))
@@ -1071,6 +1111,44 @@ class BuildOnlyJobs(Base):
                              workflows={".github/workflows/ci.yml": WF_BUILD}))
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertEqual(self.merges(), [])
+
+    # harmonic-egg PR 714 (20 Dec 2026): its compile job starts with the workspace heal step, which the reader did not know.
+    HEAL = ("      - name: Hand the workspace back to the runner user\n        run: |\n"
+            "          if [ -d \"$GITHUB_WORKSPACE\" ] && find \"$GITHUB_WORKSPACE\" -not -user \"$(id -u)\" -print -quit | grep -q .; then\n"
+            "            docker run --rm -v \"$GITHUB_WORKSPACE:/w\" alpine:3.20 chown -R \"$(id -u):$(id -g)\" /w\n"
+            "          fi\n\n")
+
+    def with_heal(self, wf=WF_BUILD):
+        return wf.replace("    steps:\n      - uses: actions/checkout@abc123 # v4", "    steps:\n" + self.HEAL + "      - uses: actions/checkout@abc123 # v4", 1)
+
+    def test_a_compile_job_that_starts_with_the_workspace_heal_step_is_build_only(self):
+        r = self.run_pr({".github/workflows/ci.yml": self.with_heal()})
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("MERGED", r.stdout)
+        self.assertIn("no test summary in: infra - compile", r.stdout)
+
+    def test_the_heal_step_is_known_by_its_text_and_not_by_its_name(self):
+        renamed = self.with_heal().replace("Hand the workspace back to the runner user", "Run the tests")
+        self.assertEqual(self.run_pr({".github/workflows/ci.yml": renamed}).returncode, 0)
+
+    def test_a_changed_heal_command_is_not_the_heal_step(self):
+        changed = self.with_heal().replace("alpine:3.20 chown", "alpine:3.20 sh -c 'npm test; chown")
+        self.refused(self.run_pr({".github/workflows/ci.yml": changed}), "not a known non-test job")
+
+    def test_a_job_that_runs_tests_after_the_heal_step_is_still_refused(self):
+        wf = WF_BUILD.replace("  unit:\n    name: unit\n    runs-on: ubuntu-24.04\n    steps:\n", "  unit:\n    name: unit\n    runs-on: ubuntu-24.04\n    steps:\n" + self.HEAL, 1)
+        rollup = [job("pytest", 100), job("unit", 101)]
+        r = self.go(scenario(pr=pr_json(rollup), logs={"100": PYTEST_OK, "101": "all done\n"}, workflows={".github/workflows/ci.yml": wf}))
+        self.refused(r, "job 'unit' is green but its log shows no test summary")
+        # and a test command inside the heal step's own block is not the heal step
+        for extra in ("          npm test\n", "          fi; npm test\n"):
+            sneaky = self.with_heal().replace("          fi\n\n", "          fi\n" + extra + "\n", 1)
+            with self.subTest(extra):
+                self.refused(self.run_pr({".github/workflows/ci.yml": sneaky}), "not a known non-test job")
+
+    def test_a_job_with_only_the_heal_step_runs_nothing_and_is_not_build_only(self):
+        wf = "name: CI\non: [push]\njobs:\n  h:\n    name: only heal\n    runs-on: ubuntu-24.04\n    steps:\n" + self.HEAL
+        self.refused(self.run_pr({".github/workflows/ci.yml": wf}, "only heal"), "not a known non-test job")
 
     def test_the_reader_alone(self):
         jobs = lane_merge.workflow_jobs(WF_BUILD)
