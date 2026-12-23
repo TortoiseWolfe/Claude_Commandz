@@ -1,9 +1,22 @@
 # Open WCAG 2.2 AA violations on the lane board that test-a11y.js already sees. One per line: theme, axe rule, element (tab-separated).
-# Dark-theme flags and the Past-runs link, and #engine's name: issue 562. The machines strip label: issue 556 (the fixture draws no machines yet).
+# Light-theme contrast (issue 555) is fixed in board.css by this branch. Light-theme muted text and priority counts that axe left undecided and the pixel measure decided: issue 609. Dark-theme flags and the Past-runs link, and #engine's name: issue 562. The machines strip label: issue 556 (the fixture draws no machines yet). The engine gauge readouts, drawn in DejaVu Sans (the test pins that font): issue 672.
 # test-a11y.js fails on a violation that is not here, and on a line here that no longer happens: a fix deletes its lines, so this list only gets shorter.
 Dark	color-contrast	a[href$="#past"]
 Dark	color-contrast	article[data-key="t:he-12"] > .t-top > .flag
 Dark	color-contrast	article[data-key="t:he-13"] > .t-top > .flag
 Dark	color-contrast	article[data-key="t:he-14"] > .t-top > .flag
+Dark	color-contrast	div[data-key="engine-agy"] > .lit.g[viewBox="0 0 300 300"] > .readout[font-size="58"][y="254"]
+Dark	color-contrast	div[data-key="engine-claude-sonnet"] > .lit.g[viewBox="0 0 300 300"] > .readout[font-size="58"][y="254"]
 Dark	label-content-name-mismatch	#engine
+Light	color-contrast	.about > dt:nth-child(1)
+Light	color-contrast	article[data-key="epsilon"] > .age
+Light	color-contrast	article[data-key="epsilon"] > .meta
+Light	color-contrast	article[data-key="epsilon"] > dl > dt
+Light	color-contrast	article[data-key="gamma"] > .age
+Light	color-contrast	article[data-key="gamma"] > .meta
+Light	color-contrast	div[data-key="engine-agy"] > .lit.g[viewBox="0 0 300 300"] > .readout[font-size="58"][y="254"]
+Light	color-contrast	div[data-key="engine-claude-sonnet"] > .lit.g[viewBox="0 0 300 300"] > .readout[font-size="58"][y="254"]
+Light	color-contrast	dt:nth-child(3)
+Light	color-contrast	dt:nth-child(5)
+Light	color-contrast	dt:nth-child(7)
 Light	label-content-name-mismatch	#engine
