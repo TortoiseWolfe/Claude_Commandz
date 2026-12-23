@@ -632,11 +632,20 @@ def strip_heredocs(text):
     return "\n".join(out)
 
 
+_QUOTED_REDIRECT = re.compile(r"""'([<>&]+)'|"([<>&]+)"|\\([<>])""")  # a < or > the shell reads as a plain word (quoted or escaped)
+_FD_TOUCHING = re.compile(r"(?<![^\s;&|(){}])(\d+|\{\w+\})(?=[<>])")  # a file number or {fd} that touches the operator after it (2>f), as against `shift 2 >f`
+
+
 def tokens(text):
-    """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides)."""
-    lx = shlex.shlex(strip_heredocs(str(text)).replace("\\\n", ""), posix=True, punctuation_chars=_OPS)
+    """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides).
+    A quoted or escaped < or > comes back with a \\x01 after it, so it is a word and not an operator; a file number that touches its operator
+    comes back with a \\x00 after it (security review of PR 597)."""
+    raw = strip_heredocs(str(text)).replace("\\\n", "")
+    raw = _FD_TOUCHING.sub(lambda m: m.group(1) + "\x00", _QUOTED_REDIRECT.sub(lambda m: "'" + "".join(g for g in m.groups() if g) + "\x01'", raw))
+    lx = shlex.shlex(raw, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
-    return list(lx)
+    out = list(lx)
+    return [w if re.fullmatch(r"(\d+|\{\w+\})\x00", w) and k + 1 < len(out) and _is_redirect(out[k + 1]) else w.replace("\x00", "") for k, w in enumerate(out)]
 
 
 def _is_op(tok):
@@ -651,7 +660,7 @@ def _redirect_len(ws, k):
     """-> how many words the redirect at ws[k] takes (operator and target, 2; with a file number or {fd} in front, 3), or 0 when ws[k] starts none."""
     if _is_redirect(ws[k]):
         return 2
-    return 3 if k + 1 < len(ws) and _is_redirect(ws[k + 1]) and re.fullmatch(r"\d+|\{\w+\}", ws[k]) else 0
+    return 3 if k + 1 < len(ws) and _is_redirect(ws[k + 1]) and re.fullmatch(r"(\d+|\{\w+\})\x00", ws[k]) else 0
 
 
 def simple_commands(toks):
