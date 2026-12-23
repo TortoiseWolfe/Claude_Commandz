@@ -449,7 +449,128 @@ def _compares_the_real_claude_folder(text):
     return _compares_the_real_claude_folder_once(text)
 
 
+_QUOTED_GREP_PATTERN = re.compile(
+    r"(^|[;&|\n])([ \t]*(?:grep|egrep|fgrep|rg)(?:[ \t]+-[^\s\"'$`;|&<>()\\]*)*[ \t]+)"  # a grep at the head of its command, and its option words
+    r"(\"(?:[^\"$`\\]|\\[^$`])*\"|'[^']*')(?=[ \t]|$)")  # then a quoted pattern with no expansion in it: data, never run
+
+
+_GREP_PATTERNS_ARE_DATA = False  # set by prints_sensitive for the length of one command, from _grep_patterns_are_data(the whole command)
+
+
+_GREP_SAFE_COMMANDS = frozenset(("grep", "egrep", "fgrep", "head", "tail", "wc", "cut", "tr", "ls", "echo", "cat"))  # no sort/uniq (an output file), no rg (--pre runs a program), no sed/awk
+
+
+_QUOTE_MARK = "\x00"  # stands for a whole quoted string in _grep_patterns_are_data; a command that holds it itself is never read as data
+
+
+def _grep_patterns_are_data(cmd):
+    """True when a quoted pattern after a plain grep may be read as data in this whole command: every command word is on the allowlist _GREP_SAFE_COMMANDS and the text holds nothing
+    that could build another command word or that the quote walk of _without_quoted_grep_patterns cannot place (security review rounds 1 to 4 of PR 593)."""
+    # Round 4 (an allowlist, after three rounds of a denylist that each lost to a new way to write a command word): the pattern is data only when EVERY command word of the whole
+    # command is a literal name from _GREP_SAFE_COMMANDS (tools that neither run another program nor make a file), and the text has none of what could build a command word or
+    # open a nested context: `$`, a backtick, a parenthesis, a brace, a comment, a here-document, a backslash outside a quotation, an unbalanced quote, or a name=value prefix.
+    # A quoted string counts as one inert word (`ha""sh` becomes haQsh, which is no tool on the list, so the gate is off).
+    if _QUOTE_MARK in cmd:
+        return False
+    out, q, i = [], "", 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            if c == q:
+                q = ""
+                out.append(_QUOTE_MARK)
+            elif c in "$`":
+                return False
+            elif c == "\\" and q == '"':
+                i += 1
+        elif c in "\"'":
+            q = c
+        else:
+            out.append(c)
+        i += 1
+    unq = "".join(out)
+    if q or re.search(r"[$`(){}#\\]|<<", unq):  # a glob in a FILE word is fine; one in the command word is no name on the list, so it fails below
+        return False
+    if "&>" in unq:  # round 6: `&>FILE` is an output redirect that also reads like a separator before it; no form of it is allowed
+        return False
+    unq = re.sub(r"[0-9]*>&[0-9]+(?=[ \t;|&\n]|$)", " ", unq)  # `2>&1` is not a separator (a whole word only: `>&1/../x` keeps its `>` and fails below)
+    unq = re.sub(r"[0-9]*>>?[ \t]*/dev/null(?=[ \t;|&\n]|$)", " ", unq)  # the one output target that makes no file
+    if ">" in unq:  # round 5: any other output redirect could make a file named grep in a folder on the path
+        return False
+    for seg in re.split(r"[;|&\n]+", unq):
+        words = seg.split()
+        if not words or words[0] in _GREP_SAFE_COMMANDS:
+            continue
+        if words[0] == "cd" and len(words) == 2:
+            continue
+        # Round 5: a quoted word (the NUL mark) is never a sed or pytest option or script: `sed -n 1p "-i" f` and `sed -n 1p ""-i f` fail closed.
+        if any(_QUOTE_MARK in w for w in words):
+            return False
+        # `sed -n 60,100p FILE` (a print of a line range, no option after it: GNU sed reads an option placed after the script, such as -i)
+        if words[0] == "sed" and len(words) >= 3 and words[1] == "-n" and re.fullmatch(r"[0-9]+(,[0-9]+)?p", words[2]) and not any(w.startswith("-") for w in words[3:]):
+            continue
+        # `[timeout N] python3 -m pytest [-q|-x|-v|-p no:cacheprovider] FILE.py...`: the test run the lane itself uses. Options are a fixed list (no -c, -o, --rootdir, --config-file, other -p);
+        # it runs test files that already exist, and a command that makes one is a separate command that this gate does not cover.
+        rest = words[2:] if words[0] == "timeout" and len(words) > 4 and words[1].isdigit() else words
+        if rest[:3] == ["python3", "-m", "pytest"]:
+            args, ok, k = rest[3:], True, 0
+            while k < len(args):
+                if args[k] in ("-q", "-x", "-v", "-vv", "-s"):
+                    k += 1
+                elif args[k] == "-p" and k + 1 < len(args) and args[k + 1] == "no:cacheprovider":
+                    k += 2
+                elif re.fullmatch(r"(?!-)[\w./-]+\.py(::\w+)?", args[k]):  # (no leading dash: `-pevil.py` and `-c/tmp/x.py` are options)
+                    k += 1
+                else:
+                    ok = False
+                    break
+            if ok:
+                continue
+        return False
+    return True
+
+
+def _without_quoted_grep_patterns(text):
+    """`text` with the quoted pattern word of a plain grep (grep, egrep, fgrep, rg at the head of a command) replaced by PAT. 21 Dec 2026 (guard-328, item 3, hub refusal): the
+    pattern `"diff -r\\|cmp -r\\|diff .*X/.claude"` was cut at its own `\\|` and the last piece read as a compare of a glob. A grep never runs its pattern, so the words in it name no
+    compare. A pattern with a `$` or backtick in it, an unquoted pattern, and every file word and later command stay as written, so a read of a settings file still counts."""
+    # Security review of the first version of this helper (21 Dec 2026): (1) a grep word INSIDE an earlier quoted string (`echo "; grep "; diff -r ~/.claude x; echo " "`) is not a command,
+    # and its "pattern" reaches the real diff behind it, so a match counts only when the text before the grep word closes all its quotes (a backslash skips the next character outside
+    # single quotes); an apostrophe in a comment or heredoc prose leaves a quote open and so keeps the text as written. (2) Anything that could make `grep` another command (a function,
+    # an alias, a trap, eval, source, hash, enable, a PATH change) keeps the text as written.
+    # Second review round: the gate (_grep_patterns_are_data) is read from the WHOLE command, which prints_sensitive sets before it looks at one segment at a time: a segment on its own
+    # cannot see a `BASH_CMDS[grep]=...` or a `. file` in another segment. Every other caller leaves the flag off, so it keeps the text as written.
+    if not _GREP_PATTERNS_ARE_DATA:
+        return text
+
+    def outside_quotes(prefix):
+        q, i = "", 0
+        while i < len(prefix):
+            c = prefix[i]
+            if q:
+                if c == q:
+                    q = ""
+                elif c == "\\" and q == '"':
+                    i += 1
+            elif c == "\\":
+                i += 1
+            elif c in "\"'":
+                q = c
+            i += 1
+        return not q
+
+    out, last = [], 0
+    for m in _QUOTED_GREP_PATTERN.finditer(text):
+        prefix = text[:m.start(2)]
+        if "\\" not in prefix and outside_quotes(prefix):  # a backslash before the grep word (an escaped quote, a continued line) is a text the walk cannot place
+            out.append(text[last:m.start(3)] + "PAT")
+            last = m.end(3)
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _compares_the_real_claude_folder_once(text):
+    text = _without_quoted_grep_patterns(text)
     bare = _separators_are_bare(text)
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
@@ -484,10 +605,22 @@ def _compares_the_real_claude_folder_once(text):
                 if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and any(_word_is_real_claude_folder(j, recursive) or sensitive_in(j, allow_throwaway=False)
                                                                                     for j in (os.path.normpath(os.path.join(base, a.strip("'\""))), os.path.realpath(os.path.join(base, a.strip("'\""))))) for a in paths):
                     return True
-                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
+                # 21 Dec 2026 (guard-328, item 3): the substitution that counts is one among the compare's OWN operands (its error names a missing operand, and `diff a $(cat x)` reads x),
+                # not the one the compare itself sits in: `n=$(diff a.md b.md | wc -l)` has a `$(` in the segment, in front of the tool, and names no operand that is a substitution
+                operand_text = _text_after_compare_tool(seg, w, words[:i])
+                if "`" in operand_text or "$(" in operand_text or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
                     return True
                 break
     return False
+
+
+def _text_after_compare_tool(seg, tool_word, words_before):
+    """The text of seg after the comparing tool's own word (the n-th one, n counted from the words before it), so a `$(` or backtick in front of the tool (the substitution
+    the compare sits in) is not read as one among its operands. The whole segment when the word cannot be placed: fails closed."""
+    name = os.path.basename(tool_word.strip("'\""))
+    nth = sum(1 for x in words_before if os.path.basename(x.strip("'\"")) == name)
+    found = list(re.finditer(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", seg))
+    return seg[found[nth].end():] if nth < len(found) else seg
 
 
 def _variable_then_a_file_name(word):
@@ -610,7 +743,18 @@ def literal_value(val):
         v = v[1:-1]
     if len(v) < 6 or v[0] in "$`/~" or v.startswith("./") or PLACEHOLDER.search(v):
         return False
-    return not re.fullmatch(r"-?\d+(?:\.\d+)?|true|false", v, re.I)
+    return not re.fullmatch(r"-?\d+(?:\.\d+)?|\d+/\d+|\d+%|true|false", v, re.I)  # (a count, a score N/M or a percentage is a label's value, not a secret: pass=100/100)
+
+
+# A jq interpolation, \(.passed) or \(.a[0].n | length): the value ASSIGN reads stops at the first blank or closing bracket, so it is `\(` and a jq path that starts
+# with a dot or a $ (a jq variable), and what follows it is the closing bracket or a blank (a pipe or a filter goes on inside the interpolation).
+_JQ_INTERP = re.compile(r"\\\([.$][\w.\[\]$]*")
+
+
+def _jq_interpolation(cmd, m):
+    """True when the NAME=value match m is NAME=\\(.path) ... a jq string interpolation, not a literal value (guard-328 item 5, the hub's `pass=\\(N)/\\(M)`)."""
+    after = cmd[m.end():m.end() + 1]
+    return bool(_JQ_INTERP.fullmatch(m.group("val"))) and (after == ")" or after.isspace())
 
 
 def find_token(text):
@@ -640,7 +784,7 @@ def find_secret(cmd):
             continue
         if m.start() and cmd[m.start() - 1] in "?&" and URL_ID.match(val) and "://" in re.split(r"\s", cmd[:m.start()])[-1]:
             continue
-        if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val):
+        if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val) and not _jq_interpolation(cmd, m):
             return "literal value assigned to %s" % m.group("name").lstrip("-")[:40]
     for m in GLUED.finditer(cmd):
         # export "NAME="abc: bash joins the quoted name= to the word after it, so that word is the value (the quoted ASSIGN match above
@@ -8732,6 +8876,15 @@ def _expansion_never_closes(segs, ops):
 
 
 def prints_sensitive(cmd):
+    global _GREP_PATTERNS_ARE_DATA
+    _GREP_PATTERNS_ARE_DATA = _grep_patterns_are_data(cmd)
+    try:
+        return _prints_sensitive(cmd)
+    finally:
+        _GREP_PATTERNS_ARE_DATA = False
+
+
+def _prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
     if viewer_output_only(cmd) or _viewer_with_inert_statements(cmd):
