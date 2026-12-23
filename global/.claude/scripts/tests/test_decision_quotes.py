@@ -173,6 +173,20 @@ class Claims(Base):
         for line in ["He has not decided yet.", "Jonathan never approved it."]:
             self.assertEqual(self.kinds(line), [], line)
 
+    def test_narrowing_false_alarms_lets_no_real_claim_through(self):
+        for line in ["Jonathan approved the merge, which the lane had not confirmed.", "Jonathan, no doubt, approved the merge.",
+                     "Held until Jonathan approved it; merged.", "Jonathan, not Greg, approved it.", "Jonathan not only approved it.",
+                     "Needs his OK and got it.", "The deploy on his OK is done.", "The deploy on his OK.",
+                     "Held until his OK; the swap is complete.", "Waiting on his word, which is now in.", "Needs his OK = yes.",
+                     "Pending his approval and it is live.", "Held until his OK is on file.", "Waiting on his word: yes."]:
+            self.assertEqual(self.kinds(line), ["claim"], line)
+        for line in ["He approved the swap.", "The user approved the swap in the dialog.", "The user confirmed the new key in the popup."]:
+            self.assertEqual([k for _n, _l, k in dq.claims_in(line, gh_post=True)], ["claim"], line)
+        for line in ["Waiting on his word: cd-nextcloud PR 45 merge", "Do not merge without Jonathan's OK.", "He has not decided yet.",
+                     "Jonathan never approved it."]:
+            self.assertEqual(self.kinds(line), [], line)
+        self.assertEqual(dq.claims_in("Closes the modal after the user confirmed the dialog.", gh_post=True), [])
+
     def test_pick_and_unconfirmed_lines_are_allowed(self):
         self.assertEqual(self.kinds("PICK (not approved): keep the copies."), ["pick"])
         self.assertEqual(self.kinds("- **PICK (not approved)**: his card answer was Keep them."), ["pick"])
@@ -242,6 +256,18 @@ class Judging(Base):
         entries = [card_asked(), card_answered(two)]
         line = 'DECISION (Jonathan, 19 Dec 2026 5:31 PM, hub terminal): "Keep them, Destroy them"'
         self.assertEqual(self.codes(line, entries), ["not-found"])
+
+    def test_a_multi_select_of_labels_that_hold_commas_is_still_clicks(self):
+        labels = ["Keep them, sealed", "Destroy them, all of them"]
+        card = {"question": QUESTION, "header": "Copies", "multiSelect": True,
+                "options": [{"label": x, "description": ""} for x in labels]}
+        asked = card_asked()
+        asked["message"]["content"][0]["input"] = {"questions": [card]}
+        answered = card_answered(", ".join(labels))
+        answered["toolUseResult"]["questions"] = [card]
+        self.assertEqual(dq.load_evidence(self.transcript([asked, answered])).typed, [])
+        answered["toolUseResult"]["answers"] = {QUESTION: labels[0] + ", but only the newest one"}
+        self.assertEqual(len(dq.load_evidence(self.transcript([asked, answered])).typed), 1)
 
     def test_a_line_shaped_like_a_decision_but_not_well_formed_is_a_claim(self):
         for line in ["Decision (Jonathan, 19 Dec 2026 5:50 PM, hub, session 1a2b3c4d): keep them",
