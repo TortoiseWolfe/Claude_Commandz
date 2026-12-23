@@ -137,9 +137,9 @@ def test_board_comments_and_the_graph_are_searched(home):
 
 def test_secrets_are_masked(home):
     token = "ghp_" + "a1B2c3D4e5" * 4
-    put(home / ".claude/state/lanes/jonathan-goal-2026-01-09-answers-4.md", "3-minute teaser link front page token %s\n" % token)
+    put(home / ".claude/state/lanes/jonathan-goal-2026-01-09-answers-4.md", "3-minute teaser link front page %s\n" % token)
     got = run(home, ASK)
-    assert "3-minute teaser link front page token" in got.stdout
+    assert "3-minute teaser link front page <redacted" in got.stdout
     assert token not in got.stdout
 
 
@@ -243,3 +243,158 @@ def test_an_odd_character_does_not_end_a_quote(home, gap):
     got = found(home, PATH="/nonexistent")
     assert "Own copy" in texts(got)
     assert "Spoof copy" not in json.dumps(got)
+
+
+# ---- review round: secrets, a search that missed a source, labelled answers, other questions ---------------------------------
+
+
+def loaded(monkeypatch, home):
+    """The search tool in this process, pointed at the made-up HOME."""
+    import importlib.util
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("SAVED_ANSWERS_CONFIG", "QUESTION_SEARCH_STATE", "NO_AI_PATHS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    spec = importlib.util.spec_from_file_location("saved_answers_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ANSWERED = ".claude/state/lanes/jonathan-goal-2026-01-09-answers-4.md"
+GROUPS = " ".join(["KQ7D", "M2XA", "PZ4W", "RT6B"])  # made up, and shaped like sign-in recovery codes
+BANGED = "Sunny! Day9x"
+
+
+@pytest.mark.parametrize("line, value", [
+    ("Recovery codes. The 3-minute teaser link front page %s" % GROUPS, GROUPS),
+    ("password: %s 3-minute teaser link front page" % BANGED, "Day9x"),
+    ("userpass: %s 3-minute teaser link front page" % BANGED, "Day9x"),
+])
+def test_the_whole_line_is_masked_before_it_is_cut_into_sentences(home, monkeypatch, line, value):
+    """With the label rule switched off, so it is the masking alone that is tested."""
+    import re
+    put(home / ANSWERED, line + "\n")
+    sa = loaded(monkeypatch, home)
+    monkeypatch.setattr(sa, "SECRET_LABEL", re.compile("(?!)"))
+    matches, _failed, _skipped = sa.search(ASK, {})
+    assert value not in json.dumps(matches)
+
+
+PROSE = "zq81Plum"
+
+
+@pytest.mark.parametrize("lines", [
+    "The password for the 3-minute teaser link on the front page is %s.",
+    "login robin / %s for the 3-minute teaser link on the front page",
+    "Password:\n%s for the 3-minute teaser link on the front page",
+    "The passcode, further down.\n\n%s opens the 3-minute teaser link on the front page",
+    "API_KEY, as agreed\n3-minute teaser link front page %s",
+])
+def test_a_secret_written_as_ordinary_words_shows_only_the_file_and_line(home, lines):
+    put(home / ANSWERED, (lines % PROSE) + "\n")
+    got = found(home)
+    shown = run(home, ASK).stdout
+    assert PROSE not in json.dumps(got) and PROSE not in shown
+    hit = next(m for m in got["matches"] if m["file"] == "~/" + ANSWERED)
+    assert "text not shown" in hit["text"] and hit["line"] == len(lines.split("\n"))
+    assert "%s:%d" % (hit["file"], hit["line"]) in shown
+
+
+def test_a_label_in_one_typed_prompt_does_not_hide_the_next(home):
+    put(home / ".claude/history.jsonl", prompt("new password needed") + prompt("the 3 min teaser comes off the front page"))
+    assert "comes off the front page" in texts(found(home))
+
+
+def incomplete(home, question=ASK, **env):
+    """The printed answer, checked to lead with the failure; -> its lines."""
+    got = run(home, question, **env)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.startswith("SEARCH INCOMPLETE"), got.stdout
+    assert "no saved answer found" not in got.stdout
+    return got.stdout.splitlines()
+
+
+def test_a_missing_answers_folder_and_history_are_named(folder):
+    said = "\n".join(incomplete(folder))
+    assert "~/.claude/state/lanes is missing or cannot be read" in said
+    assert "~/.claude/history.jsonl is not there" in said
+
+
+def test_an_allowed_call_folder_or_configured_file_that_is_not_there_is_named(home):
+    put(home / "repos/hub/rules/question-search.json",
+        json.dumps({"transcripts_allow": ["open-client"], "extra_files": ["~/notes/rules.md"]}))
+    said = "\n".join(incomplete(home, "Which colour should the invoice header be?"))
+    assert "~/meetings/open-client (allowed, but not there)" in said
+    assert "~/notes/rules.md (named in the config, not there)" in said
+
+
+def test_an_allowed_call_folder_that_cannot_be_read_is_named(home):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"transcripts_allow": ["open-client"]}))
+    closed = home / "meetings/open-client/2026-01-01"
+    put(closed / "transcript.md", "Robin: keep the 3-minute teaser link.\n")
+    closed.chmod(0)
+    try:
+        if os.access(closed, os.R_OK):
+            pytest.fail("run these tests as a user that file permissions apply to")
+        assert any("open-client/2026-01-01 (folder cannot be read)" in line for line in incomplete(home))
+    finally:
+        closed.chmod(0o755)
+
+
+def test_every_failure_is_printed_however_many_there_are(home):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"board_repo": "example/board"}))
+    for n in range(9):
+        (home / ".claude/state/lanes" / ("lane-%d" % n) / "handoff.md").mkdir(parents=True)  # a folder, so opening it fails
+    said = incomplete(home, PATH="/nonexistent")
+    assert sum("handoff.md (cannot be read)" in line for line in said) == 9
+    assert any("board comments (gh failed)" in line for line in said)
+    first_match = next(i for i, line in enumerate(said) if line.startswith("1. "))
+    assert all(i < first_match for i, line in enumerate(said) if line.startswith("FAILED"))
+
+
+def test_a_one_word_question_says_nothing_was_searched(home):
+    said = "\n".join(incomplete(home, "Do we still want the teaser?"))
+    assert "fewer than two words" in said
+
+
+def test_a_no_ai_list_that_cannot_be_checked_is_a_failure_not_a_skip(home):
+    wall = home / ".claude/no-ai-wall"
+    wall.mkdir(parents=True)
+    shutil.copy(CLAUDE / "no-ai-wall/no_ai_wall.py", wall / "no_ai_wall.py")
+    (home / ".config/afa/no-ai-paths.txt").mkdir(parents=True)  # a list that is there and is not a readable file
+    got = found(home)
+    assert any("cannot be checked" in n for n in got["failed"])
+    assert "Take down" not in texts(got)
+
+
+def test_a_source_skipped_on_purpose_does_not_make_the_search_incomplete(home):
+    put(home / "repos/graphify-out/graph.json", json.dumps({"nodes": []}))
+    (home / "meetings/members-only").mkdir(parents=True)
+    got = found(home, "Which colour should the invoice header be?")
+    assert got["failed"] == []
+    assert any("members-only" in n for n in got["not_searched"])
+    assert run(home, "Which colour should the invoice header be?").stdout.startswith("no saved answer found")
+
+
+def test_an_answer_that_repeats_the_question_label_is_found_and_shown(home):
+    put(home / ANSWERED, "Question 3: the 3-minute teaser link on the front page. Take it off.\n"
+                         "**Question:** keep the 3-minute teaser link on the front page?**\n")
+    hits = [m for m in found(home)["matches"] if m["file"] == "~/" + ANSWERED]
+    assert [m["line"] for m in hits] == [1]
+    assert "Take it off" in hits[0]["text"]
+
+
+def test_another_question_with_some_of_the_same_words_is_not_searched_already(folder, monkeypatch):
+    sa = loaded(monkeypatch, folder)
+    sa.record("searched", sa.tokens_of("teaser price front page link"), "s1")
+    assert not sa.searched_already(sa.tokens_of("Should the teaser price page change?"), "s1", sa.ledger())
+    assert sa.searched_already(sa.tokens_of("teaser price front page link"), "s1", sa.ledger())
+
+
+def test_an_incomplete_search_does_not_count_as_searched(home, monkeypatch):
+    run(home, ASK)  # no graph in this HOME, so the search is incomplete
+    sa = loaded(monkeypatch, home)
+    assert not sa.searched_already(sa.tokens_of(ASK), "s1", sa.ledger())
+    put(home / "repos/graphify-out/graph.json", json.dumps({"nodes": []}))
+    run(home, ASK)
+    assert sa.searched_already(sa.tokens_of(ASK), "s1", sa.ledger())

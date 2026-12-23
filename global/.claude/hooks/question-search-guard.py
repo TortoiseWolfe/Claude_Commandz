@@ -9,6 +9,7 @@ Read: the finished reply of a session that is not a lane (Stop), a lane's report
   - asked before and nothing typed by the owner since: sent back;
   - no search recorded for it (saved_answers.py): searched now, and sent back with the matches if there are any;
   - otherwise it passes.
+A question that passes after a search that missed a source, or with too few words to search on, passes with a visible NOT CHECKED note.
 A sent-back question has its search recorded, so writing it again after reading the matches passes. A Stop event that is already a retry
 (stop_hook_active) is never blocked. A Stop hook cannot take back the reply already on screen; it stops the next copy.
 If the search itself breaks, the call is allowed and a visible note says it was not checked.
@@ -97,14 +98,19 @@ def questions_in(text, report=False):
     return [q.strip(" *_") for q in found if not NOTHING.search(q)]
 
 
+def not_checked(lines):
+    return "question-search-guard: NOT CHECKED\n%s\nSearch by hand before asking." % "\n".join(lines)
+
+
 def evaluate(asks, channel, source, session):
-    """-> the reason to send the text back, or None. Records what was asked and what was searched."""
+    """-> (the reason to send the text back or None, the NOT CHECKED note or None). Records what was asked and what was searched."""
     sa = answers()
     config = sa.load_config()
-    back, passed, shown = [], [], []
+    back, passed, shown, unchecked = [], [], [], []
     for q in asks:
         tokens = sa.tokens_of(q, config)
         if len(tokens) < 2:
+            unchecked.append('"%s": too few words to search on, so nothing was searched' % q[:200])
             continue
         rows = sa.ledger()
         prior = [r for r in rows if r.get("event") == "asked" and sa.similar(r.get("tokens") or [], tokens) >= SAME
@@ -117,22 +123,25 @@ def evaluate(asks, channel, source, session):
                             "and carry on with what does not depend on it." % (ago, q[:200]))
                 continue
         if sa.searched_already(tokens, session, rows):
-            passed.append(tokens)
+            passed.append((tokens, True))
             continue
-        matches, notes = sa.search(q, config)
+        matches, failed, skipped = sa.search(q, config)
         if matches:
             back.append('Not searched before asking: "%s"\n%s\nIf one of these answers it, use it and cite the file and line. '
-                        "If none does, ask again as written." % (q[:200], sa.render(matches, notes)))
-            shown.append(tokens)
+                        "If none does, ask again as written." % (q[:200], sa.render(matches, failed, skipped)))
+            shown.append((tokens, True))
         else:
-            passed.append(tokens)
+            if failed:
+                unchecked.append('"%s": no match, but these could not be searched: %s' % (q[:200], "; ".join(failed)))
+            passed.append((tokens, not failed))
+    note = not_checked(unchecked) if unchecked else None
+    for tokens, complete in passed if not back else shown + passed:
+        sa.record("searched" if back else "asked", tokens, session, channel, source, complete)
     if not back:
-        for tokens in passed:
-            sa.record("asked", tokens, session, channel, source)
-        return None
-    for tokens in shown + passed:
-        sa.record("searched", tokens, session, channel, source)
-    return "question-search-guard: this is sent back.\n\n" + "\n\n".join(back)
+        return None, note
+    if note:
+        back.append(note)
+    return "question-search-guard: this is sent back.\n\n" + "\n\n".join(back), None
 
 
 def record_retry(asks, session):
@@ -147,19 +156,19 @@ def record_retry(asks, session):
 
 def stop(payload):
     if os.environ.get("AFA_LANE") == "1" or os.environ.get("AFA_LANE_UNATTENDED") == "1":
-        return None
+        return None, None
     path = payload.get("transcript_path")
     if not isinstance(path, str) or not path:
-        return None
+        return None, None
     reader = load("question_guard_turn", os.path.join(HERE, "unverified-pending.py"))
     with open(path, encoding="utf-8") as f:
         reply, _calls = reader.turn(f)
     asks = questions_in(reply)
     if not asks:
-        return None
+        return None, None
     if payload.get("stop_hook_active"):
         record_retry(asks, payload.get("session_id"))
-        return None
+        return None, None
     return evaluate(asks, "reply", "", payload.get("session_id"))
 
 
@@ -199,9 +208,9 @@ def before_tool(payload):
     session = payload.get("session_id")
     if tool == "Bash":
         got = report_line_ask(str(tin.get("command") or ""))
-        return evaluate([got[1]], "report", got[0], session) if got else None
+        return evaluate([got[1]], "report", got[0], session) if got else (None, None)
     if tool not in ("Write", "Edit", "MultiEdit") or not is_report(str(tin.get("file_path") or "")):
-        return None
+        return None, None
     path = os.path.realpath(os.path.expanduser(tin["file_path"]))
     try:
         with open(path, encoding="utf-8") as f:
@@ -210,14 +219,14 @@ def before_tool(payload):
         current = ""
     after = load("question_guard_edit", os.path.join(HERE, "lane-handoff-guard.py")).result_text(tool, tin, current)
     if after is None:
-        return None
+        return None, None
     asks = questions_in(after, report=True)
     if not asks:
-        return None
+        return None, None
     sa = answers()
     had = [sa.tokens_of(q) for q in questions_in(current, report=True)]
     new = [q for q in asks if not any(sa.similar(sa.tokens_of(q), old) >= SAME for old in had)]
-    return evaluate(new, "report", path, session) if new else None
+    return evaluate(new, "report", path, session) if new else (None, None)
 
 
 def record_guard_refusal(payload, rule):
@@ -233,12 +242,14 @@ def main():
     try:
         payload = json.loads(sys.stdin.read())
         event = payload.get("hook_event_name")
-        reason = stop(payload) if event == "Stop" else before_tool(payload) if event == "PreToolUse" else None
+        reason, note = stop(payload) if event == "Stop" else before_tool(payload) if event == "PreToolUse" else (None, None)
     except Exception as e:  # a fault here must never stop work, and must be seen
         print(json.dumps({"systemMessage": "question-search-guard: NOT CHECKED, the search failed (%s). Search by hand before asking."
                           % type(e).__name__}))
         return 0
     if not reason:
+        if note:
+            print(json.dumps({"systemMessage": note}, ensure_ascii=False))
         return 0
     record_guard_refusal(payload, "unsearched-or-repeated")
     if event == "Stop":

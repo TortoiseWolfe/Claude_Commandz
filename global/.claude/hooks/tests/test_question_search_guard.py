@@ -29,7 +29,10 @@ def folder():
 
 @pytest.fixture
 def home(folder):
+    """Every source the search expects is there, so a search of this HOME is complete."""
     put(folder / ".claude/state/lanes" / ANSWER, "- Take down the 3-minute teaser and make the 5-day pass obvious.\n")
+    put(folder / ".claude/history.jsonl", "")
+    put(folder / "repos/graphify-out/graph.json", json.dumps({"nodes": []}))
     return folder
 
 
@@ -42,14 +45,19 @@ def hook(home, payload, **env):
     return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), env=full, capture_output=True, text=True, timeout=60)
 
 
-def reply(home, text, session="hub", retry=False, **env):
-    """-> the reason the reply was sent back, or None."""
+def stopped(home, text, session="hub", retry=False, **env):
+    """-> what the hook printed when the session finished with this reply, as a dict."""
     log = home / "transcript.jsonl"
     put(log, json.dumps({"type": "user", "message": {"content": "wake"}}) + "\n"
         + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}) + "\n")
     got = hook(home, {"hook_event_name": "Stop", "transcript_path": str(log), "session_id": session, "stop_hook_active": retry}, **env)
     assert got.returncode == 0, got.stderr
-    return json.loads(got.stdout)["reason"] if got.stdout.strip() else None
+    return json.loads(got.stdout) if got.stdout.strip() else {}
+
+
+def reply(home, text, session="hub", retry=False, **env):
+    """-> the reason the reply was sent back, or None."""
+    return stopped(home, text, session, retry, **env).get("reason")
 
 
 def write(home, text, lane="a-lane", session="lane"):
@@ -81,8 +89,75 @@ def test_the_relay_to_the_owner_is_stopped_although_the_lane_searched(home):
 
 def test_a_question_with_no_saved_answer_passes(home):
     _path, got = write(home, NEW + "\n")
-    assert got.returncode == 0, got.stderr
-    assert reply(home, NEW) is None
+    assert got.returncode == 0 and not got.stdout.strip(), got.stderr + got.stdout
+    assert stopped(home, NEW) == {}
+
+
+def cannot_read_an_answer_file(home):
+    (home / ".claude/state/lanes/jonathan-goal-2026-01-06-answers-3.md").mkdir()  # a folder, so opening it fails
+
+
+def cannot_read_the_history(home):
+    (home / ".claude/history.jsonl").unlink()
+
+
+def cannot_check_the_no_ai_list(home):
+    wall = home / ".claude/no-ai-wall"
+    wall.mkdir(parents=True)
+    source = HOOK.parents[1] / "no-ai-wall/no_ai_wall.py"
+    put(wall / "no_ai_wall.py", source.read_text(encoding="utf-8"))
+    (home / ".config/afa/no-ai-paths.txt").mkdir(parents=True)
+
+
+def cannot_read_the_board(home):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"board_repo": "example/board"}))
+
+
+@pytest.mark.parametrize("broken, named", [
+    (cannot_read_an_answer_file, "answers-3.md (cannot be read)"),
+    (cannot_read_the_history, "history.jsonl is not there"),
+    (cannot_check_the_no_ai_list, "cannot be checked"),
+    (cannot_read_the_board, "board comments (gh failed)"),
+])
+def test_a_search_that_missed_a_source_lets_the_question_through_and_says_so(home, broken, named):
+    broken(home)
+    # the lane's report first, then the reply: the other way round is a repeat, which is sent back
+    _path, written = write(home, "QUESTION 8:00 AM | " + NEW + "\n", lane="other")
+    assert written.returncode == 0, written.stderr
+    assert "NOT CHECKED" in written.stdout
+    said = stopped(home, NEW, PATH="/nonexistent")
+    assert "decision" not in said
+    assert "NOT CHECKED" in said["systemMessage"] and named in said["systemMessage"]
+
+
+def test_an_incomplete_search_is_done_again_and_sends_back_what_it_then_finds(home):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"board_repo": "example/board"}))
+    _path, first = write(home, ASKED + " \n", session="s9")
+    assert first.returncode == 2 and "SEARCH INCOMPLETE" in first.stderr  # a match and a failed source: sent back, naming both
+    assert ANSWER in first.stderr
+    _path, again = write(home, ASKED + " \n", session="s9")
+    assert again.returncode == 0, again.stderr  # no loop: what it showed counts as searched
+
+
+def test_a_source_left_out_on_purpose_adds_no_note(home):
+    put(home / "meetings/members-only/2026-01-01/transcript.md", "Sasha: the invoice header colour.\n")
+    assert stopped(home, NEW) == {}
+
+
+def test_a_one_word_question_says_it_was_not_searched_every_time(home):
+    for _ in range(2):
+        said = stopped(home, "Question: do we still want the teaser?")
+        assert "decision" not in said
+        assert "NOT CHECKED" in said["systemMessage"] and "too few words" in said["systemMessage"]
+
+
+def test_a_search_for_other_words_does_not_cover_a_new_question(home):
+    put(home / ".claude/state/lanes" / ANSWER, "- The teaser price on the page stays as it is.\n")
+    script = HOOK.parents[1] / "scripts/saved_answers.py"
+    subprocess.run([sys.executable, str(script), "teaser price front page link"], check=True, capture_output=True, timeout=60,
+                   env=dict(os.environ, HOME=str(home), CLAUDE_CODE_SESSION_ID="hub"))
+    reason = reply(home, "Question: should the teaser price page change?")
+    assert reason and ANSWER in reason
 
 
 def test_the_same_question_is_not_asked_twice_until_something_is_typed(home):
