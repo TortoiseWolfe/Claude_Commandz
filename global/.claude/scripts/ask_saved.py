@@ -35,28 +35,44 @@ KINDS = ("answers", "typed", "pasted", "handoff")
 NOTE = {"pasted": ": may be someone else's words, never an approval", "handoff": ": the hub's notes, not his words"}
 
 HIDDEN = "[hidden: may hold a password]"
-SHORT_REPLY = 8                                             # words: a message this short, right after one about a password, is hidden
+SHORT_REPLY = 8                                             # words: a message this short, near one about a password, is hidden
+NEARBY = 3                                                  # how many such messages in a row, before it and after it
 # Words that say a password may be near. Wide on purpose.
-CUE = re.compile(r"pass[ _-]?(?:word|wd|phrase|code)|\bpass(?: is\b|:)|\bpwd?\b|\bpin\b|credential|\bcreds\b|"
-                 r"\blog(?:s|ged|ging)?[ -]?[io]n|\bsign(?:s|ed|ing)?[ -]?in\b|secret|token|\bapi[ _-]?key|\bkey\b|wi-?fi|unlock|"
-                 r"\bget(?:ting)? in(?:to)?\b|\b(?:2fa|otp)\b|\bp/w\b|\b(?:recovery|seed|backup) (?:phrase|words?|code)|"
-                 r"\bcode\b\D{0,20}\d{4,}|\d{4,}[^\d\n]{0,12}\bis (?:the|my|our) (?:\w+ )?code\b", re.I)
+STRONG = r"pass[ _-]?(?:word|wd|phrase|code|key)|\bpwd?s?\b|\bpws?\b|\bp/w\b|\bpins?\b"
+CUE = re.compile(STRONG + r"|\bpass(?: is\b|\s*[:=]|\s+-\s)|\bcode\s*[:=]|\b(?:the|my|our|his) pass\b|credential|\bcreds\b|\bkeys?\b|\bcombo\b|combination|webhook|"
+                 r"\blog(?:s|ged|ging)?[ -]?[io]n|\bsign(?:s|ed|ing)?[ -]?in\b|secret|token|wi-?fi|unlock|\bget(?:ting)? in(?:to)?\b|"
+                 r"\b(?:2fa|otp)\b|\b(?:recovery|seed|backup) (?:phrase|words?|code)|\b(?:door|gate|alarm|access|entry|security|lock) ?code|"
+                 r"\b(?:the|my|our) code (?:is|was)\b|\bcode\b\D{0,20}\d{4,}|\d{4,}[^\d\n]{0,12}\bis (?:the|my|our) (?:\w+ )?code\b|"
+                 r"\b(?:door|gate|alarm|lockbox)\b[^\n]{0,30}\b\d{3,8}\b|\b\d{3,8}\b[^\n]{0,30}\b(?:door|gate|alarm|lockbox)\b", re.I)
+PASTE_CUE = re.compile(STRONG, re.I)                        # pasted text says "token" and "key" all day: only these reach other messages
+URL = re.compile(r"https?://[^/?#\s]*", re.I)
 TOKENS = re.compile(r"\s+|\]\(")
 EDGES = "\"'`*_()[]{}<>.,;:!?"
 SYMBOL = re.compile(r"[!@#$%^&*+=?~|\\]")
-# Letters with digits that are plainly something else. Anything not listed here counts as shaped like a password.
-HARMLESS = re.compile(r"(?:https?://[^@]*|(?:~|\.{1,2})?/[\w./~-]*|[\w./~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[jt]s|css|png|jpg|mp4)(?::\d+)?|"
+# Digits or symbols that are plainly something else: a file name, money, a date, an issue number.
+# Anything not listed here counts as shaped like a password.
+HARMLESS = re.compile(r"(?:[\w.~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[jt]s|css|png|jpg|mp4)(?::\d+)?|[~$#<>=+]*\d[\d.,:]*[%+kx]*|\d{4}-\d\d-\d\d(?:-[a-z]+)*|"
                       r"[~$]?\d[\d.,:-]*(?:st|nd|rd|th|am|pm|[kmgt]b|ms|s|h|hr|min|d|k|x|px|%)\+?|v\d+(?:\.\d+)*|3d(?:-[a-z]+)?|"
                       r"(?:pr|he|sh|cd|nx|ncc|answers|page|card|ticket|issue|item|step|day|week|top|co)[-#]\d+(?:[-/]\d+)*|"
                       r"\d+-(?:day|week|month|year|hour|minute|second|page|line|step|inch|foot)s?)", re.I)
 
 
 def shaped(token):
-    """True for a value that looks like a password: a symbol among letters, or letters and digits that are not plainly something else."""
+    """True for a value that looks like a password: a symbol among letters or digits, letters and digits together, or a bare number
+    of four digits or more that is not a year."""
     t = token.strip(EDGES)
-    if len(t) < 5 or not any(c.isalpha() for c in t) or HARMLESS.fullmatch(t):
+    link = URL.match(t)
+    if link:                                                 # a link is judged part by part: its value may be the password
+        return "@" in link.group() or any(shaped(part) for part in re.split(r"[/?&=#]+", t[link.end():]))
+    if "/" in t:                                             # a path too: a slash does not make a value harmless
+        return any(shaped(part) for part in t.split("/"))
+    if re.fullmatch(r"\d{4,}", t):
+        return not re.fullmatch(r"20[23]\d", t)
+    if len(t) < 5 or HARMLESS.fullmatch(t):
         return False
-    return bool(SYMBOL.search(t)) or any(c.isdigit() for c in t)
+    if SYMBOL.search(t):
+        return any(c.isalnum() for c in t)
+    return any(c.isdigit() for c in t) and any(c.isalpha() for c in t)
 
 
 def guarded(text):
@@ -116,7 +132,7 @@ def from_history(path):
     """(kind, when, place, what was said, what may be printed of it)."""
     if not os.path.exists(path):
         return
-    about = {}                                               # session -> did its last message speak of a password
+    rows, sessions = [], {}
     for line, raw in enumerate(read(path).split("\n"), 1):
         try:
             row = json.loads(raw)
@@ -128,14 +144,25 @@ def from_history(path):
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
             continue
         typed = said[0][1]
-        if typed.startswith(LAUNCH):
-            said = said[1:]
-        reply = about.get(session, False) and len(typed.split()) <= SHORT_REPLY
         spoke = bool(CUE.search(typed))
-        about[session] = spoke
+        sessions.setdefault(session, []).append(len(rows))
+        rows.append((line, when, said, spoke, spoke or any(PASTE_CUE.search(text) for _, text in said[1:]),
+                     len(typed.split()) <= SHORT_REPLY or len(said) > 1))
+    near = set()                                             # short messages on either side of one about a password: the value itself
+    for order in sessions.values():
+        for at, i in enumerate(order):
+            if not rows[i][4]:
+                continue
+            for step in (-1, 1):
+                for far in range(1, NEARBY + 1):
+                    other = at + step * far
+                    if not 0 <= other < len(order) or not rows[order[other]][5]:
+                        break
+                    near.add(order[other])
+    for i, (line, when, said, spoke, _, _) in enumerate(rows):
         for kind, text in said:
             if not text.startswith(LAUNCH):
-                hide = reply or (spoke and kind == "pasted")
+                hide = i in near or (spoke and kind == "pasted")
                 yield kind, when, "%s:%d" % (path, line), text, HIDDEN if hide else guarded(text)
 
 
@@ -162,9 +189,19 @@ def search(home, words):
         if flat not in seen:
             seen[flat] = len(out)
             out.append((KINDS[rank], when, where, shown))
-        elif HIDDEN in shown:                                # a copy that must be hidden hides the one that is printed
-            out[seen[flat]] = out[seen[flat]][:3] + (shown,)
+        else:                                                # what any copy hides, the printed one hides too
+            out[seen[flat]] = out[seen[flat]][:3] + (merged(out[seen[flat]][3], shown),)
     return out
+
+
+def merged(one, two):
+    """Two printable forms of the same words, as one that hides every line either of them hides."""
+    a, b = one.split("\n"), two.split("\n")
+    if HIDDEN not in one + two:
+        return one
+    if len(a) != len(b):
+        return HIDDEN
+    return "\n".join(HIDDEN if HIDDEN in (x, y) else x for x, y in zip(a, b))
 
 
 def snippet(text, words, mask):

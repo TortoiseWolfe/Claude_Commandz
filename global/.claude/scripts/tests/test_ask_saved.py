@@ -163,11 +163,53 @@ class PasswordsInPlainSentences(Home):
     def test_searching_for_another_word_on_the_line_does_not_show_it(self):
         self.check("publish the walrus page, password %s, on Friday" % ONE, ONE, "publish")
 
+    def test_more_ways_of_saying_it(self):
+        for n, text in enumerate(("pass: %s", "pass = %s", "my pass is %s", "the pins are %s", "the keys are %s", "passkey %s",
+                                  "the code is %s", "my code was %s", "the door code %s", "the combo is %s", "the webhook %s")):
+            self.check("lynx%s " % AZ[n] + text % WORDS, WORDS, "lynx%s" % AZ[n])
+
+    def test_numbers_and_symbols(self):
+        for n, (text, value) in enumerate((("I changed it to %s this morning", "48#2" + "1!7"), ("the door is %s", "48" + "21"),
+                                           ("%s opens the gate", "73" + "915"), ("alarm: %s", "60" + "43"))):
+            self.check("vole%s " % AZ[n] + text % value, value, "vole%s" % AZ[n])
+
+    def test_a_bare_number_a_slashed_value_and_two_more_labels(self):
+        slashed = "Q7x" + "2m/dor"
+        for n, (text, value) in enumerate((("type %s when it asks", "48" + "21"), ("use %s there", slashed),
+                                           ("code: %s", WORDS), ("pass - %s", WORDS))):
+            self.check("crow%s " % AZ[n] + text % value, value, "crow%s" % AZ[n])
+
+    def test_a_value_inside_a_link_or_a_lone_slash_word(self):
+        for n, text in enumerate(("open https://example.com/reset/%s now", "open https://example.com/a?x=%s now", "type /%s there")):
+            self.check("newt%s " % AZ[n] + text % MIXED, MIXED, "newt%s" % AZ[n])
+
+    def test_the_value_typed_before_or_two_messages_after_or_after_a_paste(self):
+        t = 1797900000000
+        for name, rows in (("before", [{"display": WORDS}, {"display": "that was the password"}]),
+                           ("after", [{"display": "the password comes next"}, {"display": "ok"}, {"display": WORDS}]),
+                           ("paste", [{"display": "[Pasted text #1]", "pastedContents": {"1": {"content": "Send me the password."}}},
+                                      {"display": WORDS}])):
+            self.typed(*[dict(r, timestamp=t + i * 1000, sessionId="s1") for i, r in enumerate(rows)])
+            out = self.ask("purple")[1]
+            self.assertIn("history.jsonl:", out, name)
+            self.assertNotIn("monkey", out, name)
+
+    def test_a_copy_that_hides_less_does_not_replace_one_that_hides_more(self):
+        said = SHORT + "x\n" + WORDS
+        self.typed({"display": said, "timestamp": 1797900000000, "sessionId": "other"},
+                   {"display": "the password comes next", "timestamp": 1797900300000, "sessionId": "s1"},
+                   {"display": said, "timestamp": 1797900600000, "sessionId": "s1"})
+        out = self.ask("purple")[1]
+        self.assertIn("== typed (1 found", out)
+        self.assertNotIn("monkey", out)
+
     def test_ordinary_answers_are_still_shown(self):
         lines = ["Yes, merge 614 after PR#496 on 2026-12-23 at 10:45.", "8. 726: yes on the new terms, both faults fixed.",
                  "Ship Drupal 11.4.15 to NCC-74656 before the 31st.", "Make the 7-day trial obvious, answers-46, page 48.",
                  "Keep C: over 15GB, v2.1 in ~/repos/hub/rules/jonathan.md by 3:05am.",
-                 "See https://github.com/TortoiseWolfe/Claude_Commandz/pull/614 for ScriptHammer and GitHub."]
+                 "See https://github.com/TortoiseWolfe/Claude_Commandz/pull/614 for ScriptHammer and GitHub.",
+                 "614: yes for Sunday 27 December 2026, 80%+ done, $20 is fine, card #242, tests pass now.",
+                 "Put it in /tmp/notes and lanes/2026-12-22-pr-fixes."]
         for n, text in enumerate(lines):
             self.put(".claude/state/lanes/jonathan-goal-2026-12-22.md", "ibis%s %s\n" % (AZ[n], text))
             out = self.ask("ibis%s" % AZ[n])[1]
