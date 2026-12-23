@@ -83,10 +83,13 @@ NEGATES_VERB_RE = re.compile(r"(?:\b(?:not|never|neither|nor)|n['\u2019]t)\s+(?:
 # form ("until Jonathan approved it" says he did), and not when the rest of the line says it happened ("held until his OK, then merged").
 PENDING_TAIL_RE = re.compile(r"\b(?:needs?|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|requires?|whether)"
                              r"(?:\s+(?:on|for|upon|a|an|the|his|him|of|to|from))*\s*$", re.I)
-# "No longer waiting on his OK" says it arrived.
-WAIT_OVER_RE = re.compile(r"\b(?:no longer|not|never|stopped|done)\s+(?:waiting|waits?|awaiting|await|pending|need\w*|requir\w*|ask\w*)\b", re.I)
-# "send on his word via the fleet browser" is how to do it. Any other "merge on his OK ..." can be read as done, so it stays a claim.
-IMPERATIVE_TAIL_RE = re.compile(r"\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\s+(?:on|upon)(?:\s+(?:a|an|the|his|him))*\s*$", re.I)
+# A negation in the same clause as the wait ("no longer waiting", "isn't waiting") says it arrived. The one exception is a rule
+# that starts its sentence: "Do not merge without his OK", "Never send until his OK".
+NEGATED_WAIT_RE = re.compile(r"\b(?:no|not|never|neither|nor|stopped|done)\b|n['\u2019]t\b", re.I)
+RULE_RE = re.compile(r"^\W*(?:do not|don['\u2019]t|never)\s+(?:(?!\w+ed\b)\w+\s+){1,3}(?:without|until|unless)(?:\s+(?:a|an|the|his))*\s*$", re.I)
+# "send on his word via the fleet browser" is how to do it: only "send", only at the start of a clause, only "his word", only "via".
+# Any other "deploy on his OK ..." can be read as done, so it stays a claim.
+IMPERATIVE_TAIL_RE = re.compile(r"(?:^|[:;(|,]|\s[-\u2013\u2014]\s)\s*(?:(?:[-*>]|\d+[.)]|\[[ x]?\]|#+)\s+)*(?:\*\*|__)?send\s+(?:on|upon)\s+$", re.I)
 HAPPENED_RE = re.compile(r"\b(?:got|given|gave|granted|received|arrived|came|done|merged|deployed|sent|deleted|removed|shipped|published|"
                          r"released|closed|ran|pushed|rotated|bought|spent|launched|migrated|revoked|approved|yes|is in|on file|in hand|now|went|"
                          r"proceeded|complete|completed|finished|live)\b", re.I)
@@ -177,18 +180,16 @@ def _only_labels(answer, labels):
 
 
 def _without_ticked(answer, labels):
-    """A multi-select answer is the ticked labels and then what was typed into Other: take the labels off both ends."""
-    longest = sorted((x for x in labels if x), key=len, reverse=True)
-    while True:
-        for label in longest:
-            if answer == label or answer.startswith(label + " "):
-                answer = answer[len(label):].strip()
-                break
-            if answer.endswith(" " + label):
-                answer = answer[:-len(label)].strip()
+    """A multi-select answer is the ticked labels, then what was typed into Other, joined by commas. Take the labels off the front."""
+    while answer:
+        for cut in reversed([i for i, ch in enumerate(answer) if ch == ","] + [len(answer)]):
+            head = norm(answer[:cut])
+            if head and head in labels:
+                answer = answer[cut + 1:].strip()
                 break
         else:
-            return answer
+            break
+    return norm(answer)
 
 
 def _note_card(d, ev):
@@ -221,9 +222,7 @@ def _note_card(d, ev):
             continue  # a multi-select answer: every part is a clicked label
         if _only_labels(norm(answer), own):
             continue  # the same, when a label itself holds a comma and so cannot be split on commas
-        typed = norm(answer)
-        if str(question) in multi:
-            typed = _without_ticked(typed, own)
+        typed = _without_ticked(answer, own) if str(question) in multi else norm(answer)
         if typed:
             ev.typed.append(typed)
     notes = result.get("annotations")
@@ -383,8 +382,11 @@ def _only_waiting(text, m):
     if HAPPENED_RE.search(rest):
         return False
     if IMPERATIVE_TAIL_RE.search(lead):
-        return bool(re.match(r"\s+via\b", rest, re.I))
-    return bool(PENDING_TAIL_RE.search(lead) and WAIT_REST_RE.search(rest)) and not WAIT_OVER_RE.search(lead)
+        return m.group().lower() == "his word" and bool(re.match(r"\s+via\b", rest, re.I))
+    if not (PENDING_TAIL_RE.search(lead) and WAIT_REST_RE.search(rest)):
+        return False
+    clause = re.split(r"[,:;(|]|\s[-\u2013\u2014]\s", lead)[-1]
+    return not NEGATED_WAIT_RE.search(clause) or bool(RULE_RE.search(lead))
 
 
 def _claim_words(text, in_pick=False, gh_post=False):
