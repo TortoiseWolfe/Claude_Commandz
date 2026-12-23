@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -52,12 +53,19 @@ def comment(n, body, login="owner-login", association="OWNER"):
 
 
 @pytest.fixture
-def home(tmp_path):
-    lanes = tmp_path / ".claude/state/lanes"
+def folder():
+    """Removed after the test. pytest's own tmp_path stays in the temp folder, which test_no_tmp_leak.py refuses."""
+    with tempfile.TemporaryDirectory(prefix="cc-test-") as d:
+        yield Path(d)
+
+
+@pytest.fixture
+def home(folder):
+    lanes = folder / ".claude/state/lanes"
     put(lanes / "jonathan-goal-2026-01-05-answers-2.md", "# saved\n\n- Take down the 3-minute teaser and make the 5-day pass obvious.\n")
     put(lanes / "jonathan-goal-2026-01-02-answers-1.md", "The three minute teaser can stay until spring.\n")
-    put(tmp_path / ".claude/history.jsonl", prompt("the 3 min teaser comes off the front page"))
-    return tmp_path
+    put(folder / ".claude/history.jsonl", prompt("the 3 min teaser comes off the front page"))
+    return folder
 
 
 def test_finds_every_wording_with_file_line_and_date_newest_first(home):
@@ -79,11 +87,11 @@ def test_the_config_can_name_another_wording(home):
     assert "sneak peek" in texts(found(home, "Should the teaser clip be removed?"))
 
 
-def test_question_lines_pasted_text_and_hub_typed_lines_are_not_answers(tmp_path):
-    put(tmp_path / ".claude/state/lanes/a/handoff.md", "Question: keep the 3-minute teaser link on the front page?\n")
-    put(tmp_path / ".claude/history.jsonl",
+def test_question_lines_pasted_text_and_hub_typed_lines_are_not_answers(folder):
+    put(folder / ".claude/state/lanes/a/handoff.md", "Question: keep the 3-minute teaser link on the front page?\n")
+    put(folder / ".claude/history.jsonl",
         prompt("Hub: ask about the 3-minute teaser link on the front page") + prompt("[Pasted text #1 +3 lines]"))
-    assert found(tmp_path)["matches"] == []
+    assert found(folder)["matches"] == []
 
 
 def test_transcripts_off_the_allow_list_are_never_opened_and_are_named(home):

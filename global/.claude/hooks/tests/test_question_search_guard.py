@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -20,9 +21,16 @@ def put(path, text):
 
 
 @pytest.fixture
-def home(tmp_path):
-    put(tmp_path / ".claude/state/lanes" / ANSWER, "- Take down the 3-minute teaser and make the 5-day pass obvious.\n")
-    return tmp_path
+def folder():
+    """Removed after the test. pytest's own tmp_path stays in the temp folder, which test_no_tmp_leak.py refuses."""
+    with tempfile.TemporaryDirectory(prefix="cc-test-") as d:
+        yield Path(d)
+
+
+@pytest.fixture
+def home(folder):
+    put(folder / ".claude/state/lanes" / ANSWER, "- Take down the 3-minute teaser and make the 5-day pass obvious.\n")
+    return folder
 
 
 def hook(home, payload, **env):
