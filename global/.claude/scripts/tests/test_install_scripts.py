@@ -3,6 +3,8 @@ Every repo, remote and "home" here is a throwaway folder; nothing touches the li
 (new, changed, same, DRIFT) before it changes anything, leaves the wall's own files alone, copies nothing for a file whose live copy
 is not an older version from the repo's history, backs up what it replaces, and never reads the working tree."""
 
+import contextlib
+import io
 import os
 import shutil
 import stat
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -853,6 +856,147 @@ class Gate(GuardCheck):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("OVERRIDDEN", p.stdout)
 
+
+HOOKS = "global/.claude/hooks"
+
+
+class Guards(Base):
+    """--guards: the weekly guard install (his words, 23 Dec 2026: "One weekly script for installing guards: yes.")."""
+
+    def put_repo(self, files, modes=None):
+        """Like publish, with paths under global/.claude."""
+        for rel, text in files.items():
+            p = self.dev / "global/.claude" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+            os.chmod(p, (modes or {}).get(rel, 0o644))
+        self.git(self.dev, "add", "-A")
+        self.git(self.dev, "commit", "-qm", "c")
+        self.git(self.dev, "push", "-q", "origin", "main")
+        if not self.work.exists():
+            self.sh("git", "clone", "-q", str(self.origin), str(self.work))
+        else:
+            self.git(self.work, "fetch", "-q", "origin")
+
+    def home_file(self, rel, text=None):
+        p = self.home / rel
+        if text is None:
+            return p.read_text() if p.exists() else None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def two_versions(self):
+        self.put_repo({"hooks/g.py": "x = 1\n", "scripts/redact_view.py": "y = 1\n", "scripts/other.py": "z = 1\n"})
+        self.put_repo({"hooks/g.py": 'x = 2\nq = "decision_quotes.py"\n', "scripts/redact_view.py": "y = 2\n",
+                       "scripts/decision_quotes.py": "d = 1\n", "scripts/other.py": "z = 2\n",
+                       "hooks/unarmed.py": "u = 1\n", "hooks/tests/test_g.py": "t = 1\n"})
+        self.home_file("hooks/g.py", "x = 1\n")
+        self.home_file("scripts/redact_view.py", "y = 1\n")
+        self.home_file("scripts/other.py", "z = 1\n")
+        self.home_file("settings.json", "{}")
+
+    def test_lists_first_then_installs_only_guard_files(self):
+        self.two_versions()
+        dry = self.run_ins("--guards", "--dry-run")
+        self.assertIn("changed  hooks/g.py", dry.stdout)
+        self.assertIn("new      scripts/decision_quotes.py", dry.stdout)
+        self.assertIn("not live hooks/unarmed.py", dry.stdout)
+        self.assertEqual(self.home_file("hooks/g.py"), "x = 1\n")
+        p = self.run_ins("--guards", "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("x = 2", self.home_file("hooks/g.py"))
+        self.assertEqual(self.home_file("scripts/redact_view.py"), "y = 2\n")
+        self.assertEqual(self.home_file("scripts/decision_quotes.py"), "d = 1\n")
+        self.assertEqual(self.home_file("scripts/other.py"), "z = 1\n")  # no hook loads it
+        self.assertEqual(self.home_file("settings.json"), "{}")
+        self.assertIsNone(self.home_file("hooks/unarmed.py"))
+        self.assertIsNone(self.home_file("hooks/tests/test_g.py"))
+
+    def test_the_undo_puts_hooks_and_helpers_back(self):
+        self.two_versions()
+        self.run_ins("--guards", "--yes")
+        (undo,) = (self.home / "state/scripts-install-backups").glob("*/undo.sh")
+        self.sh("bash", str(undo))
+        self.assertEqual(self.home_file("hooks/g.py"), "x = 1\n")
+        self.assertEqual(self.home_file("scripts/redact_view.py"), "y = 1\n")
+        self.assertIsNone(self.home_file("scripts/decision_quotes.py"))
+
+    def test_no_answer_changes_nothing(self):
+        self.two_versions()
+        self.assertEqual(self.run_ins("--guards").returncode, 3)
+        self.assertEqual(self.home_file("hooks/g.py"), "x = 1\n")
+
+    def test_a_local_edit_is_left_alone(self):
+        self.two_versions()
+        self.home_file("hooks/g.py", "x = 'mine'\n")
+        p = self.run_ins("--guards", "--yes")
+        self.assertIn("DRIFT    hooks/g.py", p.stdout)
+        self.assertEqual(self.home_file("hooks/g.py"), "x = 'mine'\n")
+
+    def test_one_held_file_means_nothing_is_installed(self):
+        for bad in ("def (:\n", 'a = "someone@example.com"\n'):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.put_repo({"hooks/g.py": "x = 1\n", "hooks/h.py": "h = 1\n"})
+                self.put_repo({"hooks/g.py": bad, "hooks/h.py": "h = 2\n"})
+                self.home_file("hooks/g.py", "x = 1\n")
+                self.home_file("hooks/h.py", "h = 1\n")
+                p = self.run_ins("--guards", "--yes")
+                self.assertEqual(p.returncode, 1)
+                self.assertIn("HELD     hooks/g.py", p.stdout)
+                self.assertEqual(self.home_file("hooks/h.py"), "h = 1\n")
+
+    def test_wall_files_are_skipped(self):
+        self.put_repo({"hooks/wall_cleanup.py": "w = 1\n", "hooks/no-ai-wall-guard.py": "w = 1\n"})
+        self.home_file("hooks/wall_cleanup.py", "w = 0\n")
+        p = self.run_ins("--guards", "--yes")
+        self.assertIn("skipped  hooks/wall_cleanup.py", p.stdout)
+        self.assertEqual(self.home_file("hooks/wall_cleanup.py"), "w = 0\n")
+
+    def test_refuses_a_commit_that_is_not_merged(self):
+        self.put_repo({"hooks/g.py": "x = 1\n"})
+        self.git(self.work, "checkout", "-q", "-b", "side")
+        (self.work / "global/.claude/hooks/g.py").write_text("x = 9\n")
+        self.git(self.work, "commit", "-qam", "side")
+        p = self.run_ins("--guards", "--yes", "--ref", "side")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not on origin/main", p.stdout)
+        self.assertIsNone(self.home_file("hooks/g.py"))
+
+    def test_a_bad_copy_is_caught_by_the_hash_check_and_undone(self):
+        self.two_versions()
+        real = ins.put
+
+        def broken(repo, home, rel, mode, sha, prefix="scripts/"):
+            real(repo, home, rel, mode, sha, prefix)
+            if rel == "hooks/g.py":
+                (Path(home) / rel).write_text("half")
+
+        with mock.patch.object(ins, "put", broken), contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = ins.main(["--repo", str(self.work), "--home", str(self.home), "--guards", "--yes", "--no-fetch"])
+        self.assertEqual(rc, 2)
+        self.assertIn("hash check failed", out.getvalue())
+        self.assertEqual(self.home_file("hooks/g.py"), "x = 1\n")
+        self.assertEqual(self.home_file("scripts/redact_view.py"), "y = 1\n")
+
+
+class GuardHelpers(unittest.TestCase):
+    """A script that a hook starts loading must be in GUARD_HELPERS, or --guards would leave it old."""
+
+    # Named by a hook in quotes, but as a name the hook allows or refuses, not a file it loads.
+    NAMED_NOT_LOADED = {"calendar_api.py", "gmail_api.py", "lane_merge.py", "merge_gate.py", "sound_yes.py", "clip_put.sh", "lane.sh", "muse_poll.sh"}
+
+    def test_every_script_a_hook_loads_is_listed(self):
+        claude = HERE.parent.parent
+        scripts = [p.name for p in (claude / "scripts").iterdir() if p.suffix in (".py", ".sh")]
+        loaded = set()
+        for hook in [*(claude / "hooks").iterdir(), *(claude / "scripts" / n for n in ins.GUARD_HELPERS)]:
+            if hook.suffix in (".py", ".sh"):
+                data = hook.read_bytes()
+                loaded |= {s for s in scripts if ins.loads(data, s)}
+        missing = loaded - set(ins.GUARD_HELPERS) - self.NAMED_NOT_LOADED
+        self.assertEqual(missing, set())
+        self.assertEqual(set(ins.GUARD_HELPERS) - set(scripts), set())
 
 if __name__ == "__main__":
     unittest.main()

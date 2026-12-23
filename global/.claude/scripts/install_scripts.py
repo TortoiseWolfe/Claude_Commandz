@@ -36,6 +36,13 @@ byte global/.claude/hooks/draft-recipient-guard.py at the ref (a hand copy someo
 repo copy, or a live wrapper with no live guard beside it refuses (exit 2) and changes nothing; with neither file it says "guard check: not run".
 The guard is only compared, never printed and never installed here (hooks are still copied by a person).
 
+--guards is the weekly guard install: the same summary, question, backup and undo, for the hooks and the few scripts hooks load (GUARD_HELPERS).
+It takes only a commit that is on origin/main. It refreshes files that are already live, and adds a new file only when a live hook loads it: a new
+guard is armed by its own installer, and no settings file is read or written. A file that does not compile, or that holds a history-scrub
+placeholder its live copy does not, is HELD, and then nothing at all is installed. It is not scheduled anywhere.
+
+After copying, both modes read every copied file back and compare its hash with the commit; a mismatch undoes the whole install.
+
 Options: --repo DIR (default ~/repos/Claude_Commandz), --home DIR (default ~/.claude), --ref REF (default origin/main),
 --only FILE... (install just those files, named relative to the scripts folder, with the same checks, backup and undo; every other file is left out of the plan; --ref may name a commit, e.g. the one a pull request merged at),
 --adopt-old-history (only with --only: a live file committed on some other branch or tag, which is how a rebuilt repo's old history shows up, counts as changed instead of DRIFT; a file with a hand edit committed nowhere stays DRIFT),
@@ -55,6 +62,13 @@ import sys
 import time
 
 TREE = "global/.claude/scripts"
+HOOKS_TREE = "global/.claude/hooks"
+# The scripts a hook loads, runs or sends a command through. tests/test_install_scripts.py fails when a hook starts loading one that is not here.
+GUARD_HELPERS = ("board_notes.py", "coop_scrubber.py", "coop_scrubber_presidio.py", "decision_quotes.py", "deck_write.sh", "handoff_check.py",
+                 "known_secrets_scan.py", "lane_board_machines.py", "music_card_check.py", "notes_check.py", "ps_redacted.sh",
+                 "redact_process.py", "redact_view.py", "scrub_known_secrets.py", "secret_scrubber.py")
+HOOK_SKIP = ("wall_cleanup.py",)  # a wall file whose name does not say so
+PLACEHOLDERS = (b"@example.com", b"REDACTED", b"<redacted", b"PLACEHOLDER")  # what the history scrub leaves behind
 WRAPPER = "hooks/block-outbound.sh"  # under --home
 WRAPPER_FIXTURE = "global/.claude/hooks/tests/fixtures/block-outbound.case.sh"  # in the repo
 GUARD = "hooks/draft-recipient-guard.py"  # under --home, the hand copy
@@ -99,23 +113,23 @@ def blob_id(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
-def tree_files(repo, ref):
-    """{path relative to the scripts folder: (mode, blob id)} at ref."""
-    out = git(repo, "ls-tree", "-r", "-z", ref, "--", TREE + "/").stdout.decode()
+def tree_files(repo, ref, tree=TREE):
+    """{path relative to the folder: (mode, kind, blob id)} at ref."""
+    out = git(repo, "ls-tree", "-r", "-z", ref, "--", tree + "/").stdout.decode()
     files = {}
     for entry in out.split("\0"):
         if not entry:
             continue
         meta, path = entry.split("\t", 1)
         mode, kind, sha = meta.split()
-        rel = path[len(TREE) + 1:]
+        rel = path[len(tree) + 1:]
         files[rel] = (mode, kind, sha)
     return files
 
 
-def history_ids(repo, ref, rel):
+def history_ids(repo, ref, rel, tree=TREE):
     """Every content (blob id) the file has had on ref's history."""
-    path = f"{TREE}/{rel}"
+    path = f"{tree}/{rel}"
     commits = git(repo, "log", "--format=%H", ref, "--", path).stdout.decode().split()
     if not commits:
         return set()
@@ -215,6 +229,111 @@ def classify(repo, ref, home, only=None, adopt=False):
     return plan
 
 
+def loads(data, name):
+    """True when this source names the file the way code that loads it does: a quoted file name or path, or an import."""
+    text = data.decode(errors="replace")
+    if re.search(r"""["'/]%s["']""" % re.escape(name), text):
+        return True
+    if not name.endswith(".py"):
+        return False
+    stem = re.escape(name[:-3])
+    return re.search(rf"^\s*(import {stem}\b|from {stem} import)", text, re.M) is not None
+
+
+def held_reason(key, data, live):
+    """Why this new content must not go live, or None."""
+    if key.endswith(".py"):
+        try:
+            compile(data, key, "exec")
+        except (SyntaxError, ValueError):
+            return "it does not compile"
+    elif key.endswith(".sh"):
+        if subprocess.run(["bash", "-n"], input=data, capture_output=True).returncode != 0:
+            return "bash -n refuses it"
+    if live is not None and any(m in data and m not in live for m in PLACEHOLDERS):
+        return "it holds a history-scrub placeholder that the live copy does not"
+    return None
+
+
+def classify_guards(repo, ref, home):
+    """The plan for --guards. Every path is relative to --home (hooks/x.py, scripts/y.py)."""
+    plan = {"new": [], "changed": [], "same": [], "drift": [], "wall": [], "other": [], "held": [], "notlive": []}
+    found = {}  # key -> (mode, blob id, the tree it is in, its name there)
+    for tree, folder in ((TREE, "scripts"), (HOOKS_TREE, "hooks")):  # helpers first, so a hook never lands before what it loads
+        for rel, (mode, kind, sha) in sorted(tree_files(repo, ref, tree).items()):
+            if skip_junk(rel) or rel.split("/")[0] == "tests" or (tree == TREE and rel not in GUARD_HELPERS):
+                continue
+            key = f"{folder}/{rel}"
+            if unsafe_path(rel):
+                plan["other"].append(key.encode("unicode_escape").decode())
+            elif is_wall_file(rel) or rel in HOOK_SKIP:
+                plan["wall"].append(key)
+            elif kind != "blob" or mode not in ("100644", "100755"):
+                plan["other"].append(key)
+            else:
+                found[key] = (mode, sha, tree, rel)
+    data = {key: git(repo, "cat-file", "blob", found[key][1]).stdout for key in found}
+    wanted = {key for key in found if os.path.lexists(os.path.join(home, key))}
+    while True:  # a new file goes in only when something that will be live loads it
+        more = {k for k in found if k not in wanted and any(loads(data[w], os.path.basename(k)) for w in wanted)}
+        if not more:
+            break
+        wanted |= more
+    for key, (mode, sha, tree, rel) in found.items():
+        if key not in wanted:
+            plan["notlive"].append(key)
+            continue
+        dest = os.path.join(home, key)
+        if os.path.islink(dest):
+            plan["drift"].append(key)
+            continue
+        live = read(dest)
+        if live is None:
+            kind_of = "new"
+        elif blob_id(live) == sha:
+            if mode == "100755" and not live_mode_has_exec(dest):
+                kind_of = "changed"
+            else:
+                plan["same"].append(key)
+                continue
+        elif blob_id(live) in history_ids(repo, ref, rel, tree):
+            kind_of = "changed"
+        else:
+            plan["drift"].append(key)
+            continue
+        why = held_reason(key, data[key], live)
+        if why:
+            plan["held"].append((key, why))
+        else:
+            plan[kind_of].append((key, mode, sha))
+    return plan
+
+
+def print_guard_summary(plan, short, subject, list_same):
+    print(f"origin/main {short}: {subject}")
+    print()
+    for word in ("new", "changed"):
+        for key, _mode, _sha in plan[word]:
+            print(f"{word:<9}{key}")
+    for key in plan["drift"]:
+        print(f"DRIFT    {key}  (the live copy is a local edit or a link: left alone)")
+    for key, why in plan["held"]:
+        print(f"HELD     {key}  ({why})")
+    for key in plan["notlive"]:
+        print(f"not live {key}  (no live hook loads it; its own installer arms it)")
+    if list_same:
+        for key in plan["same"]:
+            print(f"same     {key}")
+    for key in plan["wall"]:
+        print(f"skipped  {key}  (a no-AI wall or settings file: never touched)")
+    for key in plan["other"]:
+        print(f"skipped  {key}  (not a plain file)")
+    print()
+    print("Settings files are not read or written. Nothing else is touched.")
+    print(f"{len(plan['new'])} new, {len(plan['changed'])} changed, {len(plan['same'])} same, {len(plan['drift'])} drifted (left alone), "
+          f"{len(plan['notlive'])} not live, {len(plan['held'])} held")
+
+
 def names(items):
     return [i[0] if isinstance(i, tuple) else i for i in items]
 
@@ -271,12 +390,12 @@ while IFS=$'\\t' read -r act rel; do
     remove) rm -f "$LIVE/$rel" || rc=1 ;;
   esac
 done <"$BK/manifest.tsv"
-[ "$rc" = 0 ] && echo "undone: the scripts folder is as it was before the install" || echo "undo finished with errors" >&2
+[ "$rc" = 0 ] && echo "undone: the installed files are as they were before the install" || echo "undo finished with errors" >&2
 exit "$rc"
 """
 
 
-def backup(home, plan, sha):
+def backup(home, plan, sha, prefix="scripts/"):
     ts = time.strftime("%Y%m%d-%H%M%S")
     bk = os.path.join(home, BACKUPS, f"{ts}-{sha[:7]}")
     n = 1
@@ -286,8 +405,8 @@ def backup(home, plan, sha):
     rows = []
     for item in plan["new"] + plan["changed"]:
         rel = item[0]
-        live = os.path.join(home, "scripts", rel)
-        key = f"scripts/{rel}"
+        key = prefix + rel
+        live = os.path.join(home, key)
         if os.path.lexists(live):
             dest = os.path.join(bk, "files", key)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -308,18 +427,27 @@ def backup(home, plan, sha):
     return bk, rows
 
 
-def put(repo, home, rel, mode, sha):
+def put(repo, home, rel, mode, sha, prefix="scripts/"):
     r = git(repo, "cat-file", "blob", sha, check=False)
     if r.returncode != 0:
         raise RuntimeError(f"cannot read {rel} from git")
     data = r.stdout
-    dest = os.path.join(home, "scripts", rel)
+    dest = os.path.join(home, prefix + rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = dest + ".install-new"
     with open(tmp, "wb") as f:
         f.write(data)
     os.chmod(tmp, 0o755 if mode == "100755" else 0o644)
     os.replace(tmp, dest)
+
+
+def verify(home, todo, prefix):
+    """Read every copied file back: its bytes and execute bit must be the commit's."""
+    for rel, mode, sha in todo:
+        dest = os.path.join(home, prefix + rel)
+        got = read(dest)
+        if got is None or blob_id(got) != sha or (mode == "100755" and not live_mode_has_exec(dest)):
+            raise RuntimeError(f"hash check failed for {prefix + rel}")
 
 
 def undo(home, bk, rows):
@@ -424,6 +552,7 @@ def main(argv=None):
     ap.add_argument("--list-same", action="store_true")
     ap.add_argument("--only", nargs="+", action="extend", metavar="FILE", help="install only these files (paths relative to the scripts folder, e.g. lane.sh tests/test_x.sh; "
                     "the flag may be given more than once); a name that is not in the tree at the ref ends the run before anything is changed")
+    ap.add_argument("--guards", action="store_true", help="the weekly guard install: live hooks and the scripts they load, from a commit on origin/main only")
     ap.add_argument("--adopt-old-history", action="store_true", help="with --only: a live file that is not in the ref's history but IS committed on another branch or tag "
                     "(the old history a rebuilt repo keeps) counts as changed, not drift; a hand edit that was never committed anywhere is still drift")
     ap.add_argument("--strict", action="store_true", help="exit 1 when a file drifted (the default exits 0 for drift alone; issue 148)")
@@ -442,11 +571,17 @@ def main(argv=None):
     if r.returncode != 0:
         die(f"unknown ref {a.ref}")
     sha = r.stdout.decode().strip()
+    if a.guards:
+        if a.only or a.adopt_old_history:
+            die("--guards takes neither --only nor --adopt-old-history")
+        if git(repo, "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main", check=False).returncode != 0:
+            die(f"--guards installs only what is merged: {a.ref} is not on origin/main")
     subject = git(repo, "log", "-1", "--format=%s", sha).stdout.decode().strip()
 
     print(gate_check(repo, sha))
     print(wrapper_check(repo, sha, home))
-    print(guard_check(repo, sha, home))
+    if not a.guards:  # --guards replaces the draft guard itself, under the same drift rule as every other hook
+        print(guard_check(repo, sha, home))
     only = None
     if a.only:
         only = set(a.only)
@@ -455,10 +590,19 @@ def main(argv=None):
             die("--only names files that are not in " + TREE + " at " + sha[:7] + ": " + ", ".join(x.encode("unicode_escape").decode() for x in absent))
     if a.adopt_old_history and not only:
         die("--adopt-old-history needs --only FILE...: it is for naming the few files a rebuilt repo's history left as drift, not for the whole folder")
-    plan = classify(repo, sha, home, only, a.adopt_old_history)
-    print_summary(plan, sha[:7], subject, a.list_same, home)
-    if plan["held"]:
-        print_wall_help(sha)
+    if a.guards:
+        prefix = ""
+        plan = classify_guards(repo, sha, home)
+        print_guard_summary(plan, sha[:7], subject, a.list_same)
+        if plan["held"]:
+            print(f"INSTALL FAILED {len(plan['held'])} file(s) held; nothing had been changed")
+            return 1
+    else:
+        prefix = "scripts/"
+        plan = classify(repo, sha, home, only, a.adopt_old_history)
+        print_summary(plan, sha[:7], subject, a.list_same, home)
+        if plan["held"]:
+            print_wall_help(sha)
     todo = plan["new"] + plan["changed"]
     # Issue 148: a drifted file is a local edit the installer was told to leave alone, so a run that only left drift behind is a good run
     # (exit 0, so a `set -e` chain reaches its next step; the last line still says "drift N"). A held file is something the run was meant
@@ -482,10 +626,11 @@ def main(argv=None):
             print("not confirmed: nothing was changed")
             return 3
 
-    bk, rows = backup(home, plan, sha)
+    bk, rows = backup(home, plan, sha, prefix)
     try:
         for rel, mode, blob in todo:
-            put(repo, home, rel, mode, blob)
+            put(repo, home, rel, mode, blob, prefix)
+        verify(home, todo, prefix)
     except Exception as e:  # any failure: put every file back, then say so
         ok = undo(home, bk, rows)
         print("INSTALL FAILED " + f"{type(e).__name__}: {e}"[:160] + (" after undoing itself" if ok else f"; THE UNDO ALSO FAILED, run: bash {bk}/undo.sh"))
