@@ -20,7 +20,8 @@ How the command line is read (every command word, not only the first):
   - every path argument is checked (find . /), //, /./ and /.. are normalised, and a glob under a root (/*, ~/*, /mnt/?) counts
   - the pattern and the values of flags (rg -g '*.py', grep --include '*.c', rg --files) are not taken for paths
   - find with -maxdepth 0 or 1, fd and tree with a depth of 0 or 1 only list the top level and are allowed; du always walks
-What it does not see: a brace list in a path (find {/,/tmp}), a pushd or popd stack (cd - is followed), a here-document opened inside a
+What it does not see: a variable default that is itself a variable (${X:-$HOME}) or holds a ~, an empty-but-set X in ${X:-/}, a variable
+that is not set earlier on the line, OLDPWD or ~- used as a path, a brace list in a path (find {/,/tmp}), a pushd or popd stack (cd - is followed), a here-document opened inside a
 quoted string, a variable set in a sub-shell or another pipeline stage, a path made by a command substitution other than $(pwd) and
 $(echo X), a script file run by a shell,
 a program that walks the disk itself (python, perl), a search run in another machine or container.
@@ -493,9 +494,13 @@ class Scanner:
             words = self.strip_prefix(words, st)
             if words is None:
                 return None
-            expanded = self.expand(words[0], st)
-            if expanded != words[0] and lit(expanded).strip():  # a command word made by a variable or by $(echo x)
+            for _ in range(4):  # a command word made by a variable or by $(echo x); an empty one is dropped
+                expanded = self.expand(words[0], st)
+                if expanded == words[0]:
+                    break
                 words = expanded.split() + words[1:]
+                if not words:
+                    return None
             cmd = os.path.basename(lit(words[0]))
             args = drop_redirects(words[1:])
             if cmd in SHELLS:
