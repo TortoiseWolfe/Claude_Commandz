@@ -263,12 +263,17 @@ jobs:
         run: |
           npm ci
           npx playwright install chromium
+      - name: install the one font the test pins (every machine must draw the same picture)
+        run: sudo apt-get install -y --no-install-recommends fonts-dejavu-core
       - name: run axe-core tests (dark + light)
         working-directory: lane-board/site
         run: node test-a11y.js
       - name: an empty page must fail the axe test (issue 552)
         working-directory: lane-board/site
         run: node test-a11y.js --selftest-empty-page
+      - name: the pixel contrast measure must fail poor contrast (an axe check that cannot decide is a skip)
+        working-directory: lane-board/site
+        run: node test-a11y.js --selftest-measure
       - name: run contrast unit tests
         working-directory: lane-board/site
         run: |
