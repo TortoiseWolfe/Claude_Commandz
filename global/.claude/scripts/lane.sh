@@ -52,7 +52,7 @@
 # name (an unlisted gemini-* or a Claude Code alias) becomes the first listed -high model, or gemini-4-hydrogen-high (see agy_model).
 # --engine opencode runs opencode_lane.sh (beside this script): OpenCode, headless, edit files AND run commands, on a free API key read from
 # ~/.config/gemini and ~/.config/openrouter at run time (never in the command line). Models, in order: google/gemini-3-flash-preview,
-# openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, then opencode/big-pickle (OpenCode's own keyless free tier). lane.sh only picks the model the
+# openrouter/recursive/flint-v1.1:free, then opencode/big-pickle (OpenCode's own keyless free tier). lane.sh only picks the model the
 # lane starts on: the one named when it is a google/, openrouter/ or opencode/ model, else the first, and when that provider's key file is missing the
 # first of the three whose key is present. The quota fall-back itself is opencode_lane.sh's: when a run hits a quota or rate limit it stops the run and
 # the next provider takes the same prompt, until none is left. When none is left (exit 75) lane_quota_fallback.sh, run by lane.sh after the engine ends, puts "WORKING | engine switch" on line 1 of report.md and restarts the lane on Claude Sonnet (lane.sh --next-engine); LANE_QUOTA_FALLBACK=off keeps the old FAILED stop. Both keyed free tiers train on the input, so besides the client guard above it refuses ~/repos itself (which holds client repos). It works
@@ -209,7 +209,7 @@ set -euo pipefail
 SESSION=lanes
 # What a dialog on a lane's screen looks like, for --send, --recycle and lane_screen_state: Claude Code's own dialogs and the
 # Blast Radius "Run it?" dialog (issue 129: --send typed into it and the hub's words were recorded as Jonathan's refusal).
-LANE_DIALOG_RE='Enter to select|Do you want to proceed|Esc to cancel|Blast Radius stopped a command|Hold, ask me again'
+LANE_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 # When Codex is back comes from the one engine-blocks file (engine_blocks.py, next to this script; the dispatcher writes it, AFA_ENGINE_BLOCKS
 # moves it). The phrase is "until Codex returns on <date>" while Codex is blocked and empty when it is not.
 codex_back_phrase() {
@@ -1218,10 +1218,14 @@ warn_opencode_items() {  # <prompt-file>
 # provider/model names; a Claude alias or a model whose key is missing is swapped (opencode_model). note_opencode_model prints ONE line on stderr naming the
 # model the lane will really run on whenever that is not the model asked for; it never refuses.
 note_opencode_model() {  # <model>
-  local want="$1" got
+  local want="$1" got bad
   [ "$engine" = opencode ] || return 0
   got="$(opencode_model "$want")"
   [ "$got" != "$want" ] || return 0
+  if bad="$(opencode_bad_reason "$want")"; then
+    echo "note: opencode skips the model \"$want\" because it failed its last start ($bad); this lane runs on $got" >&2
+    return 0
+  fi
   echo "note: opencode does not run the model \"$want\"; this lane runs on $got" >&2
   return 0
 }
@@ -1347,14 +1351,30 @@ opencode_key_ok() {  # <model>
     *) return 0 ;;
   esac
 }
+# Issue 542 (21 Dec 2026): opencode_lane.sh writes one record, in ~/.claude/state/opencode-bad-models (OPENCODE_BAD_MODEL_DIR), for a model that died
+# at its start on an error that is not a quota line (the vendor stopped serving it). A record younger than OPENCODE_BAD_MODEL_TTL seconds (default
+# 86400) means the model is not the one a lane starts on: opencode_model swaps it like a model with no key, and when all three defaults are recorded
+# the lane still starts, so opencode_lane.sh skips each with its reason, ends with "opencode: no free model started" and exits 75, which
+# lane_quota_fallback.sh answers by moving the lane to Claude Sonnet. Same record name and same time limit as opencode_lane.sh; keep the two in step.
+opencode_bad_reason() {  # <model>: the recorded reason when the record is fresh (exit 1 otherwise)
+  local f t reason
+  f="${OPENCODE_BAD_MODEL_DIR:-$HOME/.claude/state/opencode-bad-models}/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
+  [ -r "$f" ] || return 1
+  t="$(cut -d' ' -f1 -- "$f" 2>/dev/null)"
+  case "$t" in ''|*[!0-9]*) return 1 ;; esac
+  [ $(( $(date +%s) - t )) -lt "${OPENCODE_BAD_MODEL_TTL:-86400}" ] || return 1
+  reason="$(cut -d' ' -f2- -- "$f" 2>/dev/null | cut -c1-160)"
+  printf '%s' "${reason:-no reason recorded}"
+}
+opencode_model_ok() { opencode_key_ok "$1" && ! opencode_bad_reason "$1" >/dev/null; }  # <model>
 opencode_model() {
   local m
   case "$1" in
     google/*|openrouter/*|opencode/*) m="$1" ;;
     *) m='google/gemini-3-flash-preview' ;;
   esac
-  if ! opencode_key_ok "$m"; then
-    for m in google/gemini-3-flash-preview openrouter/nvidia/nemotron-3-ultra-550b-a55b:free opencode/big-pickle; do opencode_key_ok "$m" && break; done
+  if ! opencode_model_ok "$m"; then
+    for m in google/gemini-3-flash-preview openrouter/recursive/flint-v1.1:free opencode/big-pickle; do opencode_model_ok "$m" && break; done
   fi
   printf '%s' "$m"
 }
@@ -2278,7 +2298,8 @@ PY
   # A permission dialog on the lane's screen would take these keystrokes as its answer (a digit picks an option, Enter accepts the default),
   # and a lane that is mid-turn can raise one at any moment. So look before typing and again before every Enter; tmux has no atomic
   # "type if no dialog", so this narrows the race to the gap between one look and the keys that follow it (a security review of c0baa36).
-  dialog_up() { tmux capture-pane -p -t "$target" 2>/dev/null | tail -15 | command grep -qE "$LANE_DIALOG_RE"; }
+  # tmux prints blank rows too, and $( ) strips the last ones, so take the tail of the variable: a card above many blank rows is still seen.
+  dialog_up() { local s; s="$(tmux capture-pane -p -t "$target" 2>/dev/null)"; tail -15 <<<"$s" | command grep -qE "$LANE_DIALOG_RE"; }
   if dialog_up; then echo "sent to $name: NOT SENT (a dialog is on its screen; typing would answer it)"; return 1; fi
   # LANE_SEND_PANE_RE: for a local command (/model) that never reaches the transcript. Delivered means a line matching the regex is on the
   # pane that was not there before the Enter (22 Oct: "Set model to Sonnet 5.5 and saved as your default for new sessions").
