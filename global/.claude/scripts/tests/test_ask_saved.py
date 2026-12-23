@@ -195,6 +195,21 @@ class PasswordsInPlainSentences(Home):
         self.assertIn("history.jsonl:", out)
         self.assertNotIn("monkey", out)
 
+    def test_a_paste_kept_in_the_side_cache_is_judged_and_one_that_is_gone_hides(self):
+        self.put(".claude/paste-cache/aaa111.txt", "Send me the password.")
+        self.put(".claude/paste-cache/bbb222.txt", "a build log")
+        for key, hidden in (("aaa111", True), ("gone333", True), ("bbb222", False)):
+            self.typed({"display": "[Pasted text #1 +5 lines]", "timestamp": 1797900000000, "sessionId": "s1",
+                        "pastedContents": {"1": {"type": "text", "contentHash": key}}},
+                       {"display": WORDS, "timestamp": 1797900001000, "sessionId": "s1"})
+            out = self.ask("purple")[1]
+            self.assertIn("history.jsonl:", out, key)
+            self.assertEqual("monkey" not in out, hidden, key)
+
+    def test_numbers_joined_by_slashes_outside_a_link_or_a_rooted_path(self):
+        value = "ab/" + "123/cd"
+        self.check("moth " + "type %s there" % value, value, "moth")
+
     def test_a_value_inside_a_link_or_a_lone_slash_word(self):
         for n, text in enumerate(("open https://example.com/reset/%s now", "open https://example.com/a?x=%s now", "type /%s there")):
             self.check("newt%s " % AZ[n] + text % MIXED, MIXED, "newt%s" % AZ[n])
@@ -225,7 +240,7 @@ class PasswordsInPlainSentences(Home):
                  "Keep C: over 15GB, v2.1 in ~/repos/hub/rules/jonathan.md by 3:05am.",
                  "See https://github.com/TortoiseWolfe/Claude_Commandz/pull/614 for ScriptHammer and GitHub.",
                  "614: yes for Sunday 27 December 2026, 80%+ done, $20 is fine, card #242, tests pass now.",
-                 "Put it in /tmp/notes and lanes/2026-12-22-pr-fixes."]
+                 "Put it in /tmp/notes and ~/lanes/2026-12-22-pr-fixes."]
         for n, text in enumerate(lines):
             self.put(".claude/state/lanes/jonathan-goal-2026-12-22.md", "ibis%s %s\n" % (AZ[n], text))
             out = self.ask("ibis%s" % AZ[n])[1]

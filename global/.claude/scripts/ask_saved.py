@@ -63,12 +63,13 @@ HARMLESS = re.compile(r"(?:[\w.~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[
 PLAIN = re.compile(r"[A-Za-z_.~-]*|\d{1,3}|\d{4}-\d\d-\d\d(?:-[A-Za-z]+)*|[\w.~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[jt]s|css)(?::\d+)?")
 
 
-def pieced(parts):
-    """A path or link: hidden if a part is shaped, or if the parts read as one string are and any part is not plainly ordinary."""
+def pieced(parts, rooted):
+    """A path or link: hidden if a part is shaped, or if the parts read as one string are. Only a link or a path with a known start
+    is excused from the second test, and only when every part is plainly ordinary."""
     parts = [part for part in parts if part]
     if any(shaped(part) for part in parts):
         return True
-    return not all(PLAIN.fullmatch(part) for part in parts) and shaped("".join(parts))
+    return not (rooted and all(PLAIN.fullmatch(part) for part in parts)) and shaped("".join(parts))
 
 
 def shaped(token):
@@ -77,9 +78,9 @@ def shaped(token):
     t = token.strip(EDGES)
     link = URL.match(t)
     if link:                                                 # a link's value may be the password
-        return "@" in link.group() or pieced(re.split(r"[/?&=#]+", t[link.end():]))
+        return "@" in link.group() or pieced(re.split(r"[/?&=#]+", t[link.end():]), True)
     if "/" in t:                                             # a path too: a slash does not make a value harmless
-        return pieced(t.split("/"))
+        return pieced(t.split("/"), t.startswith(("/", "~/", "./", "../")))
     if re.fullmatch(r"\d{4,}", t):
         return not re.fullmatch(r"20[23]\d", t)
     if len(t) < 5 or HARMLESS.fullmatch(t):
@@ -142,6 +143,18 @@ def from_files(kind, pattern):
             yield kind, when, "%s:%d" % (path, line), block, shown[line]
 
 
+def may_name_a_password(entry, cache):
+    """A paste, inline or kept in the side cache. One that cannot be read may name a password."""
+    content = entry.get("content")
+    if not isinstance(content, str):
+        key = str(entry.get("contentHash") or "")
+        saved = os.path.join(cache, key + ".txt")
+        if not (key.isalnum() and os.path.isfile(saved)):
+            return True
+        content = read(saved)
+    return bool(PASTE_CUE.search(content))
+
+
 def from_history(path):
     """(kind, when, place, what was said, what may be printed of it)."""
     if not os.path.exists(path):
@@ -160,7 +173,8 @@ def from_history(path):
         typed = said[0][1]
         spoke = bool(CUE.search(typed))
         sessions.setdefault(session, []).append(len(rows))
-        pasted_one = any(PASTE_CUE.search(text) for _, text in said if _ == "pasted")
+        cache = os.path.join(os.path.dirname(path), "paste-cache")
+        pasted_one = any(may_name_a_password(v, cache) for v in pasted.values() if isinstance(v, dict))
         short = len(PASTED.sub("", typed).split()) <= SHORT_REPLY
         rows.append((line, when, said, spoke, spoke or pasted_one, short or len(said) > 1, pasted_one, short))
     near = set()                                             # short messages on either side of one about a password: the value itself
