@@ -179,6 +179,22 @@ class PasswordsInPlainSentences(Home):
                                            ("code: %s", WORDS), ("pass - %s", WORDS))):
             self.check("crow%s " % AZ[n] + text % value, value, "crow%s" % AZ[n])
 
+    def test_a_key_or_password_label_joined_to_another_word(self):
+        for n, text in enumerate(("apikey is %s", "api_key is %s", "my apikeys are %s", "db_pwd %s", "wifi_pin %s", "ssh_key %s")):
+            self.check("toad%s " % AZ[n] + text % WORDS, WORDS, "toad%s" % AZ[n])
+
+    def test_a_value_cut_into_short_pieces_by_slashes(self):
+        pieces = "aB3" + "/x9Q/k2M"
+        for n, text in enumerate(("type %s there", "type /%s there", "open https://example.com/%s now")):
+            self.check("swan%s " % AZ[n] + text % pieces, pieces, "swan%s" % AZ[n])
+
+    def test_the_value_typed_in_the_same_message_as_a_paste_about_a_password(self):
+        self.typed({"display": "purple monkey dishwasher ok [Pasted text #1 +5 lines]", "timestamp": 1797900000000, "sessionId": "s1",
+                    "pastedContents": {"1": {"content": "Send me the password."}}})
+        out = self.ask("purple")[1]
+        self.assertIn("history.jsonl:", out)
+        self.assertNotIn("monkey", out)
+
     def test_a_value_inside_a_link_or_a_lone_slash_word(self):
         for n, text in enumerate(("open https://example.com/reset/%s now", "open https://example.com/a?x=%s now", "type /%s there")):
             self.check("newt%s " % AZ[n] + text % MIXED, MIXED, "newt%s" % AZ[n])

@@ -38,14 +38,16 @@ HIDDEN = "[hidden: may hold a password]"
 SHORT_REPLY = 8                                             # words: a message this short, near one about a password, is hidden
 NEARBY = 3                                                  # how many such messages in a row, before it and after it
 # Words that say a password may be near. Wide on purpose.
-STRONG = r"pass[ _-]?(?:word|wd|phrase|code|key)|\bpwd?s?\b|\bpws?\b|\bp/w\b|\bpins?\b"
-CUE = re.compile(STRONG + r"|\bpass(?: is\b|\s*[:=]|\s+-\s)|\bcode\s*[:=]|\b(?:the|my|our|his) pass\b|credential|\bcreds\b|\bkeys?\b|\bcombo\b|combination|webhook|"
+# The edges are letters only, so db_pwd and wifi_pin count.
+STRONG = r"pass[ _-]?(?:word|wd|phrase|code|key)|(?<![a-z])(?:pwd?s?|pws?|p/w|pins?)(?![a-z])"
+CUE = re.compile(STRONG + r"|\bpass(?: is\b|\s*[:=]|\s+-\s)|\bcode\s*[:=]|\b(?:the|my|our|his) pass\b|credential|\bcreds\b|(?<![a-z])(?:api)?[ _-]?keys?(?![a-z])|\bcombo\b|combination|webhook|"
                  r"\blog(?:s|ged|ging)?[ -]?[io]n|\bsign(?:s|ed|ing)?[ -]?in\b|secret|token|wi-?fi|unlock|\bget(?:ting)? in(?:to)?\b|"
                  r"\b(?:2fa|otp)\b|\b(?:recovery|seed|backup) (?:phrase|words?|code)|\b(?:door|gate|alarm|access|entry|security|lock) ?code|"
                  r"\b(?:the|my|our) code (?:is|was)\b|\bcode\b\D{0,20}\d{4,}|\d{4,}[^\d\n]{0,12}\bis (?:the|my|our) (?:\w+ )?code\b|"
                  r"\b(?:door|gate|alarm|lockbox)\b[^\n]{0,30}\b\d{3,8}\b|\b\d{3,8}\b[^\n]{0,30}\b(?:door|gate|alarm|lockbox)\b", re.I)
 PASTE_CUE = re.compile(STRONG, re.I)                        # pasted text says "token" and "key" all day: only these reach other messages
 URL = re.compile(r"https?://[^/?#\s]*", re.I)
+PASTED = re.compile(r"\[Pasted text[^\]]*\]")               # the stand-in typed for a paste: not words of the message
 TOKENS = re.compile(r"\s+|\]\(")
 EDGES = "\"'`*_()[]{}<>.,;:!?"
 SYMBOL = re.compile(r"[!@#$%^&*+=?~|\\]")
@@ -57,15 +59,27 @@ HARMLESS = re.compile(r"(?:[\w.~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[
                       r"\d+-(?:day|week|month|year|hour|minute|second|page|line|step|inch|foot)s?)", re.I)
 
 
+# A part of a path or link that cannot be a piece of a password: a word without digits, a short number, a date, a file name.
+PLAIN = re.compile(r"[A-Za-z_.~-]*|\d{1,3}|\d{4}-\d\d-\d\d(?:-[A-Za-z]+)*|[\w.~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[jt]s|css)(?::\d+)?")
+
+
+def pieced(parts):
+    """A path or link: hidden if a part is shaped, or if the parts read as one string are and any part is not plainly ordinary."""
+    parts = [part for part in parts if part]
+    if any(shaped(part) for part in parts):
+        return True
+    return not all(PLAIN.fullmatch(part) for part in parts) and shaped("".join(parts))
+
+
 def shaped(token):
     """True for a value that looks like a password: a symbol among letters or digits, letters and digits together, or a bare number
     of four digits or more that is not a year."""
     t = token.strip(EDGES)
     link = URL.match(t)
-    if link:                                                 # a link is judged part by part: its value may be the password
-        return "@" in link.group() or any(shaped(part) for part in re.split(r"[/?&=#]+", t[link.end():]))
+    if link:                                                 # a link's value may be the password
+        return "@" in link.group() or pieced(re.split(r"[/?&=#]+", t[link.end():]))
     if "/" in t:                                             # a path too: a slash does not make a value harmless
-        return any(shaped(part) for part in t.split("/"))
+        return pieced(t.split("/"))
     if re.fullmatch(r"\d{4,}", t):
         return not re.fullmatch(r"20[23]\d", t)
     if len(t) < 5 or HARMLESS.fullmatch(t):
@@ -146,8 +160,9 @@ def from_history(path):
         typed = said[0][1]
         spoke = bool(CUE.search(typed))
         sessions.setdefault(session, []).append(len(rows))
-        rows.append((line, when, said, spoke, spoke or any(PASTE_CUE.search(text) for _, text in said[1:]),
-                     len(typed.split()) <= SHORT_REPLY or len(said) > 1))
+        pasted_one = any(PASTE_CUE.search(text) for _, text in said if _ == "pasted")
+        short = len(PASTED.sub("", typed).split()) <= SHORT_REPLY
+        rows.append((line, when, said, spoke, spoke or pasted_one, short or len(said) > 1, pasted_one, short))
     near = set()                                             # short messages on either side of one about a password: the value itself
     for order in sessions.values():
         for at, i in enumerate(order):
@@ -159,10 +174,10 @@ def from_history(path):
                     if not 0 <= other < len(order) or not rows[order[other]][5]:
                         break
                     near.add(order[other])
-    for i, (line, when, said, spoke, _, _) in enumerate(rows):
+    for i, (line, when, said, spoke, _, _, pasted_one, short) in enumerate(rows):
         for kind, text in said:
-            if not text.startswith(LAUNCH):
-                hide = i in near or (spoke and kind == "pasted")
+            if not text.startswith(LAUNCH):                  # a paste about a password hides what was typed with it, if short
+                hide = i in near or (kind == "pasted" and (spoke or pasted_one)) or (pasted_one and short)
                 yield kind, when, "%s:%d" % (path, line), text, HIDDEN if hide else guarded(text)
 
 
