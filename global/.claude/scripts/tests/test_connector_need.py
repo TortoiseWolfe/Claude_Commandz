@@ -71,6 +71,9 @@ NEEDS = [
     "Getting the receipt out of Gmail.",
     "Don't forget to check Gmail for the reply.",
     "Never fail to search Gmail first.",
+    "Don't make changes. Search Gmail for it.",
+    "Do not make changes, then search Gmail for it.",
+    "Never cancel the job but check his calendar.",
 ]
 
 

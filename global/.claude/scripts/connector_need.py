@@ -37,6 +37,7 @@ VERB = (r"(?i:\b(?:read|search|check|open|list|find|look|fetch|pull|get|download
         r"|(?:updat|creat|sav|shar|writ|mov|delet|mak|stag|schedul|reschedul|triag|invit|summari[sz]|declin)ing"
         r"|(?:get|putt?)ting|(?:repl|cop|quer)(?:ies|ied))"
         r"(?:s|es|d|ed|ing)?\b)")
+GAP = r"(?:(?![.;!?](?:\s|$))\W)+"      # between two words of one sentence: a verb does not reach into the next one
 SIGNS = [
     # a tool that signs in
     r"(?<!\w)mcp__claude_ai_(?:Gmail|Google_Calendar|Google_Drive)__\w+",      # a connector tool's full name
@@ -44,7 +45,7 @@ SIGNS = [
     r"|update_event|search_files|read_file_content|download_file_content)\b",
     r"\bgmail_api\.py[\s`]+(?:[a-z]+-[a-z-]+|labels\b|whoami\b)",
     # something done to the product
-    VERB + r"(?:\W+[\w'’-]+){0,5}?\W+" + PRODUCT,
+    VERB + r"(?:" + GAP + r"[\w'’-]+){0,5}?" + GAP + PRODUCT,
     # something said to be kept there: "the contract is in Google Drive", "the reply from Gmail"
     r"(?i:\b(?:in|from)\s+(?:" + OWNER + r"\s+|the\s+)?)(?:(?i:gmail|google\s+drive|google\s+calendar)(?!\w|\.com|_)|Drive(?![\w'’/-]))",
     # a thing only a signed-in lane can use
@@ -85,14 +86,17 @@ def mission(text, h=None):
 
 def unnegated(rx, text):
     """The first match of `rx` whose own thought does not say no to it, or None. "Don't forget to" asks for the thing."""
-    for m in rx.finditer(text):
+    at = 0
+    while True:
+        m = rx.search(text, at)
+        if not m:
+            return None
         start = 0
         for b in BOUNDARY.finditer(text, 0, m.start()):
             start = b.end()
-        if NEGATED.search(REMINDER.sub(" ", text[start:m.end()])) or GONE.search(text[m.end():m.end() + 60]):
-            continue
-        return " ".join(m.group(0).split())
-    return None
+        if not (NEGATED.search(REMINDER.sub(" ", text[start:m.end()])) or GONE.search(text[m.end():m.end() + 60])):
+            return " ".join(m.group(0).split())
+        at = m.start() + 1   # a refused match must not swallow the next one: "do not make changes, then search Gmail"
 
 
 def need(text):
