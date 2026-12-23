@@ -213,6 +213,12 @@ class SettingsHookTests(unittest.TestCase):
         self.assertTrue((HOOKS_DIR / "ask-card-guard.py").exists(), "no copy of ask-card-guard.py")
         self.assertTrue((HOOKS_DIR / "unverified-pending.py").exists(), "ask-card-guard.py loads unverified-pending.py")
 
+    def test_no_cards_guard_runs_before_every_question_card(self):
+        # Jonathan, 19 Dec 2026: "The hub window on NX-01 stops showing me question cards". With no entry here the hook
+        # file alone refuses nothing, so the rule is off on a machine restored from this repo.
+        self.assertIn(("AskUserQuestion", "python3 -I ~/.claude/hooks/no-cards-guard.py"), commands("PreToolUse"))
+        self.assertTrue((HOOKS_DIR / "no-cards-guard.py").exists(), "no copy of no-cards-guard.py")
+
     def test_bare_reference_runs_at_the_end_of_every_turn(self):
         # A reply that names a pull request, issue or card by number alone, or hides its address in a code
         # block, is caught when the turn ends, before the owner has to ask what the number means.
