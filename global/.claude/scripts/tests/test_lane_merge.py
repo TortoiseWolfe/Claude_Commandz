@@ -1256,5 +1256,34 @@ class Pa11yLogs(Base):
             self.assertEqual(lane_merge.scan_log(text), (0, []), text)
 
 
+class CoopNextcloudCounts(Base):
+    CD = "Chattanooga-Digital/cd-nextcloud"
+    TESTS, LINKS = "Python and PHP scripts compile, offline tests pass", "relative links in the docs resolve"
+    LINT, STACK = "shellcheck (errors)", "stack file is valid YAML and a valid compose file"
+    CLEAN = "2026-12-22T10:00:00.0Z   17 passed, 0 failed\n2026-12-22T10:00:01.0Z 25 passed, 0 failed\n"
+
+    def run_in(self, repo, tests=CLEAN, links="59 links checked, 0 broken\n"):
+        self.allowfile.write_text("example-org/*\nChattanooga-Digital/cd-nextcloud\n")
+        names = (self.TESTS, self.LINKS, self.LINT, self.STACK)
+        rollup = [job(n, 101 + i) for i, n in enumerate(names)]
+        logs = {"101": tests, "102": links, "103": "ShellCheck\n", "104": "name: nextcloud\n"}
+        return self.go(scenario(pr=pr_json(rollup), logs=logs), "--check", repo=repo)
+
+    def test_its_own_count_lines_are_a_summary_there(self):
+        r = self.run_in(self.CD)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_failed_broken_or_skipped_count_is_refused(self):
+        self.refused(self.run_in(self.CD, tests=self.CLEAN + "4 passed, 1 failed\n"), "4 passed, 1 failed")
+        self.refused(self.run_in(self.CD, tests=self.CLEAN + "4 passed, 0 failed, 2 skipped\n"), "2 skipped")
+        self.refused(self.run_in(self.CD, links="59 links checked, 1 broken\n"), "1 broken")
+
+    def test_a_zero_count_is_no_summary(self):
+        self.refused(self.run_in(self.CD, tests="0 passed, 0 failed\n"), "zero skips is not proven")
+
+    def test_the_same_lines_prove_nothing_in_another_repo(self):
+        self.refused(self.run_in("example-org/other-app"), "could not find a test summary")
+
+
 if __name__ == "__main__":
     unittest.main()
