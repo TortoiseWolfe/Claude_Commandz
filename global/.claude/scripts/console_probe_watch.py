@@ -13,8 +13,10 @@ muse_poll_record.sh inbox "Job: [console-probe] ..." the first time a given fail
 The failures it tells apart (the first part is what keeps a repeat quiet; the date is part of it, so a new reset date is a new line):
   key       HTTP 401 or 403: the key is bad or expired and needs a new one through key_from_clip.py
   limit     HTTP 400 "workspace API usage limits": the line carries the reset date and time the API prints
+  no-credit HTTP 400 "credit balance is too low": the prepaid Console credit is used up. Buying more is a payment, Jonathan's call.
+            The lane board reads this word, so its gauge says "worker key NO-CREDIT" rather than "OTHER:400"
   other     anything else (another status, no key file, the API unreachable twice in a row)
-  ok        HTTP 200: a line raised earlier is ticked closed, and the next failure raises a fresh line
+  ok       HTTP 200: a line raised earlier is ticked closed, and the next failure raises a fresh line
 A failed run exits 1, so Task Scheduler's Last Result shows it. The key is read only by console_probe.py and never printed here.
 
 The cost key (the Console Admin API key in ~/.config/anthropic/cost-report-admin-key, which the lane board's spend line reads) is
@@ -79,6 +81,9 @@ def classify(code, out):
         return "limit:%s" % (d.group(1) if d else "?"), (
             "Job: %s Console workspace usage limit reached: the key answers again on %s. Nothing to fix before then, and the limit "
             "stays as it is." % (TAG, when))
+    if status == 400 and "credit balance is too low" in msg.lower():
+        return "no-credit", ("Job: %s Console prepaid credit is used up: headless Console lanes stop, and new lanes start on the "
+                             "subscription. Adding credit is a payment, so it waits for Jonathan's word." % TAG)
     if code == 2:
         return "other:nokey", "Job: %s Console key check cannot run: no worker key found on this machine." % TAG
     if code == 3:
