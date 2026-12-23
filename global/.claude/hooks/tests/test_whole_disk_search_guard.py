@@ -98,6 +98,10 @@ REFUSED = [
     "fd . /", "fd x /mnt", "fd -H x ~", "fdfind . /", "fd --search-path / x", "fd --base-directory / x", "fd -d 3 x /",
     "ag x /", "ag -G '*.py' x /", "ag -g py /", "ack x /", "ack -f /", "ag x ~",
     "du /", "du -sh ~", "du -d 1 /", "du -h --max-depth=1 /", "ncdu /", "gdu /mnt/c", "dust /",
+    "find />/dev/null", "find /</dev/null", "find /&>/dev/null", "rg x />/dev/null 2>&1", "find ${X:-/}", "find ${X-/}", "find ${X:=/mnt}",
+    "F=find; $F /", "$(echo find) /", "cd /mnt && cd /tmp && cd - && find .", "cd {home} && cd src && cd - && rg x",
+    "tree -h /", "tree -ah ~", "ionice -t find /", "ionice --ignore find /", "ionice -t -c3 find /", "sudo -R /srv find /",
+    "sudo --chroot /srv find /",
     "ls -R /", "ls -lR ~", "ls --recursive /", "ls -R /mnt", "ls -aR {home}", "tree /", "tree -a ~", "tree -L 2 /", "eza -R /",
     "eza -T ~", "eza --tree /mnt/c", "lsd --tree /", "exa -R /",
     "find / -maxdepth 2", "find / -maxdepth 99 -name x", "find / -mindepth 1 -name x", "find / -depth", "find -L /", "find -H /",
@@ -119,6 +123,8 @@ ALLOWED = [
     "grep -r pattern src", "fd x", "fd x src", "ag x src", "du -sh src", "tree src", "ls -R src", "find", "grep -r x",
     # only the top level
     "find / -maxdepth 1", "find / -maxdepth 0 -type d", "find ~ -maxdepth 1 -name '.*'", "find /mnt -maxdepth 1", "find / -name x -maxdepth 1",
+    "find src >/dev/null", "rg x src 2>&1 | head", "find . -maxdepth 1 2>/dev/null", "find src &>/dev/null", "F=find; $F src", "find ${X:-src}",
+    "cd /mnt && cd /tmp && cd - && ls", "echo hi >/mnt/c/note.txt", "grep x < /mnt/c/note.txt",
     "fd -d 1 . /", "fd --max-depth 1 x ~", "tree -L 1 /", "tree -L 1 ~", "rg --max-depth 1 x /", "ls /", "ls ~", "ls -la /", "ls -d /",
     "ls -Rd /", "ls /mnt", "ls ~/repos", "ls -R {project}", "dir /",
     # not recursive

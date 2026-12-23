@@ -20,7 +20,9 @@ How the command line is read (every command word, not only the first):
   - every path argument is checked (find . /), //, /./ and /.. are normalised, and a glob under a root (/*, ~/*, /mnt/?) counts
   - the pattern and the values of flags (rg -g '*.py', grep --include '*.c', rg --files) are not taken for paths
   - find with -maxdepth 0 or 1, fd and tree with a depth of 0 or 1 only list the top level and are allowed; du always walks
-What it does not see: a path made by a command substitution other than $(pwd) and $(echo X), a script file run by a shell,
+What it does not see: a brace list in a path (find {/,/tmp}), a pushd or popd stack (cd - is followed), a here-document opened inside a
+quoted string, a variable set in a sub-shell or another pipeline stage, a path made by a command substitution other than $(pwd) and
+$(echo X), a script file run by a shell,
 a program that walks the disk itself (python, perl), a search run in another machine or container.
 """
 import json
@@ -174,6 +176,8 @@ def lex(text):
         elif c == "&":
             nxt = text[i + 1:i + 2]
             if (i > 0 and text[i - 1] in "<>") or nxt == ">":
+                if nxt == ">" and not (i > 0 and text[i - 1] in "<>"):
+                    flush()  # find /&>x: the & belongs to the redirection, not to the path
                 word.append(c)
                 in_word = True
                 i += 1
@@ -185,6 +189,18 @@ def lex(text):
                 else:
                     items.append(("s", "&"))
                     i += 1
+        elif c in "<>":
+            # a redirection ends the word before it (find />x is find / with output to x), unless that word is a file
+            # descriptor number or the & of &>
+            if in_word and not ("".join(word).isdigit() or "".join(word) == "&"):
+                flush()
+            j = i + 1
+            while j < n and text[j] in "<>&":
+                j += 1
+            word.append(text[i:j])
+            in_word = True
+            flush()
+            i = j
         else:
             word.append(c)
             in_word = True
@@ -225,12 +241,12 @@ KEYWORDS = {"!", "{", "}", "if", "then", "else", "elif", "fi", "while", "until",
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "ash", "mksh", "fish"}
 # wrapper: (short options that take a value, long options that take a value, positional words before the command)
 WRAP = {
-    "sudo": ("ughCprtTUD", {"user", "group", "host", "close-from", "prompt", "role", "type", "command-timeout", "chdir", "other-user"}, 0),
+    "sudo": ("ughCprtTURD", {"user", "group", "host", "close-from", "prompt", "role", "type", "command-timeout", "chdir", "chroot", "other-user"}, 0),
     "doas": ("uC", set(), 0),
     "env": ("uCS", {"unset", "chdir", "split-string"}, 0),
     "timeout": ("sk", {"signal", "kill-after"}, 1),
     "nice": ("n", {"adjustment"}, 0),
-    "ionice": ("cnpPtu", {"class", "classdata", "pid", "pgid", "ignore", "uid"}, 0),
+    "ionice": ("cnpPu", {"class", "classdata", "pid", "pgid", "uid"}, 0),
     "nohup": ("", set(), 0), "setsid": ("", set(), 0), "command": ("", set(), 0), "exec": ("a", set(), 0),
     "builtin": ("", set(), 0), "busybox": ("", set(), 0), "unbuffer": ("", set(), 0), "chronic": ("", set(), 0),
     "stdbuf": ("ioe", {"input", "output", "error"}, 0),
@@ -329,10 +345,13 @@ def drop_redirects(words):
 class St:
     def __init__(self, cwd, variables=None):
         self.cwd = cwd
+        self.old = None  # the folder cd - goes back to
         self.vars = variables if variables is not None else {}
 
     def clone(self):
-        return St(self.cwd, dict(self.vars))
+        c = St(self.cwd, dict(self.vars))
+        c.old = self.old
+        return c
 
 
 class Scanner:
@@ -372,16 +391,18 @@ class Scanner:
                    lambda m: (m.group(1) or m.group(2)).strip().strip("'\""), s)
 
         def var(m):
-            name = m.group(1) or m.group(2)
+            name = m.group(1) or m.group(4)
             if name in st.vars:
                 return st.vars[name]
             if name == "HOME":
                 return self.home
             if name == "PWD":
                 return st.cwd
+            if m.group(2):  # ${X:-/}, ${X-/}, ${X:=/}, ${X=/}: an unset X is the text after the operator
+                return m.group(3)
             return m.group(0)
 
-        return re.sub(r"\$\{(\w+)[^}]*\}|\$(\w+)", var, s)
+        return re.sub(r"\$\{(\w+)(?:(:?[-=])([^}]*))?[^}]*\}|\$(\w+)", var, s)
 
     def root_hit(self, w, st):
         s = self.expand(w, st)
@@ -472,6 +493,9 @@ class Scanner:
             words = self.strip_prefix(words, st)
             if words is None:
                 return None
+            expanded = self.expand(words[0], st)
+            if expanded != words[0] and lit(expanded).strip():  # a command word made by a variable or by $(echo x)
+                words = expanded.split() + words[1:]
             cmd = os.path.basename(lit(words[0]))
             args = drop_redirects(words[1:])
             if cmd in SHELLS:
@@ -513,10 +537,14 @@ class Scanner:
 
     def cd(self, args, st):
         rest = [a for a in args if lit(a) not in ("-L", "-P", "-e", "-@", "--")]
+        before = st.cwd
         if not rest:
             st.cwd = self.home or st.cwd
         elif lit(rest[0]) != "-":
             st.cwd = self.resolve(lit(self.expand(rest[0], st)), st.cwd)
+        elif st.old:
+            st.cwd = st.old
+        st.old = before
 
     def unwrap(self, cmd, args, st):
         """Return (the command the wrapper runs, the state it runs in, or a script string to read instead)."""
@@ -617,7 +645,7 @@ class Scanner:
                 return None
             return self.targets(cmd, pos, st)  # du walks the whole tree whatever depth it prints
         if cmd == "tree":
-            opts, pos = parse_opts(args, "LPIohHT", TREE_LONG)
+            opts, pos = parse_opts(args, "LPIoHT", TREE_LONG)
             if any(k == "L" and depth_ok(v) for k, v in opts):
                 return None
             return self.targets("tree", pos, st)
