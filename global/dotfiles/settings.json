@@ -363,6 +363,16 @@
         ]
       },
       {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/no-cards-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "^(Bash|Write|Edit|AskUserQuestion)$|mcp__.*(Gmail__(get_draft|list_drafts|create_draft)|[Cc]alendar.*create_event)",
         "hooks": [
           {
