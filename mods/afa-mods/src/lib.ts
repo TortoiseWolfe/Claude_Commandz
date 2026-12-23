@@ -427,7 +427,7 @@ function isProdDeploy(seg: string, raw = seg, whole = seg): boolean {
 // volume ('volume': named, anonymous or tmpfs). The source is the text as written, not yet resolved.
 export type Mount = { source: string; target: string; kind: 'host' | 'volume' }
 // incomplete: the mount list may miss mounts (a compose file, --volumes-from, a flag not read), so an unlisted path is not known to be the container's own
-type Scope = { home: string; cwd?: string; vars: Map<string, string | null>; mounts?: Mount[]; incomplete?: boolean; devices: Record<string, string>; uninspected: string[]; timeout?: boolean; exec?: boolean }
+type Scope = { home: string; cwd?: string; vars: Map<string, string | null>; mounts?: Mount[]; incomplete?: boolean; devices: Record<string, string>; uninspected: string[]; timeout?: boolean; exec?: boolean; lookupStays?: boolean }
 
 // One path an rm names inside a container, seen through the mounts: where it really is.
 export type Mapped =
@@ -436,7 +436,14 @@ export type Mapped =
   | { path: string; kind: 'unresolved'; mountAt: string; source: string; why: string } // a host source that cannot be worked out
   | { path: string; kind: 'uncovered'; why: string } // no mount covers it
 
-const newScope = (command: string, env: ScratchEnv): Scope => ({ home: env.home ?? '', vars: assignmentsOf(command, env), devices: env.volumeDevices ?? {}, uninspected: env.uninspectedVolumes ?? [] })
+// What `command -v` prints can be run only if something takes it: a substitution, a pipe into anything but a plain reader, or a file.
+// Read on the whole command, quoted text included, so a wrapper around the lookup cannot hide the taker.
+const lookupStaysOnScreen = (command: string): boolean => {
+  const text = command.replace(/(?:\d|&)?>\s*\/dev\/null(?![\w./-])|\d?>&\d/g, '')
+  return !/\$\(|`|[<>]\(|>/.test(text) && !/(?<!\|)\|(?!\|)(?!\s*(?:head|tail|grep|wc|cat)\b)/.test(text)
+}
+
+const newScope = (command: string, env: ScratchEnv): Scope => ({ lookupStays: lookupStaysOnScreen(command), home: env.home ?? '', vars: assignmentsOf(command, env), devices: env.volumeDevices ?? {}, uninspected: env.uninspectedVolumes ?? [] })
 
 const SUBSTITUTION = /\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`/g
 const SUBST_WORD = '$CMDSUBST'
@@ -1055,10 +1062,23 @@ const WIN_LAUNCHER = /^(?:timeout|sudo|env|command|nohup|time|nice|exec|setsid|s
 type WinShell = 'ps' | 'cmd'
 type WinTok = { text: string; quoted: boolean; sep?: boolean }
 
-function winLauncher(seg: string): WinShell | undefined {
+// `command -v X` and `-V` print where X is and run nothing (23 Dec: `command -v clip.exe powershell.exe` was held as a delete). Read only
+// from the options directly after `command`; `-p` may sit among them. Any other word there means X is run.
+function commandOnlyLooksUp(rest: WinTok[]): boolean {
+  for (const w of rest) {
+    if (w.quoted || !/^-[pvV]+$/.test(w.text)) return false
+    if (/v/i.test(w.text)) return true
+  }
+  return false
+}
+
+function winLauncher(seg: string, lookups = false): WinShell | 'lookup' | undefined {
   let afterOption = false
-  for (const w of winWords(seg).slice(0, 10)) {
+  const words = winWords(seg).slice(0, 10)
+  for (const [i, w] of words.entries()) {
     if (w.sep) return undefined
+    // not after an option: there `command` may be that option's value (`sudo -u command ...`)
+    if (lookups && w.text === 'command' && !afterOption && commandOnlyLooksUp(words.slice(i + 1))) return 'lookup'
     const base = w.text.split(/[\\/]/).pop() ?? ''
     if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(base)) return 'ps'
     if (/^cmd(?:\.exe)?$/i.test(base)) return 'cmd'
@@ -1268,9 +1288,12 @@ function winScratch(t: WinTok): boolean {
 }
 
 // The targets of a held recursive delete in one segment, or undefined when there is none or every target is scratch.
-export function windowsDeleteHold(seg: string): string[] | undefined {
+// `raw` is the segment before `strip` took a leading `command` off it: a lookup can only be told apart there.
+// `lookups` is true only when nothing on the line can take what a lookup prints.
+export function windowsDeleteHold(seg: string, raw = seg, lookups = false): string[] | undefined {
+  if (lookups && winLauncher(raw, true) === 'lookup') return undefined
   const shell = winLauncher(seg)
-  if (!shell) return undefined
+  if (!shell || shell === 'lookup') return undefined
   const found = winDeletes(seg, false, 0, shell)
   if (found.length === 0) return undefined
   if (found.every(f => f.sure && f.targets.every(winScratch))) return undefined
@@ -1414,7 +1437,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
         add('rm -rf', false)
       }
     }
-    const windows = windowsDeleteHold(seg)
+    const windows = windowsDeleteHold(seg, raw, scope.lookupStays)
     if (windows) holds.push({ kind: 'rm -rf', hard: false, segment: seg, windows })
     const call = parseRunCall(seg)
     if (call && !((call.timeout || scope.timeout) && !call.detached) && !(call.mode === 'run' ? call.capped : (env.composeLimited ?? []).includes(composeKey(call, scope.cwd)))) add('docker run without limits', false)

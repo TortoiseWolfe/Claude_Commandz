@@ -278,3 +278,54 @@ describe('recursive delete through PowerShell or cmd: a quoted word given to a t
     ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
   })
 })
+
+// 23 Dec 2026: `cat <files>; command -v clip.exe powershell.exe` was held as rm -rf through PowerShell. `command -v` and `-V` only print
+// where a word is; nothing is run. A shell that IS run beside one, or from what one printed, still holds.
+describe('command -v only looks a shell up', () => {
+  const kinds = (c: string) => classify(c).map(h => h.kind)
+
+  test('looking PowerShell or cmd up is not a delete', () => {
+    for (const c of [
+      'cat a.txt b.txt; command -v clip.exe powershell.exe',
+      'command -v clip.exe powershell.exe',
+      'command -v powershell.exe',
+      'command -V pwsh',
+      'command -pv cmd.exe powershell.exe',
+      'command -p -v clip.exe cmd.exe',
+      'timeout 5 command -v powershell.exe cmd.exe',
+      'command -v powershell.exe >/dev/null 2>&1 || echo none',
+      'command -v clip.exe powershell.exe | head -5',
+    ]) expect(kinds(c), c).toEqual([])
+  })
+
+  test('command without -v still runs the shell, and holds', () => {
+    for (const c of [
+      'command powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command -p cmd.exe /c rd /s /q $s',
+      'command -- powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command cmd.exe /c rd /s /q -v',
+      'command -v powershell.exe; powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe && cmd.exe /c rd /s /q $s',
+      'command -v powershell.exe | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe & powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe\ncmd.exe /c rd /s /q $s',
+      'command -v powershell.exe 2>&1 || cmd.exe /c rd /s /q $s',
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  // Before this change such a line was held only because the lookup itself read as a launch. It must stay held.
+  test('a shell run from what command -v printed holds as before', () => {
+    for (const c of [
+      '$(command -v powershell.exe) -Command "Remove-Item $s -Recurse"',
+      '"$(command -v powershell.exe)" -Command "Remove-Item $s -Recurse"',
+      '`command -v powershell.exe` -Command "Remove-Item $s -Recurse"',
+      'PS=$(command -v powershell.exe); "$PS" -Command "Remove-Item $s -Recurse"',
+      'bash -c "command -v powershell.exe; powershell.exe -Command \'Remove-Item $s -Recurse\'"',
+      'bash -c "command -v powershell.exe" | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      '(command -v powershell.exe) | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe | head -1 | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      '{ command -v powershell.exe; } | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      'read PS < <(command -v powershell.exe); "$PS" -Command "Remove-Item $s -Recurse"',
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+})
