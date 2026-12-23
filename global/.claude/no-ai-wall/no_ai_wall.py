@@ -721,8 +721,8 @@ def output_options(prog, args):
 
 
 _XARGS_VALUE = set("nPLsdEaJ")
-_XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file", "--process-slot-var")
-_XARGS_OPTS = _XARGS_LONG + ("--replace", "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty", "--show-limits", "--verbose", "--version", "--help")
+_XARGS_LONG = ("--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var")  # (--max-lines and --eof take a value only as =VALUE, so the next word is the command)
+_XARGS_OPTS = _XARGS_LONG + ("--max-lines", "--eof", "--replace", "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty", "--show-limits", "--verbose", "--version", "--help")
 
 
 _POSITIONAL = frozenset("@*#")
@@ -908,7 +908,7 @@ class Shell:
         # -exec, -execdir, -ok, -okdir) is known to feed file names. No feed at all (a redirect, a here-string, xargs -a), an echo, printf, cat, tee or ls, or any other program may feed an option.
         rest = [a for a in (feed or [""])[1:] if not _is_redirect(a)]
         # (a function named find, a changed PATH, a find by another path, or a variable, substitution or brace in a word may be anything)
-        if not feed or feed[0] not in ("find", "/usr/bin/find", "/bin/find") or "find" in self.funcs or "PATH" in self.vars or "PATH" in self.maybe_lost or any(re.search(r"[$`{]", a) for a in rest):
+        if not feed or feed[0] not in ("find", "/usr/bin/find", "/bin/find") or "find" in self.funcs or self.path_changed() or any(re.search(r"[$`{]", a) for a in rest):
             return True
         starts = []
         for a in rest:
@@ -988,8 +988,16 @@ class Shell:
         return None
 
     def command(self, words):
-        i, clause = 0, False
-        while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword
+        i, clause, lead = 0, False, []
+        while i < len(words):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword; a redirect (2>/dev/null, < f) may stand between these, and is moved behind the program
+            if len(words) - i > 2 and _is_redirect(words[i]):
+                lead, i = lead + words[i:i + 2], i + 2
+                continue
+            if len(words) - i > 3 and re.fullmatch(r"\d+|\{\w+\}", words[i]) and _is_redirect(words[i + 1]):  # (a file number or {fd} in front of the operator)
+                lead, i = lead + words[i:i + 3], i + 3
+                continue
+            if not (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):
+                break
             if words[i] in KEYWORDS:
                 clause = True
             else:
@@ -999,11 +1007,7 @@ class Shell:
                 if clause or self.may_not_run:
                     self.maybe_lost.add(name)  # (kept or not, it may not have run: eval does not trust it)
             i += 1
-        words = words[i:]
-        lead = []
-        while len(words) > 2 and _is_redirect(words[0]):  # a redirect in front of the program (< f xargs ...) is moved behind it, where the rest of this reader looks for one
-            lead, words = lead + words[:2], words[2:]
-        words += lead
+        words = words[i:] + lead
         bare = i == 0 and bool(words) and os.path.basename(words[0]) not in WRAPPERS  # no NAME=value or wrapper in front of the program
         via = None  # an xargs in front: its replace string ("" when it has none); what follows may be handed the words xargs reads
         self.fed_options = False
@@ -1033,7 +1037,7 @@ class Shell:
                 return ("W4", words[n + 1], h)
             if not self.locked and _is_redirect(w) and ">" in w and (g := (p := self.path(words[n + 1])) and guarded(p)):
                 return ("W8", words[n + 1], g)
-        if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
+        if (clause or self.may_not_run and prog in ("export", "declare", "local", "readonly", "typeset")) and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
             if prog in ("cd", "pushd") and ops and self.risky(ops[0], False):  # may have run: later commands are judged in that folder (a cd to a folder that merely holds one stays unmoved: the kernel lock covers it)
                 self.cwd = self.path(ops[0])
@@ -1170,6 +1174,10 @@ class Shell:
                     return ("W4", found, h)
         return None
 
+    def path_changed(self):
+        """True when PATH was set here (or may have been): a program name can then be another program."""
+        return "PATH" in self.vars or "PATH" in self.maybe_lost
+
     def eval_text(self, args):
         """-> (the text eval reads, True when its command is not known): variables this reader knows are put in as the shell would. The command is not known
         when a word that starts a command is a variable it lost or a command substitution (except a shell-setup program such as ssh-agent)."""
@@ -1193,7 +1201,7 @@ class Shell:
             gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start():])
             name, words = (gen.group(1) or gen.group(3), (gen.group(2) or gen.group(4) or "").split()) if gen else (None, [])
             # a shell function or a changed PATH can stand behind the name; these programs run another command when given one (ssh-agent CMD, mise x, direnv exec)
-            lost = lost or name not in SETUP_PROGRAMS or name in self.funcs or "PATH" in self.vars
+            lost = lost or name not in SETUP_PROGRAMS or name in self.funcs or self.path_changed()
             lost = lost or bool(set(words) & {"exec", "run", "x", "--"}) or (name == "ssh-agent" and any(w not in ("-s", "-c", "-k") for w in words))
         return text, lost or any(not m.group(1) for m in _EVAL_COMMAND_START.finditer(text))  # (a word that starts a command and is a variable this reader lost)
 
