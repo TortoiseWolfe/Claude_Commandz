@@ -12,7 +12,8 @@ Searches, on this machine only:
   handoff   ~/.claude/state/hub-handoff*.md            the hub's own notes, NOT his words
 
 Newest first inside each group. A hit is a place to read, never an approval by itself: a decision is his exact words with the date,
-time and where he said it. No hit does not prove he never answered. Secret values are masked. Standard library only, no network.
+time and where he said it. No hit does not prove he never answered. What secret_scrubber.py recognises as a secret is masked; a
+password written in running prose may not be. Standard library only, no network.
 """
 import argparse
 import glob
@@ -112,9 +113,12 @@ def search(home, words):
 
 
 def snippet(text, words, mask):
-    """About WIDTH characters around the first word, on one line. The whole passage is masked first, with its lines still apart
-    (the masker reads "password:" at the start of a line), so neither the joining nor a cut can leave a secret showing."""
-    clean = " ".join(mask(text.replace("\r\n", "\n").replace("\r", "\n")).split())
+    """About WIDTH characters around the first word, on one line. The whole passage is masked before it is cut, three times: with its
+    lines apart (the masker reads "password:" at the start of a line), with each value pulled up beside the label above it, then as
+    the one line that is printed."""
+    apart = mask(text.replace("\r\n", "\n").replace("\r", "\n"))
+    beside = mask(re.sub(r"([:=])[ \t]*\n\s*", r"\1 ", apart))
+    clean = mask(" ".join(beside.split()))
     at = clean.lower().find(" ".join(words[0].lower().split()))
     start = max(0, at - WIDTH // 3)
     cut = clean[start:start + WIDTH]

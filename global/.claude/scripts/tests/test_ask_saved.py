@@ -90,6 +90,15 @@ class AskSaved(unittest.TestCase):
             self.assertIn("walrus%d login" % n, out)
             self.assertNotIn(value, out)
 
+    def test_a_value_on_the_line_below_its_label_is_masked(self):
+        value = "a1B2" + "c3D4e5F6g7H8"                  # built here so no scanner reads a password
+        words = "correct horse " + "battery staple"
+        for n, (label, value) in enumerate((("password:", value), ("Authorization: Bearer", value), ("password:", words))):
+            self.typed({"display": "heron%d\n%s\n%s" % (n, label, value), "timestamp": 1797900000000})
+            out = self.ask("heron%d" % n)[1]
+            self.assertIn("heron%d" % n, out)
+            self.assertNotIn(value, out)
+
 
 if __name__ == "__main__":
     unittest.main()
