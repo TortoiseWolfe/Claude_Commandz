@@ -1,0 +1,145 @@
+"""saved_answers.py against a temporary HOME holding made-up answers: what it finds, what it never opens, what it records."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+CLAUDE = Path(__file__).resolve().parents[2]
+SCRIPT = CLAUDE / "scripts" / "saved_answers.py"
+ASK = "What did Robin say about keeping a small link to the three minute teaser on the front page: keep it or drop it?"
+
+
+def put(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def prompt(display, stamp="2026-01-04T12:00:00", session="s1"):
+    import datetime
+    ms = int(datetime.datetime.fromisoformat(stamp).timestamp() * 1000)
+    return json.dumps({"display": display, "timestamp": ms, "sessionId": session, "project": "/p",
+                       "pastedContents": {"1": {"content": "zebra teaser 3-minute pasted secretly"}}}) + "\n"
+
+
+def run(home, *args, **env):
+    full = dict(os.environ, HOME=str(home), CLAUDE_CODE_SESSION_ID="s1", **env)
+    for name in ("SAVED_ANSWERS_CONFIG", "QUESTION_SEARCH_STATE", "NO_AI_PATHS_FILE"):
+        if name not in env:
+            full.pop(name, None)
+    return subprocess.run([sys.executable, str(SCRIPT), *args], env=full, capture_output=True, text=True, timeout=60)
+
+
+def found(home, question=ASK, **env):
+    got = run(home, question, "--json", **env)
+    assert got.returncode == 0, got.stderr
+    return json.loads(got.stdout)
+
+
+def texts(result):
+    return " | ".join(m["text"] for m in result["matches"])
+
+
+@pytest.fixture
+def home(tmp_path):
+    lanes = tmp_path / ".claude/state/lanes"
+    put(lanes / "jonathan-goal-2026-01-05-answers-2.md", "# saved\n\n- Take down the 3-minute teaser and make the 5-day pass obvious.\n")
+    put(lanes / "jonathan-goal-2026-01-02-answers-1.md", "The three minute teaser can stay until spring.\n")
+    put(tmp_path / ".claude/history.jsonl", prompt("the 3 min teaser comes off the front page"))
+    return tmp_path
+
+
+def test_finds_every_wording_with_file_line_and_date_newest_first(home):
+    got = found(home)["matches"]
+    assert [m["date"] for m in got] == ["2026-01-05", "2026-01-04", "2026-01-02"]
+    assert got[0]["file"] == "~/.claude/state/lanes/jonathan-goal-2026-01-05-answers-2.md"
+    assert got[0]["line"] == 3
+    assert "Take down" in got[0]["text"]
+
+
+def test_an_unanswered_question_finds_nothing(home):
+    assert found(home, "Which colour should the invoice header be?")["matches"] == []
+
+
+def test_the_config_can_name_another_wording(home):
+    put(home / ".claude/state/lanes/jonathan-goal-2026-01-06-answers-3.md", "Remove that sneak peek, people skip it.\n")
+    assert "sneak peek" not in texts(found(home, "Should the teaser clip be removed?"))
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"synonyms": {"teaser clip": "sneak peek"}}))
+    assert "sneak peek" in texts(found(home, "Should the teaser clip be removed?"))
+
+
+def test_question_lines_pasted_text_and_hub_typed_lines_are_not_answers(tmp_path):
+    put(tmp_path / ".claude/state/lanes/a/handoff.md", "Question: keep the 3-minute teaser link on the front page?\n")
+    put(tmp_path / ".claude/history.jsonl",
+        prompt("Hub: ask about the 3-minute teaser link on the front page") + prompt("[Pasted text #1 +3 lines]"))
+    assert found(tmp_path)["matches"] == []
+
+
+def test_transcripts_off_the_allow_list_are_never_opened_and_are_named(home):
+    line = "Robin: keep a link to the 3-minute teaser on the front page.\n"
+    put(home / "meetings/open-client/2026-01-01/transcript-clean.md", line)
+    put(home / "meetings/members-only/2026-01-01/transcript-clean.md", line.replace("Robin", "Sasha"))
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"transcripts_allow": ["open-client"]}))
+    got = found(home)
+    assert "Robin: keep" in texts(got)
+    assert "Sasha" not in json.dumps(got)
+    assert any("members-only" in n and "never opened" in n for n in got["not_searched"])
+
+
+def test_with_no_config_no_transcript_is_opened(home):
+    put(home / "meetings/open-client/2026-01-01/transcript.md", "Robin: keep the 3-minute teaser link.\n")
+    got = found(home)
+    assert "Robin:" not in texts(got)
+    assert any("open-client" in n for n in got["not_searched"])
+
+
+def test_a_file_on_the_no_ai_list_is_never_opened(home):
+    wall = home / ".claude/no-ai-wall"
+    wall.mkdir(parents=True)
+    shutil.copy(CLAUDE / "no-ai-wall/no_ai_wall.py", wall / "no_ai_wall.py")
+    walled = home / ".claude/state/lanes/jonathan-goal-2026-01-07-private.md"
+    put(walled, "The walled 3-minute teaser line about the front page link.\n")
+    put(home / ".config/afa/no-ai-paths.txt", str(walled) + "\n")
+    got = found(home)
+    assert "walled" not in texts(got)
+    assert any("no-AI list" in n for n in got["not_searched"])
+    assert "Take down" in texts(got)
+
+
+def test_board_comments_and_the_graph_are_searched(home):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"board_repo": "example/board"}))
+    put(home / ".claude/state/question-search/board.jsonl",
+        json.dumps({"id": 1, "html_url": "https://example.invalid/1", "created_at": "2026-01-08T00:00:00Z",
+                    "updated_at": "2026-01-08T00:00:00Z", "body": "Robin agreed the 3-minute teaser link goes."}) + "\n")
+    put(home / "repos/graphify-out/graph.json",
+        json.dumps({"nodes": [{"label": "3-minute teaser link", "description": "removed from the front page", "source_file": "x.md"}]}))
+    kinds = {m["kind"] for m in found(home)["matches"]}
+    assert {"board", "graph"} <= kinds
+
+
+def test_secrets_are_masked(home):
+    token = "ghp_" + "a1B2c3D4e5" * 4
+    put(home / ".claude/state/lanes/jonathan-goal-2026-01-09-answers-4.md", "3-minute teaser link front page token %s\n" % token)
+    got = run(home, ASK)
+    assert "3-minute teaser link front page token" in got.stdout
+    assert token not in got.stdout
+
+
+def test_a_search_is_recorded_unless_told_not_to(home):
+    ledger = home / ".claude/state/question-search/asked.jsonl"
+    run(home, ASK, "--no-record")
+    assert not ledger.exists()
+    run(home, ASK)
+    row = json.loads(ledger.read_text().splitlines()[-1])
+    assert (row["event"], row["session"]) == ("searched", "s1")
+    assert "teaser" in row["tokens"]
+
+
+def test_a_broken_search_says_so_and_exits_1(home):
+    put(home / "repos/hub/rules/question-search.json", "{not json")
+    got = run(home, ASK)
+    assert got.returncode == 1
+    assert "FAILED" in got.stderr
