@@ -187,6 +187,20 @@ class LaneShSecondLayer(unittest.TestCase):
         self.assertFalse(self.seen(IDLE))
         self.assertFalse(self.seen(NUMBERED_OUTPUT))
 
+    def test_plain_words_about_esc_are_not_a_dialog(self):
+        self.assertFalse(self.seen("The upload is running; press esc to cancel it.\n" + IDLE))
+
+    def dialog_up(self, screen):
+        """Run lane.sh's own dialog_up line against a fake tmux that prints `screen`, blank rows and all."""
+        line = re.search(r"^ *(dialog_up\(\) \{.*\})$", LANE_SH.read_text(), re.M)
+        self.assertIsNotNone(line)
+        script = 'tmux() { printf "%%s" "$SCREEN"; }\nLANE_DIALOG_RE=\'%s\'\ntarget=x\n%s\ndialog_up\n' % (self.regex(), line.group(1))
+        return subprocess.run(["bash", "-c", script], env={**os.environ, "SCREEN": screen}).returncode == 0
+
+    def test_a_card_above_many_blank_rows_is_still_seen_before_typing(self):
+        self.assertTrue(self.dialog_up(CARD + "\n" * 30))
+        self.assertFalse(self.dialog_up(IDLE + "\n" * 30))
+
 
 if __name__ == "__main__":
     unittest.main()

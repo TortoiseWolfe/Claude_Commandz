@@ -288,7 +288,7 @@ dialog_waiting() {
 
 # The dialog text lane.sh reads for `--status`, --send, --recycle and lane_screen_state (its LANE_DIALOG_RE): Claude Code's own dialogs plus the
 # Blast Radius "Run it?" dialog, which dialog_waiting does not match. tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
-GUARD_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
+GUARD_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 
 # dialog_stuck_check <lane> <pane>: a lane whose last 15 screen lines show one of those dialogs for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10;
 # 0 turns it off) wakes the hub once. 16 Dec 2026: a Blast Radius dialog sat on a lane's screen for about two hours and nobody was told.
