@@ -204,9 +204,14 @@ def main(argv=None):
     took = False
     try:
         c = read_env(a.env, a.prefix)
+        # Only this one request is wrapped, the way deck_write.change() does it: a refusal (call's SystemExit: 4xx, 503) means nothing
+        # was written; anything else, a timeout, a dropped connection, an answer that is not JSON or MaybeTaken, may have come after
+        # the server took the message, so the visit ends as NOT PROVEN and the approval is used up (issue 551).
         try:
             answer = call(c, "POST", CHAT.format(token=a.room), body)
-        except MaybeTaken:
+        except SystemExit:
+            raise
+        except BaseException:
             took = True
             raise
         took = True
