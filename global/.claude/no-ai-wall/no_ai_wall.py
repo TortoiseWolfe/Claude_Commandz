@@ -635,13 +635,18 @@ def strip_heredocs(text):
 _FD_TOUCHING = re.compile(r"(?<![^\s;&|(){}])(\d+|\{\w+\})(?=[<>])")  # a file number or {fd} that touches the operator after it (2>f), as against `shift 2 >f`
 
 
+def _unmarked(text):
+    """-> text with the tokenizer's marks removed, for words joined to be read again."""
+    return text.replace("\x00", "").replace("\x01", "")
+
+
 def _mark_quoted_operators(s):
     """-> s with a \\x01 put after a quoted word made only of operator characters ('<', "|", \\> ), found by a left-to-right walk that follows the quotes as the shell does."""
     out, i = [], 0
     while i < len(s):
         c = s[i]
         if c == "\\" and i + 1 < len(s):
-            out.append("'" + s[i + 1] + "\x01'" if s[i + 1] in "<>&|" else s[i:i + 2])
+            out.append("'" + s[i + 1] + "\x01'" if s[i + 1] in _OPS else s[i:i + 2])
             i += 2
         elif c in "'\"":
             j = i + 1
@@ -650,7 +655,7 @@ def _mark_quoted_operators(s):
             if j >= len(s):
                 out.append(s[i:])
                 break
-            out.append(s[i:j] + "\x01" + c if j > i + 1 and not set(s[i + 1:j]) - set("<>&|;()") else s[i:j + 1])
+            out.append(s[i:j] + "\x01" + c if j > i + 1 and not set(s[i + 1:j]) - set(_OPS) else s[i:j + 1])
             i = j + 1
         else:
             out.append(c)
@@ -667,7 +672,8 @@ def tokens(text):
     lx = shlex.shlex(raw, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
     out = list(lx)
-    return [w if re.fullmatch(r"(\d+|\{\w+\})\x00", w) and k + 1 < len(out) and _is_redirect(out[k + 1]) else w.replace("\x00", "") for k, w in enumerate(out)]
+    out = [w if re.fullmatch(r"(\d+|\{\w+\})\x00", w) and k + 1 < len(out) and _is_redirect(out[k + 1]) else w.replace("\x00", "") for k, w in enumerate(out)]
+    return [w.replace("\x01", "") if set(w) - set(_OPS) - {"\x01"} else w for w in out]  # (the mark stays only on a word that is nothing but operator characters: R\&D is the word R&D)
 
 
 def _is_op(tok):
@@ -1200,7 +1206,7 @@ class Shell:
             while rest and rest[0].startswith("-"):
                 rest = rest[2:] if rest[0] in ("-t", "-N") else rest[1:]
             sub = Shell(self.paths, None, self.locked, self.depth + 1)
-            return sub.scan(" ".join(a for a in rest if a not in ("Enter", "C-m")))
+            return sub.scan(_unmarked(" ".join(a for a in rest if a not in ("Enter", "C-m"))))
         if code is not None:
             sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
             sub.vars, sub.funcs, sub.written, sub.maybe_lost = dict(self.vars), self.funcs, self.written, set(self.maybe_lost)
@@ -1222,7 +1228,7 @@ class Shell:
     def eval_text(self, args):
         """-> (the text eval reads, True when its command is not known): variables this reader knows are put in as the shell would. The command is not known
         when a word that starts a command is a variable it lost or a command substitution (except a shell-setup program such as ssh-agent)."""
-        text = " ".join(args)
+        text = _unmarked(" ".join(args))
 
         def sub(m):
             name = m.group(1) or m.group(2)
@@ -1306,10 +1312,10 @@ class Shell:
         text = None
         if prog == "echo":
             flags = [d for d in data if d.startswith("-") and set(d[1:]) <= set("neE") and len(d) > 1]
-            text = " ".join(d for d in data if d not in flags)
+            text = _unmarked(" ".join(d for d in data if d not in flags))
             text = ansi_c(text) if any("e" in f for f in flags) else text
         elif prog == "printf" and data and "%" not in data[0]:
-            text = ansi_c(" ".join(data))
+            text = ansi_c(_unmarked(" ".join(data)))
         for name, append in made:
             if p := self.path(name):  # every text the file may hold: a write may sit in a clause, a function body or a failing path, so none replaces another
                 self.written.setdefault(p, []).append(None if text is None else text)
