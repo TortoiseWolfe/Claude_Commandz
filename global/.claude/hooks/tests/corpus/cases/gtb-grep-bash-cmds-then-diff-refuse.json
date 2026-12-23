@@ -1,0 +1,1 @@
+{"id": "gtb-grep-bash-cmds-then-diff-refuse", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "BASH_CMDS[grep]=/usr/bin/env; grep \"diff\" -r __HOME__/.claude /tmp/x"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "grep made another command through BASH_CMDS (security review round 2)", "issue": null}
