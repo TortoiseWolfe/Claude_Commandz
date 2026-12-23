@@ -7615,6 +7615,164 @@ def _names_send_in_any_reading(cmd):
         return True
 
 
+_GLOB_CH = re.compile(r"[*?\[]|[@+!]\(")  # a glob character, or the opener of an extglob group (@(a|b), +(a), !(a))
+
+
+def _link_word_globs(w, name, assigns=False):
+    """Issue 55: True when the word w starts with the name of a link made by the same call (name None: any name) and has a glob character in it, as q/*/a*/g* does for q.
+    assigns: the call sets PWD or HOME itself, so $PWD, $HOME and ~ may hold the link's name (security review, fourth and fifth rounds)."""
+    # a redirection glued on, in front or behind another word (cat <q/.c*/a*/g*/t*, cat 0<q/.c*/a*, cat<q/.c*/a*): every piece between the operators is read
+    return any(_link_word_glob_piece(p, name, assigns) for p in [w or ""] + re.split(r"\d*[<>]+&?", w or ""))
+
+
+def _link_word_glob_piece(w, name, assigns):
+    if not w or w[0] == "-" or "/" not in w or not _GLOB_CH.search(w):
+        return False
+    comps = w.split("/")
+    if (assigns and w[0] == "~") or re.match(r"~[+\-\d]", w):
+        return True  # (HOME=q; cat ~/.c*/a*: the tilde is the link; ~+ ~- ~N are the working, the old and a stacked folder, which text cannot place)
+    if w[0] in "/~$":
+        # an absolute, ~ or $VAR (the working folder as $PWD/q/*/...) word: only a named link counts, found as any folder part of it (security review of PR 578)
+        first = [comps[0]] if comps[0].startswith("$") and (assigns or comps[0].strip("${}") not in ("PWD", "HOME")) else []  # (a variable that may hold the name: X=q; $X/.c*)
+        return name is None or any(_part_may_be(c, name) for c in first + comps[1:])  # (a name that could not be placed: any glob word counts)
+    while comps and comps[0] == ".":
+        comps.pop(0)  # ./q/*/.. is q/*/..
+    if not comps:
+        return False
+    return name is None or any(_part_may_be(c, name) for c in comps[:-1])
+
+
+def _link_name(name):
+    """Issue 55 (blind review of PR 578): the name a later word walks through: the last part of the written name (./q is q, /tmp/q is q, a/b/q is q). A last part that holds a
+    variable, a substitution, a glob character, a brace, a ~ or a backslash cannot be placed, so the name is None: any glob word after it counts, absolute ones too."""
+    n = os.path.basename(name.rstrip("/"))
+    if not n or n in (".", "..") or re.search(r"[$`*?\[{}\\~<>]", n):
+        return None
+    return n
+
+
+def _part_may_be(part, name):
+    """Issue 55: True when one folder part of a word may be the link called name: it is the name, a glob that matches it, or it holds a variable, a substitution or a brace."""
+    if "[" in part or "(" in part or ")" in part:
+        return True  # (a bracket set, [^r] or [[:alpha:]], or an extglob group, @(q|r), is read by the shell in ways fnmatch does not match: any part with one may be the name)
+    return part == name or bool(re.search(r"[$`{]", part)) or (bool(re.search(r"[*?]", part)) and fnmatch.fnmatchcase(name, part))
+
+
+def _cd_target_may_be(target, name):
+    """Issue 55: True when a cd to target may go into the link called name: a part of the target (after ./, .. and a trailing /. are folded away) is the name or a glob that
+    matches it, or the target cannot be placed (a variable, a substitution or a brace)."""
+    # the parts as written, with `..` NOT folded: q/.. through a link goes where the link's target goes, so any target that passes through the name counts
+    # (a redirection glued on, cd q>/dev/null or cd q</dev/null, is cut off: every piece is looked at)
+    return any(_part_may_be(c, name) for piece in re.split(r"[<>]", target) for c in piece.split("/") if c and c != ".")
+
+
+def _word_pieces(w):
+    """Issue 55: the word itself, and when it holds blanks (a quoted program) its pieces read two ways: split on blanks, and as a shell reads them (quotes taken off)."""
+    pieces = [w]
+    if re.search(r"\s", w):
+        pieces += w.split()
+        try:
+            pieces += shlex.split(w, posix=True)
+        except ValueError:
+            pass
+    return pieces
+
+
+def _link_made_then_glob(cmd, _assigns=None):
+    """Issue 55: True when one call makes a symbolic link (ln -s, cp -s, an interpreter that calls symlink) whose target is, or could be, the home folder, the config
+    folder, the mail token folder or any folder above or inside it, and a LATER word of the call walks through the link's name with a glob character (q/*/a*/g*/t*,
+    q/.c*/a*), or a later cd goes into it with a glob word after that. The link is not on disk yet when the hook runs, so the on-disk reading of a relative glob word
+    (realpath) finds no folder behind q and passes; here the call's own text is read: the link's name comes from the ln line, its target from the same line (a literal
+    path read through realpath; a variable, a substitution, a glob, a relative path or an interpreter's code is unknown and counts as reaching the folder). Prose that
+    only mentions ln (an echo, a heredoc note) makes no link: only a segment whose command word is ln or cp, or an interpreter's segment, is a maker. Fails closed
+    on anything it cannot read."""
+    if not re.search(r"(?<![\w.-])(?:ln|cp)(?![\w-])|symlink", cmd, re.I):
+        return False  # no word that can make a link: nothing to read (and the common call costs one search)
+    try:
+        code = split_data_heredocs(_join_continuations(cmd))[0]
+        segs = split_segments(code)
+    except Exception:
+        return True
+    if _assigns is None:
+        # (fourth review round: $PWD and $HOME are the real folders only while the call never sets them: PWD=q, export HOME=q, declare PWD=q, read PWD, printf -v HOME, for PWD in q)
+        _assigns = bool(re.search(r"(?<![\w$])(?:PWD|OLDPWD|HOME)\s*\+?=|(?<![\w$])(?:read|declare|typeset|export|local|readonly|printf|for|unset|getopts|mapfile|readarray)\b[^;|&\n]*(?<![\w])(?:PWD|OLDPWD|HOME|DIRSTACK)\b", cmd))
+    folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
+    makers = []  # (segment index, link name or None, wanted: True when the target reaches the folder or cannot be told)
+    parsed = []
+    for k, seg in enumerate(segs):
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            words = seg.split()
+        while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+            words.pop(0)
+        words = [w.lstrip("({") if i == 0 else w for i, w in enumerate(words)]
+        while words and not words[0]:
+            words.pop(0)
+        if words and words[-1].endswith((")", "}")) and re.match(r"\s*[({]", seg):
+            words[-1] = words[-1].rstrip(")}")  # (ln -s ~ q): the closing bracket is not part of the name
+        if words and os.path.basename(words[0]) in _HEAD_WRAPPER_NAMES | _WRAPPERS:
+            for i, w in enumerate(words[:12]):  # a wrapper in front of the maker or the shell (command ln -s ..., env X=1 ln -s ..., sudo bash -c ...): read from that word on
+                if os.path.basename(w) in ("ln", "cp", "bash", "sh", "zsh", "dash", "ksh", "eval"):
+                    words = words[i:]
+                    break
+        if words and os.path.basename(words[0]) in ("bash", "sh", "zsh", "dash", "ksh", "eval"):
+            # bash -c 'ln -s ~ q; cat q/*/..': every quoted program (and, for eval, the words joined) is read the same way, and a maker in one is a maker of unknown name for the
+            # words that follow it, in the outer call and in the same segment (security review of PR 578, third round)
+            progs = words[1:] + [" ".join(words[1:])]
+            if any(re.search(r"(?<![\w.-])ln(?![\w-])|symlink|(?<![\w.-])cp(?:\s[^;|&]*?)?\s-(?:-symbolic|[A-Za-z]*s)", w, re.I) for w in progs):
+                if any(_link_made_then_glob(w, _assigns) for w in progs):
+                    return True
+                makers.append((k, None, True))
+                if any(_link_word_globs(p, None, _assigns) for w in words[1:] for p in _word_pieces(w)):
+                    return True
+        parsed.append(words)
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        flags = [w for w in words[1:] if w.startswith("-") and w != "--"]
+        pos = [w for w in words[1:] if not w.startswith("-")]
+        if head in ("ln", "cp") and any(re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*|--symbolic(?:-link)?", f) for f in flags):
+            if any(f in ("-t", "--target-directory") or f.startswith("--target-directory=") for f in flags) or len(pos) not in (1, 2):
+                makers.append((k, None, True))
+                continue
+            target = pos[0]
+            name = pos[1] if len(pos) == 2 else os.path.basename(target.rstrip("/"))
+            if os.path.isdir(os.path.expanduser(name)) and len(pos) == 2:
+                name = None  # ln -s TARGET EXISTING_FOLDER makes the link inside that folder, under the target's own name
+            if re.search(r"[$`*?\[{}\\]", target) or not (target.startswith("/") or target.startswith("~")):
+                reaches = True
+            else:
+                real = os.path.realpath(os.path.expanduser(target)).rstrip(os.sep)
+                # (a target that passes through the name of a link this call made earlier is not on disk yet: unknown, so it reaches)
+                made = {m[1] for m in makers if m[1]}
+                reaches = (real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
+                           or any(c in made for c in target.split("/")) or any(m[1] is None for m in makers))
+            if reaches:
+                makers.append((k, _link_name(name) if name else None, True))
+        elif re.fullmatch(r"python[\d.]*|node|perl|ruby", head) and re.search(r"symlink", seg, re.I):
+            makers.append((k, None, True))
+    for k, name, _ in makers:
+        for words in parsed[k + 1:]:
+            for j, w in enumerate(words):
+                if any(_link_word_globs(p, name, _assigns) for p in _word_pieces(w)):  # (a glob word inside a quoted program: bash -c 'cat q/*/..')
+                    return True
+                # (blind review of PR 578, second round: a quoted program that holds a cd and a glob word is read as going into the link, since its inner words are not parsed here)
+                if (re.search(r"\s", w) and re.search(r"(?<![\w./-])(?:cd|pushd)(?![\w-])", w)
+                        and any(_GLOB_CH.search(x) for later in parsed[k + 1:] for x in later)):
+                    return True  # (the glob may sit in the same quoted program or in a later word: eval 'cd q'; cat a*/g*)
+                if re.split(r"\d*[<>]", w)[0] in ("cd", "pushd"):  # (cd>/dev/null, cd 2>/dev/null: a redirection glued on the word)
+                    t = j + 1
+                    while t < len(words) and words[t].startswith("-") and words[t] != "-":
+                        t += 1  # cd -P q, cd -- q, pushd -n q: the options are not the folder
+                    # (every word after the options is looked at, so a redirection before the folder, cd >/dev/null q, does not hide it)
+                    # (a bare cd, or cd ~, goes to HOME: the link when the call sets HOME; fifth review round)
+                    if _assigns or t < len(words) and (name is None or any(_cd_target_may_be(x, name) for x in words[t:] if x not in ("&&", "||"))):
+                        if any(_GLOB_CH.search(x) for later in parsed[k + 1:] for x in later):
+                            return True
+    return False
+
+
 def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
@@ -9266,17 +9424,22 @@ def evaluate(payload):
             return "A", ("secret-guard: rule A, this command contains a literal secret (%s). "
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
+        # issue 55: a link made by this same call is not on disk yet, so a glob through it was read as reaching nothing; no later reading may lift the refusal either.
+        # Read before gmail_credential_use so that the refusing function is still among the last true returns the report of a refused call names (issue 414 test)
+        linked = _link_made_then_glob(cmd)
         g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
-        if g and g != "send":
+        if linked and not g:
+            g = "folder"
+        if g and g != "send" and not linked:
             # 7 Dec 2026, hub refusal 9da78c21: the double-quoted message of the installed lane.sh --send NAME "text" is typed into another session and read by no shell here, so the
             # words in it (tmux, read, a \$) are not commands. The refusal is judged again with each such message emptied; every other word of the command still counts, and a
             # "send" verdict above never gets this second look.
             blanked = _without_lane_messages(cmd)
             if blanked != cmd and not gmail_credential_use(_blank_plain_date(blanked), payload.get("cwd")):
                 g = None
-        if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
+        if g and g != "send" and not linked and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
-        if g and g != "send" and _kernel_lifts_mail_rule(cmd):
+        if g and g != "send" and not linked and _kernel_lifts_mail_rule(cmd):
             # gmail_credential_use answers "folder" from its early branches, before it looks for a send address, so a command that names both would lose
             # the send refusal here: look at the whole text for one (strict on purpose; only a command that was refused already gets this look)
             if _names_send_in_any_reading(cmd):
