@@ -45,8 +45,26 @@ import sys
 import time
 
 LOCK_DIR = "/usr/local/lib/afa-merge"  # root-owned folder (issue 474); used when it exists at import, else the old home path
-LIST_PATH = (LOCK_DIR + "/own-review-repos.txt" if os.path.isdir(LOCK_DIR)
+LOCKED = os.path.isdir(LOCK_DIR)
+LIST_PATH = (LOCK_DIR + "/own-review-repos.txt" if LOCKED
              else os.path.expanduser("~/.config/afa/own-review-repos.txt"))
+
+
+def _lock_problem():
+    """Why the locked folder cannot be trusted (issue 66), or None. It must belong to root and be closed to group and others."""
+    if not LOCKED:
+        return None
+    try:
+        st = os.stat(LOCK_DIR)
+    except OSError:
+        return "BLOCKED: %s cannot be read, so the own-review list in it cannot be trusted." % LOCK_DIR
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        return ("BLOCKED: %s is not owned by root or can be written by group or others, so the own-review list in it cannot "
+                "be trusted; a person with root fixes the folder first." % LOCK_DIR)
+    return None
+
+
+LOCK_UNSAFE = _lock_problem()
 HOME = os.path.expanduser("~")
 MAX_FOLDERS = 8
 STARTED = time.monotonic()
@@ -249,6 +267,8 @@ def check_merges(command, cwd):
             parts.append(("api", part))
     if not parts:
         return None
+    if LOCK_UNSAFE:
+        return LOCK_UNSAFE
     try:
         patterns = read_patterns()
         if patterns is None:
@@ -281,7 +301,13 @@ def check_push(command, cwd):
     for m in GIT_PUSH.finditer(plain):
         a, b = segment(plain, m.start())
         part = command[a:b]
+        if LOCK_UNSAFE:
+            return LOCK_UNSAFE
         patterns = read_patterns()
+        if patterns is None and LOCKED:
+            # The folder is there but its list is not (issue 66): a push to main must not pass on an unreadable list.
+            return ("BLOCKED: the own-review list is missing or unreadable, so no session pushes to main or master until a "
+                    "person puts it back in %s." % LOCK_DIR)
         if not patterns:
             return None
         # git -C FOLDER push acts on that folder alone; otherwise every folder the command runs in counts.

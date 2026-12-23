@@ -67,8 +67,7 @@ class InstallTests(unittest.TestCase):
         self.A = self.commit("old layout")
         # commit B: the new layout, the real files from this checkout
         for f in WALL_FILES + ("smoke.py", "install.sh"):
-            with open(src_path(f)) as fh:
-                self.put_repo(repo_rel(f), fh.read())
+            self.put_repo(repo_rel(f), self.source_text(f))
         self.put_repo("scripts/lane.sh", NEW_LANE)
         # install.sh runs the commit's guard corpus check before it changes anything. This fixture's hooks are stand-ins, so the check is
         # a stand-in that passes; the real check has its own tests (test_guard_corpus_check.py), and the two tests below the good run
@@ -90,6 +89,16 @@ class InstallTests(unittest.TestCase):
             fh.write("# made up\n%s/synthetic-client-alpha\n~/synthetic-client-beta/*\n" % self.home)
 
     # -- helpers
+    def source_text(self, f):
+        """The checkout's file as this fixture installs it. The smoke test runs no_ai_wall.py as a program, so on a machine with the OS lock it would read the real root list (issue 589): its fixed places point at stand-ins."""
+        with open(src_path(f)) as fh:
+            text = fh.read()
+        if f == "no_ai_wall.py":
+            for const, name in (("ROOT_LIST", "afa-no-ai-paths.txt"), ("ROOT_COUNTS", "afa-no-ai-counts-only.txt"), ("MANAGED_SETTINGS", "managed-settings.json")):
+                text, n = re.subn(r"^%s = .*$" % const, "%s = %r" % (const, os.path.join(self.tmp, "etc", name)), text, count=1, flags=re.M)
+                self.assertEqual(n, 1, const)
+        return text
+
     def git(self, *args):
         r = run(["git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args])
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -152,7 +161,7 @@ class InstallTests(unittest.TestCase):
         wall = os.path.join(self.live, "no-ai-wall")
         self.assertEqual(sorted(os.listdir(wall)), sorted(WALL_FILES))  # the wall's five files and nothing else
         for f in WALL_FILES:
-            self.assertEqual(open(os.path.join(wall, f)).read(), open(src_path(f)).read())
+            self.assertEqual(open(os.path.join(wall, f)).read(), self.source_text(f))
         for gone in ("hooks/no-ai-wall-guard.py", "scripts/no_ai_wall.py", "scripts/no_ai_wall.sh"):
             self.assertFalse(os.path.exists(os.path.join(self.live, gone)), gone)
         self.assertEqual(open(os.path.join(self.live, "scripts/lane.sh")).read(), NEW_LANE)  # the other global files came along
