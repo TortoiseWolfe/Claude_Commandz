@@ -178,12 +178,18 @@ class Claims(Base):
                      "Held until Jonathan approved it; merged.", "Jonathan, not Greg, approved it.", "Jonathan not only approved it.",
                      "Needs his OK and got it.", "The deploy on his OK is done.", "The deploy on his OK.",
                      "Held until his OK; the swap is complete.", "Waiting on his word, which is now in.", "Needs his OK = yes.",
-                     "Pending his approval and it is live.", "Held until his OK is on file.", "Waiting on his word: yes."]:
+                     "Pending his approval and it is live.", "Held until his OK is on file.", "Waiting on his word: yes.",
+                     "Merge on his OK.", "Merge on his OK from 5:31 PM.", "Proceed on his decision to delete the old backups.",
+                     "Delete on his card answer: Destroy them.", "Production deploy on his OK.", "No longer waiting on his OK.",
+                     "Jonathan read decision_quotes.py and approved it."]:
             self.assertEqual(self.kinds(line), ["claim"], line)
-        for line in ["He approved the swap.", "The user approved the swap in the dialog.", "The user confirmed the new key in the popup."]:
+        for line in ["He approved the swap.", "The user approved the swap in the dialog.", "The user confirmed the new key in the popup.",
+                     "The user approved it with one click.", "The user picked Keep them in the dialog.",
+                     "After the user confirmed the contact form it went to prod."]:
             self.assertEqual([k for _n, _l, k in dq.claims_in(line, gh_post=True)], ["claim"], line)
         for line in ["Waiting on his word: cd-nextcloud PR 45 merge", "Do not merge without Jonathan's OK.", "He has not decided yet.",
-                     "Jonathan never approved it."]:
+                     "Jonathan never approved it.",
+                     "send on his word via fleet browser"]:
             self.assertEqual(self.kinds(line), [], line)
         self.assertEqual(dq.claims_in("Closes the modal after the user confirmed the dialog.", gh_post=True), [])
 
@@ -267,7 +273,7 @@ class Judging(Base):
         answered["toolUseResult"]["questions"] = [card]
         self.assertEqual(dq.load_evidence(self.transcript([asked, answered])).typed, [])
         answered["toolUseResult"]["answers"] = {QUESTION: labels[0] + ", but only the newest one"}
-        self.assertEqual(len(dq.load_evidence(self.transcript([asked, answered])).typed), 1)
+        self.assertEqual(dq.load_evidence(self.transcript([asked, answered])).typed, ["but only the newest one"])
 
     def test_a_line_shaped_like_a_decision_but_not_well_formed_is_a_claim(self):
         for line in ["Decision (Jonathan, 19 Dec 2026 5:50 PM, hub, session 1a2b3c4d): keep them",

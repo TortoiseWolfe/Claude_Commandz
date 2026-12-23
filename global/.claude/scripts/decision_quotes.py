@@ -81,9 +81,12 @@ NEGATES_VERB_RE = re.compile(r"(?:\b(?:not|never|neither|nor)|n['\u2019]t)\s+(?:
 # Words that make "his OK" or "a card answer" a request or a pending wait, not a claim that he gave one: "Waiting on his word", "Needs his
 # OK", "do not merge without Jonathan's OK", "send on his word". They count only directly in front of the claim phrase, never for the verb
 # form ("until Jonathan approved it" says he did), and not when the rest of the line says it happened ("held until his OK, then merged").
-PENDING_TAIL_RE = re.compile(r"(?:\b(?:needs?|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|requires?|whether)"
-                             r"|(?<!the )(?<!a )(?<!this )(?<!that )\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\s+(?:on|upon))"
+PENDING_TAIL_RE = re.compile(r"\b(?:needs?|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|requires?|whether)"
                              r"(?:\s+(?:on|for|upon|a|an|the|his|him|of|to|from))*\s*$", re.I)
+# "No longer waiting on his OK" says it arrived.
+WAIT_OVER_RE = re.compile(r"\b(?:no longer|not|never|stopped|done)\s+(?:waiting|waits?|awaiting|await|pending|need\w*|requir\w*|ask\w*)\b", re.I)
+# "send on his word via the fleet browser" is how to do it. Any other "merge on his OK ..." can be read as done, so it stays a claim.
+IMPERATIVE_TAIL_RE = re.compile(r"\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\s+(?:on|upon)(?:\s+(?:a|an|the|his|him))*\s*$", re.I)
 HAPPENED_RE = re.compile(r"\b(?:got|given|gave|granted|received|arrived|came|done|merged|deployed|sent|deleted|removed|shipped|published|"
                          r"released|closed|ran|pushed|rotated|bought|spent|launched|migrated|revoked|approved|yes|is in|on file|in hand|now|went|"
                          r"proceeded|complete|completed|finished|live)\b", re.I)
@@ -91,13 +94,14 @@ HAPPENED_RE = re.compile(r"\b(?:got|given|gave|granted|received|arrived|came|don
 # ("..., which is in", "... and it is up") is taken to say it arrived. A list of arrival words alone always has a hole.
 WAIT_REST_RE = re.compile(r"^(?:[\s.!?,;)\]*_\"'`|-]*$|\s*:\s|\s+(?:before|to|on|for|via|about|from|runs? on)\b)", re.I)
 
-# In a gh post "the user confirmed" can be a sentence about a screen. It is let through only when the line names a part of a screen and
-# names nothing that needs his yes. "he" and "Jonathan" are never let through this way.
+# In a gh post "the user confirmed" can be a sentence about a screen. It is let through only after "after", "when" and the like, when the
+# line names a part of a screen and names nothing that needs his yes. "he" and "Jonathan" are never let through this way.
+SCREEN_LEAD_RE = re.compile(r"\b(?:after|when|once|if|until|before|unless)\s+$", re.I)
 UI_RE = re.compile(r"\b(?:modal|dialog(?:ue)?|popup|pop-up|button|click\w*|form|field|checkbox|toast|menu|screen|dropdown)\b", re.I)
 ACTION_RE = re.compile(r"\b(?:merg\w*|deploy\w*|releas\w*|ship\w*|publish\w*|send|sent|delet\w*|remov\w*|clos(?:e|es|ed|ing)\s+(?:the\s+)?(?:#\d+|issue|ticket|PR|pull request)|production|rotat\w*|purchas\w*|"
                        r"spend|spent|go-?ahead|go live|launch\w*|plan|pull request|PR|migrat\w*|push\w*|revok\w*|destroy\w*|"
                        r"buy\w*|bought|pay\w*|paid|charg\w*|email\w*|post(?:ed|ing|s)?|purg\w*|wip(?:e|es|ed|ing)|drop\w*|swap\w*|install\w*|"
-                       r"unlock\w*|overwr\w*|transfer\w*|token|secret|key|password)\b", re.I)
+                       r"unlock\w*|overwr\w*|transfer\w*|token|secret|key|password|prod)\b", re.I)
 
 NO_QUOTE_FIX = ("Write it as a quote of his own typed words: DECISION (Jonathan, <date> <time>, <where he said it>, session <8-character id>): "
                 "\"<his exact words>\". If it is only your pick, or a card option he clicked, write it as PICK (not approved): <the pick>; "
@@ -172,6 +176,21 @@ def _only_labels(answer, labels):
     return bool(answer) and len(answer) + 1 in ends
 
 
+def _without_ticked(answer, labels):
+    """A multi-select answer is the ticked labels and then what was typed into Other: take the labels off both ends."""
+    longest = sorted((x for x in labels if x), key=len, reverse=True)
+    while True:
+        for label in longest:
+            if answer == label or answer.startswith(label + " "):
+                answer = answer[len(label):].strip()
+                break
+            if answer.endswith(" " + label):
+                answer = answer[:-len(label)].strip()
+                break
+        else:
+            return answer
+
+
 def _note_card(d, ev):
     """Collect option labels from a card (tool_use) and, from its answer, the text typed into Other."""
     msg = d.get("message") or {}
@@ -185,10 +204,12 @@ def _note_card(d, ev):
         return
     questions = result.get("questions")
     ev.labels |= _label_set(questions)
-    by_question = {}
+    by_question, multi = {}, set()
     for q in questions if isinstance(questions, list) else []:
         if isinstance(q, dict):
             by_question[str(q.get("question"))] = _label_set([q])
+            if q.get("multiSelect"):
+                multi.add(str(q.get("question")))
     answers = result.get("answers")
     for question, answer in (answers.items() if isinstance(answers, dict) else []):
         answer = str(answer)
@@ -200,8 +221,11 @@ def _note_card(d, ev):
             continue  # a multi-select answer: every part is a clicked label
         if _only_labels(norm(answer), own):
             continue  # the same, when a label itself holds a comma and so cannot be split on commas
-        if answer.strip():
-            ev.typed.append(norm(answer))
+        typed = norm(answer)
+        if str(question) in multi:
+            typed = _without_ticked(typed, own)
+        if typed:
+            ev.typed.append(typed)
     notes = result.get("annotations")
     for note in notes.values() if isinstance(notes, dict) else []:
         text = note.get("notes") if isinstance(note, dict) else None
@@ -340,8 +364,9 @@ def _claim_hits(r, text):
 def _verb_claim(text, gh_post=False):
     """True when a subject ("Jonathan", "he", "the user") has, within the same sentence, a verb of deciding that is not negated."""
     for who in VERB_SUBJECT_RE.finditer(text):
-        sentence = re.split(r"[.\n]", text[who.end():], maxsplit=1)[0]
-        screen = gh_post and who.group().lower() == "the user" and UI_RE.search(text) and not ACTION_RE.search(text)
+        sentence = re.split(r"\.(?=\s|$)|\n", text[who.end():], maxsplit=1)[0]  # the dot in a file name does not end it
+        screen = (gh_post and who.group().lower() == "the user" and SCREEN_LEAD_RE.search(text[:who.start()])
+                  and UI_RE.search(text) and not ACTION_RE.search(text))
         for verb in VERB_RE.finditer(sentence):
             if verb.start() > MAX_VERB_GAP:
                 break
@@ -353,9 +378,13 @@ def _verb_claim(text, gh_post=False):
 
 def _only_waiting(text, m):
     """True when the phrase is only asked for or waited on, and nothing after it says it happened."""
-    lead = re.split(r"[.!?;]\s", text[max(0, m.start() - 30):m.start()])[-1]  # only the same sentence counts
+    lead = re.split(r"[.!?;]\s", text[:m.start()])[-1]  # only the same sentence counts
     rest = text[m.end():]
-    return bool(PENDING_TAIL_RE.search(lead) and WAIT_REST_RE.search(rest)) and not HAPPENED_RE.search(rest)
+    if HAPPENED_RE.search(rest):
+        return False
+    if IMPERATIVE_TAIL_RE.search(lead):
+        return bool(re.match(r"\s+via\b", rest, re.I))
+    return bool(PENDING_TAIL_RE.search(lead) and WAIT_REST_RE.search(rest)) and not WAIT_OVER_RE.search(lead)
 
 
 def _claim_words(text, in_pick=False, gh_post=False):
