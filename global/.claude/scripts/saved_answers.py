@@ -5,13 +5,16 @@ Use when: a session is about to ask the owner something, or wants to know whethe
 Usage: saved_answers.py "the question" [--json] [--no-record]
 
 Searched: the owner's saved goal and answer files (~/.claude/state/lanes/jonathan-*.md), the prompts they typed (~/.claude/history.jsonl),
-lane hand-offs, board comments, call transcripts from the folders the config allows, and the graphify index. A transcript folder that is not
+lane hand-offs, board comments written by the board's owner or a listed author, call transcripts from the folders the config allows, and the
+graphify index. A transcript folder that is not
 on the allow list is never opened, and is named as "not searched". A file on the no-AI list is never opened. Matches are printed newest
 first, each with file, line and date, secrets masked. A search is recorded in ~/.claude/state/question-search/asked.jsonl.
 
 Config (private, optional): ~/repos/hub/rules/question-search.json or SAVED_ANSWERS_CONFIG:
-  {"board_repo": "owner/name", "transcripts_allow": ["folder"], "synonyms": {"small link": "preview link"}, "extra_files": ["~/path.md"]}
-With no config: no board, no transcripts.
+  {"board_repo": "owner/name", "board_authors": ["login"], "graph_roots": {"first folder in the index": "~/real/folder"},
+   "transcripts_allow": ["folder"], "synonyms": {"small link": "preview link"}, "extra_files": ["~/path.md"]}
+With no config: no board, no transcripts. With a no-AI list on the machine, a graph entry is shown only when "graph_roots" leads to its real
+file and that file is off the list.
 
 Exit 0 whether or not anything matched; 1 if the search itself failed.
 """
@@ -94,6 +97,11 @@ class Wall:
                     self.broken = True
                 return
         self.broken = os.path.lexists(home(".config", "afa", "no-ai-paths.txt"))
+
+    @property
+    def listed(self):
+        """True when this machine has a list, readable or not."""
+        return self.broken or bool(self.paths is not None and self.paths.on)
 
     def closed(self, path):
         if self.broken:
@@ -190,21 +198,25 @@ def typed_prompts():
 
 def board_rows(repo, cache, notes):
     """The board's comments, kept in a cache and topped up when it is older than BOARD_MAX_AGE."""
-    rows = {}
+    rows, unsigned = {}, False
     if os.path.isfile(cache):
         with open(cache, encoding="utf-8") as f:
             for line in f:
                 try:
                     row = json.loads(line)
-                    rows[row["id"]] = row
-                except (ValueError, KeyError, TypeError):
+                    if row["login"]:
+                        rows[row["id"]] = row
+                except KeyError:
+                    unsigned = True  # a copy from before authors were kept: dropped, and the whole board is read again
+                except (ValueError, TypeError):
                     continue
-        if time.time() - os.path.getmtime(cache) < BOARD_MAX_AGE:
+        if not unsigned and time.time() - os.path.getmtime(cache) < BOARD_MAX_AGE:
             return rows.values()
-    since = max((r.get("updated_at", "") for r in rows.values()), default="")
+    since = "" if unsigned else max((r.get("updated_at", "") for r in rows.values()), default="")
     query = "repos/%s/issues/comments?per_page=100" % repo + ("&since=" + since if since else "")
     try:
-        got = subprocess.run(["gh", "api", "--paginate", query, "--jq", ".[] | {id, html_url, created_at, updated_at, body}"],
+        got = subprocess.run(["gh", "api", "--paginate", query, "--jq",
+                              ".[] | {id, html_url, created_at, updated_at, body, login: .user.login, association: .author_association}"],
                              capture_output=True, text=True, timeout=BOARD_TIMEOUT if rows else 30, check=True).stdout
         for line in got.splitlines():
             row = json.loads(line)
@@ -219,7 +231,21 @@ def board_rows(repo, cache, notes):
     return rows.values()
 
 
-def sources(config, notes):
+def real_source(source, roots):
+    """The real file a graph entry was read from, or None when that cannot be said. roots maps a relative path's first folder."""
+    path = os.path.expanduser(source)
+    if not os.path.isabs(path):
+        first, _, rest = source.partition("/")
+        if first not in roots or not rest:
+            return None
+        path = os.path.join(os.path.expanduser(roots[first]), rest)
+    path = os.path.normpath(path)
+    if path.endswith(".tsv.txt"):  # a table is staged as text so the indexer reads it
+        path = path[:-4]
+    return path if os.path.isfile(path) else None
+
+
+def sources(config, notes, authors):
     wall = Wall()
 
     def guarded(kind, pattern, date=None):
@@ -242,7 +268,11 @@ def sources(config, notes):
         yield from guarded("saved rule", os.path.expanduser(extra))
 
     if config.get("board_repo"):
+        listed_authors = set(config.get("board_authors") or [])
         for row in board_rows(config["board_repo"], os.path.join(state_dir(), "board.jsonl"), notes):
+            if row.get("association") != "OWNER" and row.get("login") not in listed_authors:
+                continue  # anyone may comment; a stranger's words are never an answer
+            authors[row.get("html_url") or "board"] = row.get("login")
             for n, line in enumerate((row.get("body") or "").splitlines(), 1):
                 yield "board", row.get("html_url") or "board", n, (row.get("created_at") or "")[:10], line
     else:
@@ -266,11 +296,20 @@ def sources(config, notes):
             with open(graph, encoding="utf-8") as f:
                 nodes = json.load(f).get("nodes") or []
             when = day(os.path.getmtime(graph))
+            roots, hidden = config.get("graph_roots") or {}, 0
             for n, node in enumerate(nodes, 1):
                 source = str(node.get("source_file") or "")
                 text = " ".join(str(node.get(k) or "") for k in ("label", "description")).strip()
-                if text and not (source and wall.closed(os.path.expanduser(source))):
-                    yield "graph", source or graph, n, when, text
+                if not text:
+                    continue
+                if wall.listed:
+                    real = real_source(source, roots) if source else None
+                    if real is None or wall.closed(real):
+                        hidden += 1
+                        continue
+                yield "graph", source or graph, n, when, text
+            if hidden:
+                notes.append("%d graph entries (on the no-AI list, or the real source file cannot be found to check)" % hidden)
         except (OSError, ValueError, AttributeError):
             notes.append("graphify index (cannot be read)")
     else:
@@ -301,8 +340,8 @@ def search(question, config=None, limit_his=6, limit_other=4):
     raw |= {w for old, new in synonyms if set(new.split()) & wanted for w in old.split()}
     prefilter = re.compile("|".join(map(re.escape, sorted(raw))), re.I)
 
-    total, df, found = 0, dict.fromkeys(wanted, 0), []
-    for kind, path, n, date, line in sources(config, notes):
+    total, df, found, authors = 0, dict.fromkeys(wanted, 0), [], {}
+    for kind, path, n, date, line in sources(config, notes, authors):
         total += 1
         if not prefilter.search(line) or QUESTION_LINE.search(line):
             continue
@@ -332,6 +371,8 @@ def search(question, config=None, limit_his=6, limit_other=4):
             continue
         score = sum(weight[w] for w in shared) + sum(weight[w] for p in both for w in p)
         matches.append({"kind": kind, "file": path, "line": n, "date": date, "text": sentence.strip(), "score": round(score, 3)})
+        if kind == "board":
+            matches[-1]["author"] = authors.get(path)
 
     matches.sort(key=lambda m: (m["score"], m["date"], m["line"]), reverse=True)
     picked, his, other = [], 0, {}
@@ -356,9 +397,16 @@ def search(question, config=None, limit_his=6, limit_other=4):
     return picked, list(dict.fromkeys(notes))
 
 
+def label(match):
+    if match["kind"] in HIS:
+        return "(their words)"
+    if match["kind"] == "board":  # sessions comment under the owner's login too, so this is never called their words
+        return "(board comment by %s, quoted)" % match.get("author")
+    return "(%s)" % match["kind"]
+
+
 def render(matches, notes):
-    out = ["%d. %s  %s  %s:%s\n   %s" % (i, m["date"], "(their words)" if m["kind"] in HIS else "(%s)" % m["kind"], m["file"], m["line"],
-                                        m["text"]) for i, m in enumerate(matches, 1)]
+    out = ["%d. %s  %s  %s:%s\n   %s" % (i, m["date"], label(m), m["file"], m["line"], m["text"]) for i, m in enumerate(matches, 1)]
     if not out:
         out = ["no saved answer found"]
     out += ["not searched: " + n for n in notes[:8]]
