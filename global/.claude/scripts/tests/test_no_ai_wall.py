@@ -291,7 +291,7 @@ CASES = [
     ("S137-eval-of-a-variable-set-from-a-substitution", "Bash", H + "/repos", dict(command="c=$(cat /tmp/p); eval \"echo $c\""), "W8", None),
     ("S138-eval-with-a-substitution-in-the-middle", "Bash", H + "/repos", dict(command="eval \"echo hi $(cat /tmp/p)\""), "W8", None),
     ("S139-xargs-arg-file-option", "Bash", H + "/repos", dict(command="find . | xargs -a /tmp/args sed -n p"), "W8", None),
-    ("S140-xargs-arg-file-long-abbreviated", "Bash", H + "/repos", dict(command="find . | xargs --arg sed -n p"), "W8", None),
+    ("S140-xargs-arg-file-long-abbreviated", "Bash", H + "/repos", dict(command="find . | xargs --arg /tmp/args sed -n p"), "W8", None),
     ("S141-xargs-input-redirect-after-find", "Bash", H + "/repos", dict(command="find . | xargs sed -n p < /tmp/args"), "W8", None),
     ("S142-find-with-a-variable-word", "Bash", H + "/repos", dict(command="find . $o | xargs sed -n p"), "W8", None),
     ("S143-find-function-shadows-find", "Bash", H + "/repos", dict(command="find() { echo -f; }; find . | xargs sed -n p"), "W8", None),
@@ -300,6 +300,12 @@ CASES = [
     ("S146-set-after-time-if", "Bash", H + "/repos", dict(command="time if false; then set -- p; fi; sed -n \"$1\" x.txt"), "W8", None),
     ("S147-eval-of-a-variable-set-in-an-if", "Bash", H + "/repos", dict(command="if false; then c=ls; fi; c=\"rm /tmp/a\"; eval \"$c\""), "W8", None),
     ("S148-eval-with-a-parameter-default", "Bash", H + "/repos", dict(command="eval \"echo ${c:-x}\""), "W8", None),
+    ("S149-xargs-bundled-flags-with-a-digit-and-a", "Bash", H + "/repos", dict(command="find . | xargs -r0a /tmp/args sed -n p"), "W8", None),
+    ("S150-xargs-abbreviated-option-hides-the-program", "Bash", H + "/repos", dict(command="find . | xargs --arg /tmp/args sed -i s/a/b/ ~/.claude/no-ai-wall/x"), "W8", None),
+    ("S151-xargs-redirect-in-front", "Bash", H + "/repos", dict(command="< /tmp/args xargs sed -i s/a/b/ ~/.claude/no-ai-wall/x"), "W8", None),
+    ("S152-eval-of-a-variable-set-after-and", "Bash", H + "/repos", dict(command="true && c=\"rm /tmp/a\"; eval \"$c\""), "W8", None),
+    ("S153-find-feed-after-path-set-in-a-clause", "Bash", H + "/repos", dict(command="if true; then PATH=/tmp:$PATH; fi; find . | xargs sed -n p"), "W8", None),
+    ("S154-eval-of-a-variable-a-function-set", "Bash", H + "/repos", dict(command="f() { c=\"rm /tmp/a\"; }; f; eval \"$c\""), "W8", None),
     ("S114-eval-of-an-init-generator-allowed", "Bash", H + "/repos", dict(command="eval \"$(ssh-agent -s)\""), None, None),
     ("S115-eval-of-a-known-plain-string-allowed", "Bash", H + "/repos", dict(command="x=hello; eval \"echo $x\""), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
@@ -907,7 +913,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1360)  # 1300 until issue 52's fourth round (a set or shift that may not run, words xargs is handed by echo or printf, eval of a string built at run time) took about 60 lines; 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1380)  # 1300 until issue 52's fourth round (a set or shift that may not run, words xargs is handed by echo or printf, eval of a string built at run time) took about 60 lines; 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70  # 1380 from 1360: the second security review round of issue 52 (a redirect in front, abbreviated xargs options, variables a clause or a function set) took about 15 lines
 
 
 if __name__ == "__main__":

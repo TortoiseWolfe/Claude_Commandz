@@ -721,7 +721,8 @@ def output_options(prog, args):
 
 
 _XARGS_VALUE = set("nPLsdEaJ")
-_XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file")
+_XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file", "--process-slot-var")
+_XARGS_OPTS = _XARGS_LONG + ("--replace", "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty", "--show-limits", "--verbose", "--version", "--help")
 
 
 _POSITIONAL = frozenset("@*#")
@@ -759,6 +760,8 @@ def xargs_command(words):
             break
         if a.startswith("--"):
             name, eq, val = a.partition("=")
+            hits = [o for o in _XARGS_OPTS if o.startswith(name)]
+            name = name if name in _XARGS_OPTS or len(hits) != 1 else hits[0]  # (getopt_long takes an unambiguous prefix: --arg is --arg-file and takes the next word)
             if name == "--replace":
                 repl = val or "{}"
             elif name in _XARGS_LONG and not eq and words:
@@ -893,7 +896,9 @@ class Shell:
         sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
         sub.vars, sub.funcs, sub.written, sub.maybe_lost = dict(self.vars), self.funcs, self.written, set(self.maybe_lost)
         sub.set_positionals(vals)
-        return sub.walk(self.funcs[name])
+        found = sub.walk(self.funcs[name])
+        self.maybe_lost |= sub.maybe_lost | {n for n, v in sub.vars.items() if self.vars.get(n, 0) != v}  # (what the body set stays set in the shell that called it: not trusted)
+        return found
 
     def feeds_options(self):
         """True when the command piped into xargs is an echo or printf whose words include one that starts with a dash: xargs adds those words to the
@@ -903,7 +908,7 @@ class Shell:
         # -exec, -execdir, -ok, -okdir) is known to feed file names. No feed at all (a redirect, a here-string, xargs -a), an echo, printf, cat, tee or ls, or any other program may feed an option.
         rest = [a for a in (feed or [""])[1:] if not _is_redirect(a)]
         # (a function named find, a changed PATH, a find by another path, or a variable, substitution or brace in a word may be anything)
-        if not feed or feed[0] not in ("find", "/usr/bin/find", "/bin/find") or "find" in self.funcs or "PATH" in self.vars or any(re.search(r"[$`{]", a) for a in rest):
+        if not feed or feed[0] not in ("find", "/usr/bin/find", "/bin/find") or "find" in self.funcs or "PATH" in self.vars or "PATH" in self.maybe_lost or any(re.search(r"[$`{]", a) for a in rest):
             return True
         starts = []
         for a in rest:
@@ -991,10 +996,14 @@ class Shell:
                 name, val = words[i].split("=", 1)
                 if not clause or self.risky(val):  # inside a clause it may never run, so only a value that names a protected or listed path is kept, as if it ran (security review of this change)
                     self.vars[name] = self.word(val)
-                else:
-                    self.maybe_lost.add(name)
+                if clause or self.may_not_run:
+                    self.maybe_lost.add(name)  # (kept or not, it may not have run: eval does not trust it)
             i += 1
         words = words[i:]
+        lead = []
+        while len(words) > 2 and _is_redirect(words[0]):  # a redirect in front of the program (< f xargs ...) is moved behind it, where the rest of this reader looks for one
+            lead, words = lead + words[:2], words[2:]
+        words += lead
         bare = i == 0 and bool(words) and os.path.basename(words[0]) not in WRAPPERS  # no NAME=value or wrapper in front of the program
         via = None  # an xargs in front: its replace string ("" when it has none); what follows may be handed the words xargs reads
         self.fed_options = False
@@ -1004,7 +1013,7 @@ class Shell:
                 own, words = words[1:len(words) - len(rest)], rest
                 via = repl or ""
                 # xargs' own -a or --arg-file reads its words from a file, and a redirect on the command replaces the pipe: the feed is then not the find (security review of PR 597)
-                self.fed_options = self.feeds_options() or any(re.match(r"-[A-Za-z]*a|--a", w) for w in own) or any(_is_redirect(w) and "<" in w for w in words)
+                self.fed_options = self.feeds_options() or any(re.match(r"-[^-]*a|--a", w) for w in own) or any(_is_redirect(w) and "<" in w for w in words)
                 continue
             words = words[1:]
             while words and (words[0].startswith("-") or _ASSIGN.match(words[0]) or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
