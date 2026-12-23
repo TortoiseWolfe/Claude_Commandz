@@ -129,14 +129,15 @@ async function measureContrast(page, selector) {
   }, [withText.toString('base64'), withoutText.toString('base64')]);
   if (!behind.length) return { ok: false, why: 'no pixel of the text could be told apart from what is behind it' };
   const need = info.px >= 24 || (info.px >= 18.66 && info.bold) ? 3 : 4.5;
-  let worst = Infinity;
+  let worst = Infinity, worstBg = '';
   for (const s of behind) {
     const bg = s.split(',').map(Number);
     const mixed = info.fg.map((c, i) => info.alpha * c + (1 - info.alpha) * bg[i]);
     const [hi, lo] = [luminance(mixed), luminance(bg)].sort((p, q) => q - p);
-    worst = Math.min(worst, (hi + 0.05) / (lo + 0.05));
+    const r = (hi + 0.05) / (lo + 0.05);
+    if (r < worst) { worst = r; worstBg = s; }
   }
-  return { ok: true, ratio: worst, need };
+  return { ok: true, ratio: worst, need, fg: info.fg.join(','), worstBg, behindColours: behind.length };
 }
 
 // Axe skips what is not shown, so scan once with the page as drawn, then once with each state panel (Blocked, Working...)
@@ -162,7 +163,7 @@ async function scanAllPanels(page) {
           undecided.set(rule.id, list);
         } else if (m.ratio < m.need) {
           const entry = found.get(rule.id) || { id: rule.id, impact: rule.impact, description: rule.description, nodes: new Map() };
-          entry.nodes.set(where, n);
+          entry.nodes.set(where, Object.assign({}, n, { measure: m }));
           found.set(rule.id, entry);
         }
       }
@@ -267,7 +268,8 @@ async function main() {
           found.add(key);
           // what axe measured, so a violation that shows only on another machine can be read from its log
           const d = ((n.any || [])[0] || {}).data || {};
-          if (d.fgColor || d.bgColor) detail.set(key, ' [fg ' + d.fgColor + ' on ' + d.bgColor + ', ratio ' + d.contrastRatio + ', ' + d.fontSize + ', ' + (d.messageKey || '') + ']');
+          if (n.measure) detail.set(key, ' [pixel measure: text ' + n.measure.fg + ' on the worst pixel ' + n.measure.worstBg + ' = ' + n.measure.ratio.toFixed(2) + ' (needs ' + n.measure.need + '), ' + n.measure.behindColours + ' colours behind it]');
+          else if (d.fgColor || d.bgColor) detail.set(key, ' [axe: ' + d.fgColor + ' on ' + d.bgColor + ', ratio ' + d.contrastRatio + ', ' + d.fontSize + ']');
         }
       }
     }
