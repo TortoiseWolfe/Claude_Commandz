@@ -743,7 +743,18 @@ def literal_value(val):
         v = v[1:-1]
     if len(v) < 6 or v[0] in "$`/~" or v.startswith("./") or PLACEHOLDER.search(v):
         return False
-    return not re.fullmatch(r"-?\d+(?:\.\d+)?|true|false", v, re.I)
+    return not re.fullmatch(r"-?\d+(?:\.\d+)?|\d+/\d+|\d+%|true|false", v, re.I)  # (a count, a score N/M or a percentage is a label's value, not a secret: pass=100/100)
+
+
+# A jq interpolation, \(.passed) or \(.a[0].n | length): the value ASSIGN reads stops at the first blank or closing bracket, so it is `\(` and a jq path that starts
+# with a dot or a $ (a jq variable), and what follows it is the closing bracket or a blank (a pipe or a filter goes on inside the interpolation).
+_JQ_INTERP = re.compile(r"\\\([.$][\w.\[\]$]*")
+
+
+def _jq_interpolation(cmd, m):
+    """True when the NAME=value match m is NAME=\\(.path) ... a jq string interpolation, not a literal value (guard-328 item 5, the hub's `pass=\\(N)/\\(M)`)."""
+    after = cmd[m.end():m.end() + 1]
+    return bool(_JQ_INTERP.fullmatch(m.group("val"))) and (after == ")" or after.isspace())
 
 
 def find_token(text):
@@ -773,7 +784,7 @@ def find_secret(cmd):
             continue
         if m.start() and cmd[m.start() - 1] in "?&" and URL_ID.match(val) and "://" in re.split(r"\s", cmd[:m.start()])[-1]:
             continue
-        if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val):
+        if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val) and not _jq_interpolation(cmd, m):
             return "literal value assigned to %s" % m.group("name").lstrip("-")[:40]
     for m in GLUED.finditer(cmd):
         # export "NAME="abc: bash joins the quoted name= to the word after it, so that word is the value (the quoted ASSIGN match above
