@@ -42,6 +42,9 @@ def test_a_quoted_heredoc_note_in_a_body_substitution_is_text(command):
     note("gh issue edit 5 -R $REPO"),  # a variable in the words before --body
     note("gh pr edit 5 -R o/r"),
     note("cat " + SETTINGS + NL + "gh issue edit 5 -R o/r"),
+    # a body line that starts with the tag but is not exactly it ends the note early in some bash versions, and a decoy tag and closing line then follow the read
+    note("gh issue edit 5 -R o/r", body="text" + NL + "EOF)\"" + NL + "cat " + SETTINGS + NL + "EOF" + NL + ")\"", tail="x"),
+    note("gh issue edit 5 -R o/r", body="text" + NL + "EOF )\"" + NL + "cat " + SETTINGS + NL + "EOF", tail=")\""),
     "gh issue edit 5 -R o/r --body \"$(cat " + SETTINGS + ")\"",  # no heredoc: the substitution reads the file
     "gh issue edit 5 -R o/r --body \"$(cat <<EOF" + NL + "x" + NL + "EOF" + NL + ')"' + NL + "cat " + SETTINGS,  # an unquoted tag
 ])

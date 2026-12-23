@@ -8600,6 +8600,8 @@ def _without_data_heredoc_bodies(cmd):
             if (sm := subst.fullmatch(line)):
                 j = i + 1
                 while j < len(lines) and lines[j] != sm.group(2):
+                    if lines[j].lstrip("\t").startswith(sm.group(2)):  # `EOF)"` ends the note early in some bash versions and what follows runs: not the plain shape (security review of PR 662)
+                        return cmd
                     j += 1
                 if j + 1 >= len(lines) or lines[j + 1] != ")\"":
                     return cmd
