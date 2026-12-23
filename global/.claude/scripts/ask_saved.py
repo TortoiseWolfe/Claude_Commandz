@@ -12,8 +12,12 @@ Searches, on this machine only:
   handoff   ~/.claude/state/hub-handoff*.md            the hub's own notes, NOT his words
 
 Newest first inside each group. A hit is a place to read, never an approval by itself: a decision is his exact words with the date,
-time and where he said it. No hit does not prove he never answered. What secret_scrubber.py recognises as a secret is masked; a
-password written in running prose may not be. Standard library only, no network.
+time and where he said it. No hit does not prove he never answered. What secret_scrubber.py recognises as a secret is masked.
+
+A line that may hold a password is not printed; the hit still shows its date and place. Hidden, when in doubt: a line with a word such
+as password, PIN, login or sign in, and the lines just before and after it; a line with a value shaped like a password; what was pasted
+with, or briefly typed after, a message about one. A password made only of ordinary words, with no such word near it, looks like any
+other sentence and cannot be told apart. Standard library only, no network.
 """
 import argparse
 import glob
@@ -29,6 +33,43 @@ LAUNCH = "Your task is in "                                  # lane.sh types thi
 DATE = re.compile(r"20\d\d-\d\d-\d\d(?:-\d{4})?")
 KINDS = ("answers", "typed", "pasted", "handoff")
 NOTE = {"pasted": ": may be someone else's words, never an approval", "handoff": ": the hub's notes, not his words"}
+
+HIDDEN = "[hidden: may hold a password]"
+SHORT_REPLY = 8                                             # words: a message this short, right after one about a password, is hidden
+# Words that say a password may be near. Wide on purpose.
+CUE = re.compile(r"pass[ _-]?(?:word|wd|phrase|code)|\bpass(?: is\b|:)|\bpwd?\b|\bpin\b|credential|\bcreds\b|"
+                 r"\blog(?:s|ged|ging)?[ -]?[io]n|\bsign(?:s|ed|ing)?[ -]?in\b|secret|token|\bapi[ _-]?key|\bkey\b|wi-?fi|unlock|"
+                 r"\bget(?:ting)? in(?:to)?\b|\b(?:2fa|otp)\b|\bp/w\b|\b(?:recovery|seed|backup) (?:phrase|words?|code)|"
+                 r"\bcode\b\D{0,20}\d{4,}|\d{4,}[^\d\n]{0,12}\bis (?:the|my|our) (?:\w+ )?code\b", re.I)
+TOKENS = re.compile(r"\s+|\]\(")
+EDGES = "\"'`*_()[]{}<>.,;:!?"
+SYMBOL = re.compile(r"[!@#$%^&*+=?~|\\]")
+# Letters with digits that are plainly something else. Anything not listed here counts as shaped like a password.
+HARMLESS = re.compile(r"(?:https?://[^@]*|(?:~|\.{1,2})?/[\w./~-]*|[\w./~-]+\.(?:md|py|sh|jsonl?|ya?ml|txt|html|log|tsv|[jt]s|css|png|jpg|mp4)(?::\d+)?|"
+                      r"[~$]?\d[\d.,:-]*(?:st|nd|rd|th|am|pm|[kmgt]b|ms|s|h|hr|min|d|k|x|px|%)\+?|v\d+(?:\.\d+)*|3d(?:-[a-z]+)?|"
+                      r"(?:pr|he|sh|cd|nx|ncc|answers|page|card|ticket|issue|item|step|day|week|top|co)[-#]\d+(?:[-/]\d+)*|"
+                      r"\d+-(?:day|week|month|year|hour|minute|second|page|line|step|inch|foot)s?)", re.I)
+
+
+def shaped(token):
+    """True for a value that looks like a password: a symbol among letters, or letters and digits that are not plainly something else."""
+    t = token.strip(EDGES)
+    if len(t) < 5 or not any(c.isalpha() for c in t) or HARMLESS.fullmatch(t):
+        return False
+    return bool(SYMBOL.search(t)) or any(c.isdigit() for c in t)
+
+
+def guarded(text):
+    """text, line for line, with each line that may hold a password replaced by HIDDEN. Blank lines stay where they are."""
+    lines = text.splitlines()
+    full = [i for i, line in enumerate(lines) if line.strip()]
+    hide = set()
+    for k, i in enumerate(full):
+        if CUE.search(lines[i]):
+            hide.update(full[max(0, k - 1):k + 2])
+        elif any(shaped(t) for t in TOKENS.split(lines[i])):
+            hide.add(i)
+    return "\n".join(HIDDEN if i in hide else line for i, line in enumerate(lines))
 
 
 def scrubber():
@@ -65,13 +106,17 @@ def from_files(kind, pattern):
     for path in glob.glob(pattern):
         found = DATE.search(os.path.basename(path))
         when = found.group(0) if found else time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
-        for line, block in paragraphs(read(path)):
-            yield kind, when, "%s:%d" % (path, line), block
+        text = read(path)
+        shown = dict(paragraphs(guarded(text)))              # same line numbers: the whole file is judged before it is cut up
+        for line, block in paragraphs(text):
+            yield kind, when, "%s:%d" % (path, line), block, shown[line]
 
 
 def from_history(path):
+    """(kind, when, place, what was said, what may be printed of it)."""
     if not os.path.exists(path):
         return
+    about = {}                                               # session -> did its last message speak of a password
     for line, raw in enumerate(read(path).split("\n"), 1):
         try:
             row = json.loads(raw)
@@ -79,11 +124,19 @@ def from_history(path):
             pasted = row.get("pastedContents") or {}
             said += [("pasted", str(v.get("content", ""))) for v in pasted.values() if isinstance(v, dict)]
             when = time.strftime("%Y-%m-%d-%H%M", time.localtime(row["timestamp"] / 1000))
+            session = str(row.get("sessionId") or row.get("project"))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
             continue
+        typed = said[0][1]
+        if typed.startswith(LAUNCH):
+            said = said[1:]
+        reply = about.get(session, False) and len(typed.split()) <= SHORT_REPLY
+        spoke = bool(CUE.search(typed))
+        about[session] = spoke
         for kind, text in said:
             if not text.startswith(LAUNCH):
-                yield kind, when, "%s:%d" % (path, line), text
+                hide = reply or (spoke and kind == "pasted")
+                yield kind, when, "%s:%d" % (path, line), text, HIDDEN if hide else guarded(text)
 
 
 def passages(home):
@@ -97,18 +150,20 @@ def search(home, words):
     """Every passage holding all the words, grouped as KINDS and newest first; a passage copied into several files is kept once."""
     wanted = [" ".join(w.lower().split()) for w in words]
     hits = []
-    for kind, when, where, text in passages(home):
+    for kind, when, where, text, shown in passages(home):
         low = " ".join(text.split()).lower()
         if all(w in low for w in wanted):
-            hits.append((KINDS.index(kind), when, where, text))
+            hits.append((KINDS.index(kind), when, where, text, shown))
     hits.sort(key=lambda h: h[1], reverse=True)
     hits.sort(key=lambda h: h[0])
-    seen, out = set(), []
-    for rank, when, where, text in hits:
+    seen, out = {}, []
+    for rank, when, where, text, shown in hits:
         flat = " ".join(text.split())
         if flat not in seen:
-            seen.add(flat)
-            out.append((KINDS[rank], when, where, text))
+            seen[flat] = len(out)
+            out.append((KINDS[rank], when, where, shown))
+        elif HIDDEN in shown:                                # a copy that must be hidden hides the one that is printed
+            out[seen[flat]] = out[seen[flat]][:3] + (shown,)
     return out
 
 
@@ -119,6 +174,7 @@ def snippet(text, words, mask):
     apart = mask(text.replace("\r\n", "\n").replace("\r", "\n"))
     beside = mask(re.sub(r"([:=])[ \t]*\n\s*", r"\1 ", apart))
     clean = mask(" ".join(beside.split()))
+    clean = re.sub(r"(?:%s ?){2,}" % re.escape(HIDDEN), HIDDEN + " ", clean)
     at = clean.lower().find(" ".join(words[0].lower().split()))
     start = max(0, at - WIDTH // 3)
     cut = clean[start:start + WIDTH]

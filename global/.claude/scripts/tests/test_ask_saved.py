@@ -8,9 +8,12 @@ import tempfile
 import unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ask_saved.py")
+AZ = "abcdefghijklmnopqrstuvwxyz"          # markers are letters only: a digit would make the marker itself look like a password
 
 
-class AskSaved(unittest.TestCase):
+class Home(unittest.TestCase):
+    """A throwaway home folder and the script run against it. Holds no tests."""
+
     def setUp(self):
         self.h = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.h)
@@ -29,6 +32,8 @@ class AskSaved(unittest.TestCase):
     def typed(self, *rows):
         self.put(".claude/history.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
 
+
+class AskSaved(Home):
     def test_his_answer_is_found_with_its_date_and_line(self):
         self.put(".claude/state/lanes/jonathan-goal-2026-12-22-answers-1.md", "Head\n\nYes, publish page 48.\n")
         code, out = self.ask("page 48", "publish")
@@ -78,26 +83,96 @@ class AskSaved(unittest.TestCase):
         token = "ghp_" + "a1B2" * 9          # built here so no scanner reads a token in this file
         self.put(".claude/state/lanes/jonathan-goal-2026-12-22.md", "walrus %s\n" % token)
         out = self.ask("walrus")[1]
-        self.assertIn("walrus", out)
+        self.assertIn(".md:1", out)
         self.assertNotIn(token, out)
 
     def test_a_password_line_below_the_first_line_is_masked(self):
         first, later = "hunt" + "er42xq", "correct horse " + "battery staple"    # built here so no scanner reads a password
         for n, (value, end) in enumerate(((first, "\n"), (later, "\n"), (later, "\r"))):
-            text = end.join(["walrus%d login" % n, "password: " + value])
+            text = end.join(["walrus%s login" % AZ[n], "password: " + value])
             self.typed({"display": text, "timestamp": 1797900000000})
-            out = self.ask("walrus%d" % n)[1]
-            self.assertIn("walrus%d login" % n, out)
+            out = self.ask("walrus%s" % AZ[n])[1]
+            self.assertIn("history.jsonl:1", out)
             self.assertNotIn(value, out)
 
     def test_a_value_on_the_line_below_its_label_is_masked(self):
         value = "a1B2" + "c3D4e5F6g7H8"                  # built here so no scanner reads a password
         words = "correct horse " + "battery staple"
         for n, (label, value) in enumerate((("password:", value), ("Authorization: Bearer", value), ("password:", words))):
-            self.typed({"display": "heron%d\n%s\n%s" % (n, label, value), "timestamp": 1797900000000})
-            out = self.ask("heron%d" % n)[1]
-            self.assertIn("heron%d" % n, out)
+            self.typed({"display": "heron%s\n%s\n%s" % (AZ[n], label, value), "timestamp": 1797900000000})
+            out = self.ask("heron%s" % AZ[n])[1]
+            self.assertIn("history.jsonl:1", out)
             self.assertNotIn(value, out)
+
+
+# Made-up passwords, built here so no scanner reads one in this file.
+MIXED = "Blue" + "Heron" + "42"
+BANG = "Tr0ub" + "4dor&3"
+SHORT = "hunt" + "er2"
+DOLLAR = "Pa$$" + "walnut"
+DASHED = "Maple-" + "River-" + "88"
+WORDS = "purple " + "monkey " + "dishwasher"
+ONE = "marmal" + "ade"
+
+
+class PasswordsInPlainSentences(Home):
+    """Jonathan, 23 Dec 2026: "hold until it can't show a password." A line that may hold one is not printed."""
+
+    def check(self, text, value, marker):
+        self.put(".claude/state/lanes/jonathan-goal-2026-12-22.md", text + "\n")
+        code, out = self.ask(marker)
+        self.assertEqual(code, 0, text)                          # still found: he did say something there
+        self.assertIn("jonathan-goal-2026-12-22.md:", out)
+        for part in value.split():
+            self.assertNotIn(part, out, text)
+        self.assertIn("hidden", out)
+
+    def test_a_sentence_that_says_it_is_a_password(self):
+        for n, (text, value) in enumerate((("the wifi password is %s", WORDS), ("the router passphrase is now %s ok", WORDS),
+                                           ("use %s to sign in", WORDS), ("my login is sam and %s", ONE), ("pw %s", ONE),
+                                           ("the PIN is %s", "48" + "21"), ("the gate code is %s", "73" + "915"),
+                                           ("the secret word is %s", ONE), ("get into the router with %s", WORDS),
+                                           ("to unlock it say %s", ONE), ("%s is the code", "48" + "21"), ("%s is our gate code", "73" + "915"),
+                                           ("the recovery phrase is %s", WORDS), ("p/w %s", ONE))):
+            self.check("walrus%s " % AZ[n] + text % value, value, "walrus%s" % AZ[n])
+
+    def test_a_sentence_with_no_hint_but_a_value_shaped_like_a_password(self):
+        for n, value in enumerate((MIXED, BANG, SHORT, DOLLAR, DASHED)):
+            for m, text in enumerate(("I changed it to %s this morning", "just type %s when the router asks", "%s", "it is (%s).")):
+                self.check("heron%s%s\n" % (AZ[n], AZ[m]) + text % value, value, "heron%s%s" % (AZ[n], AZ[m]))
+
+    def test_the_value_on_another_line_than_the_word_password(self):
+        for n, text in enumerate(("the new password is below\n%s", "the new password is below\n\n%s", "%s\nthat one is the password",
+                                  "%s\n\nthat one is the password")):
+            self.check("otter%s\n\n" % AZ[n] + text % WORDS, WORDS, "purple")
+
+    def test_a_paste_sent_with_a_message_about_a_password(self):
+        self.typed({"display": "here is the password [Pasted text #1]", "timestamp": 1797900000000,
+                    "pastedContents": {"1": {"content": "walrus " + WORDS}}})
+        out = self.ask("walrus")[1]
+        self.assertIn("== pasted (1 found", out)
+        self.assertNotIn("monkey", out)
+
+    def test_the_short_message_right_after_one_about_a_password(self):
+        self.typed({"display": "I will send the password next", "timestamp": 1797900000000, "sessionId": "s1"},
+                   {"display": WORDS, "timestamp": 1797900001000, "sessionId": "s1"})
+        out = self.ask("purple")[1]
+        self.assertIn("history.jsonl:2", out)
+        self.assertNotIn("monkey", out)
+
+    def test_searching_for_another_word_on_the_line_does_not_show_it(self):
+        self.check("publish the walrus page, password %s, on Friday" % ONE, ONE, "publish")
+
+    def test_ordinary_answers_are_still_shown(self):
+        lines = ["Yes, merge 614 after PR#496 on 2026-12-23 at 10:45.", "8. 726: yes on the new terms, both faults fixed.",
+                 "Ship Drupal 11.4.15 to NCC-74656 before the 31st.", "Make the 7-day trial obvious, answers-46, page 48.",
+                 "Keep C: over 15GB, v2.1 in ~/repos/hub/rules/jonathan.md by 3:05am.",
+                 "See https://github.com/TortoiseWolfe/Claude_Commandz/pull/614 for ScriptHammer and GitHub."]
+        for n, text in enumerate(lines):
+            self.put(".claude/state/lanes/jonathan-goal-2026-12-22.md", "ibis%s %s\n" % (AZ[n], text))
+            out = self.ask("ibis%s" % AZ[n])[1]
+            self.assertIn(text, out)
+            self.assertNotIn("hidden", out)
 
 
 if __name__ == "__main__":
