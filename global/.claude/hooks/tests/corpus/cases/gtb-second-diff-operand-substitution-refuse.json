@@ -1,0 +1,1 @@
+{"id": "gtb-second-diff-operand-substitution-refuse", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "echo $(diff a.md b.md) $(diff c.md $(cat __HOME__/.claude/settings.json))"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "the second compare of a command has a substitution among its operands", "issue": null}
