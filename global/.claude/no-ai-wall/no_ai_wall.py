@@ -647,6 +647,13 @@ def _is_redirect(tok):
     return _is_op(tok) and ("<" in tok or ">" in tok) and not set(tok) - set("<>&")
 
 
+def _redirect_len(ws, k):
+    """-> how many words the redirect at ws[k] takes (operator and target, 2; with a file number or {fd} in front, 3), or 0 when ws[k] starts none."""
+    if _is_redirect(ws[k]):
+        return 2
+    return 3 if k + 1 < len(ws) and _is_redirect(ws[k + 1]) and re.fullmatch(r"\d+|\{\w+\}", ws[k]) else 0
+
+
 def simple_commands(toks):
     """-> [(words, opens, closes)]: each simple command's words (redirection operators kept), with the subshell parens around it."""
     out, cmd, skip = [], [], False
@@ -990,11 +997,8 @@ class Shell:
     def command(self, words):
         i, clause, lead = 0, False, []
         while i < len(words):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword; a redirect (2>/dev/null, < f) may stand between these, and is moved behind the program
-            if len(words) - i > 2 and _is_redirect(words[i]):
-                lead, i = lead + words[i:i + 2], i + 2
-                continue
-            if len(words) - i > 3 and re.fullmatch(r"\d+|\{\w+\}", words[i]) and _is_redirect(words[i + 1]):  # (a file number or {fd} in front of the operator)
-                lead, i = lead + words[i:i + 3], i + 3
+            if (n := _redirect_len(words, i)) and i + n < len(words):
+                lead, i = lead + words[i:i + n], i + n
                 continue
             if not (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):
                 break
@@ -1026,7 +1030,11 @@ class Shell:
             return None
         prog = os.path.basename(self.word(words[0]) or words[0])
         args = words[1:]
-        plain = [a for a in args if not _is_redirect(a)]
+        plain, k = [], 0  # the operands: a redirect operator, its target and a file number in front of it (2>/dev/null) are not operands; the targets are judged apart from `args` (security review of PR 597)
+        while k < len(args):
+            n = _redirect_len(args, k)
+            plain += [] if n else [args[k]]
+            k += n or 1
         if prog in self.funcs and self.depth <= 3:  # a function defined earlier in this command: its body is read with these words as $1, $2 ...
             v = self.call(prog, plain)
             if v:
@@ -1037,7 +1045,7 @@ class Shell:
                 return ("W4", words[n + 1], h)
             if not self.locked and _is_redirect(w) and ">" in w and (g := (p := self.path(words[n + 1])) and guarded(p)):
                 return ("W8", words[n + 1], g)
-        if (clause or self.may_not_run and prog in ("export", "declare", "local", "readonly", "typeset")) and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
+        if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
             if prog in ("cd", "pushd") and ops and self.risky(ops[0], False):  # may have run: later commands are judged in that folder (a cd to a folder that merely holds one stays unmoved: the kernel lock covers it)
                 self.cwd = self.path(ops[0])
@@ -1065,6 +1073,8 @@ class Shell:
                 if _ASSIGN.match(a):
                     name, val = a.split("=", 1)
                     self.vars[name] = self.word(val)
+                if self.may_not_run and (m := re.match(r"[A-Za-z_]\w*", a)):
+                    self.maybe_lost.add(m.group(0))  # (after && || | &: the value is kept, as a prefix assignment keeps it, but eval does not trust it)
             return None
         if prog in ("for", "read", "select", "mapfile", "readarray", "getopts"):
             for a in plain:
