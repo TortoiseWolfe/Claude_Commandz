@@ -1023,12 +1023,22 @@ def lane_issue_numbers(lane, repo, lanes_dir):
     return found
 
 
+def lane_on_card(lane):
+    """Can this lane count as working on a card or an issue? Jonathan, 21 Dec 2026: "a stopped lane never counts as working on a card". No when its
+    report line 1 is BLOCKED, its window is gone (window False; None means tmux could not be asked), or its run has stopped or ended."""
+    import lane_brief
+    state = str(lane.get("state") or "")
+    if lane.get("window") is False or state in ("no window", "stopped", "done") or re.fullmatch(r"exit\d+", state):
+        return False
+    return lane_brief.line1_reading(str(lane.get("report_line1") or ""))[0] != "BLOCKED"
+
+
 def issue_owners(lanes, repo, lanes_dir=None):
-    """{issue number: lane name} for the lanes working issues of this repo (only a lane in the working group owns anything)."""
+    """{issue number: lane name} for the lanes working issues of this repo (only a lane in the working group that lane_on_card() allows)."""
     lanes_dir = Path.home() / ".claude" / "state" / "lanes" if lanes_dir is None else lanes_dir
     owners = {}
     for lane in lanes or []:
-        if not isinstance(lane, dict) or lane.get("group") != "working":
+        if not isinstance(lane, dict) or lane.get("group") != "working" or not lane_on_card(lane):
             continue
         for number in lane_issue_numbers(lane, repo, lanes_dir):
             owners.setdefault(number, str(lane.get("name") or "a lane"))
@@ -1193,8 +1203,12 @@ WINDOW_PHRASE = re.compile(r"\b(?:production|co-?op|first|next|(?:mon|tues?|wedn
 def held_reason(row):
     """-> (who, why) for a dated row that no new lane may start, else ('', ''). 13 Dec 2026, issue 278: four rows that a lane already owned or
     that wait for a production window filled every free slot, so the ready tickets behind them never reached a lane. An owner other than
-    Jonathan, the hub or Hatch is a lane that already holds the row; the owners that are people stay startable by the hub's own list."""
+    Jonathan, the hub or Hatch is a lane that already holds the row. 21 Dec 2026, issue 410: a row owned by Jonathan or Hatch is held by that
+    person (the next step is theirs, no lane can do it); only the hub's own rows stay startable."""
     owner = str(row.get("owner", "")).strip()
+    if owner.lower() in ("jonathan", "hatch"):
+        name = owner.capitalize()
+        return name, "owned by " + name + ": the next step is theirs, no lane can take it"
     if owner and owner.lower() not in ("jonathan", "hub", "hatch"):
         name = re.sub(r"\s*\([^()]*\)\s*$", "", owner)
         return "lane " + name, "owned by lane " + name
