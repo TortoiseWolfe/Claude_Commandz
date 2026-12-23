@@ -722,6 +722,46 @@ class LogSkips(Base):
                      "2 skipped")
 
 
+class RepoQuietJobs(Base):
+    SH = "TortoiseWolfe/ScriptHammer"
+    NAMES = ("Is a Supabase project configured?", "Does this change need E2E?", "Build the app once for every shard",
+             "Build with band overlay", "Validate Component Structure", "Live auth config matches the repo",
+             "Auth Config Drift result", "Component Structure result", "Conformance result", "Signup Mailer result",
+             "E2E (local) result")
+
+    def run_in(self, repo, names):
+        self.allowfile.write_text("example-org/*\nTortoiseWolfe/ScriptHammer\n")
+        rollup = [job("pytest", 101)] + [job(n, 102 + i) for i, n in enumerate(names)]
+        logs = {"101": PYTEST_OK}
+        logs.update({str(102 + i): "Supabase project configured\n" for i in range(len(names))})
+        return self.go(scenario(pr=pr_json(rollup), logs=logs), "--check", repo=repo)
+
+    def test_scripthammers_own_non_test_jobs_may_be_quiet_there(self):
+        r = self.run_in(self.SH, self.NAMES)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no test summary in: " + ", ".join(self.NAMES), r.stdout)
+
+    def test_the_same_names_are_refused_in_any_other_repo(self):
+        for name in self.NAMES:
+            r = self.run_in(REPO, (name,))
+            self.refused(r, "job %r is green but its log shows no test summary" % name, "email-guard, gitleaks, shell)")
+
+    def test_a_job_that_is_not_listed_is_still_refused_there(self):
+        for name in ("Test", "chromium-gen 1/6", "Conformance result 2"):
+            r = self.run_in(self.SH, (name,))
+            self.refused(r, "job %r is green but its log shows no test summary" % name)
+
+    def test_two_checks_sharing_a_listed_name_are_refused(self):
+        r = self.run_in(self.SH, ("Conformance result", "Conformance result"))
+        self.refused(r, "job 'Conformance result' is green but its log shows no test summary")
+
+    def test_a_skip_in_a_listed_job_still_refuses(self):
+        self.allowfile.write_text("TortoiseWolfe/ScriptHammer\n")
+        rollup = [job("pytest", 101), job("Conformance result", 102)]
+        r = self.go(scenario(pr=pr_json(rollup), logs={"101": PYTEST_OK, "102": "  3 skipped\n"}), "--check", repo=self.SH)
+        self.refused(r, "job 'Conformance result' shows 3 skipped")
+
+
 class Diff(Base):
     def named(self, path, diff=DIFF_OK):
         return self.go(scenario(names=path, diff=diff))
