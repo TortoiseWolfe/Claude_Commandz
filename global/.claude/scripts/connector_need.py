@@ -31,9 +31,11 @@ PRODUCT = (r"(?:(?<![@.\w/-])(?i:gmail)(?!\w|\.com|_)|(?i:google\s+(?:drive|cale
            r"|(?<![@.\w/-])(?i:calendars?)(?![\w/-])|(?i:" + OWNER + r"\s+drive)(?!\w))")
 VERB = (r"(?i:\b(?:read|search|check|open|list|find|look|fetch|pull|get|download|upload|save|saving|stage|create|creating|put|add|copy|move"
         r"|share|sharing|attach|absorb|scan|update|edit|delete|write|writing|draft|redraft|book|schedule|reply|answer|send|sent|triage"
-        r"|label|view|confirm|verify|query|sweep|invite)(?:s|es|d|ed|ing)?\b)")
+        r"|label|view|confirm|verify|query|sweep|invite|use|using|sign(?:s|ed|ing)?[\s-]+in(?:to)?|log(?:s|ged|ging)?[\s-]+in(?:to)?)"
+        r"(?:s|es|d|ed|ing)?\b)")
 SIGNS = [
     # a tool that signs in
+    r"(?<!\w)mcp__claude_ai_(?:Gmail|Google_Calendar|Google_Drive)__\w+",      # a connector tool's full name
     r"(?<![\w.])(?:get_thread|get_message|search_threads|create_draft|update_draft|list_drafts|list_events|search_events|create_event"
     r"|update_event|search_files|read_file_content|download_file_content)\b",
     r"\bgmail_api\.py[\s`]+(?:[a-z]+-[a-z-]+|labels\b|whoami\b)",
@@ -47,8 +49,9 @@ SIGNS = [
     r"(?m:^# *(?i:absorb lane):)",
 ]
 SIGN_RES = [re.compile(s) for s in SIGNS]
-# Where one thought ends. A full stop counts only before a space, so file names and addresses stay whole.
-BOUNDARY = re.compile(r"[.;:!?](?=\s|$)|[,()\[\]\n—]|\bbut\b|\bthen\b")
+# Where one thought ends. A full stop counts only before a space, so file names and addresses stay whole. A "no" or "not" also stops at
+# "until", "unless", "before" and "without first": "do not reply until you have read the Gmail thread" asks for the read.
+BOUNDARY = re.compile(r"[.;:!?](?=\s|$)|[,()\[\]\n—]|(?i:\bbut\b|\bthen\b|\buntil\b|\bunless\b|\bbefore\b|\bwithout\s+first\b)")
 NEGATED = re.compile(r"\b(?:no|not|never|nothing|without|don['’]t|doesn['’]t|cannot|can['’]t|isn['’]t|neither|nor)\b", re.I)
 GONE = re.compile(r"^[^.;\n]{0,20}?\b(?:is|are)\s+not\s+available\b", re.I)
 

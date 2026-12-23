@@ -27,6 +27,11 @@ MENTIONS = [
     "Gmail's forward keeps the original sender.",
     "The C: drive is filling up.",
     "Count how many prompts needed Gmail, Calendar or Drive.",
+    "Do not sign in to Gmail.",
+    "Never call mcp__claude_ai_Gmail__send_message.",
+    "Use no Gmail for this.",
+    "Do not read the Gmail thread until Monday.",
+    "Do not use his calendar.",
 ]
 
 NEEDS = [
@@ -43,6 +48,19 @@ NEEDS = [
     "Send nothing. Then read the Gmail thread.",
     "Do not send anything, read the Gmail thread.",
     "Never change Gmail settings, but search Gmail for the alert.",
+    "Call mcp__claude_ai_Gmail__get_thread on the id.",
+    "Use `mcp__claude_ai_Google_Drive__search_files` first.",
+    "mcp__claude_ai_Google_Calendar__list_events has the date.",
+    "Sign in to Gmail and pull the code.",
+    "Signing into Google Drive is the first step.",
+    "Log in to Gmail.",
+    "Use Gmail to find the receipt.",
+    "Using Google Calendar, pick a slot.",
+    "Do not reply until you have read the Gmail thread.",
+    "Do not start before you check his calendar.",
+    "Don't answer unless you have searched Gmail.",
+    "Do not reply without first reading the Gmail thread.",
+    "Do NOT answer UNTIL you have read the Gmail thread.",
 ]
 
 
