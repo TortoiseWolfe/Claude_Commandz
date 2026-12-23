@@ -436,12 +436,15 @@ export type Mapped =
   | { path: string; kind: 'unresolved'; mountAt: string; source: string; why: string } // a host source that cannot be worked out
   | { path: string; kind: 'uncovered'; why: string } // no mount covers it
 
-// What `command -v` prints can be run only if something takes it: a substitution, a pipe into anything but a plain reader, or a file.
-// `$_` (the last word of the command before) and a variable as a command word can run the shell just looked up, so those count too.
-// Read on the whole command, quoted text included, so a wrapper around the lookup cannot hide the taker.
+// A lookup is let through only on a line made of lookups and programs that run nothing. A wildcard, braces, a backslash or `find -exec` can
+// name a shell in ways this check cannot read, so any other program word holds the lookup as before. Do not add a program that can run another.
+const RUNS_NOTHING = /^(?:(?:cat|cd|echo|false|grep|head|ls|pwd|tail|true|type|uname|wc|which)(?!\S)|(?:timeout\s+\d+[smhd]?\s+)?command\s+(?:-p\s+)?-p?[vV])/
+// Read on the whole command, quoted text included, so a wrapper around the lookup cannot hide anything. A variable, a function or an alias can
+// put the shell behind a harmless-looking word, and a substitution or a file can take what the lookup prints.
 const lookupStaysOnScreen = (command: string): boolean => {
+  if (/\$|\balias\b|\bfunction\b|\(\s*\)/.test(command)) return false
   const text = command.replace(/(?:\d|&)?>\s*\/dev\/null(?![\w./-])|\d?>&\d/g, '')
-  return !/\$\(|`|[<>]\(|>|\$\{?_(?!\w)|(?:^|[;&|\n({!]|\b(?:then|do|else|eval|exec|xargs)\b)\s*["']?\$/.test(text) && !/(?<!\|)\|(?!\|)(?!\s*(?:head|tail|grep|wc|cat)\b)/.test(text)
+  return !/`|[<>]\(|>/.test(text) && text.split(/[;&|\n]+/).map(s => s.trim()).filter(Boolean).every(s => RUNS_NOTHING.test(s))
 }
 
 const newScope = (command: string, env: ScratchEnv): Scope => ({ lookupStays: lookupStaysOnScreen(command), home: env.home ?? '', vars: assignmentsOf(command, env), devices: env.volumeDevices ?? {}, uninspected: env.uninspectedVolumes ?? [] })

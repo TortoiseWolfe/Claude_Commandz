@@ -104,9 +104,10 @@ A search or print command behind `timeout`, `nohup` or `time` (`timeout 30 grep 
 wrapper's options and one plain duration, then `grep`, `echo`, `cat`, `head`, `tail`, `wc` or `printf`); a variable, a quote, another wrapper such as `env`
 or any other command keeps the fail-closed reading, and a real `cmd.exe /c rd /s /q ...` is still held. Tests: the three added to `src/windelete.test.ts`.
 `command -v` and `command -V` only print where a word is, so `command -v clip.exe powershell.exe` is not held (23 Dec: it was, as a delete). `command`
-without one of them runs the shell and holds as before. A lookup also holds as before when something on the line could take what it prints: `$(`, a
-backtick, `<(`, a redirect to a file, a pipe into anything but `head`, `tail`, `grep`, `wc` or `cat`, `$_`, or a variable as a command word
-(`$(command -v powershell.exe) -Command ...`). And the lookup itself must be plain words: a quote, a `#` comment or a variable in it holds.
+without one of them runs the shell and holds as before. The lookup is let through only when every part of the line is a lookup or one of `cat`,
+`cd`, `echo`, `false`, `grep`, `head`, `ls`, `pwd`, `tail`, `true`, `type`, `uname`, `wc` or `which`, none of which runs another program. So a
+shell named by a wildcard, braces, a backslash or `find -exec` beside a lookup holds as before. So does a line with any `$`, a function or alias, a
+backtick, `<(`, or a redirect to a file. And the lookup itself must be plain words: a quote or a `#` comment in it holds.
 An `rm -rf` inside `docker run` or `docker compose run` is read through the container's `-v`, `--volume` and `--mount`
 flags (`src/lib.ts`, `mapRmTargets`). A path under a Docker volume (a named one, an anonymous one, tmpfs) is not a
 host deletion and is not held; the volume's own data is outside this check, so an `rm` of a volume that holds a database

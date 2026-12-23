@@ -335,4 +335,45 @@ describe('command -v only looks a shell up', () => {
       'read PS < <(command -v powershell.exe); "$PS" -Command "Remove-Item $s -Recurse"',
     ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
   })
+
+  // Fresh reader, 23 Dec 2026: each of these really started a stand-in PowerShell with the delete, and the first draft let them run.
+  const del = '-Command "Remove-Item C:/work -Recurse -Force"'
+  const bare = '-Command Remove-Item C:/work -Recurse -Force'
+  const look = 'command -v powershell.exe'
+
+  test('a variable, function or alias beside a lookup still holds', () => {
+    for (const c of [
+      `PS=powershell.exe; ${look} && env "$PS" ${del}`,
+      `PS=powershell.exe; ${look} && timeout 60 "$PS" ${del}`,
+      `PS=powershell.exe; ${look} && nohup "$PS" ${del}`,
+      `PS=powershell.exe; ${look} && X=1 "$PS" ${del}`,
+      `PS=powershell.exe\n${look} || exit 1\ntimeout 60 "$PS" ${del}`,
+      `${look}; bash -c 'env "$0" "$@"' powershell.exe ${del}`,
+      `command() { env "\${@:2}"; }; ${look} ${bare}`,
+      `function command { shift; env "$@"; }\n${look} ${bare}`,
+      `shopt -s expand_aliases\nalias command='env -u'\n${look} ${bare}`,
+      `shopt -s expand_aliases\nalias command=env\n${look} ${bare}`,
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  // The exception is for lines made only of lookups and programs that run nothing, so a shell named in a way the check cannot read holds.
+  test('a shell named by a wildcard, braces, a backslash or find -exec still holds', () => {
+    for (const c of [
+      `${look} && /tmp/bin/powershell.ex? ${del}`,
+      `${look} && /tmp/bin/powershel*.exe ${del}`,
+      `${look} && timeout 60 /tmp/bin/p[o]wershell.exe ${del}`,
+      `${look}; powershell.{exe,} ${del}`,
+      `${look}; power\\shell.exe ${del}`,
+      `${look}; find . -maxdepth 0 -exec powershell.exe ${del} \\;`,
+      `${look}; cat a.txt; (/tmp/bin/powershell.ex? ${del})`,
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  test('a lookup beside plain reading commands is still let through', () => {
+    for (const c of [
+      'cat *.txt; command -v clip.exe powershell.exe',
+      'cd /tmp && ls -la | grep clip; command -v powershell.exe',
+      'uname -a; which clip.exe; command -v powershell.exe || echo none',
+    ]) expect(kinds(c), c).toEqual([])
+  })
 })
