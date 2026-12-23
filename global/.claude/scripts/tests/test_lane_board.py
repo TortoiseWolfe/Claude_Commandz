@@ -509,6 +509,35 @@ class LaneBoardTests(unittest.TestCase):
         index = self.fx["lanes"] / "index.tsv"
         index.write_text(index.read_text() + "\t".join(row) + "\n")
 
+    def test_a_blocked_or_windowless_lane_never_counts_as_working_on_a_card(self):
+        # Jonathan, 21 Dec 2026: "a stopped lane never counts as working on a card"
+        def on_card():
+            lanes = self.lanes()
+            cards, _ = lane_board.collect_cards(now_ts=self.fx["now"], lanes=lanes, cache={})
+            return next(card for card in cards if card["id"] == 2401)["lanes"], {r["name"]: r for r in lanes}
+
+        self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | card 2401 waits on a person")
+        self._add_windowless_lane("nowin-run", "WORKING | card 2401")          # a headless run with a fresh log and no window
+        index = self.fx["lanes"] / "index.tsv"
+        index.write_text("\n".join(l.replace("\tsubscription\t", "\topencode\t") if "nowin-run" in l else l
+                                   for l in index.read_text().splitlines()) + "\n")
+        log = self.fx["lanes"] / "2026-12-07-nowin-run" / "out.log"
+        log.write_text("still going\n")
+        os.utime(log, (self.fx["now"], self.fx["now"]))
+
+        names, rows = on_card()
+        self.assertIn(2401, rows["nowin-blocked"]["cards"])                  # both list the card ...
+        self.assertIn(2401, rows["nowin-run"]["cards"])
+        self.assertEqual(rows["nowin-run"]["group"], "working")              # ... and the run even reads as working
+        self.assertNotIn("nowin-blocked", names)
+        self.assertNotIn("nowin-run", names)
+        self.assertIn("dialog-fixture", names, "a lane with its window and no BLOCKED line still counts")
+
+        report = Path(next(l for l in index.read_text().splitlines() if "\tdialog-fixture\t" in l).split("\t")[6])
+        report.write_text("BLOCKED 9:00 AM | card 2401 waits on a person\n")
+        names, _ = on_card()
+        self.assertNotIn("dialog-fixture", names, "BLOCKED on line 1 takes a lane off the card even with its window open")
+
     def test_a_blocked_lane_with_no_window_is_on_the_board_as_failed_and_other_windowless_lanes_stay_off(self):
         # 11 Dec 2026: coop-deck-weekly-1208 and coop-stalled were BLOCKED, had no tmux window and were missing from the board
         self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | made-up thing it waits for")

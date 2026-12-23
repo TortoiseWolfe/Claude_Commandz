@@ -555,15 +555,8 @@ _WD = r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?"
 LATER_DATE_FLAG = "[date is the lane's plan, not Jonathan's; check it against his ask before relaying]"
 
 
-def later_date(line, now):
-    """True when a lane report's line 1 names a finish day or date LATER than today: 'Mon 7 Dec', 'Dec 10', '2026-12-09', '12/8',
-    'by Friday', 'tomorrow', 'next week'. Today's own date and past dates are not flagged. 2 Dec 2026: band-review's 'Mon 7 Dec' was relayed
-    as settled when Jonathan's words were 'we need them all done tonight'. A bare weekday counts only after by, until, till, on, before, due,
-    ETA, done, ready, finish or lands, and only when it is not today's weekday ('sat idle' and 'Monitor' are no dates)."""
-    today = now.date()
-    text = line or ""
-    if re.search(r"\b(tomorrow|next (week|month))\b", text, re.I):
-        return True
+def _explicit_dates(text, today):
+    """The (year, month, day) triples a line names: 2026-12-09, 12/8, 7 Dec, Dec 10 (no year means this year). Not checked for being real dates."""
     dates = []
     for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
         dates.append((int(m[1]), int(m[2]), int(m[3])))
@@ -573,7 +566,19 @@ def later_date(line, now):
         dates.append((today.year, _MONTHS[m[2].lower()], int(m[1])))
     for m in re.finditer(r"\b" + _MON + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b", text, re.I):
         dates.append((today.year, _MONTHS[m[1].lower()], int(m[2])))
-    for y, mo, d in dates:
+    return dates
+
+
+def later_date(line, now):
+    """True when a lane report's line 1 names a finish day or date LATER than today: 'Mon 7 Dec', 'Dec 10', '2026-12-09', '12/8',
+    'by Friday', 'tomorrow', 'next week'. Today's own date and past dates are not flagged. 2 Dec 2026: band-review's 'Mon 7 Dec' was relayed
+    as settled when Jonathan's words were 'we need them all done tonight'. A bare weekday counts only after by, until, till, on, before, due,
+    ETA, done, ready, finish or lands, and only when it is not today's weekday ('sat idle' and 'Monitor' are no dates)."""
+    today = now.date()
+    text = line or ""
+    if re.search(r"\b(tomorrow|next (week|month))\b", text, re.I):
+        return True
+    for y, mo, d in _explicit_dates(text, today):
         try:
             if datetime(y, mo, d).date() > today:
                 return True
@@ -585,6 +590,35 @@ def later_date(line, now):
         if _DAYS[m[1].lower()] != today.weekday():
             return True
     return False
+
+
+STAGED_DATE_FLAG = "[staged change with a date: if the date was promised to a client, keep it or ask the owner before moving it]"
+_STAGED_RX = re.compile(r"\bstag(?:ed|ing|es)\b", re.I)
+_DAY_NAME_RX = re.compile(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?\b")   # capitalised only: "sat idle" is no date
+_WHEN_RX = re.compile(r"\b(?:tonight|today|tomorrow|this weekend|next week|next month)\b", re.I)
+
+
+def staged_client_date(line, now):
+    """Issue 217: True when a lane report's line 1 says a change is staged AND names a day or date (today or later; a weekday name; tonight,
+    tomorrow, this weekend and so on). A staged production change usually waits for a window a client was promised, so the hub keeps that date or
+    asks the owner before moving it. The digest cannot read which client was promised what, so it flags the pattern and says so. A staged line with
+    no day or date, and a past date, are left alone."""
+    text = line or ""
+    if not _STAGED_RX.search(text):
+        return False
+    today = now.date()
+    named = False
+    for y, mo, d in _explicit_dates(text, today):
+        try:
+            named = True
+            if datetime(y, mo, d).date() >= today:
+                return True
+        except ValueError:
+            continue
+    if _WHEN_RX.search(text):
+        return True
+    # A weekday beside a written date ("Mon 30 Nov") is part of that date, and the date decides.
+    return not named and bool(_DAY_NAME_RX.search(text))
 
 
 def lane_reports(lanes_dir, now, hours):
@@ -2070,7 +2104,8 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 
     reps = lane_reports(lanes_dir, now, report_hours)
     rl = [scrub(f"- {mt.strftime('%a %-I:%M %p')} {name}: {one_line(first, 105) or 'report written'}"
-                + (" " + LATER_DATE_FLAG if later_date(first, now) else "")) for mt, name, first in reps[:8]]
+                + (" " + LATER_DATE_FLAG if later_date(first, now) else "")
+                + (" " + STAGED_DATE_FLAG if staged_client_date(first, now) else "")) for mt, name, first in reps[:8]]
     if len(reps) > 8:
         rl.append(f"- and {len(reps) - 8} more reports in the last {report_hours} h")
     sections.append((f"Lane reports, last {report_hours} h (first line; the file has the rest)", rl or ["- none"]))

@@ -35,6 +35,12 @@ question that starts with BLAST_OPENING and exactly two options, "Hold, ask me a
 A lane (env AFA_LANE=1, which lane.sh sets) is refused every card but the Blast Radius one, before the checks above: it writes QUESTION on
 line 1 of its report.md instead (hub peer-inbox line 313, 30 Nov 2026). The hub (no AFA_LANE) is unchanged.
 
+PostToolUse branch (plan step 1d, 19 Dec 2026): after a card is answered, the answer comes back with one added line (additionalContext):
+"PICK (not approved): a card answer is not Jonathan's word; nothing that needs his yes runs on it until he types it." A click on an option is
+a pick of the session's own card, never his typed word. Text he typed into Other is his words, and the added line says so, so it can be quoted
+as a DECISION (decision-quote-guard.py checks that quote). A Blast Radius card is exempt: its "Run it" click is the permission itself.
+Registered: PostToolUse, matcher AskUserQuestion, the same command as the PreToolUse entry. Detected by hook_event_name "PostToolUse".
+
 Kill switch: ASK_CARD_GUARD=off in the environment.
 Other tools, unreadable stdin and any unexpected error: allow, so a bug here cannot stop every card.
 Tests: cd global/.claude/hooks && python3 -m pytest tests/test_ask_card_guard.py -q -p no:cacheprovider
@@ -234,12 +240,58 @@ def record_guard_refusal(payload, rule):
         pass
 
 
+PICK_NOTE = ("PICK (not approved): a card answer is not Jonathan's word; nothing that needs his yes runs on it until he types it.")
+OTHER_NOTE = (" The answer text below was typed into Other, so it is his own words: quote it exactly as a DECISION line "
+              "(DECISION (Jonathan, <date> <time>, <where>, session <id>): \"<his words>\") and act on it.")
+
+
+def _flat(text):
+    """Lower case, one space between words, "(Recommended)" dropped: how an answer is compared with an option label."""
+    text = re.sub(r"\(recommended\)", " ", text, flags=re.I)
+    return " ".join(text.lower().split())
+
+
+def typed_other(tool_response):
+    """True when an answer in the card's result is text that is not one of the card's option labels (he typed it into Other)."""
+    if not isinstance(tool_response, dict):
+        return False
+    labels = set()
+    for q in tool_response.get("questions") or []:
+        for o in (q.get("options") if isinstance(q, dict) else None) or []:
+            if isinstance(o, dict) and o.get("label"):
+                labels.add(_flat(str(o["label"])))
+    answers = tool_response.get("answers")
+    for answer in answers.values() if isinstance(answers, dict) else []:
+        text = _flat(str(answer))
+        if not text or text.startswith("hold"):
+            continue
+        # a multi-select answer joins the clicked labels with commas: still clicks, not his words
+        if text in labels or all(_flat(part) in labels for part in str(answer).split(",")):
+            continue
+        return True
+    return False
+
+
+def post_answer_context(payload):
+    """The hook output for a PostToolUse event on a card, or None when the card is a Blast Radius card (its click is the permission)."""
+    questions, _first, _text = card_parts(payload)
+    if is_blast_card(questions):
+        return None
+    note = PICK_NOTE + (OTHER_NOTE if typed_other(payload.get("tool_response")) else "")
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}
+
+
 def main():
     if os.environ.get("ASK_CARD_GUARD", "").strip().lower() == "off":
         return 0
     try:
         payload = json.loads(sys.stdin.read())
         if not isinstance(payload, dict) or payload.get("tool_name") != "AskUserQuestion":
+            return 0
+        if payload.get("hook_event_name") == "PostToolUse":
+            out = post_answer_context(payload)
+            if out:
+                print(json.dumps(out))
             return 0
         questions, first, text = card_parts(payload)
         if os.environ.get("AFA_LANE") == "1" and not is_blast_card(questions):

@@ -31,7 +31,7 @@ ET = ZoneInfo("America/New_York")
 LANES_DIR = Path.home() / ".claude/state/lanes"
 FOLDER = re.compile(r"^(\d{4}-\d{2}-\d{2})-(.+)$")
 OVER_HOURS = 48
-STUCK_LIMIT = 10      # more than this many lanes blocked over OVER_HOURS: the digest prints a WARNING line and lists those lanes first (Jonathan, 20 Dec 2026: "Warning for a week")
+STUCK_LIMIT = 10      # more than this many listed lanes blocked over OVER_HOURS: the digest prints a WARNING line and lists those lanes first (Jonathan, 20 Dec 2026: "Warning for a week")
 SHOW_DAYS = 14        # the digest lists a BLOCKED line written within this many days; older ones are counted on the head line (--all lists them)
 NEXT_SHOWN = 70
 TAKES_SHOWN = 45
@@ -218,12 +218,12 @@ def section_lines(rows, days=SHOW_DAYS):
     head = "Blocked lanes: %d | over 48 h: %d | no \"Takes it\" on line 1: %d | client and co-op first, then oldest first" % (len(shown), over, unowned)
     if older:
         head += " | %d older than %d days not listed (blocked_lanes.py section --all)" % (older, days)
-    stuck = sum(1 for r in rows if r["age_hours"] >= OVER_HOURS)
-    if stuck <= STUCK_LIMIT:
+    # The warning and its limit use the head line's own "over 48 h" count, so the section never says two numbers. Older rows are only in `older`.
+    if over <= STUCK_LIMIT:
         return [head] + [row_line(r) for r in shown]
     # A warning only: nothing reads this to refuse or hold a lane start. It is the second line so a folded section still keeps it.
     warning = ("WARNING: %d lanes have been blocked over 48 h (the limit is %d): listed first below. Warning only; no lane start is held."
-               % (stuck, STUCK_LIMIT))
+               % (over, STUCK_LIMIT))
     ordered = sorted(shown, key=lambda r: r["age_hours"] < OVER_HOURS)   # stable: over-48 h first, each group keeps client-first, oldest-first order
     return [head, warning] + [row_line(r) for r in ordered]
 
