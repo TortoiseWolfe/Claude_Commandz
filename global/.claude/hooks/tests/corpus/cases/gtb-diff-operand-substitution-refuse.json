@@ -1,0 +1,1 @@
+{"id": "gtb-diff-operand-substitution-refuse", "source": "guard-328 item 3", "tool": "Bash", "tool_input": {"command": "n=$(diff a.md $(cat __HOME__/.claude/settings.json) | wc -l); echo $n"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "refuse", "why": "a substitution among the compare's own operands stays refused", "issue": null}

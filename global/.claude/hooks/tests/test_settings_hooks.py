@@ -213,6 +213,12 @@ class SettingsHookTests(unittest.TestCase):
         self.assertTrue((HOOKS_DIR / "ask-card-guard.py").exists(), "no copy of ask-card-guard.py")
         self.assertTrue((HOOKS_DIR / "unverified-pending.py").exists(), "ask-card-guard.py loads unverified-pending.py")
 
+    def test_no_cards_guard_runs_before_every_question_card(self):
+        # Jonathan, 19 Dec 2026: "The hub window on NX-01 stops showing me question cards". With no entry here the hook
+        # file alone refuses nothing, so the rule is off on a machine restored from this repo.
+        self.assertIn(("AskUserQuestion", "python3 -I ~/.claude/hooks/no-cards-guard.py"), commands("PreToolUse"))
+        self.assertTrue((HOOKS_DIR / "no-cards-guard.py").exists(), "no copy of no-cards-guard.py")
+
     def test_bare_reference_runs_at_the_end_of_every_turn(self):
         # A reply that names a pull request, issue or card by number alone, or hides its address in a code
         # block, is caught when the turn ends, before the owner has to ask what the number means.
@@ -262,6 +268,22 @@ class SettingsHookTests(unittest.TestCase):
         # repo alone would have brought the machine back with no wall.
         self.assertIn((None, "python3 -I ~/.claude/no-ai-wall/no-ai-wall-guard.py"), commands("PreToolUse"))
         self.assertTrue((HOOKS_DIR.parent / "no-ai-wall" / "no-ai-wall-guard.py").exists())
+
+    def test_the_decision_quote_guard_watches_writes_and_shell_calls_and_the_end_of_every_turn(self):
+        # A decision of Jonathan's is recorded only as his typed words (plan step 4a, 19 Dec 2026). The guard must see every
+        # Write, Edit, MultiEdit and Bash call and every turn's end (a heredoc write is caught there), and it loads decision_quotes.py.
+        command = "python3 -I ~/.claude/hooks/decision-quote-guard.py"
+        matched = [m for m, c in commands("PreToolUse") if c == command]
+        self.assertEqual(len(matched), 1)
+        for tool in ("Write", "Edit", "MultiEdit", "Bash"):
+            self.assertIn(tool, matched[0].split("|"))
+        self.assertIn(command, [c for _, c in commands("Stop")])
+        self.assertTrue((HOOKS_DIR / "decision-quote-guard.py").exists(), "no copy of decision-quote-guard.py")
+        self.assertTrue((HOOKS_DIR.parent / "scripts" / "decision_quotes.py").exists(), "decision-quote-guard.py loads decision_quotes.py")
+
+    def test_an_answered_card_comes_back_with_the_pick_note(self):
+        # Plan step 1d: ask-card-guard.py also runs after AskUserQuestion and adds "PICK (not approved)" to the answer.
+        self.assertIn(("AskUserQuestion", "python3 -I ~/.claude/hooks/ask-card-guard.py"), commands("PostToolUse"))
 
     def test_nextcloud_guard_runs_before_every_shell_call(self):
         # Like the private inbox watcher, this guard's own file stays out of this public repo, so only its entry
