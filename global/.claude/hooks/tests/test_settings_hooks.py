@@ -269,6 +269,22 @@ class SettingsHookTests(unittest.TestCase):
         self.assertIn((None, "python3 -I ~/.claude/no-ai-wall/no-ai-wall-guard.py"), commands("PreToolUse"))
         self.assertTrue((HOOKS_DIR.parent / "no-ai-wall" / "no-ai-wall-guard.py").exists())
 
+    def test_the_decision_quote_guard_watches_writes_and_shell_calls_and_the_end_of_every_turn(self):
+        # A decision of Jonathan's is recorded only as his typed words (plan step 4a, 19 Dec 2026). The guard must see every
+        # Write, Edit, MultiEdit and Bash call and every turn's end (a heredoc write is caught there), and it loads decision_quotes.py.
+        command = "python3 -I ~/.claude/hooks/decision-quote-guard.py"
+        matched = [m for m, c in commands("PreToolUse") if c == command]
+        self.assertEqual(len(matched), 1)
+        for tool in ("Write", "Edit", "MultiEdit", "Bash"):
+            self.assertIn(tool, matched[0].split("|"))
+        self.assertIn(command, [c for _, c in commands("Stop")])
+        self.assertTrue((HOOKS_DIR / "decision-quote-guard.py").exists(), "no copy of decision-quote-guard.py")
+        self.assertTrue((HOOKS_DIR.parent / "scripts" / "decision_quotes.py").exists(), "decision-quote-guard.py loads decision_quotes.py")
+
+    def test_an_answered_card_comes_back_with_the_pick_note(self):
+        # Plan step 1d: ask-card-guard.py also runs after AskUserQuestion and adds "PICK (not approved)" to the answer.
+        self.assertIn(("AskUserQuestion", "python3 -I ~/.claude/hooks/ask-card-guard.py"), commands("PostToolUse"))
+
     def test_nextcloud_guard_runs_before_every_shell_call(self):
         # Like the private inbox watcher, this guard's own file stays out of this public repo, so only its entry
         # is checked. With the entry in place and the file missing every Bash call is refused, so a restore copies
