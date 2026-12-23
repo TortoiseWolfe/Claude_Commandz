@@ -99,7 +99,7 @@ REFUSED = [
     "ag x /", "ag -G '*.py' x /", "ag -g py /", "ack x /", "ack -f /", "ag x ~",
     "du /", "du -sh ~", "du -d 1 /", "du -h --max-depth=1 /", "ncdu /", "gdu /mnt/c", "dust /",
     "find />/dev/null", "find /</dev/null", "find /&>/dev/null", "rg x />/dev/null 2>&1", "find ${X:-/}", "find ${X-/}", "find ${X:=/mnt}",
-    "F=find; $F /", "$(echo find) /", "S=; $S find /", "S=; $S $S rg x ~", "cd /mnt && cd /tmp && cd - && find .", "cd {home} && cd src && cd - && rg x",
+    "F=find; $F /", "$(echo find) /", "S=; $S find /", "S=; $S $S rg x ~", "S=; $S $S $S $S $S $S find /", "cd /mnt && cd /tmp && cd - && find .", "cd {home} && cd src && cd - && rg x",
     "tree -h /", "tree -ah ~", "ionice -t find /", "ionice --ignore find /", "ionice -t -c3 find /", "sudo -R /srv find /",
     "sudo --chroot /srv find /",
     "ls -R /", "ls -lR ~", "ls --recursive /", "ls -R /mnt", "ls -aR {home}", "tree /", "tree -a ~", "tree -L 2 /", "eza -R /",
