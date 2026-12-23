@@ -632,16 +632,38 @@ def strip_heredocs(text):
     return "\n".join(out)
 
 
-_QUOTED_REDIRECT = re.compile(r"""'([<>&]+)'|"([<>&]+)"|\\([<>])""")  # a < or > the shell reads as a plain word (quoted or escaped)
 _FD_TOUCHING = re.compile(r"(?<![^\s;&|(){}])(\d+|\{\w+\})(?=[<>])")  # a file number or {fd} that touches the operator after it (2>f), as against `shift 2 >f`
+
+
+def _mark_quoted_operators(s):
+    """-> s with a \\x01 put after a quoted word made only of operator characters ('<', "|", \\> ), found by a left-to-right walk that follows the quotes as the shell does."""
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            out.append("'" + s[i + 1] + "\x01'" if s[i + 1] in "<>&|" else s[i:i + 2])
+            i += 2
+        elif c in "'\"":
+            j = i + 1
+            while j < len(s) and s[j] != c:
+                j += 2 if c == '"' and s[j] == "\\" else 1
+            if j >= len(s):
+                out.append(s[i:])
+                break
+            out.append(s[i:j] + "\x01" + c if j > i + 1 and not set(s[i + 1:j]) - set("<>&|;()") else s[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def tokens(text):
     """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides).
     A quoted or escaped < or > comes back with a \\x01 after it, so it is a word and not an operator; a file number that touches its operator
     comes back with a \\x00 after it (security review of PR 597)."""
-    raw = strip_heredocs(str(text)).replace("\\\n", "")
-    raw = _FD_TOUCHING.sub(lambda m: m.group(1) + "\x00", _QUOTED_REDIRECT.sub(lambda m: "'" + "".join(g for g in m.groups() if g) + "\x01'", raw))
+    raw = strip_heredocs(str(text).replace("\x00", "").replace("\x01", "")).replace("\\\n", "")  # (the markers are ours: text read again, such as eval's, never carries one in)
+    raw = _FD_TOUCHING.sub(lambda m: m.group(1) + "\x00", _mark_quoted_operators(raw))
     lx = shlex.shlex(raw, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
     out = list(lx)
