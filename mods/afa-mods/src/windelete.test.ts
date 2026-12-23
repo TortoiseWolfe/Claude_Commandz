@@ -325,6 +325,13 @@ describe('command -v only looks a shell up', () => {
       '(command -v powershell.exe) | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
       'command -v powershell.exe | head -1 | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
       '{ command -v powershell.exe; } | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      // the splitter does not know comments, so a quote in one glues the next line onto the lookup
+      'command -v powershell.exe # don\'t\npowershell.exe -Command "Remove-Item $s -Recurse" #\'',
+      // `$_` is the last word of the command before, and a variable as the command word can be the shell just looked up
+      'command -v powershell.exe; $_ -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe; "${_}" -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe && eval "$_ -c x"',
+      'command -v powershell.exe; $PS -Command "Remove-Item $s -Recurse"',
       'read PS < <(command -v powershell.exe); "$PS" -Command "Remove-Item $s -Recurse"',
     ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
   })

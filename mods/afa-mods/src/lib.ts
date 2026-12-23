@@ -437,10 +437,11 @@ export type Mapped =
   | { path: string; kind: 'uncovered'; why: string } // no mount covers it
 
 // What `command -v` prints can be run only if something takes it: a substitution, a pipe into anything but a plain reader, or a file.
+// `$_` (the last word of the command before) and a variable as a command word can run the shell just looked up, so those count too.
 // Read on the whole command, quoted text included, so a wrapper around the lookup cannot hide the taker.
 const lookupStaysOnScreen = (command: string): boolean => {
   const text = command.replace(/(?:\d|&)?>\s*\/dev\/null(?![\w./-])|\d?>&\d/g, '')
-  return !/\$\(|`|[<>]\(|>/.test(text) && !/(?<!\|)\|(?!\|)(?!\s*(?:head|tail|grep|wc|cat)\b)/.test(text)
+  return !/\$\(|`|[<>]\(|>|\$\{?_(?!\w)|(?:^|[;&|\n({!]|\b(?:then|do|else|eval|exec|xargs)\b)\s*["']?\$/.test(text) && !/(?<!\|)\|(?!\|)(?!\s*(?:head|tail|grep|wc|cat)\b)/.test(text)
 }
 
 const newScope = (command: string, env: ScratchEnv): Scope => ({ lookupStays: lookupStaysOnScreen(command), home: env.home ?? '', vars: assignmentsOf(command, env), devices: env.volumeDevices ?? {}, uninspected: env.uninspectedVolumes ?? [] })
@@ -1289,9 +1290,13 @@ function winScratch(t: WinTok): boolean {
 
 // The targets of a held recursive delete in one segment, or undefined when there is none or every target is scratch.
 // `raw` is the segment before `strip` took a leading `command` off it: a lookup can only be told apart there.
+// A segment that is nothing but plain words (redirects to /dev/null apart; `2>&1` is cut at its "&" and leaves `2>`). A quote, `#` or
+// line break means the splitter may have glued something else on: it does not know comments.
+const isPlainWords = (raw: string): boolean => /^[\w./:+= \t-]*$/.test(raw.replace(/\d?>\s*\/dev\/null(?![\w./-])/g, '').replace(/\d?>\s*$/, ''))
+
 // `lookups` is true only when nothing on the line can take what a lookup prints.
 export function windowsDeleteHold(seg: string, raw = seg, lookups = false): string[] | undefined {
-  if (lookups && winLauncher(raw, true) === 'lookup') return undefined
+  if (lookups && isPlainWords(raw) && winLauncher(raw, true) === 'lookup') return undefined
   const shell = winLauncher(seg)
   if (!shell || shell === 'lookup') return undefined
   const found = winDeletes(seg, false, 0, shell)
