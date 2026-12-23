@@ -45,11 +45,15 @@ if [ "${1:-}" = "--inner" ]; then
   gate 0 "$PWD" "$@"   # folders only: lane.sh has already read the prompt, and its launch line repeats the fleet's own rules
   # A headless session gets a dollar limit: what is left of today's cap, held for this process so no other start gets it too.
   # Claude Code has the limit in print mode only, so an interactive session still has none.
+  # claude also runs print mode, with no -p, when its output is not a terminal, and takes -p inside a cluster such as -vcp.
   headless=0
+  [ -t 1 ] || headless=1
   for a in "$@"; do
     case "$a" in
-      -p|--print|-[a-z]p|-p[a-z]) headless=1 ;;
       --max-budget-usd|--max-budget-usd=*) refuse "the dollar limit comes from the daily cap, not from --max-budget-usd" ;;
+      --print|--print=*) headless=1 ;;
+      --*) ;;
+      -p*|-[a-zA-Z]*p*) headless=1 ;;
     esac
   done
   if [ "$headless" = 1 ]; then

@@ -275,10 +275,21 @@ class Gate(unittest.TestCase):
             r = subprocess.run(["bash", worker, "--inner", self.work, *args], env=env, capture_output=True, text=True, timeout=60)
             return r.returncode, r.stdout + r.stderr
 
-        self.assertEqual(run("Count."), (0, "Count. "), "an interactive session has no limit to give")
-        for flag in ("-p", "--print"):
-            code, out = run(flag, "Count.")
-            self.assertEqual((code, out), (0, "--max-budget-usd 7.69 %s Count. " % flag))
+        def on_a_terminal(*args):
+            master, slave = os.openpty()
+            try:
+                subprocess.run(["bash", worker, "--inner", self.work, *args], env=env, stdin=slave, stdout=slave, stderr=slave,
+                               check=True, timeout=60)
+                return os.read(master, 4096).decode()
+            finally:
+                os.close(slave)
+                os.close(master)
+
+        self.assertEqual(on_a_terminal("Count."), "Count. ", "an interactive session has no limit to give")
+        self.assertEqual(on_a_terminal("--permission-mode", "plan"), "--permission-mode plan ")
+        for flag in ("-p", "--print", "-vcp"):
+            self.assertEqual(on_a_terminal(flag, "Count."), "--max-budget-usd 7.69 %s Count. " % flag)
+        self.assertEqual(run("Count."), (0, "--max-budget-usd 7.69 Count. "), "output into a pipe is a headless run")
         for own in (("-p", "--max-budget-usd", "500", "x"), ("-p", "--max-budget-usd=500", "x")):
             code, out = run(*own)
             self.assertEqual(code, 1, own)
