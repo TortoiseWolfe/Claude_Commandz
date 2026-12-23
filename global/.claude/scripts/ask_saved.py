@@ -7,7 +7,8 @@ Use when: a session is about to ask Jonathan a question, or needs the words of a
 
 Searches, on this machine only:
   answers   ~/.claude/state/lanes/jonathan-goal-*.md   his answers, saved by the hub
-  typed     ~/.claude/history.jsonl                    what was typed or pasted into a session (lane launch lines left out)
+  typed     ~/.claude/history.jsonl                    what was typed into a session (lane launch lines left out)
+  pasted    the same file, each paste on its own       may be someone else's words (hub, client, web page), never an approval
   handoff   ~/.claude/state/hub-handoff*.md            the hub's own notes, NOT his words
 
 Newest first inside each group. A hit is a place to read, never an approval by itself: a decision is his exact words with the date,
@@ -25,7 +26,8 @@ import time
 WIDTH = 320
 LAUNCH = "Your task is in "                                  # lane.sh types this into a lane; it is not Jonathan
 DATE = re.compile(r"20\d\d-\d\d-\d\d(?:-\d{4})?")
-KINDS = ("answers", "typed", "handoff")
+KINDS = ("answers", "typed", "pasted", "handoff")
+NOTE = {"pasted": ": may be someone else's words, never an approval", "handoff": ": the hub's notes, not his words"}
 
 
 def scrubber():
@@ -72,14 +74,15 @@ def from_history(path):
     for line, raw in enumerate(read(path).split("\n"), 1):
         try:
             row = json.loads(raw)
-            said = str(row.get("display", ""))
+            said = [("typed", str(row.get("display", "")))]
             pasted = row.get("pastedContents") or {}
-            said = "\n".join([said] + [str(v.get("content", "")) for v in pasted.values() if isinstance(v, dict)])
+            said += [("pasted", str(v.get("content", ""))) for v in pasted.values() if isinstance(v, dict)]
             when = time.strftime("%Y-%m-%d-%H%M", time.localtime(row["timestamp"] / 1000))
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
             continue
-        if not said.startswith(LAUNCH):
-            yield "typed", when, "%s:%d" % (path, line), said
+        for kind, text in said:
+            if not text.startswith(LAUNCH):
+                yield kind, when, "%s:%d" % (path, line), text
 
 
 def passages(home):
@@ -94,23 +97,24 @@ def search(home, words):
     wanted = [" ".join(w.lower().split()) for w in words]
     hits = []
     for kind, when, where, text in passages(home):
-        flat = " ".join(text.split())
-        low = flat.lower()
+        low = " ".join(text.split()).lower()
         if all(w in low for w in wanted):
-            hits.append((KINDS.index(kind), when, where, flat))
+            hits.append((KINDS.index(kind), when, where, text))
     hits.sort(key=lambda h: h[1], reverse=True)
     hits.sort(key=lambda h: h[0])
     seen, out = set(), []
-    for rank, when, where, flat in hits:
+    for rank, when, where, text in hits:
+        flat = " ".join(text.split())
         if flat not in seen:
             seen.add(flat)
-            out.append((KINDS[rank], when, where, flat))
+            out.append((KINDS[rank], when, where, text))
     return out
 
 
-def snippet(flat, words, mask):
-    """About WIDTH characters around the first word. The whole passage is masked first, so a cut can never leave half a secret."""
-    clean = mask(flat)
+def snippet(text, words, mask):
+    """About WIDTH characters around the first word, on one line. The whole passage is masked first, with its lines still apart
+    (the masker reads "password:" at the start of a line), so neither the joining nor a cut can leave a secret showing."""
+    clean = " ".join(mask(text.replace("\r\n", "\n").replace("\r", "\n")).split())
     at = clean.lower().find(" ".join(words[0].lower().split()))
     start = max(0, at - WIDTH // 3)
     cut = clean[start:start + WIDTH]
@@ -131,10 +135,9 @@ def main(argv=None):
         group = [h for h in hits if h[0] == kind]
         if not group:
             continue
-        print("== %s (%d found, %d shown)%s" % (kind, len(group), min(len(group), args.max),
-                                                ": the hub's notes, not his words" if kind == "handoff" else ""))
-        for _, when, where, flat in group[:args.max]:
-            print("%s  %s\n  %s" % (when, where, snippet(flat, args.words, lambda t: hide.scrub_text(t, needles=needles)[0])))
+        print("== %s (%d found, %d shown)%s" % (kind, len(group), min(len(group), args.max), NOTE.get(kind, "")))
+        for _, when, where, text in group[:args.max]:
+            print("%s  %s\n  %s" % (when, where, snippet(text, args.words, lambda t: hide.scrub_text(t, needles=needles)[0])))
     if not hits:
         print("no saved passage holds all of: %s (try fewer words; this does not prove he never answered)" % ", ".join(args.words))
     return 0 if hits else 1

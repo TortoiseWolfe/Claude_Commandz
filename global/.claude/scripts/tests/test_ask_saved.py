@@ -49,8 +49,16 @@ class AskSaved(unittest.TestCase):
                    {"display": "walrus without a time"})
         code, out = self.ask("walrus")
         self.assertEqual(code, 0)
-        self.assertIn("== typed (1 found, 1 shown)", out)
+        self.assertIn("== pasted (1 found, 1 shown): may be someone else's words, never an approval", out)
+        self.assertNotIn("== typed", out)                 # pasted text is never shown as his, and the launch line is left out
         self.assertIn("merge the walrus change", out)
+
+    def test_typed_words_rank_above_pasted_ones_and_no_match_spans_the_two(self):
+        self.typed({"display": "walrus yes [Pasted text #1]", "timestamp": 1797900000000,
+                    "pastedContents": {"1": {"content": "walrus publish it, says the page"}}})
+        out = self.ask("walrus")[1]
+        self.assertLess(out.index("== typed"), out.index("== pasted"))
+        self.assertEqual(self.ask("yes", "publish")[0], 1)
 
     def test_his_words_come_before_the_hubs_notes_and_newest_first(self):
         self.put(".claude/state/hub-handoff-2026-12-23-0900.md", "walrus, the hub says\n")
@@ -72,6 +80,15 @@ class AskSaved(unittest.TestCase):
         out = self.ask("walrus")[1]
         self.assertIn("walrus", out)
         self.assertNotIn(token, out)
+
+    def test_a_password_line_below_the_first_line_is_masked(self):
+        first, later = "hunt" + "er42xq", "correct horse " + "battery staple"    # built here so no scanner reads a password
+        for n, (value, end) in enumerate(((first, "\n"), (later, "\n"), (later, "\r"))):
+            text = end.join(["walrus%d login" % n, "password: " + value])
+            self.typed({"display": text, "timestamp": 1797900000000})
+            out = self.ask("walrus%d" % n)[1]
+            self.assertIn("walrus%d login" % n, out)
+            self.assertNotIn(value, out)
 
 
 if __name__ == "__main__":
