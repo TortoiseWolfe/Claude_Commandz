@@ -807,7 +807,7 @@ def xargs_command(words):
             hits = [o for o in _XARGS_OPTS if o.startswith(name)]
             name = name if name in _XARGS_OPTS or len(hits) != 1 else hits[0]  # (getopt_long takes an unambiguous prefix: --arg is --arg-file and takes the next word)
             if name == "--replace":
-                repl = val or "{}"
+                repl = _unmarked(val) or "{}"
             elif name in _XARGS_LONG and not eq and words:
                 words = words[1:]
         else:
@@ -817,7 +817,7 @@ def xargs_command(words):
                     if not val and ch != "i" and words:
                         val, words = words[0], words[1:]
                     if ch in "Ii":
-                        repl = val or "{}"
+                        repl = _unmarked(val) or "{}"
                     break
     return words, repl
 
@@ -837,6 +837,7 @@ class Shell:
 
     # -- words to paths --
     def word(self, w):
+        w = _unmarked(w)  # (a mark means "this & or ; was quoted": the name of a file or folder never carries it)
         if "`" in w:
             return None
         if w == "~" or w.startswith("~/"):
@@ -1241,7 +1242,7 @@ class Shell:
                 known_lost.append(name)  # a variable this reader saw set to a value it could not compute (c=$(cat /tmp/p)): its words can be anything (security review of PR 597)
             return val if val is not None else m.group(0)
         known_lost = []
-        text = _VAR.sub(sub, text)
+        text = _unmarked(_VAR.sub(sub, text))  # (a positional word set from a quoted && carries a mark too)
         lost = bool(known_lost) or bool(re.search(r"\$\{(?![A-Za-z_]\w*\}|\d+\}|[@*#]\})", text))  # (a ${c:-x} or ${!c} form this reader does not evaluate)
         for m in re.finditer(r"\$\(|`", text):  # a command substitution anywhere in the text: its output is words eval reads, so only a setup program's is let through
             # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
@@ -1329,7 +1330,7 @@ class Shell:
     def sed_script(self, plain, via=None):
         """Issue 52. W4 for an r or R file that is listed; W8 (until the kernel lock stands in) for a w or W file that is guarded, for an e command,
         and for a script read from stdin, which cannot be read here. A script file that exists is read like an inline script."""
-        texts, files = sed_scripts(plain)
+        texts, files = sed_scripts([_unmarked(a) for a in plain])
         if via is not None and not self.locked and (not texts and not files or "" in texts or "" in files or (via and any(via in t for t in texts + files)) or self.fed_options):
             return ("W8", "xargs sed", None)  # xargs hands sed its script (or its -f file) on the words it reads, which cannot be read here
         if not self.locked and any(_positional_lost(m.group(1) or m.group(2), self.vars) for t in texts + files for m in _VAR.finditer(t)):
