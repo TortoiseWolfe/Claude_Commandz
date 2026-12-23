@@ -225,3 +225,13 @@ def test_a_table_entry_is_hidden_when_either_of_its_two_names_is_listed(home, li
     got = found(home)
     assert "Table" not in texts(got)
     assert any(n.startswith("1 graph entries") for n in got["not_searched"])
+
+
+@pytest.mark.parametrize("gap", ["\f\f", "\v\v", "\x1c\x1c", "\x85\x85", "\u2028\u2028", "\n\u00a0\n"])
+def test_an_odd_character_does_not_end_a_quote(home, gap):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"board_repo": "example/board"}))
+    put(home / ".claude/state/question-search/board.jsonl",
+        comment(1, "> first%sSpoof copy: keep the 3-minute teaser link.\r\n\r\nOwn copy: the 3-minute teaser link goes." % gap))
+    got = found(home, PATH="/nonexistent")
+    assert "Own copy" in texts(got)
+    assert "Spoof copy" not in json.dumps(got)

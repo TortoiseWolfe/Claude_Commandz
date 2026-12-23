@@ -248,8 +248,9 @@ def real_sources(source, roots):
 def unquoted(body):
     """(line number, line) for a comment's own lines. A quote, and the lines that run on from it, may be anyone's words."""
     quoting = False
-    for n, line in enumerate(body.splitlines(), 1):
-        quoting = bool(line.strip()) and (quoting or line.lstrip().startswith(">"))
+    # only Markdown's own line endings and blanks: splitlines() and strip() also act on form feeds and odd spaces, which would end a quote
+    for n, line in enumerate(re.split(r"\r\n|\n|\r", body), 1):
+        quoting = bool(line.strip(" \t")) and (quoting or line.lstrip(" \t").startswith(">"))
         if not quoting:
             yield n, line
 
