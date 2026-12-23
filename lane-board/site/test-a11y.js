@@ -50,6 +50,20 @@ async function routeFixtures(page, emptyPage) {
   });
 }
 
+// The board asks for system-ui, which is a different font on every machine, and the gauge readouts and labels sit on drawn
+// dials, so whether a glyph lands on a tick or a gold patch depends on the font: the same page passed on one machine and failed
+// in CI. Pin one font for the whole run (DejaVu Sans: package fonts-dejavu-core, installed by the CI job) and refuse to run
+// without it, so every machine measures the same picture and the known list holds everywhere.
+const TEST_FONT = 'DejaVu Sans';
+async function pinTestFont(page) {
+  await page.addStyleTag({ content: '*, *::before, *::after { font-family: "' + TEST_FONT + '" !important; }' });
+  const installed = await page.evaluate((f) => {
+    const w = (family) => { const c = document.createElement('canvas').getContext('2d'); c.font = '40px ' + family; return c.measureText('Wmiql0O1 gauge').width; };
+    return w('"' + f + '", serif') !== w('serif') || w('"' + f + '", monospace') !== w('monospace');
+  }, TEST_FONT);
+  if (!installed) throw new Error('the font "' + TEST_FONT + '" is not installed here; install fonts-dejavu-core, or the test cannot measure the same picture as CI');
+}
+
 function fixtureLaneNames() {
   const model = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, 'model.json'), 'utf8'));
   const names = (model.lanes || []).map((l) => l.name).filter(Boolean);
@@ -195,6 +209,7 @@ async function runAxe(browser, base, theme, label, emptyPage) {
     const page = await context.newPage();
     await routeFixtures(page, emptyPage);
     await page.goto(base + '/index.html', { waitUntil: 'domcontentloaded' });
+    await pinTestFont(page);
     await assertBoardDrawn(page, fixtureLaneNames());
     return { theme: label, results: await scanAllPanels(page) };
   } finally {
@@ -211,6 +226,10 @@ async function selftestEmptyPage(browser, base) {
   }
   if (!refused) {
     console.log('FAIL: the check passed an empty page');
+    process.exit(1);
+  }
+  if (String(refused.message).includes('is not installed here')) {
+    console.log('FAIL: the run stopped for the missing font, so it never showed that an empty page is refused: ' + refused.message);
     process.exit(1);
   }
   console.log('ok: an empty page is refused (' + String(refused.message).split('\n')[0] + ')');

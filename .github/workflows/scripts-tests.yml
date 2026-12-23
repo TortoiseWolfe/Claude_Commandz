@@ -262,6 +262,8 @@ jobs:
         run: |
           npm ci
           npx playwright install chromium
+      - name: install the one font the test pins (every machine must draw the same picture)
+        run: sudo apt-get install -y --no-install-recommends fonts-dejavu-core
       - name: run axe-core tests (dark + light)
         working-directory: lane-board/site
         run: node test-a11y.js
