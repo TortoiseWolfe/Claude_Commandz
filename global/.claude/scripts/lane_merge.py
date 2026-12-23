@@ -14,7 +14,8 @@ It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   3. merge_gate.py does not say GREEN, or says STALE (the checks started before the base branch moved, unless what the base gained touches nothing this
   pull request depends on; Job 317), 4. the CI (continuous integration, the automatic checks) logs show any skipped,
   deselected (unless another job of the run used the opposite pytest -m marker filter and passed exactly that many), expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
-  test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a log cannot be fetched, or a job whose
+  test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a repo's counting job
+  (COUNT_LINE_JOBS) shows fewer count lines than listed for it or a tests/ step of it prints none, or a log cannot be fetched, or a job whose
   log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary, one of a repo's own listed non-test jobs, or a build-only job: the workflow file at the checked commit shows that job with only set-up steps and install, audit or compile commands, no test command),
   5. the diff touches a database migration or a deploy step, or anything under .github/ (a change to the CI itself can make
   its own checks pass); old names count too, so a renamed or deleted file is seen, 6. the branch moved while it was checked,
@@ -206,8 +207,16 @@ SHELL_CHECKS = re.compile(r"^\s*(\d+) checks passed, (\d+) failed\s*$")
 SHELL_RAN = re.compile(r"^\s*shell tests run: (\d+)\s*$")
 # cd-nextcloud's own test files print "17 passed, 0 failed" (no pytest "in 1.2s"), and its link check prints "59 links checked, 0 broken".
 # Read for the repos listed here only, so such a line proves nothing anywhere else. Whole lines only; a failed, broken or skipped count
-# above zero is unclean, and a count of zero is no summary.
-COUNT_LINE_REPOS = frozenset({"chattanooga-digital/cd-nextcloud"})
+# above zero is unclean, and a count of zero is no summary. One job runs several test files, so one count line proves only one of them:
+# each job that prints counts is listed with the number it must show (read from the job's log, 23 Dec 2026), and a step that runs a file
+# under tests/ must print a count of its own. A new count-printing job is refused until it is listed; a job that gains a test file can
+# have its number raised here.
+COUNT_LINE_JOBS = {"chattanooga-digital/cd-nextcloud": {
+    "python and php scripts compile, offline tests pass": 4,
+    "relative links in the docs resolve": 1,
+}}
+STEP_START = re.compile(r"^##\[group\]Run (.*)$")
+TEST_FILE = re.compile(r"(?<![\w.-])tests/[\w./-]+")
 COUNT_LINES = (re.compile(r"^\s*(\d+) passed, (\d+) failed(?:, (\d+) skipped)?\s*$"),
                re.compile(r"^\s*(\d+) links checked, (\d+) broken\s*$"))
 # pa11y-ci (ScriptHammer's "accessibility" job, issue 527). Its last line is "✔ 5/5 URLs passed"; each URL gets " > <url> - N errors" and the
@@ -524,6 +533,29 @@ def clean_line(raw):
     return STAMP.sub("", ANSI.sub("", raw)).rstrip("\r")
 
 
+def count_report(text):
+    """(count lines with a count above zero, [test files whose own step printed none]) for one job log of a repo in COUNT_LINE_JOBS."""
+    counted = 0
+    silent = []
+    test, had = None, False  # the test file the current step runs, and whether that step has printed a count yet
+    for raw in text.splitlines():
+        line = clean_line(raw)
+        step = STEP_START.match(line)
+        if step:
+            if test and not had:
+                silent.append(test)
+            named = TEST_FILE.search(step.group(1))
+            test, had = named.group(0) if named else None, False
+            continue
+        m = next(filter(None, (rx.match(line) for rx in COUNT_LINES)), None)
+        if m and int(m.group(1)) > 0:
+            counted += 1
+            had = True
+    if test and not had:
+        silent.append(test)
+    return counted, silent
+
+
 def scan_log(text, totals=None, counts_too=False):
     """(summaries seen, [(skip count, line)] for every line with a skip-like count above zero).
     With a dict as `totals`, a pytest "N deselected" is not counted as unclean here: the dict gets "passed" and "deselected", each the
@@ -697,11 +729,24 @@ def check_logs(repo, pr):
                    % (name, (err.strip() or "gh failed")[:200]))
         jobs += 1
         totals = {}
-        seen, skips = scan_log(out, totals, counts_too=repo.lower() in COUNT_LINE_REPOS)
+        count_jobs = COUNT_LINE_JOBS.get(repo.lower())
+        seen, skips = scan_log(out, totals, counts_too=count_jobs is not None)
         runs.append((name, marker_filter(out), totals["passed"], totals["deselected"]))
         if skips:
             n, line = skips[0]
             refuse("job %r shows %d skipped or unclean test(s): %r; fix the skip, or the hub decides this one" % (name, n, line[:200]))
+        if count_jobs is not None:
+            counted, silent = count_report(out)
+            need = count_jobs.get(name.strip().lower())
+            if silent:
+                refuse("job %r ran %s and that step printed no count above zero, so zero skips is not proven; the hub checks this one"
+                       % (name, silent[0]))
+            if need is None and counted:
+                refuse("job %r prints count lines but how many it must show is not recorded (COUNT_LINE_JOBS), so zero skips is not "
+                       "proven; the hub checks this one" % name)
+            if need is not None and counted < need:
+                refuse("job %r shows %d of %d count lines, so zero skips is not proven; if the branch is behind main, update it so CI "
+                       "runs again, or the hub checks this one" % (name, counted, need))
         if seen:
             ran = True
             summarized.add(name.strip().lower())
