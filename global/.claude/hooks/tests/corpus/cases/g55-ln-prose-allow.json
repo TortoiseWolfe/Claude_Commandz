@@ -1,0 +1,1 @@
+{"id": "g55-ln-prose-allow", "source": "Claude_Commandz issue 55, 21 Dec 2026; lane guard-328", "tool": "Bash", "tool_input": {"command": "echo 'use ln -s to make a link, then cat link/*.md'"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "allow", "why": "Prose that only mentions ln and a glob is not a link made by the call.", "issue": 55}
