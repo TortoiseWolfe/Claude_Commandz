@@ -202,3 +202,26 @@ def test_with_a_no_ai_list_a_graph_entry_is_shown_only_when_its_real_file_is_off
     assert seen <= {"Open", "Table"} and seen
     assert not any(w in json.dumps(got) for w in ("Walled", "Gone", "Unmapped", "Sourceless", "Climbing"))
     assert any(n.startswith("5 graph entries") for n in got["not_searched"])
+
+
+def test_text_quoted_inside_an_owner_comment_is_not_an_answer(home):
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"board_repo": "example/board"}))
+    put(home / ".claude/state/question-search/board.jsonl",
+        comment(1, "> Quoted copy: keep the 3-minute teaser link.\nLazy copy: keep the 3-minute teaser link too.\n\n"
+                   "  > Indented copy: keep the 3-minute teaser link.\n\nOwn copy: the 3-minute teaser link goes."))
+    got = found(home, PATH="/nonexistent")
+    assert "Own copy" in texts(got)
+    assert not any(w in json.dumps(got) for w in ("Quoted copy", "Lazy copy", "Indented copy"))
+
+
+@pytest.mark.parametrize("listed", ["senders.tsv", "senders.tsv.txt"])
+def test_a_table_entry_is_hidden_when_either_of_its_two_names_is_listed(home, listed):
+    put(home / "repos/open/senders.tsv", "x\n")
+    put(home / "repos/open/senders.tsv.txt", "x\n")
+    wall_with(home, home / "repos/open" / listed)
+    put(home / "repos/hub/rules/question-search.json", json.dumps({"graph_roots": {"repos": "~/repos"}}))
+    put(home / "repos/graphify-out/graph.json", json.dumps(
+        {"nodes": [{"label": "Table 3-minute teaser link on the front page", "source_file": "repos/open/senders.tsv.txt"}]}))
+    got = found(home)
+    assert "Table" not in texts(got)
+    assert any(n.startswith("1 graph entries") for n in got["not_searched"])

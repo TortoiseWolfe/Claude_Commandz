@@ -231,18 +231,27 @@ def board_rows(repo, cache, notes):
     return rows.values()
 
 
-def real_source(source, roots):
-    """The real file a graph entry was read from, or None when that cannot be said. roots maps a relative path's first folder."""
+def real_sources(source, roots):
+    """The real files a graph entry may have been read from, or [] when that cannot be said. roots maps a relative path's first folder.
+    All of them have to be off the no-AI list."""
     path = os.path.expanduser(source)
     if not os.path.isabs(path):
         first, _, rest = source.partition("/")
         if first not in roots or not rest:
-            return None
+            return []
         path = os.path.join(os.path.expanduser(roots[first]), rest)
     path = os.path.normpath(path)
-    if path.endswith(".tsv.txt"):  # a table is staged as text so the indexer reads it
-        path = path[:-4]
-    return path if os.path.isfile(path) else None
+    names = [path, path[:-4]] if path.endswith(".tsv.txt") else [path]  # a table is staged as text so the indexer reads it
+    return names if any(os.path.isfile(p) for p in names) else []
+
+
+def unquoted(body):
+    """(line number, line) for a comment's own lines. A quote, and the lines that run on from it, may be anyone's words."""
+    quoting = False
+    for n, line in enumerate(body.splitlines(), 1):
+        quoting = bool(line.strip()) and (quoting or line.lstrip().startswith(">"))
+        if not quoting:
+            yield n, line
 
 
 def sources(config, notes, authors):
@@ -273,7 +282,7 @@ def sources(config, notes, authors):
             if row.get("association") != "OWNER" and row.get("login") not in listed_authors:
                 continue  # anyone may comment; a stranger's words are never an answer
             authors[row.get("html_url") or "board"] = row.get("login")
-            for n, line in enumerate((row.get("body") or "").splitlines(), 1):
+            for n, line in unquoted(row.get("body") or ""):
                 yield "board", row.get("html_url") or "board", n, (row.get("created_at") or "")[:10], line
     else:
         notes.append("board comments (no board named in the config)")
@@ -303,8 +312,8 @@ def sources(config, notes, authors):
                 if not text:
                     continue
                 if wall.listed:
-                    real = real_source(source, roots) if source else None
-                    if real is None or wall.closed(real):
+                    real = real_sources(source, roots) if source else []
+                    if not real or any(wall.closed(p) for p in real):
                         hidden += 1
                         continue
                 yield "graph", source or graph, n, when, text
