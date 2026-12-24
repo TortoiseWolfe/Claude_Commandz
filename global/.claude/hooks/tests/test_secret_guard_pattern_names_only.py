@@ -1,6 +1,6 @@
 """test_secret_guard_pattern_names_only.py: direct tests of secret-guard's reading of a plain grep whose PATTERN names the settings file (guard-328, item 4).
 
-Use when: you change how rule B reads `grep PATTERN [FILE...]`, `rg`, or either behind `xargs`. A search for the text `.claude/settings.json` in notes, in a
+Use when: you change how rule B reads `grep PATTERN [FILE...]`, or `xargs grep -l PATTERN`. A search for the text `.claude/settings.json` in notes, in a
 pull request diff or in a list of names is a search for a name; it reads no settings file. The corpus (test_guard_corpus.py) proves the whole hook; these prove each shape
 on its own, and that a settings file named as a FILE word, a glob, a redirect, a substitution, -f, -e, -r and every second command stay refused.
 The words are written in two halves so this file does not itself name a credential file.
@@ -29,7 +29,6 @@ H = "/home/someone/"
     "grep -n '%s' notes.md" % L,
     "grep -Fn '%s' notes.md" % S,
     "grep -l '%s' notes/a.md notes/b.md" % S,
-    "rg -n '%s' notes" % S,
     "ls docs | xargs grep -l '%s'" % S,
     "ls docs | xargs grep -ln '%s'" % S,
     "ls docs | xargs -r grep -ln '%s'" % S,
@@ -59,6 +58,19 @@ def test_a_search_for_the_settings_file_name_is_allowed(cmd):
     "grep -n -e x '%s'" % S,
     "grep -rn '%s' %s.claude" % (S, H),  # recursive over the folder that holds it
     "grep -rn '%s' notes" % S,
+    "rg -n '%s' notes" % S,  # rg searches a folder word recursively by default
+    "rg -n '%s' %s.claude" % (S, H),
+    "echo %s%s | xargs grep -n '%s'" % (H, S, S),
+    "printf '%%s' %s%s | xargs -0 grep -n '%s'" % (H, S, S),
+    "find %s.claude -name 'x*' | xargs grep -n '%s'" % (H, S),
+    "ls docs | xargs grep -n '%s'" % S,
+    "rg -n '%s|' %s.claude" % (S, H),  # an empty alternative matches every line of every file under the folder
+    "rg -n '%s|x*' %s.claude" % (S, H),
+    "grep -E -n '%s|.' notes.md" % S,
+    "grep -n '%s.*' notes.md" % S,
+    "grep -n '%s\\|' notes.md" % S,
+    "grep -E -n '(%s)?' notes.md" % S,
+    "grep -n '^%s$' notes.md" % S,
     "grep -n '%s' notes/*.md" % S,  # a glob is expanded into file names that grep would open
     "grep -n '%s' ~/notes.md" % S,
     "grep -n '%s' notes.md > out.txt" % S,

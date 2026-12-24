@@ -8179,8 +8179,8 @@ _PATTERN_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqcl]+$|^-[EFGivwxonhHsqcl]*[AB
 
 def _grep_pattern_names_only(seg):
     """Hub refusal of 22 Dec 2026 (guard-328, item 4): `grep -n -A20 'PATH/.claude/settings.json' notes.md`, `ls docs | xargs grep -l '.claude/settings.json'` and
-    `gh pr diff N | grep -v '.claude/settings.json'` search for a name; they read no settings file. True for a plain grep or rg (optionally behind `xargs`, `xargs -r` or
-    `xargs -0`) whose flags are all from NAME_GREP_FLAGS, with one pattern word and any number of plain file words, when NO file word names a credential file: the credential
+    `gh pr diff N | grep -v '.claude/settings.json'` search for a name; they read no settings file. True for a plain grep, egrep or fgrep (never rg, which recurses; behind `xargs`, `xargs -r` or
+    `xargs -0` only with -l) whose flags are all from NAME_GREP_FLAGS, with one pattern word and any number of plain file words, when NO file word names a credential file: the credential
     name may stand only inside the pattern. It is the pattern-only rule of _names_pattern_grep with file words allowed. No -r, -f, -e or --include (none is in the flag list), no
     glob, ~, = or substitution anywhere outside single quotes, no redirect and no pipe-in of a name: a name that arrives on standard input is looked at in the segment that
     makes it."""
@@ -8202,11 +8202,17 @@ def _grep_pattern_names_only(seg):
         words = shlex.split(seg, posix=True)
     except ValueError:
         return False
-    if words[:1] == ["xargs"]:
+    behind_xargs = words[:1] == ["xargs"]
+    if behind_xargs:
         words = words[1:]
         if words[:1] in (["-r"], ["-0"]):
             words = words[1:]
-    if len(words) < 2 or words[0] not in NAME_GREPS:
+    # grep only, never rg: rg searches a folder word recursively by default, so `rg -n NAME ~/.claude` would open every file under it (automated review of 8d9f2496).
+    if len(words) < 2 or words[0] not in ("grep", "egrep", "fgrep"):
+        return False
+    # Behind xargs the file names arrive on standard input, from a segment this one cannot see (`echo ~/.claude/settings.json | xargs grep ...`), so the grep may only print
+    # names (-l): then it can print nothing the producer did not already print (automated review of 8d9f2496).
+    if behind_xargs and not any(re.fullmatch(r"-[A-Za-z]*l[A-Za-z]*|--files-with-matches", w) for w in words[1:] if w.startswith("-")):
         return False
     pattern, files, k = None, [], 1
     while k < len(words):
@@ -8223,7 +8229,9 @@ def _grep_pattern_names_only(seg):
         else:
             files.append(w)
         k += 1
-    if not pattern:
+    # The pattern is literal text: letters, digits, `_ . / ~ - : , @ =` and a space. A regex sign (`|` for an empty alternative, `*`, `?`, `{0,}`, `^`, `$`, a bracket, a backslash)
+    # could widen it to match every line, and a grep or rg handed a folder would then print the settings file inside it: `rg -n '<name>|' ~/.claude`.
+    if not pattern or not re.fullmatch(r"[\w./~ :,@=-]+", pattern):
         return False
     return not any(sensitive_in(w, allow_throwaway=False) for w in files)
 
