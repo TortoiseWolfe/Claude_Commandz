@@ -137,7 +137,7 @@ KEY_HDR = re.compile(r"""(?P<pre>(?<![\w-])(?:x-api-key|api-key|apikey|x-auth-to
                          (?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)(?P<val>[A-Za-z0-9._~+/=-]{8,})""", re.I | re.X)
 
 
-PLAIN_NAME = re.compile(r"(?:field )?[\w.$:\[\]-]{0,80}")
+PLAIN_NAME = re.compile(r"(?:field )?[\w.$\[\]-]{0,80}")
 
 
 def _mask(label):
@@ -634,10 +634,16 @@ def _colon(sep):
 TESTS_PASS = re.compile(r"(?i)\b(?:tests?|suites?|checks?|specs?|builds?)[ ]+$")      # All tests pass: `pnpm test`
 
 
+# FR-011/012, SC-001/SC-002, LCP-1.2s, WCAG2.1AA, v2-beta: what stands beside a verdict in a table of checks
+CHECK_ID = re.compile(r"[A-Z]{1,8}-?\d{1,6}(?:\.\d{1,3})*[A-Za-z]{0,2}(?:[/,+](?:[A-Z]{1,8}-?)?\d{1,6})*|v\d{1,3}(?:\.\d{1,3})*-[a-z]{2,8}")
+PRODUCT = re.compile(r"(?<![A-Za-z])(?:Node(?:JS)?|OAuth|Postgre(?:s|SQL)|Python|PHP|Java|Vue|React|Next|MySQL|MariaDB|Debian|Ubuntu|Drupal)-?\d{1,3}(?:\.\d{1,3})*(?![0-9a-z])")
+
+
 def _random_token(v):
     """One word that is no verdict, ticket (FR-011), version or short commit: beside PASS it is a password after all."""
     v = v.strip("`\"',;} ")
-    if re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+(?:-[a-z]{1,6}\.?\d{0,3})?|[0-9a-f]{7,12}", v):
+    v = PRODUCT.sub("", v)
+    if CHECK_ID.fullmatch(v) or re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+(?:-[a-z]{1,6}\.?\d{0,3})?|[0-9a-f]{7,12}", v):
         return False
     return len(v) >= 6 and (_mixed(v) or _jumbled(v) or _mixed_up(v))
 
@@ -688,13 +694,13 @@ SALT_CODE = re.compile(r"(?P<core>[A-Za-z_][\w.]*)[ \t]*(?:[,;)}]|//|$)")
 
 def _salt_variable(name, value):
     """salt: saltBase64,   encryption_salt: keyPair.salt,   a variable or a type, not a salt. A plain word is taken for a salt, and
-    so is a value that goes on after the comma: only code may follow."""
+    so is a value that goes on after the comma: what follows could be the salt."""
     m = SALT_CODE.match(value.strip())
     if not m or not _words(name)[0].endswith("salt") or name.isupper():
         return False
     after = value.strip()[m.end("core"):].lstrip(" \t,;)}]")
-    glued = re.match(r"[ \t]*[,;)}\]]+\w", value.strip()[m.end("core"):])
-    if glued or any(_random_atom(w) for w in re.findall(r"\w+", after)):
+    note = re.match(r"(?://|#|/\*)[ \t]*(?:[A-Z]?[a-z]+\d{0,2}|\d{1,3})[ \t-]", after)      # // Base64-encoded
+    if re.search(r"\w", after) and not note or any(_random_atom(w) for w in re.findall(r"\w+", after)):
         return False
     core = m.group("core")
     if SALT_TYPE.match(core):
@@ -788,8 +794,8 @@ _GT = r"(?<!=)>"          # the end of a tag, not the arrow in onChange={e => ..
 XML_FIELD = re.compile(r"(?P<lead>^" + _LEAD + r")?<(?!redacted:)" + _NAME + r"(?:\s[^<>]{0,400})?" + _GT +
                        r"(?:<!\[CDATA\[)?(?P<val>" + _TXT + r"{1,4000})(?P<end>\]\]>|<\\?/|$)", re.M)
 XML_NAMED = re.compile(r"<\w[^<>\n]{0,200}?\b(?i:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}" + _GT + r"(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
-XML_INSIDE = re.compile(r"<\w[^<>\n]{0,200}?\b(?i:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}(?<!/)" + _GT + r"(?:\s*|[ \t]*\r?\n" + _LEAD + r")<(?:value|string)>(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
-XML_SIBLING = re.compile(r"<(?:name|key)>\s*" + _NAME + r"\s*</(?:name|key)>(?:\s*|[ \t]*\r?\n" + _LEAD + r")<(?:value|string)>(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
+XML_INSIDE = re.compile(r"<\w[^<>\n]{0,200}?\b(?i:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}(?<!/)" + _GT + r"(?:\s*|[ \t]*\r?\n" + _LEAD + r")<(?:value|string)(?:\s[^<>\n]{0,200})?>(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
+XML_SIBLING = re.compile(r"<(?:name|key)>\s*" + _NAME + r"\s*</(?:name|key)>(?:\s*|[ \t]*\r?\n" + _LEAD + r")<(?:value|string)(?:\s[^<>\n]{0,200})?>(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
 # mysql's \G output:  option_name: smtp_password / option_value: v
 _ITEM = r"^" + _LEAD + r"(?:-[ \t]+)?[\"']?(?:\w{0,20}_|config)?"
 _IS = r"[\"']?[ \t]{0,40}[:=|][ \t]*"           # name: v   name = v   psql -x: name | v
@@ -915,12 +921,21 @@ def _open_block(text, last):
     return not v or (v != word if word else deep > depth)
 
 
+def _object_ends(named, text, last):
+    """last closes the object that the field named stands in, or starts the next one with the same field. Not when last is indented
+    deeper: then it belongs to an object inside this one ("Tags": [ { "Name": "x" } ] between a Name and its Value)."""
+    def indent(x):
+        return len(x) - len(x.lstrip())
+    if re.match(r"[^\[{(]*[\]})]", last):
+        return indent(last) < indent(text) or not indent(last)
+    again = SIDE.search(last)
+    return bool(again and again.group("key") == named.group("key") and not re.search(r"[\[{(]", last[:again.start()]) and indent(last) <= indent(text))
+
+
 def _still_open(text, last):
     """last, a whole line, comes after the lines in text: can the line after it still hold the value of a NAME: in text?"""
     named = SIDE.search(text)
-    again = SIDE.search(last) if named else None        # the same field once more: another object
-    if (named and named.group("named") and named.group("vq") and secret_name(named.group("val"))[0] and not re.match(r"[^\[{(]*[\]})]", last)
-            and not (again and again.group("key") == named.group("key"))):
+    if named and named.group("named") and named.group("vq") and secret_name(named.group("val"))[0] and not _object_ends(named, text, last):
         return True                     # "Name": "DB_PASSWORD",   then "Type": "String",   the value may be on the next line
     row = ROW_NAME.search(text)
     if row and secret_name(row.group("name").rsplit(":", 1)[-1])[0] and not ROW_END.match(last):
@@ -957,6 +972,13 @@ ROWS.append(re.compile(r"[" + _BAR + r"][ ]*(?P<nq>[\"'`]?)" + _NAME + r"(?P=nq)
 # | API Key | v |    **API key**: v    a name of two to four words
 WORDED = re.compile(r"(?P<bar>[|" + _BAR + r"]|(?P<bold>\*\*|__))[ ]*(?P<name>[A-Za-z][\w-]{0,30}(?:[ ][A-Za-z][\w-]{0,30}){0,3})[ ]*"
                     r"(?(bold):?(?P=bold)[ ]*:?|[|" + _BAR + r"])[ ]*\*{0,2}(?P<vq>[\"'`]?)(?P<val>(?:[^\s|" + _BAR + r"\"'`*]|\*+(?=[^\s*|" + _BAR + r"\"'`])){3,4000})(?P=vq)\*{0,2}(?=[ ]*(?:[|" + _BAR + r"]|\r?$))", re.M)
+def _in_regex(m):
+    """The name stands inside a group of a pattern that is still open: (?:password|secret|api[_-]?key)"""
+    s, at = m.string, m.start("name")
+    near = re.sub(r"\\.", "  ", s[max(s.rfind("\n", 0, at) + 1, at - 400):at])
+    return any(near.count("(", g.start()) > near.count(")", g.start()) for g in REGEX_GROUP.finditer(near))
+
+
 REGEX_GROUP = re.compile(r"\(\?(?:[:=!]|<[=!]|P<|[aimsux]+[:)])")
 UNION_PART = re.compile(r"(?P<q>[\"'`])(?P<v>[\w.:-]*)(?P=q)[;,)}\]>\s]*$")
 _GAP = r"(?:[^\n|;]|(?<=\\)\n|(?<=\\\r)\n)"          # inside one command: a line that ends in a backslash goes on
@@ -1125,7 +1147,7 @@ def _settings_shapes(text):
             return m.group(0)
         if nm in ("PASS", "Pass") and m.group(0)[:1] == "|" and not _random_token(v) and re.search(r"[|][^|\n]*[^|\s][^|\n]*$", m.string[max(0, m.start() - 400):m.start()]):
             return m.group(0)           # | Token expiry | PASS | FR-011 |   a column of verdicts
-        if "|" in m.group(0) and REGEX_GROUP.search(m.string, max(m.string.rfind("\n", 0, m.start()) + 1, m.start() - 400), m.end()):
+        if "|" in m.group(0) and _in_regex(m):
             return m.group(0)           # (?:password|secret|api[_-]?key)   a pattern
         return cut(m, "field " + nm) if _dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm)) else m.group(0)
 
@@ -1133,7 +1155,7 @@ def _settings_shapes(text):
         nm, v = m.group("name").replace(" ", "_"), m.group("val")
         if not secret_name(nm.rsplit("_", 1)[-1])[0]:
             return m.group(0)           # **Token savings**: 40,000/day
-        if REGEX_GROUP.search(m.string, max(m.string.rfind("\n", 0, m.start()) + 1, m.start() - 400), m.end()):
+        if not m.group("bold") and _in_regex(m):
             return m.group(0)           # (?:password|token|api[_-]?key)\s*   a pattern
         return cut(m, "field " + nm) if _dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm)) else m.group(0)
 
@@ -1645,6 +1667,8 @@ class LineFilter:
                 keep = sorted({*keep, *first.values(), *final.values()})
             keep = [above[i] for i in keep]
             above = keep
+            if keep and not NAME_HINT.search(last) and re.search(r"[\[\](){}]", last):
+                last = ""               # a bracket of an inner object would end the search for the value too early
         head = "".join(x + "\n" for x in above)
         if len(head) + len(last) > self.CONTEXT:
             if end:

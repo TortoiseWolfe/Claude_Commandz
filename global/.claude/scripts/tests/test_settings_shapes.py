@@ -967,6 +967,43 @@ class SeventhReview(Hidden):
             self.hidden(v, ss.scrub_text(text, 2, [])[0], one)
             self.hidden(v, self.stream([x + "\n" for x in text.split("\n")]), one)
 
+    def test_a_pattern_elsewhere_on_the_line(self):
+        for line in ("| (?:a|b) | API Key | {V} |", "(?:a|b) **{P}**: {V}", "| (?:a|b) | {T} | {V} |"):
+            v = self.value()
+            self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], line)
+
+    def test_an_object_inside_the_object(self):
+        """Line by line, the same field name deeper down does not end the wait for the value."""
+        for inside in ('  "Tags": {"Name": "x"},\n', '  "Tags": [\n    {\n      "Name": "x",\n      "Key": "y"\n    }\n  ],\n', '  "Tags": [],\n'):
+            v = self.value()
+            text = self.fill('{\n  "Name": "{K}",\n' + inside + '  "Value": "{V}"\n}\n', v)
+            self.hidden(v, ss.scrub_text(text, 2, [])[0], "whole " + inside)
+            self.hidden(v, self.stream([x + "\n" for x in text.split("\n")]), "by line " + inside)
+
+    def test_the_next_object_is_not_waited_on(self):
+        """Line by line, a name whose object is closed does not mask the plain value of the next one."""
+        for end in ("},\n{\n", '"Name": "color",\n'):
+            text = self.fill('"Name": "{K}",\n', "") + end + '"Name": "color",\n"Value": "dark blue"\n'
+            self.assertIn("dark blue", self.stream([x + "\n" for x in text.split("\n")]), end)
+
+    def test_a_salt_that_goes_on(self):
+        for v in ("".join(secrets.choice(string.ascii_lowercase) for _ in range(16)), self.value()):
+            for line in ("{P}_salt: keyPair.salt, {V}", "| a | {P}_salt: string,{V}"):
+                self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], line)
+        self.assertEqual(ss.scrub_text(self.fill("{P}_salt: keyPair.salt,", ""), 2, [])[1], 0)
+
+    def test_what_stands_beside_a_verdict(self):
+        for word in ("SC-001/SC-002", "FR-011/012", "LCP-1.2s", "WCAG2.1AA", "v2-beta", "Node18", "OAuth2", "PostgreSQL16", "OAuth2Client"):
+            for line in ("| lint | PASS | %s |", "tests PASS: %s", "checks pass: `%s`"):
+                self.assertIn(word, ss.scrub_text(line % word, 2, [])[0], line % word)
+        for _ in range(50):
+            v = self.value()
+            self.hidden(v, ss.scrub_text("| lint | PASS | %s |" % v, 2, [])[0], "a password in that place")
+
+    def test_a_property_whose_value_has_a_type(self):
+        v = self.value()
+        self.hidden(v, ss.scrub_text(self.fill('<property name="{P}"><value type="string">{V}</value></property>', v), 2, [])[0], "typed")
+
     def test_a_star_inside_a_value(self):
         for line in ("| API Key | {V} |", "**{P}**: {V}", "**{P}:** **{V}**"):
             for stars in ("*", "**"):
@@ -988,14 +1025,14 @@ class SeventhReview(Hidden):
     def test_a_label_holds_a_plain_name_only(self):
         v = self.value()
         for key in ("DB_" + "PASSWORD", "pw" + "d", "to" + "ken"):
-            for sep in ("=", ": ", " ", " = '"):
+            for sep in ("=", ": ", ":", " ", " = '"):
                 for a, b in (("Name", "Value"), ("key", "Value"), ("name", "value")):
                     pair = {a: key + sep + v, b: "abcdef9"}
                     self.hidden(v, str(ss.scrub_obj(pair, 2, [])[0][b]), a + sep)
                     if sep != " ":
                         self.hidden(v, str(ss.scrub_obj(pair, 2, [])[0]), a + sep)
                         self.hidden(v, ss.scrub_text('{"%s": "%s", "%s": "abcdef9"}' % (a, pair[a], b), 2, [])[0], a + sep)
-        self.assertEqual(ss._mask("field $databases[a.b]:c-d"), "<redacted:" + "field $databases[a.b]:c-d>")
+        self.assertEqual(ss._mask("field $databases[a.b].c-d"), "<redacted:" + "field $databases[a.b].c-d>")
 
     def test_many_fields_stay_fast(self):
         k = self.fill("{K}", "")
