@@ -968,7 +968,27 @@ OPENER_OF = {"]": "[", "}": "{", ")": "("}
 
 def _calm(text):
     """text with the brackets in its comments blanked, every other character where it was: [  # the old ] list"""
-    return NOTE.sub(lambda m: m.group(0).translate(NO_BRACKETS) if m.group("note") else m.group(0), text)
+    if "/*" not in text and "#" not in text and "//" not in text:
+        return text
+    out, done, at, last = [], 0, 0, text.rfind("*/")
+    while True:
+        m = NOTE.search(text, at)
+        if not m:
+            return "".join(out) + text[done:]
+        at = max(m.end(), at + 1)
+        if not m.group("note"):
+            continue
+        if m.group("note").startswith("/*") and not m.group("note").endswith("*/") and (not m.start() or text[m.start() - 1] in " \t\n,[{("):
+            end = text.find("*/", m.end()) if last >= m.end() else -1       # a comment over several lines; one that has not ended yet goes on, but not for ever
+            at = end + 2 if 0 <= end < m.end() + 4000 else min(len(text), m.end() + 4000)
+        out += [text[done:m.start()], text[m.start():at].translate(NO_BRACKETS)]
+        done = at
+
+
+def _comment_open(calm_of, text):
+    """text ends inside a /* comment that has not ended."""
+    probe = text + "\n]"
+    return "/*" in text and calm_of(probe)[-1] == " "
 
 
 def _readable(text, at, calm=None):
@@ -978,9 +998,9 @@ def _readable(text, at, calm=None):
 
 
 def _unmatched(text):
-    """The brackets in text that have no partner in it, in order: "}{" for the lines   }, {   and nothing for whole objects."""
+    """The brackets in text that have no partner in it, in order: "}{" for the lines   }, {   and nothing for whole objects. text: without its comments."""
     left = []
-    for m in LIST_STEP.finditer(_calm(text)):
+    for m in LIST_STEP.finditer(text):
         if m.group("open"):
             left.append(m.group("open"))
         elif m.group("close"):
@@ -1978,18 +1998,29 @@ class LineFilter:
             else:
                 start = next((i for i in keep if _in_brackets(above[i])), len(above))
             lines, run = [], []
+            whole = "\n".join(above)
+            calm = _calm(whole)
+            if start < len(above):              # the list that is open stands in a comment itself: its lines are read as they are
+                at = sum(len(x) + 1 for x in above[:start])
+                opener = LIST_OPENS.search(above[start]) or VALUE_LIST.search(above[start])
+                if opener and calm[at + opener.end() - 1] != whole[at + opener.end() - 1]:
+                    calm = whole
+            calm = calm.split("\n")
             for i, x in enumerate(above + [None]):
                 if i in keep or x is None:          # the lines left out before this one: only their open and closing brackets stay, for a list may go on past an object in it
-                    left = _unmatched("\n".join(run)) if run else ""
+                    left = _unmatched("\n".join(calm[n] for n in run)) if run else ""
                     if left:                        # 1) step done: a closing bracket of a kind that never opened ends nothing
                         so_far = "".join(lines)
                         left = "".join(c for n, c in enumerate(left) if c not in OPENER_OF or OPENER_OF[c] in so_far or OPENER_OF[c] in left[:n])
+                    still = run and calm[run[-1]] != above[run[-1]] or any("/*" in above[n] for n in run)
+                    if still and _comment_open(_calm, "\n".join(above[:i])) and not _comment_open(_calm, "\n".join(lines)):
+                        left += ("\n" if left else "") + "/*"           # what comes next still stands in that comment
                     lines += ([left] if left else []) + ([x] if x is not None else [])
                     run = []
                 elif i > start:
-                    run.append(x)
-            above = lines
-            if sum(len(x) for x in lines if not x.strip("[]{}()")) > 200:
+                    run.append(i)
+            above = "\n".join(lines).split("\n") if lines else []
+            if sum(len(x) for x in above if not x.strip("[]{}()/*")) > 200:
                 raise ValueError("lists nested in a way that cannot be read")      # each line would be read with all of them before it; the caller withholds the text
         head = "".join(x + "\n" for x in above)
         if len(head) + len(last) > self.CONTEXT:

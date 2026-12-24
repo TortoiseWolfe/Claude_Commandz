@@ -1196,6 +1196,22 @@ class SeventhReview(Hidden):
                 for how, out in self.both_ways(self.fill(shape, v)):
                     self.assertNotIn(v, out, how + shape)
 
+    def test_brackets_in_a_comment_over_several_lines(self):
+        for shape in ('"{K}s": [ /* the old\n  a ] one */\n  "a",\n  "{V}"\n]\n', '"{K}s": [\n  /* the old\n     x\n     y\n     one ] was\n     here ] */\n  "a",\n  "{V}"\n]\n', '"{K}s": [ /* the old [\n  one ] ] */\n  "a",\n  "{V}"\n]\n',
+                      '"name": "{K}",\n"value": [ /* old\n  ]\n */\n  "{V}"\n]\n', '"{K}s": [ /* never ended\n  ]\n  "{V}"\n', '# "{K}s": [\n#   ["a"\n#    ],\n#   "{V}"\n# ]\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.assertNotIn(v, out, how + shape)
+        for how, out in self.both_ways(self.fill("const {K}s = [\n  'a' /* x\n */ ];\nls dist/* [b]\n" + "plain line [1] here\n" * 50 + "the end\n", "")):
+            self.assertIn("plain line [1] here\nthe end", out, how)
+
+    def test_a_list_that_stands_in_a_comment_ends_there(self):
+        for shape in ('# {K}s = [\n#   "{V}",\n# ]\n', '// {K}s: [\n//   "{V}"\n// ]\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape + "plain_line_one\nplain_line_two\n", v)):
+                self.assertNotIn(v, out, how + shape)
+                self.assertIn("plain_line_one\nplain_line_two", out, how + shape)
+
     def test_the_nearest_name_in_the_object_counts(self):
         text = self.fill('{"name": "{K}", "name": "site_title", "value": ["Blue7Kettle42"]}\n', "")
         for how, out in self.both_ways(text):
