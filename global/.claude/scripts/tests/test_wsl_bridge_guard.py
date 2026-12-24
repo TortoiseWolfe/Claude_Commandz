@@ -2,9 +2,11 @@
 
 Nothing here touches the real kernel. The numbers are the ones measured that morning while Docker started: large free blocks fell by about
 55 a second (3,946 to 1,925 in 37 s), a compaction brought back up to 1,383 (1,925 to 3,308), a cache drop left 5,823."""
+import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -138,6 +140,16 @@ class Shortage(unittest.TestCase):
         self.assertEqual(m.drops, ["1", "3"])
         self.assertEqual(m.blocks, AFTER_DROP)
 
+    def test_a_drop_that_worked_is_not_repeated_at_once(self):
+        m = Machine(blocks=500, fall=0, compact_gain=0)
+        guard = g.Guard(read=m.read, write=m.write, now=lambda: m.t)
+        guard.step()
+        self.assertEqual((len(m.drops), guard.drop_worked), (1, True))
+        for later, drops in ((g.INTERVAL_S, 1), (g.DROP_GAP_S, 2)):
+            m.blocks, m.t = 500, m.drops[0] + later
+            guard.step()
+            self.assertEqual(len(m.drops), drops)
+
     def test_a_shortage_that_dropping_cannot_fix_does_not_become_a_stream_of_drops(self):
         m = Machine(blocks=50, fall=0, compact_gain=0, after_drop=0)
         guard = g.Guard(read=m.read, write=m.write, now=lambda: m.t)
@@ -183,6 +195,43 @@ class Loop(unittest.TestCase):
         g.loop(g.Guard(read=m.read, write=m.write, now=lambda: m.t), self.state, rounds=1, sleep=lambda s: None,
                changed=lambda: True, restart=lambda: restarts.append(1))
         self.assertEqual(restarts, [1])
+
+    def installed_copy(self, mode):
+        """The guard loaded from a folder of its own, run as root for two looks with its file rewritten between them."""
+        lib = os.path.join(self.d, "lib%o" % mode)
+        os.mkdir(lib)
+        for name in ("wsl_bridge_guard.py", "wsl_reserve.py"):
+            shutil.copy(os.path.join(os.path.dirname(g.__file__), name), lib)
+            os.chmod(os.path.join(lib, name), 0o644)
+        os.chmod(lib, 0o755)
+        spec = importlib.util.spec_from_file_location("guard_copy_%o" % mode, os.path.join(lib, "wsl_bridge_guard.py"))
+        copy = importlib.util.module_from_spec(spec)
+        saved = sys.modules.pop("wsl_reserve")
+        self.addCleanup(sys.modules.__setitem__, "wsl_reserve", saved)
+        sys.path.insert(0, lib)
+        self.addCleanup(lambda: [sys.path.remove(lib) for _ in range(sys.path.count(lib))])
+        spec.loader.exec_module(copy)
+        me = copy.__file__
+
+        def rewrite(_seconds):
+            os.chmod(me, mode)
+            os.utime(me, (1, 1))
+
+        m = Machine(fall=0)
+        with mock.patch.object(copy.os, "geteuid", return_value=0), mock.patch.object(copy.os, "execv") as execv, \
+                mock.patch.object(copy, "read_file", m.read), mock.patch.object(copy.Guard.__init__, "__defaults__", (m.read, m.write, None, lambda: m.t)), \
+                mock.patch.object(copy.os, "umask"):
+            copy.main([], lock=self.lock + str(mode), state=self.state, log_path=self.log, rounds=2, sleep=rewrite, owner=os.getuid())
+        return me, execv
+
+    def test_a_new_root_only_copy_is_started_isolated(self):
+        me, execv = self.installed_copy(0o644)
+        execv.assert_called_once_with(sys.executable, [sys.executable, "-I", me])
+
+    def test_a_new_copy_a_person_can_write_is_not_picked_up(self):
+        _, execv = self.installed_copy(0o666)
+        execv.assert_not_called()
+        self.assertIn("not root-only", Path(self.log).read_text())
 
     def test_a_second_copy_leaves_at_once(self):
         held = g.take_lock(self.lock)

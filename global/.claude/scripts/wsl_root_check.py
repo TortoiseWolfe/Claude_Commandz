@@ -111,13 +111,14 @@ def decode(data):
 class Ctx:
     def __init__(self, state, binfmt="/proc/sys/fs/binfmt_misc", wsl="wsl.exe", schtasks="schtasks.exe", tasklist="tasklist.exe",
                  docker="docker", docker_win="docker.exe", run=None, write_register=None, now=time.time, proc="",
-                 gateway_env=None, guard_dir="", guard_lock=GUARD_LOCK, spawn=None, sleep=time.sleep):
+                 gateway_env=None, guard_dir="", guard_lock=GUARD_LOCK, spawn=None, sleep=time.sleep, guard_owner=0):
         self.state, self.binfmt, self.wsl, self.schtasks = state, binfmt, wsl, schtasks
         self.tasklist, self.docker, self.docker_win = tasklist, docker, docker_win
         self._run = run or self._real_run
         self.write_register = write_register or self._real_write_register
         self.now = now
         self.guard_dir, self.guard_lock = guard_dir, guard_lock  # no guard_dir: the guard step does nothing
+        self.guard_owner = guard_owner  # who must own the guard's file and folder (root; the tests own theirs)
         self.spawn = spawn or self._real_spawn
         self.sleep = sleep
         self.proc = proc  # prefix for /proc/sys paths (tests)
@@ -163,6 +164,8 @@ def check_guard(ctx):
     script = os.path.join(ctx.guard_dir, GUARD) if ctx.guard_dir else ""
     if not script or not os.path.exists(script) or guard_running(ctx.guard_lock):
         return [], []
+    if not w.root_only(script, ctx.guard_owner):  # a root loop from a folder a person can write would run whatever is written there
+        return [], ["the memory guard was not started: %s is not root-only (windows/install-wsl-root-check.sh installs a root-only copy)" % script]
     ctx.spawn([sys.executable, "-I", script])
     for _ in range(50):
         if guard_running(ctx.guard_lock):

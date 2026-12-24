@@ -17,7 +17,8 @@ memory; when compaction still leaves under DROP_BLOCKS, drop clean caches and co
 cannot fix never becomes a stream of cache drops (1 Dec 2026). It writes a line to /var/log/afa-bridge-guard.log only when it
 changes something, and a heartbeat to /run/afa-bridge-guard.json at every look (wsl_bridge_watchdog.py wakes the hub when that goes
 quiet). wsl_root_check.py starts it (every 15 minutes and at sign-in) from the root-owned folder /usr/local/lib/afa-root-check;
-windows/install-wsl-root-check.sh puts it there. A changed copy in that folder is picked up by itself. To stop it: end the process
+windows/install-wsl-root-check.sh puts it there. A changed copy in that folder is picked up by itself, and only a root-only copy is
+ever started or picked up. To stop it: end the process
 id in the heartbeat (the next root check starts it again).
 """
 import argparse
@@ -165,7 +166,7 @@ def loop(guard, state, rounds=None, sleep=time.sleep, changed=lambda: False, res
         sleep(INTERVAL_S)
 
 
-def main(argv=None, lock=LOCK, state=STATE, log_path=LOG, rounds=None, sleep=time.sleep):
+def main(argv=None, lock=LOCK, state=STATE, log_path=LOG, rounds=None, sleep=time.sleep, owner=0):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -184,11 +185,21 @@ def main(argv=None, lock=LOCK, state=STATE, log_path=LOG, rounds=None, sleep=tim
     me = os.path.abspath(__file__)
     started = os.stat(me).st_mtime_ns
 
+    refused = []
+
     def changed():
         try:
-            return os.stat(me).st_mtime_ns != started
+            now_at = os.stat(me).st_mtime_ns
         except OSError:
             return False
+        if now_at == started:
+            return False
+        if all(w.root_only(f, owner) for f in (me, w.__file__)):
+            return True
+        if refused != [now_at]:  # once for each change
+            refused[:] = [now_at]
+            guard.log("this file changed but is not root-only: the running copy goes on")
+        return False
 
     guard = Guard(log=logger(log_path))
     guard.log("started, blocks %d, pid %d" % (guard.blocks(), os.getpid()))

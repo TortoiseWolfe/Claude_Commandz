@@ -138,6 +138,7 @@ class Watchdog(unittest.TestCase):
     def guard_files(self, age=None):
         script, state = os.path.join(self.sd, "guard.py"), os.path.join(self.sd, "guard.json")
         Path(script).write_text("")
+        os.utime(script, (self.t - 10 * wd.GUARD_QUIET_S,) * 2)  # installed long ago
         if age is not None:
             Path(state).write_text("{}")
             os.utime(state, (self.t - age, self.t - age))
@@ -152,6 +153,31 @@ class Watchdog(unittest.TestCase):
         self.guard_files()
         self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
         self.assertIn("memory guard", self.alert())
+
+    def test_no_heartbeat_just_after_a_restart_wakes_nobody(self):
+        self.guard_files()
+        box = Box(buddy=HEALED, meminfo=HIGH_FREE)
+        box.files["/proc/uptime"] = "%d.0 1.0\n" % (wd.GUARD_QUIET_S - 1)
+        self.go(box)
+        self.assertIsNone(self.alert())
+
+    def test_no_heartbeat_just_after_the_install_wakes_nobody(self):
+        self.guard_files()
+        os.utime(wd.GUARD_SCRIPT, (self.t - 60,) * 2)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIsNone(self.alert())
+
+    def test_a_quiet_guard_never_hides_a_bridge_that_does_not_answer(self):
+        self.guard_files()
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE), "--probe", probe=False, dt=60)
+        self.assertIn("NOT answering", self.alert())
+
+    def test_two_alerts_in_one_run_are_both_kept(self):
+        self.guard_files()
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE), "--probe", probe=False)
+        self.assertIn("memory guard", self.alert())
+        self.assertIn("NOT answering", self.alert())
 
     def test_a_guard_that_is_beating_wakes_nobody(self):
         self.guard_files(age=30)

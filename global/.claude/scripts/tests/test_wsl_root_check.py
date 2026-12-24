@@ -1,4 +1,6 @@
 """Tests for wsl_root_check.py (issue 368). Every outside program is a fake; the gateway shell snippet runs for real against a temp folder."""
+import time
+import contextlib
 import fcntl
 import os
 import stat
@@ -394,8 +396,11 @@ class GuardStartTests(Base):
     """The memory guard is started when it is not running: nothing else starts it, and it needs no Windows and no Docker."""
 
     def guard_ctx(self, spawn):
-        open(os.path.join(self.tmp, rc.GUARD), "w").close()
-        return self.ctx(guard_dir=self.tmp, guard_lock=os.path.join(self.tmp, "guard.lock"), spawn=spawn, sleep=lambda s: None)
+        script = os.path.join(self.tmp, rc.GUARD)
+        open(script, "w").close()
+        os.chmod(script, 0o644)
+        os.chmod(self.tmp, 0o755)
+        return self.ctx(guard_dir=self.tmp, guard_lock=os.path.join(self.tmp, "guard.lock"), spawn=spawn, sleep=lambda s: None, guard_owner=os.getuid())
 
     def holder(self, lock):
         f = open(lock, "a")
@@ -419,6 +424,37 @@ class GuardStartTests(Base):
         changes, problems = rc.check_guard(self.guard_ctx(lambda argv: None))
         self.assertEqual(changes, [])
         self.assertIn("is not running", problems[0])
+
+    def test_a_copy_a_person_can_write_is_not_started_by_root(self):
+        spawned = []
+        for target, mode in ((rc.GUARD, 0o664), ("", 0o777)):
+            ctx = self.guard_ctx(spawned.append)
+            os.chmod(os.path.join(self.tmp, target) if target else self.tmp, mode)
+            self.assertIn("not root-only", rc.check_guard(ctx)[1][0])
+        ctx = self.guard_ctx(spawned.append)
+        ctx.guard_owner = os.getuid() + 1
+        self.assertIn("not root-only", rc.check_guard(ctx)[1][0])
+        self.assertEqual(spawned, [])
+
+    def test_the_started_guard_gets_its_own_session(self):
+        out = os.path.join(self.tmp, "sid")
+        rc.Ctx._real_spawn([sys.executable, "-c", "import os,sys; open(sys.argv[1]+'.t','w').write(str(os.getsid(0))); os.replace(sys.argv[1]+'.t',sys.argv[1])", out])
+        for _ in range(200):
+            if os.path.exists(out):
+                break
+            time.sleep(0.05)
+        with open(out) as f:
+            self.assertNotEqual(int(f.read()), os.getsid(0))
+
+    def test_run_as_root_the_check_looks_for_the_guard_beside_itself(self):
+        seen = []
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ROOTCHECK_")}
+        env["ROOTCHECK_STATE"] = self.tmp
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(rc.os, "geteuid", return_value=0), \
+                mock.patch.object(rc, "as_owner", contextlib.nullcontext), \
+                mock.patch.object(rc, "run_all", lambda ctx: seen.append(ctx) or ([], [])), mock.patch.object(rc, "record", lambda *a: None):
+            rc.main([])
+        self.assertEqual((seen[0].guard_dir, seen[0].guard_owner), (rc.HERE, 0))
 
     def test_without_the_file_or_a_folder_nothing_is_started(self):
         spawned = []

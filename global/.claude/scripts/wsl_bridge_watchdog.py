@@ -274,12 +274,18 @@ def write_stamped(path, text, now):
     os.utime(path, (now, now))
 
 
-def write_alert(sd, now, text):
-    """lane_watch.sh wakes the hub when this file's time changes. A standing failure re-wakes it at most every ALERT_GAP_S."""
+def write_alert(sd, now, text, sent="alert-sent"):
+    """lane_watch.sh wakes the hub when the alert file's time changes. A standing failure re-wakes it at most every ALERT_GAP_S.
+    Each kind of alert is held back by its own `sent` file, so a quiet guard never hides a bridge that does not answer."""
     path = os.path.join(sd, "alert")
-    if file_age(path, now) < ALERT_GAP_S:
+    if os.path.exists(path) and file_age(os.path.join(sd, sent), now) < ALERT_GAP_S:
         return
-    write_stamped(path, "%s %s\n" % (clock12(now), text), now)
+    line = "%s %s\n" % (clock12(now), text)
+    if abs(file_age(path, now)) < 1:  # this same run already raised one: keep both
+        with open(path) as f:
+            line = f.read() + line
+    write_stamped(path, line, now)
+    write_stamped(os.path.join(sd, sent), "", now)
 
 
 def disk_usage(statvfs=os.statvfs, path="/"):
@@ -494,9 +500,16 @@ def check_disk(sd, t, dry_run, statvfs, tmp_dir):
         print(msg)
 
 
-def guard_quiet(t):
-    """True when the memory guard is installed and has not written its heartbeat for GUARD_QUIET_S."""
-    return os.path.exists(GUARD_SCRIPT) and file_age(GUARD_STATE, t) >= GUARD_QUIET_S
+def guard_quiet(t, read=read_file):
+    """True when the memory guard is installed and has not written its heartbeat for GUARD_QUIET_S. /run is emptied by a restart, so
+    a missing heartbeat counts only once the machine has been up, and the guard installed, that long."""
+    if not os.path.exists(GUARD_SCRIPT):
+        return False
+    try:
+        uptime = float(read("/proc/uptime").split()[0])
+    except (OSError, ValueError, IndexError):
+        uptime = 1e9
+    return min(file_age(GUARD_STATE, t), file_age(GUARD_SCRIPT, t), uptime) >= GUARD_QUIET_S
 
 
 def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.time, churn_of=None, statvfs=os.statvfs, tmp_dir=TMP_DIR, display=None, sleep=time.sleep):
@@ -521,8 +534,8 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
 
     t = now()
     check_disk(sd, t, args.dry_run, statvfs, tmp_dir)
-    if not args.dry_run and guard_quiet(t):
-        write_alert(sd, t, "the WSL memory guard (wsl_bridge_guard.py) is installed but has been quiet for 20 minutes: see /var/log/afa-bridge-guard.log and wsl-root-check.log")
+    if not args.dry_run and guard_quiet(t, read):
+        write_alert(sd, t, "the WSL memory guard (wsl_bridge_guard.py) is installed but has been quiet for 20 minutes: see /var/log/afa-bridge-guard.log and wsl-root-check.log", sent="guard-alert-sent")
     buddy = read("/proc/buddyinfo")
     before = big_blocks(buddy)
     meminfo_before = read("/proc/meminfo")
