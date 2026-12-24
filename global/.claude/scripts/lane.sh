@@ -36,11 +36,11 @@
 # plus network access (curl, docker ps and git over ssh all proven in the sandbox). On a client repository OpenCode runs inside
 # lane_container.sh instead (10 Dec 2026, Jonathan's "yes"): a Docker container that sees only the worktree and this lane's folder, one read-only sign-in
 # file (Codex would get ~/.codex/auth.json) or provider keys read from their files at run time, no --add-dir roots, no namespace wrapper (the container is the
-# allowlist), the prompt scanned for real secret values first and out.log scrubbed after. Codex, Copilot and ~/repos/CD stay refused unless --allow-client is passed.
+# allowlist), the prompt scanned for real secret values first and out.log scrubbed after. Since 23 Dec 2026 guard_unmasked_engine refuses that route too, see there.
 # --engine copilot runs copilot -p with all tools allowed. Copilot is client-guarded:
 # lane.sh checks repo roots in ~/repos/hub/client-senders.tsv and paths in
 # ~/repos/hub/client-repos.txt, as well as ~/repos/CD. If either list is missing,
-# unreadable, or not a regular file, either external engine is refused. --allow-client bypasses the guard.
+# unreadable, or not a regular file, either external engine is refused. --allow-client no longer lets one in (guard_unmasked_engine).
 # The model argument is passed through to Codex/Copilot only when it is not a Claude model.
 # --engine agy runs agy -p --mode accept-edits --sandbox (Google Antigravity, free quota). It is EDIT-ONLY:
 # headless agy cannot run commands and --dangerously-skip-permissions is never used. The prompt copy gets a
@@ -359,10 +359,11 @@ server on this machine (AFA_CC_LOCAL_URL, default http://127.0.0.1:11434), so a 
 auth token, so the window reads ~/.config/cc-local/placeholder-token (made on first start; AFA_CC_LOCAL_TOKEN_FILE moves it). Its value is a
 placeholder Ollama ignores, not a secret. Like local, it is allowed in client repos and ~/repos/CD (nothing leaves this machine); the no-AI wall still refuses it. --console, --headless
 and --model <name> <model> do not apply to it. A quota or sign-in check never blocks it: it runs because Claude is out.
-Codex, Copilot, agy and opencode refuse repositories listed in client-senders.tsv or client-repos.txt,
-and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input; local runs on this machine, so the client-repo refusal does not apply to it), except that opencode on a listed client
-repository run inside lane_container.sh (a container with only the worktree and the lane folder; build its image once with lane_container.sh --build). client-repos.txt has one path per line. Blank lines
-and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
+Codex, Copilot, agy, opencode and local refuse repositories listed in client-senders.tsv or client-repos.txt,
+folders under ~/repos/CD, their worktrees, and any folder that holds one (~/repos itself), as the lane's folder, --add-dir or --read-dir. Their tool output cannot be
+masked, so a password in a client's settings would reach their model and their log. --allow-client does not change that. Use a Claude lane, or cc-local for work that
+must stay on this machine: both mask what every tool returns. client-repos.txt has one path per line. Blank lines
+and lines starting with # are ignored. Both list files must be regular readable files. Inside such a lane ssh reaches GitHub only.
 --headless is only for Claude with --console.
 --interactive keeps a Claude lane in a window on the subscription, for a lane the hub will type into. Without it, a Claude lane that needs no connector (not named
 *-mail, no Gmail, Calendar or Drive in the prompt, no --connectors) is started as --console --headless when the Console key answers (console_probe.py, cached 5 minutes);
@@ -1084,7 +1085,7 @@ check_external_target_path() {
 
   root="$(canonical_dir "$HOME/repos/CD" 2>/dev/null || true)"
   if [ -n "$root" ] && path_within "$candidate" "$root"; then
-    echo "refusing engine $engine: target is under the protected ~/repos/CD tree; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: target is under the protected ~/repos/CD tree; use a Claude lane" >&2
     return 1
   fi
 
@@ -1094,7 +1095,7 @@ check_external_target_path() {
     root="$(canonical_dir "$protected" 2>/dev/null || true)"
     if [ -n "$root" ] && path_within "$candidate" "$root"; then
       container_engine_ok && { container_run=1; return 0; }
-      echo "refusing engine $engine: target is a protected client repository; pass --allow-client to continue" >&2
+      echo "refusing engine $engine: target is a protected client repository; use a Claude lane" >&2
       return 1
     fi
   done <<<"$sender_paths"
@@ -1107,7 +1108,7 @@ check_external_target_path() {
     root="$(canonical_dir "$protected" 2>/dev/null || true)"
     if [ -n "$root" ] && path_within "$candidate" "$root"; then
       container_engine_ok && { container_run=1; return 0; }
-      echo "refusing engine $engine: target is a protected client repository; pass --allow-client to continue" >&2
+      echo "refusing engine $engine: target is a protected client repository; use a Claude lane" >&2
       return 1
     fi
   done <<<"$repo_paths"
@@ -1242,29 +1243,29 @@ guard_external_engine() {
     oc_dir="$(canonical_dir "$dir" 2>/dev/null || true)"
     oc_repos="$(canonical_dir "$HOME/repos" 2>/dev/null || echo /nonexistent)"
     if [ -z "$oc_dir" ] || path_within "$oc_repos" "$oc_dir"; then
-      echo "refusing engine $engine: $dir is ~/repos or a folder above it, which holds client repositories, and opencode's free APIs train on their input; work in one sub-repo, or pass --allow-client to continue" >&2
+      echo "refusing engine $engine: $dir is ~/repos or a folder above it, which holds client repositories, and opencode's free APIs train on their input; work in one sub-repo" >&2
       return 1
     fi
   fi
   if [ ! -f "$client_file" ] || [ ! -r "$client_file" ]; then
-    echo "refusing engine $engine: cannot check client repositories because client-senders.tsv is missing or unreadable, or is not a regular file; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: cannot check client repositories because client-senders.tsv is missing or unreadable, or is not a regular file; use a Claude lane" >&2
     return 1
   fi
   if [ ! -f "$repos_file" ] || [ ! -r "$repos_file" ]; then
-    echo "refusing engine $engine: cannot check client repositories because client-repos.txt is missing or unreadable, or is not a regular file; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: cannot check client repositories because client-repos.txt is missing or unreadable, or is not a regular file; use a Claude lane" >&2
     return 1
   fi
 
   if ! sender_rows="$(cat -- "$client_file" 2>/dev/null)"; then
-    echo "refusing engine $engine: cannot read client-senders.tsv; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: cannot read client-senders.tsv; use a Claude lane" >&2
     return 1
   fi
   if ! repo_paths="$(cat -- "$repos_file" 2>/dev/null)"; then
-    echo "refusing engine $engine: cannot read client-repos.txt; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: cannot read client-repos.txt; use a Claude lane" >&2
     return 1
   fi
   if ! sender_paths="$(awk -F '\t' '$1 !~ /^#/ && $2 != "" && !($1 == "id" && $2 == "repo_dir") {print $2}' <<<"$sender_rows")"; then
-    echo "refusing engine $engine: cannot read client-senders.tsv; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: cannot read client-senders.tsv; use a Claude lane" >&2
     return 1
   fi
 
@@ -1279,7 +1280,7 @@ guard_external_engine() {
   fi
   if ! common_dir="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
      || [ -z "$common_dir" ]; then
-    echo "refusing engine $engine: cannot resolve the repository checkout for target; pass --allow-client to continue" >&2
+    echo "refusing engine $engine: cannot resolve the repository checkout for target; use a Claude lane" >&2
     return 1
   fi
 
@@ -1292,12 +1293,41 @@ guard_external_engine() {
       [ -n "$checkout_path" ] || checkout_path=/
       checkout_root="$(canonical_dir "$checkout_path" 2>/dev/null || true)"
       if [ -z "$checkout_root" ]; then
-        echo "refusing engine $engine: cannot resolve the repository checkout for target; pass --allow-client to continue" >&2
+        echo "refusing engine $engine: cannot resolve the repository checkout for target; use a Claude lane" >&2
         return 1
       fi
       check_external_target_path "$checkout_root" "$sender_paths" "$repo_paths" || return 1
       ;;
   esac
+  return 0
+}
+
+# The value stop (Jonathan, 23 Dec 2026: "a password, key or token never reaches a lane's screen, log, report, card or message"). Claude and cc-local
+# lanes run hooks that mask every tool's output before the model or a log sees it. These engines have no such step: what they read goes to
+# their model, their log and their database as it is. So they do not start where a client's settings can be read: not in a client folder, not with one as
+# --add-dir or --read-dir, not in a folder that holds one. --allow-client does not change that, and neither does the container, which hides the rest of the
+# disk but not the worktree. A folder that cannot be checked is refused.
+masked_engine() { [ "$engine" = claude ]; }          # cc-local is engine=claude here
+guard_unmasked_engine() {   # <folder>...
+  masked_engine && return 0
+  local lists="$HOME/repos/hub/client-senders.tsv" repos="$HOME/repos/hub/client-repos.txt" clients folder real common client root
+  local say="refusing engine $engine: its output cannot be masked, so a password in a client's settings would reach its model and its log. Use a Claude lane."
+  if ! { [ -f "$lists" ] && [ -f "$repos" ] && clients="$(printf '%s\n' '~/repos/CD'; awk -F '\t' '$1 !~ /^#/ && $2 != "" && !($1 == "id" && $2 == "repo_dir") {print $2}' "$lists" && grep -vE '^[[:space:]]*(#|$)' "$repos" || [ $? = 1 ])"; }; then
+    echo "$say (the client lists cannot be read)" >&2; return 1
+  fi
+  for folder in "$@"; do
+    [ -n "$folder" ] && [ "$folder" != - ] || continue
+    real="$(realpath -m -- "$folder" 2>/dev/null)" && [ -n "$real" ] || { echo "$say (cannot check $folder)" >&2; return 1; }
+    common="$(git -C "$real" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    common="${common%/.git}"
+    while IFS= read -r client; do
+      root="$(canonical_dir "$(expand_home_path "$client")" 2>/dev/null || true)"
+      [ -n "$root" ] || continue
+      if path_within "$real" "$root" || path_within "$root" "$real" || { [ -n "$common" ] && path_within "$common" "$root"; }; then
+        echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
+      fi
+    done <<<"$clients"
+  done
   return 0
 }
 
@@ -3744,6 +3774,7 @@ fi
 [ "$engine" != claude ] || mail_tier_ok "$model" "$name" "$prompt" || exit 1
 [ "$engine" != claude ] || high_tier_ok "$model" "$name" "$prompt" || exit 1
 guard_external_engine || exit 1
+guard_unmasked_engine "$dir" ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${read_dirs_new[@]+"${read_dirs_new[@]}"} || exit 1
 agy_default_ok "$name" "$dir" "$model" "$prompt" || exit 1
 own_worktree "$name" || exit 1
 
@@ -3761,6 +3792,9 @@ if [ -n "$prev_row" ]; then
   # The recycle line and project-mcp carry over only when this start lands in the previous row's folder (--restart, or a same-day start).
   [ "$hand" = "$prev_dir" ] && { prev_rk="$(cut -f12 <<<"$prev_row")"; prev_ad="$(cut -f15 <<<"$prev_row")"; prev_rd="$(cut -f16 <<<"$prev_row")"; prev_pm="$(cut -f14 <<<"$prev_row")"; }
 fi
+# Folders kept from the previous start get the same check as the ones given now.
+IFS=: read -r -a _prev_dirs <<<"$prev_ad:$prev_rd"
+guard_unmasked_engine ${_prev_dirs[@]+"${_prev_dirs[@]}"} || exit 1
 console_autoroute "$name" "$prompt" "$prev_row"
 rd_start=-
 if [ "$engine" = local ]; then

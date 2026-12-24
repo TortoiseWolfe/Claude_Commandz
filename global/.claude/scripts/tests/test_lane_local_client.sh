@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Client-repo refusal exemption for --engine local (10 Dec 2026):
-# - --engine local is allowed on repos in client-senders.tsv, client-repos.txt, under ~/repos/CD, and their linked worktrees.
-# - codex, copilot and agy keep the client-repo refusal (--allow-client still lifts it for them); opencode runs client repos in lane_container.sh, ~/repos/CD stays refused.
+# Client folders and the engines whose tool output cannot be masked (Jonathan, 23 Dec 2026: "a password, key or token never reaches a lane's screen, log,
+# report, card or message"):
+# - codex, copilot, agy, opencode and local are refused on repos in client-senders.tsv, client-repos.txt, under ~/repos/CD, their linked worktrees, and any
+#   folder that holds one; as the lane's folder, as --add-dir, as --read-dir, and as a folder kept from the previous start. --allow-client changes nothing.
+# - claude still starts there: its hooks mask what every tool returns.
 # - The no-AI wall (~/.config/afa/no-ai-paths.txt) still refuses every engine, including local (even with --allow-client).
 # Uses --dry-run and temporary list files inside a closed room; never touches real client repos.
 set -euo pipefail
@@ -69,37 +71,53 @@ lane() {
   set -e
 }
 
-# 1. --engine local passes the client-repo check without --allow-client (senders TSV, repos txt, CD tree, worktree).
-for target in "$SENDER_REPO" "$LISTED_REPO" "$LISTED_REPO/sub" "$CD_REPO" "$PROTECTED_WT"; do
-  lane "$NO_AI_EMPTY" --dry-run --engine local lo-ok "$target" sonnet "$PROMPT"
-  assert_exit 0 "$LAST_RC" "local passes without --allow-client on $target"
-  assert_contains "$LAST_OUT" 'local_lane.sh' "local dry-run builds local_lane.sh command for $target"
+# 1. Refused on every client folder, with and without --allow-client; a folder of our own still starts.
+OWN="$HOME_T/repos/own-repo"; mkdir -p "$OWN" "$OWN/docs"
+ln -s "$SENDER_REPO" "$TMP/link-to-client"
+for eng in codex copilot agy opencode local; do
+  lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "own-$eng" "$OWN" sonnet "$PROMPT"
+  assert_exit 0 "$LAST_RC" "$eng starts in a folder of our own"
+  for target in "$SENDER_REPO" "$LISTED_REPO" "$LISTED_REPO/sub" "$CD_REPO" "$PROTECTED_WT" "$TMP/link-to-client" "$HOME_T/repos" "$HOME_T"; do
+    lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "blk-$eng" "$target" sonnet "$PROMPT"
+    assert_exit 1 "$LAST_RC" "$eng is refused on $target"
+    assert_contains "$LAST_OUT" "refusing engine $eng" "$eng refusal names the engine on $target"
+    lane "$NO_AI_EMPTY" --dry-run --engine "$eng" --allow-client "allow-$eng" "$target" sonnet "$PROMPT"
+    assert_exit 1 "$LAST_RC" "$eng is refused on $target with --allow-client"
+    assert_contains "$LAST_OUT" 'its output cannot be masked' "$eng: the refusal of $target says why"
+  done
+  for target in "$SENDER_REPO" "$CD_REPO" "$PROTECTED_WT" "$HOME_T/repos"; do
+    lane "$NO_AI_EMPTY" --dry-run --allow-client --engine "$eng" --add-dir "$target" "add-$eng" "$OWN" sonnet "$PROMPT"
+    assert_exit 1 "$LAST_RC" "$eng is refused with $target as --add-dir"
+  done
+done
+lane "$NO_AI_EMPTY" --dry-run --engine local --read-dir "$SENDER_REPO" rd-local "$OWN" sonnet "$PROMPT"
+assert_exit 1 "$LAST_RC" 'local is refused with a client folder as --read-dir'
+for target in "$SENDER_REPO" "$LISTED_REPO" "$CD_REPO" "$PROTECTED_WT"; do
+  lane "$NO_AI_EMPTY" --dry-run --engine claude ok-claude "$target" sonnet "$PROMPT"
+  assert_not_contains "$LAST_OUT" 'its output cannot be masked' "claude is not refused by this check on $target"
 done
 
-# 2. Missing client lists do not block --engine local (while codex still fails closed).
-mv "$HOME_T/repos/hub/client-repos.txt" "$TMP/client-repos.txt.aside"
-lane "$NO_AI_EMPTY" --dry-run --engine local lo-nolist "$SENDER_REPO" sonnet "$PROMPT"
-assert_exit 0 "$LAST_RC" 'local still passes when client-repos.txt is missing'
-lane "$NO_AI_EMPTY" --dry-run --engine codex cx-nolist "$SENDER_REPO" sonnet "$PROMPT"
-assert_exit 1 "$LAST_RC" 'codex still fails closed when client-repos.txt is missing'
-mv "$TMP/client-repos.txt.aside" "$HOME_T/repos/hub/client-repos.txt"
-
-# 3. codex, copilot and agy keep the client-repo refusal on the same folders, lifted only by --allow-client.
-#    opencode runs client repos inside lane_container.sh (10 Dec 2026); only ~/repos/CD stays refused for it.
-for eng in codex copilot agy opencode; do
-  for target in "$SENDER_REPO" "$LISTED_REPO" "$CD_REPO" "$PROTECTED_WT"; do
-    if [ "$eng" = opencode ] && [ "$target" != "$CD_REPO" ]; then
-      lane "$NO_AI_EMPTY" --dry-run --engine opencode "blk-opencode" "$target" sonnet "$PROMPT"
-      assert_exit 0 "$LAST_RC" "opencode runs in the container on $target"
-      assert_contains "$LAST_OUT" 'lane_container.sh' "opencode on $target goes through lane_container.sh"
-      continue
-    fi
-    lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "blk-$eng" "$target" sonnet "$PROMPT"
-    assert_exit 1 "$LAST_RC" "$eng is still refused on $target"
-    assert_contains "$LAST_OUT" "refusing engine $eng" "$eng refusal names the engine on $target"
+# 2. A folder kept from the previous start is checked again: the row of an earlier start holds a client folder.
+PREV="$HOME_T/.claude/state/lanes/$(date +%F)-kept"; mkdir -p "$PREV"
+for col in 15 16; do
+  awk -v c="$col" -v d="$SENDER_REPO" -v own="$OWN" -v rep="$PREV/report.md" 'BEGIN { for (i = 1; i <= 16; i++) f[i] = "-"; f[2] = "kept"; f[3] = own; f[7] = rep; f[c] = d;
+    for (i = 1; i <= 16; i++) printf "%s%s", f[i], (i < 16 ? "\t" : "\n") }' >"$HOME_T/.claude/state/lanes/index.tsv"
+  for eng in codex local; do
+    lane "$NO_AI_EMPTY" --dry-run --engine "$eng" kept "$OWN" sonnet "$PROMPT"
+    assert_exit 1 "$LAST_RC" "$eng is refused when column $col of the previous row holds a client folder"
+    assert_contains "$LAST_OUT" 'its output cannot be masked' "$eng: the refusal of the kept folder says why"
   done
-  lane "$NO_AI_EMPTY" --dry-run --engine "$eng" --allow-client "allow-$eng" "$PROTECTED_WT" sonnet "$PROMPT"
-  assert_exit 0 "$LAST_RC" "$eng starts on client worktree when --allow-client is passed"
+done
+rm -f "$HOME_T/.claude/state/lanes/index.tsv"
+
+# 3. A missing client list refuses each of them.
+for list in client-repos.txt client-senders.tsv; do
+  mv "$HOME_T/repos/hub/$list" "$TMP/$list.aside"
+  for eng in codex copilot agy opencode local; do
+    lane "$NO_AI_EMPTY" --dry-run --allow-client --engine "$eng" "nolist-$eng" "$OWN" sonnet "$PROMPT"
+    assert_exit 1 "$LAST_RC" "$eng fails closed when $list is missing"
+  done
+  mv "$TMP/$list.aside" "$HOME_T/repos/hub/$list"
 done
 
 # 4. The no-AI wall still refuses local (even with --allow-client).
@@ -112,9 +130,9 @@ lane "$NO_AI_WALL" --dry-run --allow-client --engine local lo-wall-override "$WA
 assert_exit 1 "$LAST_RC" 'local on a no-AI path is still refused with --allow-client'
 assert_contains "$LAST_OUT" 'no-AI list' 'no-AI refusal with --allow-client still names the no-AI list'
 
-# 5. Help text reflects that local is exempt from the client-repo refusal.
+# 5. The help says so.
 HELP_OUT="$(HOME="$HOME_T" bash "$SCRIPT" --help)"
-assert_not_contains "$HELP_OUT" 'opencode and local refuse repositories' 'help no longer says local refuses client repositories'
-assert_contains "$HELP_OUT" 'local runs on this machine' 'help explains why local skips the client-repo refusal'
+assert_contains "$HELP_OUT" 'opencode and local refuse repositories' 'help says which engines refuse client repositories'
+assert_contains "$HELP_OUT" '--allow-client does not change that' 'help says --allow-client does not open them'
 
 printf 'ok - %s checks passed\n' "$checks"

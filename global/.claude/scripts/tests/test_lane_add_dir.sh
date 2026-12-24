@@ -32,7 +32,14 @@ KEYS="$TMP/keys.log"; : >"$KEYS"
 checks=0
 fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
-lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
+lists() {  # an engine whose output cannot be masked needs the client lists to start; the Claude cases here run without them, as before
+  mkdir -p "$HOME_T/repos/hub"
+  case " $* " in
+    *" --engine codex "*|*" --engine copilot "*|*" --engine agy "*|*" --engine opencode "*|*" --engine local "*) : >"$HOME_T/repos/hub/client-senders.tsv"; : >"$HOME_T/repos/hub/client-repos.txt" ;;
+    *) rm -f "$HOME_T/repos/hub/client-senders.tsv" "$HOME_T/repos/hub/client-repos.txt" ;;
+  esac
+}
+lane() { lists "$@"; set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 ad_of() { awk -F'\t' -v n="$1" '$2==n{r=$15} END{print r}' "$LANES/index.tsv"; }
 rd_of() { awk -F'\t' -v n="$1" '$2==n{r=$16} END{print r}' "$LANES/index.tsv"; }
 last_cmd() { tail -n 1 "$KEYS"; }
@@ -382,7 +389,7 @@ lane nowt "$WORK" sonnet "$TMP/p1.md"
 # 11. A claude lane also gets the shared read folders (Claude Code's read block is lifted only by a working directory): ~/.claude/state, the Claude temp
 # folder, and the main checkout of the repo when the lane runs in a worktree. Computed at each start/resume, never written to column 15; other engines get none.
 TMPC="$TMP/tmpdir"; mkdir -p "$TMPC/claude-$(id -u)" "$WT/proj--topic-a" "$WORK"
-shared() { set +e; LAST_OUT="$(HOME="$HOME_T" TMPDIR="$TMPC" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
+shared() { lists "$@"; set +e; LAST_OUT="$(HOME="$HOME_T" TMPDIR="$TMPC" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 shared sh1 "$WT/proj--topic-a" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 0 ] || fail "start in a worktree works ($LAST_OUT)"; ok
 c="$(last_cmd)"

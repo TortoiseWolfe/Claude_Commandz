@@ -68,6 +68,14 @@ if [ "${1:-}" = --inner ]; then
   # a writable folder (the engine's own config and credentials) read-only; LANE_BIND_RO=src=dst:src=dst shows a read-only view of src at dst (a file
   # that must exist for the engine but must not change). Runs after the hiding above, which the remount below keeps in place (a bind of /dev/null stays
   # a mount of its own and is made read-only like the rest).
+  # ssh reaches GitHub only (Jonathan, 23 Dec 2026: "a password, key or token never reaches a lane's screen, log, report, card or message"). Nothing can
+  # mask what an engine in here reads on a server, so it does not get to one. scp, sftp, rsync, git and docker -H ssh:// all start this same ssh.
+  sshdir="$listfile.ssh"
+  while IFS= read -r real; do
+    [ -n "$real" ] || continue
+    mount --bind "$real" "$sshdir/real" 2>/dev/null && mount --bind "$sshdir/ssh" "$real" 2>/dev/null || die "cannot limit ssh to GitHub; the lane is not started"
+    cmp -s "$real" "$sshdir/ssh" || die "the ssh limit did not take hold; the lane is not started"
+  done < <(for d in ${PATH//:/ } /usr/bin /usr/local/bin; do [ ! -x "$d/ssh" ] || readlink -f -- "$d/ssh"; done | sort -u)
   if [ -n "${LANE_WRITE_ROOTS:-}" ]; then
     mount --make-rprivate / 2>/dev/null || die "cannot make the mounts private for the write scope"
     while IFS= read -r mp; do
@@ -145,7 +153,21 @@ for tool in unshare setpriv mount python3; do command -v "$tool" >/dev/null 2>&1
 
 # 1. Scan what is about to reach the provider.
 scan_err="$(mktemp)"; scan_out="$(mktemp)"; listfile="$(mktemp)"
-trap 'rm -f "$scan_err" "$scan_out" "$listfile"' EXIT
+mkdir -m 700 "$listfile.ssh" && : >"$listfile.ssh/real" && {
+  printf '#!/usr/bin/env bash\nreal=%q\n' "$listfile.ssh/real"
+  cat <<'WRAP'
+# Put over ssh by lane_hide_secrets.sh, inside this lane only. ssh itself says which host the arguments and the config lead to.
+[ "$*" != -V ] || exec "$real" -V
+host="$("$real" -G "$@" 2>/dev/null | awk '$1 == "hostname" {print tolower($2); exit}')"
+via="$("$real" -G "$@" 2>/dev/null | awk '$1 ~ /^proxy(command|jump)$/ && $2 != "none" {print; exit}')"
+case "$host" in
+  github.com|ssh.github.com) [ -n "$via" ] || exec "$real" "$@" ;;
+esac
+echo "ssh: refused in this lane. What this engine reads on a server cannot be masked, so it may reach GitHub only. Give the step to a Claude lane." >&2
+exit 97
+WRAP
+} >"$listfile.ssh/ssh" && chmod 755 "$listfile.ssh/ssh" || die "cannot write the ssh limit; the lane is not started"
+trap 'rm -f "$scan_err" "$scan_out" "$listfile"; rm -rf "$listfile.ssh"' EXIT
 scan_targets=()
 [ -e "$prompt" ] && scan_targets+=("$prompt")
 [ -d "$hand" ] && scan_targets+=("$hand")
@@ -210,7 +232,7 @@ pin_deps="$(pin_deps_sig)"
 
 # 4. Run the command with the settings files hidden.
 started="$(mktemp)"; touch -d '1 second ago' "$started"
-trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"' EXIT
+trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"; rm -rf "$listfile.ssh"' EXIT
 # With a write scope (issue 540) the command also gets its own process-id space and a fresh /proc: otherwise /proc/<pid of any process the same user runs
 # outside>/root/... would reach the hidden files and the folders the scope made read-only. Exit codes still pass through unshare --fork.
 if [ -n "${LANE_WRITE_ROOTS:-}" ]; then

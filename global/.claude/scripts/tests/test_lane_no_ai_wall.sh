@@ -30,7 +30,14 @@ PF="$TMP/paths.txt"; printf '%s\n' "$WALL" >"$PF"
 checks=0
 fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
-lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" NO_AI_PATHS_FILE="${LIST:-$PF}" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
+lists() {  # an engine whose output cannot be masked needs the client lists to start; the Claude cases here run without them, as before
+  mkdir -p "$HOME_T/repos/hub"
+  case " $* " in
+    *" --engine codex "*|*" --engine copilot "*|*" --engine agy "*|*" --engine opencode "*|*" --engine local "*) : >"$HOME_T/repos/hub/client-senders.tsv"; : >"$HOME_T/repos/hub/client-repos.txt" ;;
+    *) rm -f "$HOME_T/repos/hub/client-senders.tsv" "$HOME_T/repos/hub/client-repos.txt" ;;
+  esac
+}
+lane() { lists "$@"; set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" NO_AI_PATHS_FILE="${LIST:-$PF}" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 has() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1)" ;; esac; }
 hasnt() { case "$1" in *"$2"*) fail "$3 (unexpected: $2)" ;; *) ok ;; esac; }
 refused() { [ "$LAST_RC" != 0 ] || fail "$1 (it started: $LAST_OUT)"; has "$LAST_OUT" "no-AI list" "$1 names the list"; }
