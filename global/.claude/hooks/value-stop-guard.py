@@ -39,8 +39,8 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ash", "ksh"}
 CARRIES = SHELLS | {"ssh", "docker", "podman", "docker-compose", "kubectl", "su", "sudo", "eval", "xargs", "timeout", "env", "nsenter", "chroot", "wsl", "wsl.exe"}
 # what reads a value and prints nothing of it. Every other program after a | is taken to show what it reads.
 SILENT = {"wc", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "md5sum", "b2sum", "cksum", "sum", "true", ":", "test", "[", "cmp", "mysql", "mariadb", "psql", "redis-cli",
-          "passwd", "chpasswd", "ssh-add", "seal-copy.sh", "clip.exe", "wl-copy", "xclip", "xsel", "pbcopy"}
-SILENT_WITH = re.compile(r"^(?:python3?\s+(?:-I\s+)?)?(?:\S*/)?otp_code\.py\s+--setup\b|^(?:docker|podman)\b.*\slogin\b.*--password-stdin|^gh\s+(?:secret|variable)\s+set\b|^gh\s+auth\s+login\b|^(?:npx\s+)?(?:wrangler|vercel|supabase|flyctl|fly)\b.*\bsecrets?\b.*\b(?:put|set|import)\b"
+          "passwd", "chpasswd", "ssh-add", "clip.exe", "wl-copy", "xclip", "xsel", "pbcopy"}
+SILENT_WITH = re.compile(r"^(?:docker|podman)\b.*\slogin\b.*--password-stdin|^gh\s+secret\s+set\b|^gh\s+auth\s+login\b|^(?:npx\s+)?(?:wrangler|vercel|supabase|flyctl|fly)\b.*\bsecrets?\b.*\b(?:put|set|import)\b"
                          r"|^(?:pass|vault|op|secret-tool)\s+(?:insert|store|write|item\s+create)\b", re.S)
 SHOWS = {"cat", "head", "tail", "tr", "rev", "base64", "base32", "xxd", "od", "hexdump", "sed", "awk", "gawk", "cut", "tee", "sort", "uniq", "nl", "fold", "less", "more",
          "grep", "egrep", "rg", "jq", "column", "strings", "paste", "xargs", "python3", "python", "node", "perl", "ruby", "php"}
@@ -56,7 +56,7 @@ SQL_NAMED = re.compile(r"(?:=|\blike|\bin\s*\()\s*\\?[\"'](?P<name>[\w.%:-]{2,80
 
 
 # a setting about passwords that holds a yes, a number or a date: password_protected_status, enforce_links_password
-ABOUT_ONE = re.compile(r"(?:enabled|disabled|required|status|expir\w*|ttl|timeout|policy|length|_update|_count|all_pass|(?:review|check|test)_?pass)$|[\w-]\.(?:py|sh|js|jsx|ts|tsx|md|html)$|(?:^|[_.-])enforced?(?=[_.-])", re.I)
+ABOUT_ONE = re.compile(r"(?:enabled|disabled|required|status|expir\w*|ttl|timeout|policy|length|_update|_count)$|[\w-]\.(?:py|sh|js|jsx|ts|tsx|md|html)$|(?:^|[_.-])enforced?(?=[_.-])", re.I)
 DEPENDS = re.compile(r"dependencies\b", re.I)       # .dependencies.jsonwebtoken is a package
 
 
@@ -75,6 +75,7 @@ def _plain(words):
 
 # print(json.load(f)["api_key"])   console.log(cfg.apiKey)
 PICKED = re.compile(PRINTS + r"\b\s*\((?P<between>[^;\n]{0,200}?)(?:\[\s*[\"'](?P<a>[\w.-]+)[\"']\s*\]|\.get\(\s*[\"'](?P<b>[\w.-]+)[\"']\s*\)|\.(?P<c>[A-Za-z_]\w*))\s*\)+\s*(?:$|[;\n])")
+VERDICT = re.compile(r"all_?pass|(?:\w+_?)?(?:review|check)_?pass", re.I)       # d["all_pass"] is a yes or a no; $CHECK_PASS may be a password
 ASKS = re.compile(r"\b(?:len|bool|count|strlen|isset|empty|hash\w*|sha\d+|md5|type|any|all|defined|sorted|list|keys)\s*\(")
 
 
@@ -82,7 +83,7 @@ def _picked(code):
     """The secret setting that a script takes out of a file it has read and prints, or None."""
     for m in PICKED.finditer(code):
         name = m.group("a") or m.group("b") or m.group("c")
-        if _secret(name) and not COMMON_WORDS.fullmatch(name) and not ASKS.search(m.group("between")) and not re.search(r"[!=]=\s*[\w.]+$", m.group("between")):
+        if _secret(name) and not COMMON_WORDS.fullmatch(name) and not VERDICT.fullmatch(name) and not ASKS.search(m.group("between")) and not re.search(r"[!=]=\s*[\w.]+$", m.group("between")):
             return name                 # print(e["A_PASSWORD"] != e["B_PASSWORD"]) says yes or no
     return None
 
@@ -325,6 +326,20 @@ def _in_the_box(words):
     return words[i:]
 
 
+OURS = {"~/repos/hub/scripts/seal-copy.sh": None, "~/.claude/scripts/otp_code.py": "--setup"}       # they say match, differ or done, never what they read
+
+
+def _ours(words):
+    """One of our own two scripts that take a value in and show nothing of it, by its full path: any file can have the same name."""
+    if words and os.path.basename(words[0]) in SHELLS | {"python3", "python"}:
+        words = words[2:] if words[1:2] == ["-I"] else words[1:]
+    path = os.path.expanduser(os.path.expandvars(words[0])) if words else ""
+    for ours, option in OURS.items():
+        if os.path.isabs(path) and os.path.normpath(path) == os.path.expanduser(ours) and (option is None or option in words[1:2]):
+            return True
+    return False
+
+
 def _silent(words, depth=0):
     """The program these words run reads its input and prints nothing of it. env, sudo, timeout, docker exec and sh -c are looked through."""
     if not words or depth > 6:
@@ -334,7 +349,7 @@ def _silent(words, depth=0):
         return any(w in ("--quiet", "--count", "--silent") or re.fullmatch(r"-[A-Za-z]*[qc][A-Za-z]*", w) for w in words[1:]) and not any(re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*", w) and "q" not in w for w in words[1:])
     if head == "jq":
         return bool(re.search(r"\blength\b|\btype\b|\bhas\(|keys", line))
-    if SILENT_WITH.search(" ".join([head] + words[1:])):
+    if SILENT_WITH.search(" ".join([head] + words[1:])) or _ours(words):
         return True
     if head in SILENT:
         import settings_names as sn
@@ -345,8 +360,6 @@ def _silent(words, depth=0):
             return not re.search(r"[;&|`$<>\n]", words[0]) and _silent(_words(words[0]), depth + 1)
         return _silent(words, depth + 1)
     if head in SHELLS:
-        if len(words) > 1 and os.path.basename(words[1]) == "seal-copy.sh":
-            return True                 # it seals or compares what it reads, and says match or differ
         i = next((i for i, w in enumerate(words[1:], 1) if re.fullmatch(r"-[a-z]*c", w)), 0)
         if not i or i + 1 >= len(words) or re.search(r"[;&|`$<>\n]", words[i + 1]):
             return False
@@ -397,6 +410,23 @@ def _shown_to_the_screen(segs, k, given=None):
         k += 1
         if _silent(_words(_filled(segs[k].text, given))):
             return False
+
+
+def _written_by_the_pipe(segs, k, given):
+    """The names of the files that what command k prints ends up in: its own > file, and those of the programs after it in the pipe."""
+    files = []
+    while True:
+        text = segs[k].text
+        names = [m.group("to") for m in TO_FILE.finditer(_arrows(text))]
+        words = _words(_filled(text, given))
+        if words and os.path.basename(words[0]) == "tee":
+            names += _operands(words)
+        files += [os.path.basename(_filled(n, given).strip("\"'")) for n in names if n and not n.startswith("/dev/")]
+        if names and _to_a_file(text, given) and not (words and os.path.basename(words[0]) == "tee") or k + 1 >= len(segs) or segs[k + 1].sep not in ("|", "|&"):
+            return [f for f in files if f]
+        k += 1
+        if _silent(_words(_filled(segs[k].text, given))):
+            return [f for f in files if f]
 
 
 def _words(text):
@@ -512,8 +542,19 @@ def _told(seg, words):
     return re.sub(r"\\[$`]", "  ", text + ("\n" + seg.body if seg.body else ""))
 
 
-def fetched(command, depth=0, tainted=None, held=None, own=None):
-    """The name of the one secret setting this command would print bare, or None."""
+class Sent(Exception):
+    """A command somewhere inside sends this secret setting to other people. Where its own output goes does not matter then."""
+
+
+def fetched(command):
+    """The name of the one secret setting this command would print bare or send, or None."""
+    try:
+        return _fetched(command)
+    except Sent as e:
+        return str(e)
+
+
+def _fetched(command, depth=0, tainted=None, held=None, own=None):
     import settings_names as sn
     if depth > 6:
         raise ValueError("commands inside commands, more than six deep")
@@ -525,7 +566,7 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
 
     def of(n):
         if n not in inner:
-            inner[n] = fetched(subs[n], depth + 1, dict(tainted), held, set(own))
+            inner[n] = _fetched(subs[n], depth + 1, dict(tainted), held, set(own))
         return inner[n]
 
     def back(text):                     # a command inside this one is read on its own, so what was taken out goes back in
@@ -534,6 +575,8 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
     for k, seg in enumerate(segs):
         marks = [int(n) for n in re.findall("\x01(\\d+)\x01", seg.whole)]
         _set_here(seg, given_here, back(seg.text))
+        for n in marks:
+            of(n)                       # X=$(gh pr comment 1 -b "$API_KEY"): it sends, whatever becomes of X
         given = GIVEN.match(seg.text)
         if given and not re.search(r"\s\S", re.sub(r"\"[^\"]*\"|'[^']*'|\x01\d+\x01", "", given.group("val"))):
             secret = next((of(n) for n in marks if of(n)), None) or next((tainted[v.group("a") or v.group("b")] for v in VAR.finditer(given.group("val")) if (v.group("a") or v.group("b")) in tainted), None)
@@ -552,16 +595,16 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
         if told and holds:              # echo "$API_KEY" > a.md; gh issue comment 1 -F a.md
             hit = next((holds[n] for n in holds if re.search(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])", _filled(seg.text, given_here))), None)
             if hit:
-                return hit
+                raise Sent(hit)
         for v in VAR.finditer(told):
             name = v.group("a") or v.group("b")
             if (v.group("op") or "")[:2] == ":+" or (v.group("op") or "")[:1] == "+" or web and not MESSAGE.search(told[max(0, v.start() - 400):v.start()]):
                 continue
             if name in tainted or name not in own and name not in ("PWD", "OLDPWD") and _secret(name):
-                return tainted.get(name, name)
+                raise Sent(tainted.get(name, name))
         for m in re.finditer("\x01(\\d+)\x01", told):
             if of(int(m.group(1))) and not (web and not MESSAGE.search(told[max(0, m.start() - 400):m.start()])):
-                return of(int(m.group(1)))
+                raise Sent(of(int(m.group(1))))
         pair = re.search(r"\bread\s+(?:-\w+\s+)*(?P<key>keys?|names?)\s+\w+", seg.text)
         if pair:                        # while read -r key value: the first of the two is the name
             own.add(pair.group("key"))
@@ -576,12 +619,15 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
                 words = _words(segs[runs].text) or words
             if _shown_to_the_screen(segs, runs, given_here):
                 script = back(re.sub("\x02(\\d+)\x02\n?", lambda m: held[int(m.group(1))], seg.body))
-                hit = fetched(script, depth + 1, dict(tainted), None, set(own)) if _runs_its_input(words) else _fed(words, script)
+                hit = _fetched(script, depth + 1, dict(tainted), None, set(own)) if _runs_its_input(words) else _fed(words, script)
                 if hit:
                     return hit
             words = _words(seg.text)
-        shown = _shown_to_the_screen(segs, k, given_here)
-        if not shown and not _to_a_file(seg.text, given_here):
+        shown, files = _shown_to_the_screen(segs, k, given_here), _written_by_the_pipe(segs, k, given_here)
+        if not shown and not files:
+            for more in _inside(words):             # sudo bash -c 'gh pr comment 1 -b "$API_KEY"' > /dev/null: read for what it sends
+                if isinstance(more, str):
+                    _fetched(back(more), depth + 1, dict(tainted), held, set(own))
             continue
         if shown and head in PRINTS_FILES and holds:
             hit = next((holds[os.path.basename(w)] for w in [_filled(x, given_here) for x in _operands(words)] + re.findall(r"<\s*([^\s<>|;&()]+)", seg.text) if os.path.basename(w) in holds), None)
@@ -591,8 +637,7 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
         if hit and shown:
             return hit
         if hit:                         # echo "$DB_PASSWORD" > pw.txt: fine until pw.txt is printed
-            for m in TO_FILE.finditer(_arrows(seg.text)):
-                holds[os.path.basename(_filled(m.group("to"), given_here).strip("\"'"))] = hit
+            holds.update(dict.fromkeys(files, hit))
     return None
 
 
@@ -623,7 +668,7 @@ def _shows(seg, words, head, after, tainted, own, marks, of, back, depth, held):
     if hit:
         return hit
     for more in _inside(words):
-        hit = fetched(back(more), depth + 1, dict(tainted), held, set(own)) if isinstance(more, str) else _one_value(more)
+        hit = _fetched(back(more), depth + 1, dict(tainted), held, set(own)) if isinstance(more, str) else _one_value(more)
         if hit:
             return hit
     return None
@@ -967,15 +1012,32 @@ def _gh_files(words):
     return out if words[1:3] == ["gist", "create"] else out[1:]
 
 
-def _bash_texts(command, cwd):
-    """(what it is, text) for everything this command writes to a file or sends."""
+def _without_the_sign_in(text, words):
+    """text of a web command without the variables and commands that sign it in: curl -H "Authorization: Bearer $(cat key.txt)" uses a key and tells
+    it to nobody. What stands in the text of a message stays. A value that is typed out is looked for in the whole command, not here."""
+    if os.path.basename(words[0]) not in WEB:
+        return text
+    bare, subs = _substitutions(SIGNS_IN.sub(" ", re.sub(r"(?<!\S)-b(?=[ =\"'])", "--cookie", text)))
+    def kept(m):
+        whole = "$(" + subs[int(m.group("n"))] + ")" if m.group("n") else m.group(0)
+        return whole if MESSAGE.search(bare[max(0, m.start() - 400):m.start()]) else " "
+    return re.sub("\x01(?P<n>\\d+)\x01|" + r"\$(?:\{[A-Za-z_]\w*[^}]*\}|[A-Za-z_]\w*)", kept, bare)
+
+
+def _bash_texts(command, cwd, before=(), depth=0):
+    """(what it is, text) for everything this command writes to a file or sends, and every command inside it. before: what ran ahead of it."""
     import settings_names as sn
+    if depth > 6:
+        raise ValueError("commands inside commands, more than six deep")
     segs, sure = sn._parse(command)
+    segs = list(before) + list(segs)
     places = sn._folders(segs, cwd)
     for k, seg in enumerate(segs):
-        words = _words(_ungrouped(seg.text))
+        words = _words(_ungrouped(seg.text)) if k >= len(before) else None
         if not words:
             continue
+        for sub in _substitutions(seg.text)[1] + [w for w in _inside(words) if isinstance(w, str)]:
+            yield from _bash_texts(sub, cwd, segs[:k], depth + 1)
         words = _program(words)
         head, sends, here = os.path.basename(words[0]), _sends(words), places[k]
         if head == "git" and _git_call(words)[1]:
@@ -989,9 +1051,11 @@ def _bash_texts(command, cwd):
         yield "what it sends", "\n".join(words[1:])
         if SILENT_WITH.search(" ".join([head] + words[1:])):
             continue                    # gh secret set X < .env hands the values over without showing them
-        bare, inside = _substitutions(seg.text)
-        read_here = seg.text + ("\n" + seg.body if seg.body and not QUOTED_HEREDOC.search(seg.text) else "")
-        if read_here != seg.text:
+        bare = _substitutions(seg.text)[0]
+        read_here = _without_the_sign_in(seg.text, words)
+        inside = _substitutions(read_here)[1]
+        read_here += ("\n" + seg.body if seg.body and not QUOTED_HEREDOC.search(seg.text) else "")
+        if seg.body and not QUOTED_HEREDOC.search(seg.text):
             inside = inside + _substitutions(seg.body)[1]
         for j, value in _given_before(read_here, segs[:k]):
             yield "what it sends", value
@@ -1006,7 +1070,8 @@ def _bash_texts(command, cwd):
         for m in re.finditer(r"(?<!<)<(?![<(&])\s*(?P<f>[^\s<>|;&()]+)", _arrows(bare).replace("\x01", " ")):
             if QUOTED.sub("", bare).count("<"):
                 yield "a file it sends", _sent_file(m.group("f").strip("\"'"), places[k], segs[:k])
-        for j in _feeding(segs, k):
+        settings_only = head == "curl" and re.search(r"(?<!\S)(?:-H|--header)[ =]?[\"']?@-|(?<!\S)(?:-K|--config)[ =]?[\"']?-(?=[\"'\s]|$)", seg.text) and not re.search(r"(?<!\S)(?:-d|-F|-T|--data[\w-]*|--form|--json|--upload-file)\b", seg.text)
+        for j in _feeding(segs, k) if not settings_only else ():        # printf ... "$KEY" | curl -H @-   the sign-in again
             made = _ungrouped(segs[j].text)
             fed = _words(made)
             if fed and os.path.basename(fed[0]) in ("echo", "printf"):
