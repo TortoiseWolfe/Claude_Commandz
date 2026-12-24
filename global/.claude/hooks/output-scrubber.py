@@ -27,6 +27,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -37,6 +38,7 @@ for _p in reversed(SCRIPTS):
     sys.path.insert(0, _p)
 
 ALARM_SECONDS = 8
+SOURCE_CODE = re.compile(r"\.(?:py|js|mjs|cjs|jsx|ts|tsx|sh|md|html|css|java|go|rs|c|h|rb)$", re.I)     # code may quote a settings file's first line
 
 
 class Timeout(BaseException):   # not an Exception: coop-scrubber's own handlers must not swallow it
@@ -199,20 +201,26 @@ def main():
         if "tool_response" not in payload:
             return 0
         response = payload["tool_response"]
-    except Exception:
+    except Exception as exc:      # input that cannot be read: nothing to rewrite, so say it instead of staying silent
+        sys.stderr.write("output scrubber: could not read this result (%s)\n" % type(exc).__name__)
+        emit("[withheld: the output scrubber could not read this result]")
         return 0
     signal.signal(signal.SIGALRM, _alarm)
     signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
-        new, count = ss.scrub_obj(response, 2)
+        import settings_names as sn
+        tool_input, cwd = payload.get("tool_input"), payload.get("cwd")
+        path = str(tool_input.get("file_path") or tool_input.get("path") or "") if isinstance(tool_input, dict) else ""
+        named, hidden = sn.render_obj(response, sn.tool_mode(tool, tool_input, cwd), signature=not SOURCE_CODE.search(path))
+        new, count = ss.scrub_obj(named, 2)
         after_coop = coop_step(payload, new)
         signal.alarm(0)
         final = after_coop if after_coop is not None else new
         context = prefix_checks(payload, tool, count)
-        if count or after_coop is not None:
-            if count:
-                log(tool, count)
+        if count or hidden or after_coop is not None:
+            if count or hidden:
+                log(tool, count, "names-only=%d" % hidden if hidden else "")
             emit(final, context)
         elif context:
             emit_context("PostToolUse", context)
