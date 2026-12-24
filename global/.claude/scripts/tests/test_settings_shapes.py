@@ -505,6 +505,28 @@ class FourthReview(ThirdReview):
             self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
             self.assertEqual(self.stream([text]), text)
 
+    def test_names_inside_a_block(self):
+        """A block can be a whole file: the names in it are judged by themselves, also when the name above it is no secret."""
+        for text in ("keycloak.yaml: |\n  {P}:\n    {V}\n  x: 1", "{P}: |\n  first:\n    a\n  {P}:\n    {V}", "{P}: |\n  name:\n    a\n  {V}",
+                     "monkey: |\n  {P}: |\n    one\n\n    {V}", "{P}:\n  #{V}", "{P}:\n  # {V}\n  x", "{P}:\n  #{V}\n  {V}"):
+            for _ in range(10):
+                v = self.value()
+                self.assertNotIn(v, ss.scrub_text(self.fill(text, v), 2, [])[0], text)
+                self.assertNotIn(v, self.stream([self.fill(text, v) + "\n"]), text)
+
+    def test_a_value_that_ends_in_a_name_goes_whole(self):
+        for tail in ("@Pass" + "word2024", "/Pass" + "word1", "!to" + "ken9"):
+            for line in ("mysql -u root -p{V} db", "sshpass -p {V} ssh h", "--{P} {V} x", "smtp_{P}\t{V} x", "'{P}' => '{V}',", "{C} -u bob:{V} http://x"):
+                v = self.value() + tail
+                out = ss.scrub_text(self.fill(line, v), 2, [])[0]
+                self.assertNotIn(tail, out, line)
+
+    def test_a_web_address_between_the_command_and_its_login(self):
+        v = self.value()
+        text = self.fill("{C} -s \\\n  https://x.example/login \\\n  -H a \\\n  -u bob:{V}\n", v)
+        self.assertNotIn(v, self.stream([text]))
+        self.assertNotIn(v, ss.scrub_text(text, 2, [])[0])
+
     def test_a_quiet_moment_inside_a_letter(self):
         raw = "caf\u00e9 ol\u00e9 \u20ac5 \U0001f600 done\n".encode()
         for i in range(1, len(raw)):

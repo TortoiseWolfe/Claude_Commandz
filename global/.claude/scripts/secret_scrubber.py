@@ -700,15 +700,13 @@ def _line_parts(line, like):
 
 def _below_names(text, judge):
     """judge(name, value) for each line that holds the value of a NAME: on a line above it; the lines it says yes to are masked."""
-    out, done, pos = [], 0, 0
-    while True:
-        m = NAME_ALONE.search(text, pos)
-        if not m:
-            break
+    masks = {}          # where a masked value starts: (its end, the mask). One line can stand below two names; the first says yes.
+    for m in NAME_ALONE.finditer(text):
+        if not secret_name(m.group("name").rsplit(":", 1)[-1])[0]:
+            continue                    # keycloak.yaml: |   a file kept in a block; the names inside it speak for themselves
         lead, at, gap, items = m.group("lead"), m.end() + 1, False, False
         prefix = lead.rstrip(" ")
         like, depth = re.sub(r"\d+", "0", prefix).replace(":", "-").strip(), len(lead) - len(prefix)
-        pos = m.end()
         while at < len(text):
             stop = text.find("\n", at)
             stop = len(text) if stop < 0 else stop
@@ -722,24 +720,30 @@ def _below_names(text, judge):
                 break
             if item:
                 items, start, v = True, start + item.end(), v[item.end():]
-            if v and (m.group("block") or not v.startswith("#")):
-                if m.group("block") or not NOT_A_VALUE.match(v):
-                    new = judge(m.group("name").rsplit(":", 1)[-1], v)
-                    if new is not None:
-                        out += [text[done:at + start], new]
-                        done = at + start + len(v)
-                    pos = max(pos, min(stop, len(text)))
-                if not m.group("block") and not items:
-                    break
+            word = v.lstrip("# \t")
+            if v.startswith("#") and not m.group("block") and not items:        # a comment, or a value that starts with that sign
+                start, v, rest = start + len(v) - len(word), word if not re.search(r"\s", word) else "", True
+            else:
+                rest = bool(m.group("block") or items)
+            if v and (m.group("block") or not NOT_A_VALUE.match(v)) and at + start not in masks:
+                new = judge(m.group("name").rsplit(":", 1)[-1], v)
+                if new is not None:
+                    masks[at + start] = (at + start + len(v), new)
+            if v and not rest:
+                break
             gap = True
             at = stop + 1
+    out, done = [], 0
+    for start in sorted(masks):
+        out += [text[done:start], masks[start][1]]
+        done = masks[start][0]
     return "".join(out) + text[done:] if out else text
 
 
 def _still_open(text, last):
     """last, a whole line, comes after the lines in text: can the line after it still hold the value of a NAME: in text?"""
     m = NAME_ALONE.search(text)
-    if not m:
+    if not m or not secret_name(m.group("name").rsplit(":", 1)[-1])[0]:
         return False
     lead = m.group("lead")
     prefix = lead.rstrip(" ")
@@ -819,17 +823,17 @@ def _dataish(v, name=""):
     return _jumbled(v, name) or _mixed_up(v) or len(v) >= 6 and bool(HAS_DIGIT.search(v) or re.search(r"[^\w.\-/:`]", v))
 
 
-NEXT_NAME = re.compile(r"(?:^|(?<=[^\w.$-]))-{0,2}(?P<name>[A-Za-z_][\w.-]{0,80})[ \t]*(?P<sep>(?:[:=]>?)?)[ \t]*$")
+NEXT_NAME = re.compile(r"(?<=[\s,;)&|}\]])-{0,2}(?P<name>[A-Za-z_][\w.-]{0,80})[ \t]*(?P<sep>(?:[:=]>?)?)[ \t]*$")
 
 
 def _next_name(raw, after):
     """How many characters at the end of an unquoted value are the name of the next setting (V,token: then its own value). They stay,
     so the rules that come later still see that name and mask what follows it."""
     m = NEXT_NAME.search(raw)
-    if not m or not m.start() or not secret_name(m.group("name"))[0]:
+    if not m or not secret_name(m.group("name"))[0]:
         return 0
-    if not m.group("sep") and not re.match(r"\s*[:=\"']|\s+\S", after):
-        return 0
+    if not m.group("sep") and not re.match(r"\s*[:=]", after) and not (raw[m.start()] == "-" and re.match(r"\s+\S", after)):
+        return 0                        # Acme@Password2024 is all value
     return len(raw) - m.start() + (raw[m.start() - 1] in ",;)&|")
 
 
@@ -844,7 +848,7 @@ def _settings_shapes(text):
         n += 1
         s, a, b = m.group(0), m.start("val") - m.start(), m.end("val") - m.start()
         raw = m.group("val")
-        if raw[:1] not in "\"'":
+        if raw[:1] not in "\"'" and not (m.groupdict().get("vq") or m.groupdict().get("cq")):
             b -= _next_name(raw, m.string[m.end("val"):m.end("val") + 8])
         if raw[:1] in "\"'" and len(raw) >= 2 and "vq" not in m.re.groupindex:
             return s[:a] + raw[0] + _mask(label) + (raw[0] if raw[-1] == raw[0] else "") + s[b:]
@@ -1192,19 +1196,21 @@ class LineFilter:
         return out[len(shown):] if out.startswith(shown) else _mask("split-line")
 
     def _keep(self, before, body, end):
-        """The context for the next piece: this line, and the one line above it that it still belongs to: the NAME: whose value may
-        yet come, or the command that a backslash carries on. One line, so a long command costs no more per line than a short one.
+        """The context for the next piece: this line, and the few lines above it that it still belongs to: each NAME: whose value may
+        yet come, and the command that a backslash carries on. Not the lines between, so a long command costs no more per line than a short one.
         While a line is still coming in, what stood above it stays (password: / <blanks> / the value, in three pieces)."""
         lines = (before + body).split("\n")
         last, above = lines[-1], lines[:-1]
         if end and above:
-            named = [x for x in above if NAME_ALONE.search(x)][-1:]
-            if named and _still_open(named[0], last):
-                above = named
-            elif above[-1].rstrip("\r").endswith("\\"):
-                above = [x for x in above if COMMAND_WORD.search(x)][-1:]
-            else:
-                above = []
+            keep = [i for i, x in enumerate(above) if _still_open(x, last)]
+            keep = keep[:1] + keep[1:][-6:]
+            if above[-1].rstrip("\r").endswith("\\"):
+                word = {}               # the last line for each command: a web address with /login in it does not push curl out
+                for i, x in enumerate(above):
+                    word.update((w, i) for w in COMMAND_WORD.findall(x))
+                keep = sorted({*keep, *word.values()})
+            keep = [above[i] for i in keep]
+            above = keep
         head = "".join(x + "\n" for x in above)
         if len(head) + len(last) > self.CONTEXT:
             if end:
