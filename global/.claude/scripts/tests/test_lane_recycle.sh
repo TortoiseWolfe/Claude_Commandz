@@ -71,6 +71,7 @@ case "$1" in
       printf '{"type":"queue-operation","operation":"popAll","content":"queued text"}\n' >>"$FAKE_PROJ/$(cat "$FAKE_ST/cur").jsonl"; rm -f "$FAKE_ST/queued"
       if [ -f "$FAKE_ST/typed-pane" ]; then rm -f "$FAKE_ST/typed-pane"; printf '%s\n' '⏺ handoff written' '❯ ' >"$FAKE_ST/pane"; fi
     elif [ "${4:-}" = -l ]; then printf '%s' "${6:-}" >"$FAKE_ST/pending"
+    elif [ "${4:-}" = C-u ]; then : >"$FAKE_ST/pending"
     elif [ "${4:-}" = C-m ] && [ -s "$FAKE_ST/pending" ]; then
       python3 -I - "$FAKE_ST" "$FAKE_PROJ" "$(cat "$FAKE_ST/pending")" <<'PY'
 import json, os, sys
@@ -138,6 +139,10 @@ if "recycle line" in text and os.environ.get("FAKE_WRITE_HANDOFF") == "1":
             # real typed text sits in the input line
             open(os.path.join(st, "pane"), "w").write("\u23fa handoff written\n\u273b Worked for 1m 9s \u00b7 done 1:09 PM\n\u276f queued text\n")
             open(os.path.join(st, "typed-pane"), "w").close()
+    if retry == "marked-tight":   # an old warning with no blank line after it
+        open(os.environ["FAKE_HANDOFF"], "w").write("WARNING from lane.sh: do not follow line(s) 9 below. An old warning.\n# handoff\nnext step: carry on\n" + RETRY_LINE)
+    if os.environ.get("FAKE_DRAFT"):   # someone's half-typed words sit in the input line
+        open(os.path.join(st, "pane"), "w").write("\u23fa handoff written\n\u273b Worked for 1m 9s \u00b7 done 1:09 PM\n\u276f half-typed words\n")
     if os.environ.get("FAKE_HANDOFF_BIG"):
         open(os.environ["FAKE_HANDOFF"], "w").write("# handoff\n" + "x" * 300 + "\n")
     if os.environ.get("FAKE_IDLE_AFTER") == "1":
@@ -442,7 +447,10 @@ reset_fake; cur_for rl-lane; rows_before="$(wc -l <"$INDEX")"
 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
 assert_exit 0 "$LAST_RC" 'the normal recycle succeeds (calibration run)'
 assert_not_contains "$LAST_OUT" 'a turn started after' 'the normal path does not wait'
-CLEAR_LOOK="$(( $(cat "$ST/clear-cap") - 1 ))"   # the look made while "/clear" sits typed is the next one, so one earlier is the look before it
+# The last five looks before /clear is submitted, in order: idle after the hand-off, idle once more after the checks, the input line is
+# empty, then (with "/clear" typed) no dialog, and no running turn.
+SUBMIT_LOOK="$(cat "$ST/clear-cap")"
+CLEAR_LOOK="$(( SUBMIT_LOOK - 4 ))"; FINAL_LOOK="$(( SUBMIT_LOOK - 3 ))"
 sed -i '$d' "$INDEX"
 reset_fake; cur_for rl-lane; rows_before="$(wc -l <"$INDEX")"
 FAKE_BUSY_FROM="$CLEAR_LOOK" FAKE_BUSY_TO="$CLEAR_LOOK" LANE_RECYCLE_QUEUE_SECS=20 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
@@ -464,6 +472,62 @@ assert_exit 1 "$LAST_RC" 'a lane that stays busy past the wait is not cleared'
 assert_contains "$LAST_OUT" 'a turn started after the hand-off; the lane was NOT cleared' 'the failure says the lane was not cleared'
 assert_not_contains "$(cat "$ST/sent.log")" '/clear' 'no /clear queued behind a running turn'
 [ "$(wc -l <"$INDEX")" = "$rows_before" ] || fail 'a refused recycle adds no index row'; ok
+
+# Review of 23 Dec: the checks between the last idle look and /clear take time, and a turn can start during them or while "/clear" sits typed.
+reset_fake; cur_for rl-lane
+FAKE_BUSY_FROM="$FINAL_LOOK" FAKE_BUSY_TO="$FINAL_LOOK" LANE_RECYCLE_QUEUE_SECS=20 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_exit 0 "$LAST_RC" 'a turn that starts during the checks is waited for'
+assert_contains "$LAST_OUT" 'a turn started after the hand-off' 'and the recycle says it waited'
+assert_eq "$(grep -c '^/clear$' "$ST/sent.log")" 1 'one /clear after that wait'
+sed -i '$d' "$INDEX"
+reset_fake; cur_for rl-lane
+FAKE_BUSY_FROM="$SUBMIT_LOOK" FAKE_BUSY_TO="$SUBMIT_LOOK" LANE_RECYCLE_QUEUE_SECS=20 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_exit 0 "$LAST_RC" 'a turn that starts while /clear sits typed is waited for'
+assert_contains "$LAST_OUT" 'a turn started after the hand-off' 'and the recycle says so'
+grep -qx 'C-u' "$ST/keys.log" || fail 'the typed /clear is taken back out of the input line'; ok
+assert_eq "$(grep -c '^/clear$' "$ST/sent.log")" 1 'and /clear is submitted once, after the turn'
+sed -i '$d' "$INDEX"
+reset_fake; cur_for rl-lane
+FAKE_BUSY_FROM="$SUBMIT_LOOK" LANE_RECYCLE_QUEUE_SECS=2 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_exit 1 "$LAST_RC" 'a turn that starts while /clear sits typed and does not end: not cleared'
+assert_contains "$LAST_OUT" 'the lane was NOT cleared' 'and it says so'
+assert_not_contains "$(cat "$ST/sent.log")" '/clear' '/clear is never submitted behind that turn'
+reset_fake; cur_for rl-lane
+FAKE_HANDOFF_RETRY=1 FAKE_BUSY_REWRITE=1 FAKE_BUSY_FROM="$SUBMIT_LOOK" FAKE_BUSY_TO="$SUBMIT_LOOK" LANE_RECYCLE_QUEUE_SECS=20 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_exit 0 "$LAST_RC" 'a hand-off rewritten by that late turn: the recycle succeeds'
+assert_contains "$(head -1 "$HAND/handoff.md")" 'do not follow line(s) 5' 'and the rewritten hand-off is marked'
+assert_eq "$(grep -c 'WARNING from lane.sh' "$HAND/handoff.md")" 1 'with one warning, not two'
+assert_eq "$(grep -c $'\tHANDOFF-RETRY\t' "$HOME_T/.claude/state/lanes/recycle.log")" 1 'and one HANDOFF-RETRY row'
+sed -i '$d' "$INDEX"
+reset_fake; cur_for rl-lane
+FAKE_DRAFT=1 LANE_RECYCLE_QUEUE_SECS=2 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_exit 1 "$LAST_RC" 'typed words in the input line: not cleared'
+assert_contains "$LAST_OUT" 'typed text' 'and it says why'
+assert_not_contains "$(cat "$ST/sent.log")" '/clear' 'no /clear is typed on top of them'
+printf '%s\n' '⏺ Merged.' '✻ Worked for 4m 2s · done 1:05 PM' '❯ ' >"$ST/pane"
+# An old warning with no blank line after it is taken out too; and when the marked copy cannot be written the numbers are not shifted.
+reset_fake; cur_for rl-lane
+FAKE_HANDOFF_RETRY=marked-tight FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_eq "$(grep -c 'WARNING from lane.sh' "$HAND/handoff.md")" 1 'an old warning with no blank line is replaced, not stacked'
+assert_contains "$(head -1 "$HAND/handoff.md")" 'do not follow line(s) 5' 'and the numbers fit the marked file'
+sed -i '$d' "$INDEX"
+reset_fake; cur_for rl-lane; mkdir "$HAND/handoff.md.marked"
+FAKE_HANDOFF_RETRY=1 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_contains "$(reprime_of)" 'do not follow line(s) 3' 'an unmarked file keeps its own line numbers in the re-prime'
+rmdir "$HAND/handoff.md.marked"; sed -i '$d' "$INDEX"
+
+# A recycle that is killed leaves a FAILED row, which the watcher reports (23 Dec, value-stop: "Terminated" in recycle.out, no row, 21 min idle).
+reset_fake; cur_for rl-lane
+HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_ST="$ST" FAKE_PROJ="$PROJ" FAKE_HANDOFF="$HAND/handoff.md" LANE_RECYCLE_WAIT_SECS=60 \
+  setsid bash "$SCRIPT" --recycle rl-lane >"$TMP/killed.out" 2>&1 &
+kpid=$!
+for _ in $(seq 1 200); do grep -q 'recycle line' "$ST/sent.log" 2>/dev/null && break; /bin/sleep 0.05; done
+/bin/sleep 0.5
+kill -TERM -- "-$kpid" 2>/dev/null || fail 'the recycle to kill was not running in its own group'
+krc=0; wait "$kpid" || krc=$?
+[ "$krc" != 0 ] || fail 'a killed recycle does not exit 0'; ok
+assert_contains "$(cat "$HOME_T/.claude/state/lanes/recycle.log" 2>/dev/null)" $'rl-lane\tFAILED\tstopped by SIGTERM' 'recycle.log says it was stopped'
+[ ! -d "$HOME_T/.claude/state/lanes/.recycle-rl-lane.lock" ] || fail 'and its lock is gone'; ok
 
 # Issue 89, steps 2 and 3: the lane has a SessionStart record (FAKE_HOOK). Normal path: no extra rows, the re-prime is typed once.
 reset_fake; cur_for rl-lane; rows_before="$(wc -l <"$INDEX")"
@@ -1411,7 +1475,7 @@ send_to_assigned="$({ printf '%s\n' "$send_to_text" | sed -nE 's/^[[:space:]]*(I
   printf '%s\n' "$send_to_text" | sed -nE 's/^[[:space:]]*(if|elif) .*; then ([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p'; } | sort -u | grep -v '^$' | grep -vx IFS || true)"   # IFS=... before read is a one-command setting, not an assignment that stays
 [ -n "$send_to_assigned" ] || fail 'send_to: the check found no assigned names to test'
 send_to_missing=""
-for v in $send_to_assigned; do printf '%s\n' "$send_to_locals" | grep -qx -- "$v" || send_to_missing="$send_to_missing $v"; done
+for v in $send_to_assigned; do grep -qx -- "$v" <<<"$send_to_locals" || send_to_missing="$send_to_missing $v"; done   # no pipe: under pipefail grep -q leaving early failed it
 [ -z "$send_to_missing" ] || fail "send_to assigns names it has not declared local:$send_to_missing"; ok
 
 printf 'ok - %s checks passed\n' "$checks"

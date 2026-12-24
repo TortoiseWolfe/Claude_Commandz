@@ -93,7 +93,7 @@
 # in thousand tokens: set at start with --recycle-at, else the default for its kind of work), the poll starts `lane.sh --recycle <lane>` in
 # the background, mid-turn if need be (the lane finishes the step in hand, writes handoff.md, gets /clear and a re-prime message) and logs it
 # to ~/.claude/state/lanes/recycle.log. It does not wait for the turn to end: a long turn outruns Claude Code's backstop (21 Oct: one
-# 15-minute turn went 120K to 168K and compacted). That wakes nobody. What wakes the hub is a FAILED recycle, a failed update, a dead recycle lock, a lane that thrashes and the recycle stop. The check runs on every poll, whatever the lane's last turn did. A lane is tried again after
+# 15-minute turn went 120K to 168K and compacted). That wakes nobody. What wakes the hub is a FAILED recycle, a failed update, a recycle or update lock held over LANE_WATCH_SLOW_SECS (default 120), a dead recycle lock, a lane that thrashes and the recycle stop. The check runs on every poll, whatever the lane's last turn did. A lane is tried again after
 # LANE_RECYCLE_RETRY_SECS (default 300), counted across re-armed watchers (.recycle-<lane>.tried). LANE_RECYCLE_K, when set, overrides every lane's line (tests, emergencies).
 # A lane that keeps refilling its line is not recycled forever: when it has been recycled LANE_THRASH_COUNT (default 3) times inside LANE_THRASH_SECS
 # (default 1800), the watcher stops recycling it and wakes the hub ONCE per episode with one line (lane, count, times). 25-26 Oct: pokeys-site
@@ -1324,7 +1324,9 @@ recycle_pass() {
   recycle_due "$l" <<<"$pane" || return 1
   recycle_thrash "$l" "$quiet" && return 0   # a lane recycled again and again is named to the hub instead
   date +%s > "$recycle_dir/.recycle-$l.tried"
-  setsid nohup timeout 1500 "$lane_sh" --recycle "$l" >>"$recycle_dir/recycle.out" 2>&1 </dev/null 3>&- 4<&- &
+  # The subshell hands the recycle to init: stopping this watcher's Monitor (the hub does at every re-arm) kills all that descends from it,
+  # setsid or not, and on 23 Dec that killed value-stop's recycle half way ("Terminated", no log row, the lane sat 21 minutes).
+  ( setsid nohup timeout 1500 "$lane_sh" --recycle "$l" >>"$recycle_dir/recycle.out" 2>&1 </dev/null 3>&- 4<&- & )
   return 0
 }
 

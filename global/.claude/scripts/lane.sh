@@ -2733,7 +2733,11 @@ if [ "$mode" = recycle ]; then
   rlog="$HOME/.claude/state/lanes/recycle.log"
   trap 'rmdir "$lockd" 2>/dev/null || true' EXIT
   [ "$recycle_at_set" != 1 ] || clear_recycle_stop "$name"   # --recycle-at <K> --recycle is how the stop is lifted
-  rfail() { echo "recycle $name FAILED: $*" >&2; printf '%s\t%s\tFAILED\t%s\n' "$(date -Is)" "$name" "$*" >>"$rlog"; exit 1; }
+  rfail() { printf '%s\t%s\tFAILED\t%s\n' "$(date -Is)" "$name" "$*" >>"$rlog"; echo "recycle $name FAILED: $*" >&2; exit 1; }
+  # A recycle that is killed says so (23 Dec, value-stop: only "Terminated" in recycle.out, no row, and the lane sat 21 minutes). The watcher
+  # reports every FAILED row. SIGKILL cannot be caught: the watcher names the lock that leaves behind as slow.
+  step="before /clear; the lane was NOT cleared"
+  for sig in TERM INT HUP; do trap "rfail \"stopped by SIG$sig \$step\"" "$sig"; done
   lane_idle() {  # no spinner and no dialog in the lane's pane
     local pane; pane="$(tmux capture-pane -p -t "$SESSION:$name" 2>/dev/null)" || return 1
     pane_spinner "$pane" && return 1
@@ -2951,62 +2955,107 @@ PY
     fi
     sleep 2
   done
-  [ "$written" = 1 ] || rfail "no new $handoff in ${LANE_RECYCLE_WAIT_SECS:-600}s; the lane was NOT cleared"
+  [ "$written" = 1 ] || { handoff_new && lane_idle && written=1; } || rfail "no new $handoff in ${LANE_RECYCLE_WAIT_SECS:-600}s; the lane was NOT cleared"
   drain_queue || rfail "input was still queued in the lane after ${LANE_RECYCLE_QUEUE_SECS:-120}s and Escape did not clear it, so /clear would have carried it into the fresh session; the lane was NOT cleared"
+
+  # Issue 128: the lane's notes grow by a section a round; move every finished round of report.md and status.md to report-archive.md and
+  # status-archive.md now (line 1 and the open round stay), so the fresh session does not re-read them and fill up before it starts work.
+  python3 -I "$SCRIPT_DIR/lane_archive_rounds.py" "$hand" 2>/dev/null || true
+  oldf=""; old_lines=0
+  [ -z "${id:-}" ] || [ "$id" = - ] || oldf="$(ls "$PROJ"/*/"$id.jsonl" 2>/dev/null | head -n 1 || true)"
 
   # /clear starts no turn, so there is no spinner to wait for: type it, press Enter, and wait for the input line to empty.
   cpane=""
   wait_no_dialog 30 || rfail "a dialog came up before /clear was typed; the lane was NOT cleared"
-  # A turn can start in the gap between the idle look above and now (12 Nov, issue 89): /clear and the re-prime typed behind a running turn
-  # are queued, and the re-prime then reaches the old session. Look once more; if a turn is running, wait for it (LANE_RECYCLE_QUEUE_SECS),
-  # drain the queue again, and clear only an idle lane.
-  if ! lane_idle; then
-    echo "recycle $name: a turn started after the hand-off was written; waiting up to ${LANE_RECYCLE_QUEUE_SECS:-120}s for it to end before /clear" >&2
-    gap_end=$(( $(date +%s) + ${LANE_RECYCLE_QUEUE_SECS:-120} ))
-    until lane_idle; do
-      [ "$(date +%s)" -lt "$gap_end" ] || break
-      sleep 1
-    done
-    lane_idle && { drain_queue || rfail "input was queued in the lane after a turn started past the hand-off, and Escape did not clear it; the lane was NOT cleared"; }
-    lane_idle || rfail "a turn started after the hand-off; the lane was NOT cleared"
-  fi
-  # The hand-off is checked here, after the last wait and just before /clear, so what is checked is what the fresh session reads.
-  # A long hand-off never blocks the clear and is not sent back: the lane was told the limit in the request. The fresh session reads all of it.
-  hand_note=""
-  if [ "$h_max" -gt 0 ]; then
-    h_size="$(stat -c %s "$handoff" 2>/dev/null || echo 0)"
-    if [ "$h_size" -gt "$h_max" ]; then
-      echo "recycle $name: handoff.md is $h_size bytes, over the $h_max-byte limit; it is taken as it is" >&2
-      printf '%s\t%s\tHANDOFF-OVER\thandoff.md is %s bytes (limit %s), taken as it is\n' "$(date -Is)" "$name" "$h_size" "$h_max" >>"$rlog"
-      hand_note="handoff.md is $h_size bytes, over the $h_max-byte limit: it is taken as it is, so read all of it. "
+  # A turn can start at any moment after the idle look above (12 Nov, issue 89; review of 23 Dec): while the hand-off is checked, or while
+  # "/clear" sits typed. /clear and the re-prime typed behind a running turn are queued, and the re-prime then reaches the old session. So:
+  # wait for an idle lane, check the hand-off, and clear only if the lane, its queue and the file are still as they were checked, looked at
+  # again with "/clear" typed. Anything that moved starts the round over, until LANE_RECYCLE_QUEUE_SECS is up.
+  q_secs="${LANE_RECYCLE_QUEUE_SECS:-120}"; q_seen="$(queue_pending)"
+  clear_end=$(( $(date +%s) + q_secs )); late=0
+  late_turn="a turn started after the hand-off; the lane was NOT cleared"
+  note_late_turn() {
+    [ "$late" = 1 ] || echo "recycle $name: a turn started after the hand-off was written; waiting up to ${q_secs}s for it to end before /clear" >&2
+    late=1; why="$late_turn"
+  }
+  in_time() { [ "$(date +%s)" -lt "$clear_end" ] || rfail "$why"; sleep 1; }
+  why="$late_turn"
+  while :; do
+    if ! lane_idle; then
+      note_late_turn
+      until lane_idle; do in_time; done
     fi
-  fi
-  # Issue 326: a hand-off line that tells the next session to get past a refusal another way (a reshaped command, separate commands, a
-  # different shell). A refusal is BLOCKED with its exact words; the next session reads handoff.md first and obeys it, so the lines are named
-  # "do not follow" at the top of that file and in the re-prime. LANE_HANDOFF_RETRY_CHECK=0 turns this off.
-  if [ "${LANE_HANDOFF_RETRY_CHECK:-1}" != 0 ]; then
-    # a warning left by an earlier recycle would be stacked on and would shift the numbers
-    if head -n 1 "$handoff" | grep -q '^WARNING from lane\.sh: '; then sed -i '1{N;/^WARNING from lane\.sh: [^\n]*\n$/d;}' "$handoff"; fi
-    r_lines="$(python3 -I "$SCRIPT_DIR/handoff_retry_check.py" "$handoff" 2>/dev/null || true)"
-    if [ -n "$r_lines" ]; then
-      # the two lines put in front move every line down by 2
-      r_nums="$(printf '%s\n' "$r_lines" | awk -F: '{ n = split($1, a, "-"); printf "%s%d", (NR > 1 ? "," : ""), a[1] + 2; if (n > 1) printf "-%d", a[2] + 2 }')"
-      r_warn="do not follow line(s) $r_nums"
-      r_why="A refusal from a guard, hook or wall is a stop: BLOCKED with its exact words on report.md line 1."
-      { printf 'WARNING from lane.sh: %s below. %s\n\n' "$r_warn" "$r_why"; cat "$handoff"; } >"$handoff.marked" && mv "$handoff.marked" "$handoff" \
-        || echo "recycle $name: could not write the warning into $handoff; the re-prime still carries it" >&2
-      hand_note+="In handoff.md, $r_warn. $r_why "
-      echo "recycle $name: handoff.md tells the next session to get another way past a refusal; marked line(s) $r_nums \"do not follow\"" >&2
-      printf '%s\t%s\tHANDOFF-RETRY\thandoff.md tells the next session to get another way past a refusal, marked do not follow: %s\n' "$(date -Is)" "$name" "$(printf '%s' "$r_lines" | head -n 1 | head -c 160)" >>"$rlog"
+    if [ "$(queue_pending)" != "$q_seen" ]; then
+      if ! drain_queue; then
+        why="input was queued in the lane after a turn started past the hand-off, and Escape did not clear it; the lane was NOT cleared"
+        lane_idle && rfail "$why"
+        in_time; continue
+      fi
+      q_seen="$(queue_pending)"
     fi
+    [ -s "$handoff" ] || rfail "$handoff was emptied or removed after it was written; the lane was NOT cleared"
+    # The hand-off is checked here, after the last wait and just before /clear, so what is checked is what the fresh session reads.
+    # A long hand-off never blocks the clear and is not sent back: the lane was told the limit in the request. The fresh session reads all of it.
+    hand_note=""; over_row=""; retry_row=""
+    if [ "$h_max" -gt 0 ]; then
+      h_size="$(stat -c %s "$handoff" 2>/dev/null || echo 0)"
+      if [ "$h_size" -gt "$h_max" ]; then
+        over_row="handoff.md is $h_size bytes (limit $h_max), taken as it is"
+        hand_note="handoff.md is $h_size bytes, over the $h_max-byte limit: it is taken as it is, so read all of it. "
+      fi
+    fi
+    # Issue 326: a hand-off line that tells the next session to get past a refusal another way (a reshaped command, separate commands, a
+    # different shell). A refusal is BLOCKED with its exact words; the next session reads handoff.md first and obeys it, so the lines are named
+    # "do not follow" at the top of that file and in the re-prime. LANE_HANDOFF_RETRY_CHECK=0 turns this off.
+    if [ "${LANE_HANDOFF_RETRY_CHECK:-1}" != 0 ]; then
+      # a warning left by an earlier recycle (or round) would be stacked on and would shift the numbers
+      if head -n 1 "$handoff" | grep -q '^WARNING from lane\.sh: '; then sed -i -e '1{/^WARNING from lane\.sh: /d}' "$handoff"; sed -i -e '1{/^$/d}' "$handoff"; fi
+      r_lines="$(python3 -I "$SCRIPT_DIR/handoff_retry_check.py" "$handoff" 2>/dev/null || true)"
+      if [ -n "$r_lines" ]; then
+        r_why="A refusal from a guard, hook or wall is a stop: BLOCKED with its exact words on report.md line 1."
+        r_put() {  # <lines the warning puts in front> -> the line numbers, moved down by that many
+          printf '%s\n' "$r_lines" | awk -F: -v by="$1" '{ n = split($1, a, "-"); printf "%s%d", (NR > 1 ? "," : ""), a[1] + by; if (n > 1) printf "-%d", a[2] + by }'
+        }
+        r_nums="$(r_put 2)"   # the warning and the blank line after it
+        if ! { { printf 'WARNING from lane.sh: do not follow line(s) %s below. %s\n\n' "$r_nums" "$r_why"; cat "$handoff"; } >"$handoff.marked" && mv "$handoff.marked" "$handoff"; }; then
+          r_nums="$(r_put 0)"
+          echo "recycle $name: could not write the warning into $handoff; the re-prime still carries it" >&2
+        fi
+        hand_note+="In handoff.md, do not follow line(s) $r_nums. $r_why "
+        retry_row="handoff.md tells the next session to get another way past a refusal, marked do not follow: $(printf '%s' "$r_lines" | head -n 1 | head -c 160)"
+      fi
+    fi
+    checked="$(stamp)"
+    # Helpers still out are counted here, as late as possible: one that reported back meanwhile reached the old session and is not announced.
+    agents_note=""; jobs_note=""; h_agents=0; h_jobs=0; h_quiet=0; helper_counts
+    # the last look before typing: the lane, its queue, the file, and an input line with nothing typed in it
+    if ! lane_idle; then note_late_turn; in_time; continue; fi
+    if [ "$(queue_pending)" != "$q_seen" ] || [ "$(stamp)" != "$checked" ]; then why="the lane or its hand-off kept changing; the lane was NOT cleared"; in_time; continue; fi
+    cpane="$(tmux capture-pane -e -p -t "$SESSION:$name" 2>/dev/null)" || cpane=""
+    if [ -z "$cpane" ] || ! pane_input_empty "$cpane"; then why="typed text sits in the lane's input line, so /clear was not typed on top of it; the lane was NOT cleared"; in_time; continue; fi
+    [ -z "$oldf" ] || old_lines="$(wc -l <"$oldf")"
+    clear_at="$(date +%s)"
+    tmux send-keys -t "$SESSION:$name" -l -- "/clear"; sleep 0.5
+    wait_no_dialog 0 || { tmux send-keys -t "$SESSION:$name" C-u; rfail "a dialog came up while /clear was typed; no Enter was sent"; }
+    if ! lane_idle; then tmux send-keys -t "$SESSION:$name" C-u; note_late_turn; in_time; continue; fi
+    if [ "$(stamp)" != "$checked" ]; then tmux send-keys -t "$SESSION:$name" C-u; why="the hand-off kept changing; the lane was NOT cleared"; in_time; continue; fi
+    step="after /clear was submitted, before the re-prime was confirmed; check the lane and send the re-prime by hand"
+    tmux send-keys -t "$SESSION:$name" C-m
+    break
+  done
+  if [ -n "$over_row" ]; then
+    echo "recycle $name: handoff.md is over the $h_max-byte limit; it is taken as it is" >&2
+    printf '%s\t%s\tHANDOFF-OVER\t%s\n' "$(date -Is)" "$name" "$over_row" >>"$rlog"
   fi
-  # Helpers still out are counted here, as late as possible: one that reported back meanwhile reached the old session and is not announced.
-  agents_note=""; jobs_note=""; h_agents=0; h_jobs=0; h_quiet=0; helper_counts
+  if [ -n "$retry_row" ]; then
+    echo "recycle $name: handoff.md tells the next session to get another way past a refusal; marked line(s) $r_nums \"do not follow\"" >&2
+    printf '%s\t%s\tHANDOFF-RETRY\t%s\n' "$(date -Is)" "$name" "$retry_row" >>"$rlog"
+  fi
   if [ "$h_agents" != 0 ]; then
     tdir=""; [ -z "${id:-}" ] || [ "$id" = - ] || { tdir="$(transcript_of "$dir" "$id")"; tdir="${tdir%.jsonl}/subagents/"; }
     echo "recycle $name: $h_agents subagent(s) the lane started were still running; clearing without waiting, they report to the fresh session" >&2
     printf '%s\t%s\tAGENTS-RUNNING\t%s subagent(s) still running at the clear\n' "$(date -Is)" "$name" "$h_agents" >>"$rlog"
-    agents_note=" $h_agents subagent(s) your earlier session started were still running when it was cleared. Do not start them again: each reports to you when it finishes, handoff.md says what each is for, and their transcripts are in $tdir"
+    agents_note=" $h_agents subagent(s) your earlier session started were still running when it was cleared. Do not start them again: each reports to you when it finishes, handoff.md says what each is for, and their transcripts are in $tdir."
   fi
   if [ "$h_jobs" != 0 ]; then
     echo "recycle $name: $h_jobs background job(s) the lane started were still running; clearing without waiting, their finish notices reach the fresh session" >&2
@@ -3016,18 +3065,6 @@ PY
   if [ "$h_quiet" != 0 ]; then
     printf '%s\t%s\tHELPERS-QUIET\t%s subagent(s) with no end logged and nothing written for %ss are not counted as running\n' "$(date -Is)" "$name" "$h_quiet" "${LANE_RECYCLE_HELPER_QUIET_SECS:-1200}" >>"$rlog"
   fi
-  # Issue 128: the lane's notes grow by a section a round; move every finished round of report.md and status.md to report-archive.md and
-  # status-archive.md now (line 1 and the open round stay), so the fresh session does not re-read them and fill up before it starts work.
-  python3 -I "$SCRIPT_DIR/lane_archive_rounds.py" "$hand" 2>/dev/null || true
-  oldf=""; old_lines=0
-  if [ -n "${id:-}" ] && [ "$id" != - ]; then
-    oldf="$(ls "$PROJ"/*/"$id.jsonl" 2>/dev/null | head -n 1 || true)"
-    [ -z "$oldf" ] || old_lines="$(wc -l <"$oldf")"
-  fi
-  clear_at="$(date +%s)"
-  tmux send-keys -t "$SESSION:$name" -l -- "/clear"; sleep 0.5
-  wait_no_dialog 0 || { tmux send-keys -t "$SESSION:$name" C-u; rfail "a dialog came up while /clear was typed; no Enter was sent"; }
-  tmux send-keys -t "$SESSION:$name" C-m
   for _ in $(seq 1 20); do
     sleep 0.5; cpane="$(tmux capture-pane -e -p -t "$SESSION:$name")"
     pane_input_empty "$cpane" && break

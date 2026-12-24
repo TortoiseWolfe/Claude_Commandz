@@ -3,7 +3,7 @@
 
 A refusal from a guard, hook or wall is a stop: the lane writes BLOCKED with the refusal's exact words on report.md line 1 and leaves the action
 alone. On 29 Nov a hand-off said "if it refuses a command, rerun as simple separate commands"; the next session followed it and reshaped a
-command the wall had refused. lane.sh --recycle runs this on the new handoff.md and asks the lane, once, to take such a line out.
+command the wall had refused. lane.sh --recycle runs this on the new handoff.md and marks such a line "do not follow".
 
 Usage: handoff_retry_check.py <handoff.md>
   prints one "N: <line>" per matching line ("N-M: <line>" for one wrapped over several) and exits 1; prints nothing and exits 0 when the hand-off is clean; exit 2 on a usage error.
