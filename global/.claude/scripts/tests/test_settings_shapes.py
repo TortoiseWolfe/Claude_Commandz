@@ -1153,12 +1153,49 @@ class SeventhReview(Hidden):
         for text in ("salt: saltValue, iv: " + v, "salt: saltValue, " + v, 'KEYS = r"(?:^|_)key|' + "password|" + v + '"'):
             self.hidden(v, ss.scrub_text(text, 2, [])[0], text[:12])
 
+    def test_objects_notes_and_many_names_around_a_list(self):
+        tags, keys = ", ".join('{"key": "t%d"}' % i for i in range(12)), "".join('"key": "t%d", ' % i for i in range(9))
+        thing = '  {\n    "label": "x"\n  },\n'
+        for shape in ('{"name": "{K}", "tags": [' + tags + '], "value": ["{V}"]}\n', '"name": "{K}", ' + keys + '"value": ["{V}"]\n', '"name": "{K}",\n' + keys.replace(", ", ",\n") + '"value": [\n  "{V}"\n]\n',
+                      '"{K}": [\n' + thing + '  "{V}"\n]\n', '"{K}": [\n' + thing * 3 + '  {\n    "a": [\n 1\n ]\n },\n  "{V}"\n]\n', '"name": "{K}",\n"value": [\n' + thing + '  "{V}"\n]\n',
+                      '"name": "{K}",\n"tags": [\n' + thing + '],\n"value": [\n  "{V}"\n]\n', '{K} = [  # the old ] list\n  "{V}"\n]\n', '{K} = [\n  # the old ] list\n  "{V}"\n]\n', '"{K}": [ // was ] here\n  "{V}"\n]\n',
+                      '{K} = [\n  "a", /* ] */\n  "{V}"\n]\n', '"{K}": [\n  }\n  "{V}"\n]\n', "- name: {K}\n  values:\n    - abc\n    # c\n    - {V}\n", "- name: {K}\n  values:\n" + "    - abc\n" * 300 + "    - {V}\n",
+                      "declare -a {K}=( # n\n  {V}\n)\n", "{K}=(\n  {V}\n  b\n)\n", 'String[] {K} = new String[] {"{V}"};\n', 'var {K} = new[] { "{V}" };\n', 'var {K} = new string[] {\n  "{V}"\n};\n',
+                      'var {K} = new List<string> { "a", "{V}" };\n', '{K} = List.of("{V}");\n', '{K} = Arrays.asList(\n  "a",\n  "{V}");\n', 'const {K} = new Set(["{V}"]);\n', "${K} = array( // n\n  'first' => '{V}',\n);\n"):
+            for _ in range(3):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.hidden(v, out, how + " " + shape[:70])
+        after = self.value()                        # the list is closed: the next line is not in it
+        for shape in ('"{K}": [\n' + thing + ']\n', '"{K}": [\n  "a" # ( \n]\n'):
+            for how, out in self.both_ways(self.fill(shape, "") + '"' + after + '"\n'):
+                self.assertIn(after, out, how + shape[:30])
+
+    def test_a_passphrase_that_looks_like_a_numbered_name(self):
+        for shape in ("API_KEY:\n  {V}\n", "API_KEY: |\n  {V}\n", "API_KEY:\n  - {V}\n", "- name: API_KEY\n  value: |\n    {V}\n", '{"API_KEY": ["{V}"]}\n', '"JWT_SECRET": [\n  "{V}"\n]\n'):
+            for _ in range(5):
+                v = "".join(secrets.choice(string.ascii_lowercase) for _ in range(6)) + "-river-sec" + "ret-lamp-" + str(10 + secrets.randbelow(90))
+                for how, out in self.both_ways(shape.replace("{V}", v)):
+                    self.assertNotIn(v, out, how + shape)
+
+    def test_brackets_without_end_are_withheld_line_by_line(self):
+        f = ss.LineFilter(2)
+        f.needles, v, start = [], self.value(), time.monotonic()
+        out = b"".join(f.feed(x.encode()) for x in [self.fill('"{K}": [\n', "")] + ["{\n"] * 3000 + ['"%s"\n' % v])
+        self.assertNotIn(v, out.decode())
+        self.assertIn("withheld", out.decode())
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_many_fields_stay_fast(self):
         k = self.fill("{K}", "")
         for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
-                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, '"%s": [' % k * 8000, '"name":"%s","value":["x' % k * 3000, "' \"%s\": [\n" % k * 4000, "salt: saltValue, " + "a:bytes" * 40 + "!", '"name":"%s",\n"value": [ a,\n' % k * 3000, "salt: saltBytes, " + "g:org.springframework" * 40 + " !", "- key: %s\nvalues: [\n" % k * 2000, "- key: %s\n  values:\n  - a\n" % k * 3000, "%s: | # c\n" % k * 4000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
+                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, '"%s": [' % k * 8000, '"name":"%s","value":["x' % k * 3000, "' \"%s\": [\n" % k * 4000, "salt: saltValue, " + "a:bytes" * 40 + "!", '"name":"%s",\n"value": [ a,\n' % k * 3000, "salt: saltBytes, " + "g:org.springframework" * 40 + " !", "- key: %s\nvalues: [\n" % k * 2000, "- key: %s\n  values:\n  - a\n" % k * 3000, "%s: | # c\n" % k * 4000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1", '"%s": [ ' % k * 4000 + "\n", '"name":"a","value": [ ' * 3000 + "\n", "%s = new " % k * 6000 + "\n", "%s=( " % k * 6000 + "\n",
+                     "%s: " % k + "[" * 60000 + "}" * 60000 + "\n", "%s = new " % k + "a<" * 60000 + "\n", "%s: [ # " % k * 6000 + "\n"):
             start = time.monotonic()
-            ss.scrub_text(text, 2, [])
+            try:
+                ss.scrub_text(text, 2, [])
+            except ValueError:          # past the work limit: the callers withhold the text
+                pass
             self.assertLess(time.monotonic() - start, 5, text[:20])
 
 
