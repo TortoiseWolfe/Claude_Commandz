@@ -22,11 +22,15 @@ the hub digest never breaks.
 import argparse
 import csv
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import gh_room
 
 HOME = Path.home()
 LEDGER_DEFAULT = HOME / "repos/hub/internship/tickets.tsv"
@@ -107,6 +111,47 @@ def fetch_live(row, api=gh_api):
                    changed_files=pr.get("changed_files"), additions=pr.get("additions"), deletions=pr.get("deletions"),
                    review=review_state(api("repos/%s/pulls/%s/reviews" % (repo, row["pr"]))))
     return out
+
+
+CACHE_DEFAULT = Path.home() / ".claude/state/internship-live.json"
+CACHE_OPEN_S = 30 * 60        # a ticket still moving is read again after this
+CACHE_MERGED_S = 24 * 3600    # a merged one hardly changes
+
+
+def cached_fetch(path=CACHE_DEFAULT, fetch=fetch_live, clock=time.time, room=None):
+    """fetch_live with each ledger row's answer kept on disk, so the hub page rebuilt 5 times an hour does not ask GitHub 5
+    times (23 Dec 2026: about 300 requests an hour on the tower). While gh_room says to leave room, a saved answer stands."""
+    room = room or (lambda: gh_room.check(need=50)[0])
+    try:
+        saved = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    saved = saved if isinstance(saved, dict) else {}
+    asked = []
+
+    def get(row):
+        key = "%s#%s#%s" % (row.get("repo"), row.get("issue"), row.get("pr"))
+        entry = saved.get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("live"), dict) and isinstance(entry.get("at"), (int, float)):
+            limit = CACHE_MERGED_S if entry["live"].get("merged_at") else CACHE_OPEN_S
+            if 0 <= clock() - entry["at"] < limit:
+                return entry["live"]
+            if not asked:
+                asked.append(room())
+            if not asked[0]:
+                return entry["live"]
+        live = fetch(row)
+        saved[key] = {"at": clock(), "live": live}
+        try:   # written after every row: the caller stops this script at 20 seconds
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            tmp = "%s.%d" % (path, os.getpid())
+            Path(tmp).write_text(json.dumps(saved), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        return live
+
+    return get
 
 
 # ---------------------------------------------------------------------------------------------
@@ -260,7 +305,7 @@ def report_lines(s):
     return out
 
 
-def main(argv=None, fetch=fetch_live, now=None):
+def main(argv=None, fetch=None, now=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ledger", default=str(LEDGER_DEFAULT))
     ap.add_argument("--now", help="ISO time to measure from (tests)")
@@ -274,6 +319,7 @@ def main(argv=None, fetch=fetch_live, now=None):
     except OSError as exc:
         print("internship: ledger unreadable (%s)" % type(exc).__name__)
         return 0
+    fetch = fetch or cached_fetch()
     try:
         tickets = [build_ticket(r, fetch(r), now) for r in rows]
     except GhError:

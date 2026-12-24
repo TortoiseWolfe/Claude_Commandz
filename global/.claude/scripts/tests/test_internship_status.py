@@ -184,6 +184,35 @@ class Output(unittest.TestCase):
         self.assertIn("app #10 PR 1010 level 3", out)
 
 
+class SavedAnswers(unittest.TestCase):
+    def test_a_saved_answer_stands_until_it_ages_and_for_as_long_as_github_is_short(self):
+        path = Path(str(fresh_dir())) / "live.json"
+        asked, now, room = [], [1000.0], [True]
+
+        def fetch(row):
+            asked.append(row["issue"])
+            return {"merged_at": "x" if row["issue"] == "2" else None}
+
+        def run():   # one hub page build: a new process reads the file again
+            get = ist.cached_fetch(path, fetch=fetch, clock=lambda: now[0], room=lambda: room[0])
+            for issue in ("1", "2"):
+                get({"repo": "o/r", "issue": issue, "pr": ""})
+            done = list(asked)
+            asked.clear()
+            return done
+
+        self.assertEqual(run(), ["1", "2"])
+        now[0] += ist.CACHE_OPEN_S - 1
+        self.assertEqual(run(), [])
+        now[0] += 2
+        self.assertEqual(run(), ["1"])          # the merged ticket stays saved for a day
+        now[0] += ist.CACHE_MERGED_S
+        room[0] = False
+        self.assertEqual(run(), [])             # short of requests: both stand, however old
+        room[0] = True
+        self.assertEqual(run(), ["1", "2"])
+
+
 class GhLayer(unittest.TestCase):
     def test_fetch_live_reads_labels_assignment_and_pr(self):
         def api(path):
