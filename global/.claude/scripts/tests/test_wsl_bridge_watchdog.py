@@ -179,6 +179,14 @@ class Watchdog(unittest.TestCase):
         self.assertIn("memory guard", self.alert())
         self.assertIn("NOT answering", self.alert())
 
+    def test_a_line_added_in_the_same_run_moves_the_files_time_on_a_whole_second(self):
+        path, times = os.path.join(self.sd, "alert"), []
+        for name in ("one", "two", "three"):
+            wd.write_alert(self.sd, self.t, name, sent="sent-" + name)
+            times.append(int(os.stat(path).st_mtime))  # what lane_watch.sh compares (stat -c %Y)
+        self.assertEqual(times, [int(self.t), int(self.t) + 1, int(self.t) + 2])
+        self.assertEqual([line.split()[-1] for line in self.alert().splitlines()], ["one", "two", "three"])
+
     def test_a_guard_that_is_beating_wakes_nobody(self):
         self.guard_files(age=30)
         self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))

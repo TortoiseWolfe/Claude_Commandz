@@ -280,11 +280,13 @@ def write_alert(sd, now, text, sent="alert-sent"):
     path = os.path.join(sd, "alert")
     if os.path.exists(path) and file_age(os.path.join(sd, sent), now) < ALERT_GAP_S:
         return
-    line = "%s %s\n" % (clock12(now), text)
-    if abs(file_age(path, now)) < 1:  # this same run already raised one: keep both
+    line, when = "%s %s\n" % (clock12(now), text), now
+    if -10 < file_age(path, now) < 1:  # this same run already raised one: keep both
         with open(path) as f:
             line = f.read() + line
-    write_stamped(path, line, now)
+        # lane_watch compares whole seconds and may have read the first line already: the file's time must move on
+        when = max(now, os.stat(path).st_mtime + 1)
+    write_stamped(path, line, when)
     write_stamped(os.path.join(sd, sent), "", now)
 
 
