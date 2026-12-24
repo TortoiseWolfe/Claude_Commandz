@@ -288,7 +288,7 @@ dialog_waiting() {
 
 # The dialog text lane.sh reads for `--status`, --send, --recycle and lane_screen_state (its LANE_DIALOG_RE): Claude Code's own dialogs plus the
 # Blast Radius "Run it?" dialog, which dialog_waiting does not match. tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
-GUARD_DIALOG_RE='Enter to select|Do you want to proceed|Esc to cancel|Blast Radius stopped a command|Hold, ask me again'
+GUARD_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 
 # dialog_stuck_check <lane> <pane>: a lane whose last 15 screen lines show one of those dialogs for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10;
 # 0 turns it off) wakes the hub once. 16 Dec 2026: a Blast Radius dialog sat on a lane's screen for about two hours and nobody was told.
@@ -1276,6 +1276,8 @@ green_pr_check() {
     mark="$recycle_dir/.green-$l-${repo//\//-}-$pr"
     [ -e "$mark" ] && continue
     green_last=$now
+    # skip this turn when GitHub's hourly requests are low or the release is going out (gh_room.py says 75; anything else goes on)
+    python3 "$_lw_dir/gh_room.py" check --quiet >/dev/null 2>&1; [ $? -eq 75 ] && continue
     [ "$(timeout 30 gh pr view "$pr" -R "$repo" --json state -q .state 2>/dev/null)" = OPEN ] || continue
     out=$(timeout 30 gh pr checks "$pr" -R "$repo" 2>/dev/null) || true
     [ -n "$out" ] || continue
