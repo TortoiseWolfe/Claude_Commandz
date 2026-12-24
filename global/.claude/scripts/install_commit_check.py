@@ -8,8 +8,10 @@ Use when: a person turns the check on or off. One command each way; a lane does 
   install_commit_check.py status    LIVE ON n of n own repos; run it again after a repo gains its own hook folder
 
 How it reaches a repo: the global setting core.hooksPath. A repo that sets its own core.hooksPath (husky, .githooks)
-would win over that, so such a repo of Jonathan's gets one include line at the END of its .git/config, which wins over the
-line above it, survives husky writing its setting again, and covers the repo's worktrees. The repo's own hooks still run.
+would win over that, so each repo of Jonathan's with such a setting, or with a .husky or .githooks folder, gets an include
+section at the END of its .git/config, which wins over the lines above it, survives husky writing its setting later, and
+covers the repo's worktrees. The post-checkout and post-merge hooks add it to a new clone or a repo that gains the folder.
+The repo's own hooks still run.
 Test hooks: COMMIT_CHECK_HOME (where the files go), COMMIT_CHECK_REPOS (where the repos are).
 """
 import os
@@ -31,7 +33,8 @@ HOOKS = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "p
          "pre-auto-gc", "sendemail-validate", "pre-receive", "update", "post-receive", "post-update",
          "reference-transaction", "post-index-change"]
 # push-to-checkout and proc-receive are left out on purpose: git changes what it does when such a hook merely exists.
-CHECKED = ("pre-commit", "pre-merge-commit", "pre-push")
+# The checking hooks, and the two that add the include line, always start python.
+ALWAYS = ("pre-commit", "pre-merge-commit", "pre-push") + hook.COVERING
 # Every other hook only passes on to the repo's own, so python is started only when there is one (some fire very often).
 ONLY_IF_OWN = ('own=$(git config --local --no-includes --type=path --get core.hooksPath) || '
                'own="$(git rev-parse --git-common-dir)/hooks"\n[ -x "$own/%s" ] || exit 0\n')
@@ -39,7 +42,7 @@ SKIP = {".worktrees", "node_modules", ".git"}
 
 
 def home():
-    return os.environ.get("COMMIT_CHECK_HOME") or os.path.expanduser("~/.local/share/commit-check")
+    return os.path.realpath(os.environ.get("COMMIT_CHECK_HOME") or os.path.expanduser("~/.local/share/commit-check"))
 
 
 def hooks_dir():
@@ -68,20 +71,19 @@ def own_setting(repo):
     return hook.git_out("config", "--local", "--no-includes", "--get", "core.hooksPath", cwd=repo)
 
 
-def included(repo):
-    out = hook.git_out("config", "--local", "--no-includes", "--get-all", "include.path", cwd=repo)
-    return override() in (out or "").split("\n")
-
-
 def live(repo):
     return hook.git_out("config", "--get", "core.hooksPath", cwd=repo) == hooks_dir()
+
+
+def wants(repo):
+    return hook.wants_include(repo, own_setting(repo))
 
 
 def status():
     ours = [r for r in repos() if hook.is_ours(cwd=r)]
     other = [r for r in repos() if not hook.is_ours(cwd=r)]
     there = all(os.path.isfile(os.path.join(home(), f)) for f in FILES)
-    good = [r for r in ours if there and live(r)]
+    good = [r for r in ours if there and live(r) and (not wants(r) or hook.included(override(), r))]
     for r in ours:
         if r not in good:
             print("NOT LIVE  %s" % r)
@@ -107,15 +109,15 @@ def install():
         path = os.path.join(hooks_dir(), name)
         with open(path, "w") as fh:
             # if the script or python is gone, exec fails and git refuses: closed, not open
-            guard = "" if name in CHECKED else ONLY_IF_OWN % name
+            guard = "" if name in ALWAYS else ONLY_IF_OWN % name
             fh.write('#!/bin/sh\n%sexec %s -I %s %s "$@"\n' % (guard, shlex.quote(sys.executable), shlex.quote(script), name))
         os.chmod(path, 0o755)
     with open(override(), "w") as fh:
         fh.write('[core]\n\thooksPath = "%s"\n' % hooks_dir())
     git("config", "--global", "core.hooksPath", hooks_dir())
     for repo in repos():
-        if own_setting(repo) and hook.is_ours(cwd=repo) and not included(repo):
-            git("config", "--local", "--add", "include.path", override(), cwd=repo)
+        if wants(repo) and hook.is_ours(cwd=repo):
+            hook.cover(override(), repo)
     return status()
 
 
@@ -123,7 +125,7 @@ def undo():
     if hook.git_out("config", "--global", "--get", "core.hooksPath") == hooks_dir():
         git("config", "--global", "--unset", "core.hooksPath")
     for repo in repos():
-        if included(repo):
+        if hook.included(override(), repo):
             git("config", "--local", "--fixed-value", "--unset-all", "include.path", override(), cwd=repo)
     made = [override()] + [os.path.join(hooks_dir(), n) for n in HOOKS] + [os.path.join(home(), f) for f in FILES]
     for path in made:

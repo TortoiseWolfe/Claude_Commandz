@@ -207,6 +207,19 @@ pin_deps_sig() {
   done
 }
 pin_deps="$(pin_deps_sig)"
+# The commit and push secret check (install_commit_check.py), when it is installed: its files are recorded the same way,
+# and the push made for the lane runs a verified copy of it beside the hub's hook.
+CHECK_FILES=(git_secret_hook.py secret_scan.py secret_literals.py known_secrets_scan.py secret_scrubber.py redact_view.py override.gitconfig)
+check_dir="$(realpath -m -- "${COMMIT_CHECK_HOME:-$HOME/.local/share/commit-check}")"
+check_sig() {  # <folder>: one hash a line, or "missing"
+  local f
+  for f in "${CHECK_FILES[@]}"; do
+    if [ -f "$1/$f" ] && [ ! -L "$1/$f" ]; then printf '%s %s\n' "$f" "$(sha256sum 2>/dev/null <"$1/$f" | cut -d' ' -f1)"
+    else printf '%s missing\n' "$f"; fi
+  done
+}
+pin_check=""
+if [ "$(git config --global --get core.hooksPath 2>/dev/null || true)" = "$check_dir/hooks" ]; then pin_check="$(check_sig "$check_dir")"; fi
 
 # 4. Run the command with the settings files hidden.
 started="$(mktemp)"; touch -d '1 second ago' "$started"
@@ -264,7 +277,7 @@ push_for_lane() {
   [ "$(pin_deps_sig)" = "$pin_deps" ] || { say "PUSH FOR HUB: the known-secrets ignore list or a git config file changed while the lane ran; nothing pushed"; return; }
   # The repo-local config may hold only the keys a clone has. (--name-only: the values are never read.) A config that cannot be listed is a refusal,
   # never a pass: a checkout always lists at least its core.repositoryformatversion, with a tab after the scope.
-  cfg="$(git -C "$checkout" config --show-scope --list --name-only 2>/dev/null)" || cfg=""
+  cfg="$(git -C "$checkout" config --no-includes --show-scope --list --name-only 2>/dev/null)" || cfg=""
   case "$cfg" in *$'\t'*) ;; *) say "PUSH FOR HUB: could not list the repo config of $checkout; nothing pushed"; return ;; esac
   bad="$(printf '%s\n' "$cfg" | awk -F'\t' '
     $1 == "local" || $1 == "worktree" {
@@ -275,9 +288,21 @@ push_for_lane() {
       if (k ~ /^branch\..+\.(remote|merge|rebase|vscode-merge-base)$/) next
       if (k ~ /^user\.(name|email)$/) next
       if (k ~ /^merge\.graphify\.(name|driver)$/) next
+      if (k == "include.path" && $1 == "local") next  # its value is checked just below
       print $2
     }' | head -n 3 | tr '\n' ' ')"
   [ -z "$bad" ] || { say "PUSH FOR HUB: the repo config in $checkout holds key(s) a push from outside the sandbox does not trust ($bad); nothing pushed"; return; }
+  # The one include a repo may hold is the secret check's own, and only while that check is installed and unchanged.
+  local inc line
+  inc="$(git -C "$checkout" config --no-includes --local --get-all include.path 2>/dev/null || true)"
+  while IFS= read -r line; do
+    [ -z "$line" ] || { [ -n "$pin_check" ] && [ "$line" = "$check_dir/override.gitconfig" ]; } ||
+      { say "PUSH FOR HUB: the repo config in $checkout holds key(s) a push from outside the sandbox does not trust (include.path); nothing pushed"; return; }
+  done <<<"$inc"
+  if [ -n "$pin_check" ]; then
+    case "$pin_check" in *" missing"*) say "PUSH FOR HUB: the secret check is on but its files are not all in $check_dir; nothing pushed"; return ;; esac
+    [ "$(check_sig "$check_dir")" = "$pin_check" ] || { say "PUSH FOR HUB: the secret check's files changed while the lane ran; nothing pushed"; return; }
+  fi
   # The push goes to the address recorded before the lane started, passed to git directly: what the lane may have put in remote.origin.url since
   # is never used, so a lane cannot send its branch to another repository.
   remote_url="$pin_remote"
@@ -285,13 +310,30 @@ push_for_lane() {
   slug="$(printf '%s' "$remote_url" | sed -E 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')"
   [[ "$slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || slug=""
   trusted="$pin_trusted"
-  hook_rel="$(git -C "$checkout" rev-parse --git-path hooks/pre-push 2>/dev/null)" || hook_rel=""
+  # The repo's own hooks folder: "--git-path hooks/..." would follow core.hooksPath to the secret check's.
+  hook_rel="$(git -C "$checkout" rev-parse --git-common-dir 2>/dev/null)" || hook_rel=""
+  [ -z "$hook_rel" ] || hook_rel="$hook_rel/hooks/pre-push"
   case "$hook_rel" in /*) hook="$hook_rel" ;; *) hook="$checkout/$hook_rel" ;; esac
   [ -n "$hook_rel" ] && [ -f "$hook" ] && [ ! -L "$hook" ] || { say "PUSH FOR HUB: $checkout has no plain pre-push hook file; a push with no check is never made here"; return; }
   [ -f "$trusted" ] && [ ! -L "$trusted" ] || { say "PUSH FOR HUB: the hub's own pre-push hook ($trusted) is missing, so the checkout's hook cannot be verified; nothing pushed"; return; }
   [ "$(sha256sum <"$hook" | cut -d' ' -f1)" = "$(sha256sum <"$trusted" | cut -d' ' -f1)" ] || { say "PUSH FOR HUB: the pre-push hook in $checkout is not the hub's copy; nothing pushed"; return; }
   priv="$(mktemp -d)" || { say "PUSH FOR HUB: could not make a private hook folder; nothing pushed"; return; }
   install -m 700 -- "$trusted" "$priv/pre-push" || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not copy the pre-push hook; nothing pushed"; return; }
+  if [ -n "$pin_check" ]; then
+    # both checks run: the secret check from a verified private copy, then the hub's hook. Either one refuses.
+    local f
+    mkdir -m 700 -- "$priv/check" && mv -- "$priv/pre-push" "$priv/hub-pre-push" || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not set up the secret check; nothing pushed"; return; }
+    for f in "${CHECK_FILES[@]}"; do install -m 600 -- "$check_dir/$f" "$priv/check/$f" || break; done
+    [ "$(check_sig "$priv/check")" = "$pin_check" ] || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not copy the secret check; nothing pushed"; return; }
+    cat >"$priv/pre-push" <<'WRAP'
+#!/bin/sh
+here="${0%/*}"
+refs=$(cat)
+printf '%s\n' "$refs" | GIT_NO_REPLACE_OBJECTS=1 python3 -I "$here/check/git_secret_hook.py" check-push "$2" || exit 1
+printf '%s\n' "$refs" | "$here/hub-pre-push" "$@"
+WRAP
+    chmod 700 -- "$priv/pre-push"
+  fi
   push_out="$(timeout 900 git -C "$checkout" -c "core.hooksPath=$priv" -c core.fsmonitor=false push "$remote_url" "refs/heads/$branch:refs/heads/$branch" 2>&1)"; push_rc=$?
   rm -rf -- "$priv"
   if [ "$push_rc" != 0 ]; then

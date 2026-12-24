@@ -6,6 +6,9 @@ Use when: never by hand. install_commit_check.py points git's core.hooksPath at 
 
   pre-commit, pre-merge-commit   secret_scan.py --staged
   pre-push                       secret_scan.py --pushed <remote>
+  post-checkout, post-merge      in a repo with a .husky or .githooks folder or its own hook setting, adds the include line
+                                 that keeps this check the last word (a new clone gets it before anything installs husky)
+  check-push <address>           the push check alone, no other hook run (lane_hide_secrets.sh, for a lane's push)
   every hook                     then the hook the repo had before (its own core.hooksPath, else .git/hooks)
 
 Refuses (exit 1) on a finding AND when the check could not run. The check covers Jonathan's own repos: a repo whose every
@@ -19,6 +22,8 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 OWNERS = {"tortoisewolfe", "turtlewolfe"}
 COMMIT_HOOKS = ("pre-commit", "pre-merge-commit")
+COVERING = ("post-checkout", "post-merge")
+HOOK_FOLDERS = (".husky", ".githooks")
 FORGES = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "codeberg.org"}
 # host, owner and nothing but a repo name after them: any other address shape is treated as ours
 HOSTED = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^/@]*@)?(?P<h1>[^/:]+)(?::\d+)?/|(?:[\w.-]+@)?(?P<h2>[\w.-]{2,}):)"
@@ -28,6 +33,26 @@ HOSTED = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^/@]*@)?(?P<h1>[^/:]+)(?::\d+
 def git_out(*args, cwd=None):
     r = subprocess.run(["git"] + list(args), capture_output=True, text=True, cwd=cwd)
     return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def wants_include(top, own):
+    """True for a repo that has, or is likely to get, a hook folder setting of its own, which would beat the global one."""
+    return bool(own) or any(os.path.isdir(os.path.join(top, d)) for d in HOOK_FOLDERS)
+
+
+def included(override, cwd=None):
+    out = git_out("config", "--local", "--no-includes", "--get-all", "include.path", cwd=cwd)
+    return override in (out or "").split("\n")
+
+
+def cover(override, cwd=None):
+    """Make override the last word in the repo's config: its own include section at the very end of the file (git config
+    --add would put the line into an earlier [include] section, where a later setting beats it)."""
+    common = git_out("rev-parse", "--git-common-dir", cwd=cwd)
+    if common is None or included(override, cwd):
+        return
+    with open(os.path.join(cwd or os.getcwd(), common, "config"), "a") as fh:
+        fh.write('[include]\n\tpath = "%s"\n' % override)
 
 
 def is_ours(cwd=None, extra=()):
@@ -50,7 +75,7 @@ def is_foreign(url):
 def check(mode, refs=None):
     """0 to go on. The check runs from the files beside this one; test stand-ins in the environment are dropped."""
     env = {k: v for k, v in os.environ.items()
-           if k not in ("GITLEAKS", "KNOWN_SECRETS_SCAN") and not k.startswith("GITLEAKS_CONFIG")}
+           if k != "GITLEAKS" and not k.startswith(("GITLEAKS_CONFIG", "KNOWN_SECRETS_"))}
     try:
         return subprocess.run([sys.executable, "-I", os.path.join(HERE, "secret_scan.py")] + mode,
                               env=env, input=refs).returncode
@@ -83,7 +108,21 @@ def main(argv=None):
         print(__doc__, file=sys.stderr)
         return 2
     name, args = argv[0], argv[1:]
-    fed = sys.stdin.buffer.read() if name == "pre-push" else None
+    fed = sys.stdin.buffer.read() if name in ("pre-push", "check-push") else None
+    if name == "check-push":
+        if len(args) != 1:
+            print(__doc__, file=sys.stderr)
+            return 2
+        return 1 if is_ours(extra=args) and check(["--pushed", args[0]], fed) != 0 else 0
+    override = os.path.join(HERE, "override.gitconfig")
+    if name in COVERING and os.path.isfile(override):
+        top = git_out("rev-parse", "--show-toplevel")
+        own = git_out("config", "--local", "--no-includes", "--get", "core.hooksPath")
+        if top and wants_include(top, own) and is_ours():
+            try:
+                cover(override)
+            except OSError as e:
+                print("secret check: could not cover this repo (%s); run install_commit_check.py status" % e, file=sys.stderr)
     if name in COMMIT_HOOKS and is_ours():
         if check(["--staged"]) != 0:
             print("Commit refused: nothing was committed. (the check: %s)" % HERE, file=sys.stderr)

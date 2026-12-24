@@ -36,7 +36,7 @@ def shapes(known_value):
         "placeholder admin password in a compose file": (
             "compose.yaml", "services:\n  app:\n    environment:\n      - FIRST_ADMIN_PASSWORD=%s\n" % word, [word]),
         "cloud key": ("notes.txt", "aws_access_key_id = %s\n" % cloud, [cloud]),
-        "database URL": ("app.yaml", "database: postgres://app:%s@db.internal:5432/app\n" % dbpw, [dbpw]),
+        "database URL": ("app.yaml", "database: postgres://app:%s@db.example.org:5432/app\n" % dbpw, [dbpw]),
         "private key": ("deploy_key", pem, [body[:64]]),
         ".env file": (".env", "APP_ENV=production\nSESSION_SECRET=%s\n" % envpw, [envpw]),
         "a value this machine already holds": ("readme.md", "use %s to log in\n" % known_value, [known_value]),

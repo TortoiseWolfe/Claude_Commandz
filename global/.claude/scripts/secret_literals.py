@@ -28,7 +28,7 @@ PEM_KIND = "private key"
 CODE_EXT = {".js", ".mjs", ".cjs", ".ts", ".py", ".php", ".rb"}
 PLAIN_EXT = {".yml", ".yaml", ".json", ".json5", ".jsonc", ".toml", ".ini", ".conf", ".cfg", ".cnf", ".properties",
              ".env", ".tfvars", ".config"}
-PLAIN_NAMES = {".npmrc", ".pypirc", ".netrc", ".envrc", ".my.cnf"}
+PLAIN_NAMES = {".npmrc", ".pypirc", ".netrc", "_netrc", ".envrc", ".my.cnf"}
 CODE_CONFIG = re.compile(r"(?:^|[._-])(?:config|settings|secrets?|credentials)(?:[._-][\w-]+)?\.(?:js|mjs|cjs|ts|py|php|rb)$", re.I)
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|composer\.lock|poetry\.lock|deno\.lock)$")
 
@@ -39,6 +39,8 @@ ABOUT_WORDS = scrub.NAME_SKIP_WORDS | {
     "algorithm", "provider", "method", "mode", "location", "source", "manager", "rotation", "rule", "require",
     "requires", "validation", "description", "lifetime", "duration", "timeout", "age", "seconds", "days", "hours",
     "protection", "scanning", "reset", "min", "max", "enable", "disable", "allow", "show", "hide", "has", "is", "use"}
+# A name that ends in the secret word itself holds one, whatever words come before it (EMAIL_HOST_PASSWORD).
+SECRET_END = re.compile(r"(?:passw(?:or)?ds?|passphrase|pwd|secret|token|key)_?\d*$")
 # A name ending in KEY that is about data, not access.
 DATA_KEYS = {"primary", "sort", "foreign", "partition", "cache", "storage", "unique", "composite", "idempotency",
              "public", "pub", "hot", "shortcut", "index", "group", "order", "row", "lookup", "dedupe", "map", "object",
@@ -75,6 +77,19 @@ REFERENCE = re.compile(r"""\$\{\{[^}\n]*\}\}                 # ${{ secrets.X }}
 REF_START = ("!secret", "!env", "!vault", "op://", "vault:", "ENC[", "env:", "process.env", "os.environ", "file:")
 SAFE_PATH = re.compile(r"^(?:\.{1,2}/|~/|/run/secrets/|/etc/|/var/|/run/)[\w./-]*$")
 SLOT = re.compile(r"^<[^<>]{0,60}>$")
+# ${DB_PASSWORD:-word} anywhere on a line: the word is written out under the inner name.
+DEFAULT = re.compile(r"\$\{(?P<name>[A-Za-z_]\w*):?[-=](?P<val>[^{}$\n]+)\}")
+# --password word, --requirepass word in a command
+FLAG = re.compile(r"""(?<![\w-])--(?P<name>(?:[A-Za-z][\w-]*[-_])?(?:pass|password|passwd|requirepass|secret|token|
+                      api[-_]?key|secret[-_]key|access[-_]key))[ \t]+
+                      (?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{[^}\n]*\}[^\s"',;\]}&|]*|[^\s"'|&;<>()\[\],=-][^\s"',;\]}&|=]*(?![^\s"',;\]}&|]))""",
+                  re.X | re.I)
+NETRC = re.compile(r"(?:^|\s)password\s+(?P<val>\S+)")
+# process.env.X || 'word', os.environ.get("X", "word") in a config file written as code
+FALLBACK = re.compile(r"""(?:process\.env(?:\.|\[\s*["'])(?P<a>\w+)(?:["']\s*\])?\s*(?:\|\||\?\?)
+                          |(?:os\.environ\.get|os\.getenv|\benv)\(\s*["'](?P<b>\w+)["']\s*,
+                          |\bgetenv\(\s*["'](?P<c>\w+)["']\s*\)\s*\?:)
+                          \s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`$\n]*`)""", re.X)
 
 
 def file_class(path):
@@ -107,9 +122,9 @@ def name_kind(name):
         return "bare"
     if known.PUBLIC_KEY.search(name) and not known.STRONG_SECRET_KEY.search(name):
         return None
-    if words & ABOUT_WORDS:
+    if words & ABOUT_WORDS and not (SECRET_END.search(snake) or last in ("pass", "pw", "pwd")):
         return None
-    if words & scrub.PASSWORD_WORDS - {"pass"} or re.search(r"passw(?:or)?d|passphrase", snake) or last in ("pass", "pw"):
+    if words & scrub.PASSWORD_WORDS - {"pass"} or re.search(r"passw(?:or)?d|passphrase", snake) or last in ("pass", "pw", "requirepass"):
         return "password"
     if "secret" in snake:
         return "secret"
@@ -145,7 +160,7 @@ def is_literal(value, kind):
             return False
     if re.match(r"^[a-z][\w+.-]*://", v, re.I):
         return False            # a URL: its password is judged by the URL rule
-    if re.match(r"^-?\d+(?:\.\d+)?$", v) and kind not in ("password", "secret"):
+    if re.match(r"^-?\d+(?:\.\d+)?$", v) and kind not in ("password", "secret") and len(v) < 6:
         return False
     if re.match(r"^[\[{(]", v) and re.search(r"[\]})],?$", v):
         return False
@@ -154,6 +169,14 @@ def is_literal(value, kind):
     if kind == "bare":
         return scrub._random_looking(v)
     return True
+
+
+def url_password_is_literal(pw):
+    """A ${X:-word} default is written out; any other template expression in an address is filled in later."""
+    if not re.match(r"^\$\{[A-Za-z_]\w*:?[-=]", pw):
+        if pw.startswith(("${", "$(")) or (pw[:1] in "{[<" and pw[-1:] in "}]>"):
+            return False
+    return is_literal(pw, "password")
 
 
 def _plain_value(raw):
@@ -192,8 +215,15 @@ def _assignments_plain(path, lines, cls):
                 yield n, block[1], stripped
                 continue
             block = None
-        if not stripped or (not is_json and stripped.startswith(("#", ";", "//"))):
+        if not stripped or (not is_json and stripped.startswith(("#", ";"))):
             continue
+        for m in DEFAULT.finditer(line):
+            yield n, m.group("name"), m.group("val").strip("\"'")
+        for m in FLAG.finditer(line):
+            yield n, m.group("name"), unquote(m.group("val"))
+        if os.path.basename(low) in (".netrc", "_netrc"):
+            for m in NETRC.finditer(line):
+                yield n, "password", m.group("val")
         if not is_json:
             if pending:
                 m = PAIR_VALUE.match(line)
@@ -205,7 +235,9 @@ def _assignments_plain(path, lines, cls):
             if m:
                 raw = m.group("val").strip()
                 if is_yaml and re.match(r"^[|>][+-]?\d*\s*(?:#.*)?$", raw):
-                    block = (n, m.group("name"), indent)
+                    # a secret name: the whole block is its value. Any other block is read line by line.
+                    if name_kind(m.group("name")) not in (None, "bare"):
+                        block = (n, m.group("name"), indent)
                 else:
                     if is_yaml and raw.startswith(("&", "!!str ")):
                         raw = raw.split(None, 1)[1] if " " in raw else ""
@@ -236,6 +268,8 @@ def _assignments_code(lines):
             yield n, m.group("name"), unquote(m.group("val"))
         for m in DEFINE.finditer(line):
             yield n, m.group("name"), unquote(m.group("val"))
+        for m in FALLBACK.finditer(line):
+            yield n, m.group("a") or m.group("b") or m.group("c"), unquote(m.group("val"))
 
 
 def find(path, text):
@@ -252,7 +286,7 @@ def find(path, text):
     for n, line in enumerate(lines, 1):
         for m in known.URL_PW.finditer(line):
             pw = m.group(1)
-            if is_literal(pw, "password") and not pw.startswith(("[", "{", "<", "$")):
+            if url_password_is_literal(pw):
                 found.add((n, URL_LITERAL, "URL"))
     if cls is None:
         return sorted(found)

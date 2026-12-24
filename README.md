@@ -222,15 +222,26 @@ python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py u
 python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py status    # LIVE ON n of n own repos
 ```
 
-It needs a `gitleaks` program on `PATH` or in `~/.local/bin`, and one run of `install` covers every repo through git's
-global `core.hooksPath`; each repo's own hooks still run after it.
+It needs a `gitleaks` program on `PATH` or in `~/.local/bin`. One run of `install` points git's global `core.hooksPath`
+at the check; each repo's own hooks still run after it. A repo with its own hook setting, or a `.husky` or `.githooks`
+folder, also gets an include line at the end of its `.git/config` so that setting cannot switch the check off; a new clone
+gets the line at its first checkout. A lane's push from inside `lane_hide_secrets.sh` runs the same check outside the
+sandbox. Inside the sandbox the env files are hidden, so there the comparison with known values waits for the push.
 
 **A false alarm** is excused by one reviewed line, printed with the refusal, added to the repo's `.gitleaksignore` and
 staged. It covers that one finding in that file only (the line, or the whole of a multi-line key or `.env` file), and stops
 counting when any of it changes. An entry gitleaks itself wrote there (`file:rule:line`, with or without the commit in
 front) keeps working.
 
-What it does not cover: `--no-verify` skips every git hook, so GitHub's push protection is the check on the server side.
+What it does not cover:
+
+- `--no-verify` skips every git hook, so GitHub's push protection is the check on the server side;
+- commits made under another account or inside a container, until they are pushed from here;
+- a commented-out setting (a line starting `#` or `;`) is not judged by its name, and a commit message is first read at push;
+- a repo that gains a hook setting without a `.husky` or `.githooks` folder and without a checkout: run `install` again
+  (`status` shows it as NOT LIVE);
+- a repo's own `push-to-checkout` or `proc-receive` hook stops running while the check is on.
+
 A tool that writes its hooks into git's hook folder (graphify, git lfs, pre-commit) finds ours there, so run its install
 with care. Each commit reads the env files under `~/repos`, which takes some seconds.
 

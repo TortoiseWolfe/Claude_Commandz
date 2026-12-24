@@ -74,7 +74,7 @@ class Literals(unittest.TestCase):
             self.assertEqual(self.names("app.env", name + "=abcdefgh12345678"), [], name)
 
     def test_password_in_a_url_is_found_in_any_file(self):
-        url = "postgres://%s:%s@db.internal/app" % ("app", secrets.token_hex(8))
+        url = "postgres://%s:%s@db.example.org/app" % ("app", secrets.token_hex(8))
         self.assertEqual(lit.find("notes.md", url), [(1, lit.URL_LITERAL, "URL")])
 
     def test_private_key_is_found_in_any_file(self):
@@ -85,6 +85,37 @@ class Literals(unittest.TestCase):
         line = 'password = "%s"' % secrets.token_hex(8)
         self.assertEqual(lit.find("src/login.py", line), [])
         self.assertEqual(lit.find("package-lock.json", "{%s}" % line), [])
+
+
+    def test_a_word_before_the_secret_word_does_not_hide_it(self):
+        for name in ("EMAIL_HOST_PASSWORD", "NEXT_AUTH_SECRET", "FILE_ENCRYPTION_SECRET", "RESET_TOKEN",
+                     "OAUTH_PROVIDER_SECRET"):
+            self.assertEqual(self.names("compose.yml", compose(name + ": changeme")), [name], name)
+
+    def test_lines_inside_a_yaml_block_are_read(self):
+        text = "jobs:\n  run: |\n    export DB_PASSWORD=changeme\n"
+        self.assertEqual(self.names("ci.yml", text), ["DB_PASSWORD"])
+
+    def test_a_default_written_into_a_reference_is_found(self):
+        for text in (compose("DATABASE_URL: postgres://app:${POSTGRES_PASSWORD:-changeme}@db/app"),
+                     "    command: redis-server --requirepass ${REDIS_PASSWORD:-changeme}\n",
+                     "    command: redis-server --requirepass changeme\n"):
+            self.assertTrue(lit.find("compose.yml", text), text)
+
+    def test_references_in_an_address_or_a_flag_pass(self):
+        for text in (compose("DATABASE_URL: postgres://app:${POSTGRES_PASSWORD}@db/app"),
+                     "    command: redis-server --requirepass ${REDIS_PASSWORD}\n",
+                     "    command: docker login --password-stdin ghcr.io\n",
+                     'url = "postgres://app:${encodeURIComponent(pw)}@db/app"\n'):
+            self.assertEqual(lit.find("compose.yml", text), [], text)
+
+    def test_npmrc_netrc_and_code_fallbacks_are_found(self):
+        for path, text in ((".npmrc", "//registry.example.invalid/:_authToken=changeme\n"),
+                           (".netrc", "machine host.example.invalid login me password changeme\n"),
+                           ("config.js", "const secret = process.env.JWT_SECRET || 'changeme';\n"),
+                           ("settings.py", 'X = os.environ.get("SECRET_KEY", "changeme")\n'),
+                           ("app.env", "ADMIN_TOKEN=12345678\n")):
+            self.assertTrue(lit.find(path, text), path)
 
 
 class WhoseRepo(unittest.TestCase):
@@ -284,6 +315,31 @@ class Installed(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "config", "--get", "core.hooksPath").stdout.strip(), ".husky/_")
         self.assertEqual(self.git(self.root, "config", "--global", "--get", "core.hooksPath").stdout, "")
         self.assertEqual(self.commit().returncode, 0)
+
+    def test_husky_set_up_after_install_does_not_switch_the_check_off(self):
+        os.makedirs(os.path.join(self.repo, ".husky"))
+        self.on()
+        self.git(self.repo, "config", "core.hooksPath", ".husky/_")
+        self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
+        self.assertIn("secret check:", self.commit().stderr)
+
+    def test_a_new_clone_with_husky_is_covered(self):
+        self.on()
+        os.makedirs(os.path.join(self.repo, ".husky"))
+        self.write("repos/app", ".husky/pre-commit", "exit 0\n")
+        self.git(self.repo, "add", ".husky/pre-commit")
+        self.assertEqual(self.commit().returncode, 0)
+        clone = os.path.join(self.root, "repos/copy")
+        self.git(self.root, "clone", "-q", self.repo, clone)
+        self.git(clone, "config", "core.hooksPath", ".husky/_")
+        self.write("repos/copy", "compose.yml", compose("DB_PASSWORD: changeme"))
+        self.git(clone, "add", "compose.yml")
+        self.assertIn("secret check:", self.git(clone, "commit", "-m", "add").stderr)
+
+    def test_the_include_stays_last_when_the_repo_already_has_one(self):
+        self.git(self.repo, "config", "include.path", "/nonexistent")
+        self.git(self.repo, "config", "core.hooksPath", ".husky/_")
+        self.on()
 
     def test_install_will_not_replace_another_global_hook_folder(self):
         self.git(self.root, "config", "--global", "core.hooksPath", "/somewhere/else")

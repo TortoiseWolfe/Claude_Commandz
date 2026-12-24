@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,18 @@ def commit_items(commit):
     return items
 
 
+def remote_tips(address):
+    """The commits the server at address says it holds and this repo has. None when it cannot be asked: all is read."""
+    if not address:
+        return []
+    r = subprocess.run(["git", "ls-remote", "--heads", "--tags", "--", address], capture_output=True, text=True,
+                       timeout=60)
+    if r.returncode != 0:
+        return []
+    return [sha for sha in (ln.split("\t")[0] for ln in r.stdout.splitlines())
+            if subprocess.run(["git", "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode == 0]
+
+
 def pushed_items(remote, refs):
     """The items of every commit git is about to send, and the commit each ref ends at."""
     items, tips, seen = [], [], set()
@@ -242,12 +255,11 @@ def pushed_items(remote, refs):
             continue                    # a ref being deleted sends nothing
         have = rsha.strip("0") and subprocess.run(["git", "cat-file", "-e", rsha + "^{commit}"],
                                                   capture_output=True).returncode == 0
-        if have:
-            span = [rsha + ".." + lsha]
-        elif named:
-            span = [lsha, "--not", "--remotes=" + remote]
+        span = [lsha, "--not"] + ([rsha] if have else [])
+        if named:
+            span.append("--remotes=" + remote)
         else:
-            span = [lsha]               # a bare address: everything
+            span += remote_tips(remote)     # a bare address: ask it what it holds, never this repo's own notes
         if git("cat-file", "-t", lsha).strip() == b"tag":
             items.append(Item(lsha, "(tag message)", git("cat-file", "tag", lsha)))
         tips.append(lsha)
@@ -367,6 +379,33 @@ def unexcused(found, allowed):
     return sorted(set(left), key=lambda x: (x[0] or "", x[1], x[2], x[3]))
 
 
+def hidden_by_sandbox(repos):
+    """True when a settings file under repos has /dev/null bound over it (lane_hide_secrets.sh). A link to /dev/null
+    does not count (lstat), and making the device itself needs root."""
+    import known_secrets_scan as known
+    null = os.stat(os.devnull).st_rdev
+    for path in known.env_files(repos):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISCHR(st.st_mode) and st.st_rdev == null:
+            return True
+    return False
+
+
+def commit_needles():
+    """The known values, or none at commit inside the sandbox that hides them: a lane cannot read them there, and the
+    push (made outside it) still refuses without them."""
+    try:
+        return known_needles()
+    except CannotRun:
+        if not hidden_by_sandbox(os.environ.get("KNOWN_SECRETS_REPOS") or os.path.expanduser("~/repos")):
+            raise
+    print("secret check: this sandbox hides the known values, so that part runs at push, outside it", file=sys.stderr)
+    return []
+
+
 def git_scan(remote, workdir):
     """remote None: the staged change. Else: the push whose ref lines are on stdin."""
     try:
@@ -376,7 +415,8 @@ def git_scan(remote, workdir):
             items, revs = pushed_items(remote, sys.stdin.read())
         if not items:
             return 0
-        left = unexcused(check_items(items, workdir, known_needles()), excuses(revs))
+        needles = commit_needles() if remote is None else known_needles()
+        left = unexcused(check_items(items, workdir, needles), excuses(revs))
     except CannotRun as e:
         print("secret check could not run: %s" % e, file=sys.stderr)
         return 2
