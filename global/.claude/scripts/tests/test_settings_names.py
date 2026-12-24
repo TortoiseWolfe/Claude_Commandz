@@ -276,6 +276,74 @@ class Rendering(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 5, text[:12])
 
 
+class NotNamed(unittest.TestCase):
+    """A settings file that a command opens through a wildcard, a folder or a list. Every command is really run: what it prints must be
+    masked when the made-up value is in it, and must be left alone when no settings file was opened."""
+
+    def setUp(self):
+        self.dir = fresh_dir(self)
+        p = mock.patch.object(sn, "LEDGER", os.path.join(fresh_dir(self), "ledger"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.value = made_up()
+        for path, text in {"prod.env": "MAIL_HOST=%s\n" % self.value, "sub/app/.env": "MAIL_HOST=%s\n" % self.value, "conf/config.php": "<?php\n'mail_smtphost' => '%s',\n" % self.value,
+                           "plain/a.md": "MAIL_HOST is a name\n", "plain/b.md": "nothing\n", "notes.md": "MAIL_HOST is a name\n"}.items():
+            os.makedirs(os.path.dirname(os.path.join(self.dir, path)), exist_ok=True)
+            with open(os.path.join(self.dir, path), "w") as fh:
+                fh.write(text)
+
+    def shown(self, command):
+        r = subprocess.run(["bash", "-c", command], cwd=self.dir, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+        return r.stdout, sn.command_mode(command, self.dir)
+
+    def test_opened_without_its_name(self):
+        for command in ("cat prod*", "cat *env", "cat p*v", "cat ./prod*", "cat conf/*", "cat conf*/*", "cat prod.{env,txt}", "head -5 pro?.env*", "sed -n 1p prod*", "sort prod*",
+                        "bash -c 'cat prod*'", "D=conf; cat $D/*", "cd conf; cat *", "for f in prod*; do cat $f; done", "grep MAIL prod*", "grep -h MAIL prod* notes.md", "awk 1 prod*",
+                        "grep -rh MAIL .", "grep -rh MAIL", "grep -r --no-filename mail_smtp conf", "grep -r MAIL . | cut -d: -f2-", "grep -r MAIL . | sed 's/^[^:]*://'", "grep -hR MAIL sub",
+                        "find . -type f -exec cat {} +", "find . -name 'prod*' -exec cat {} \\;", "find . -type f | xargs cat", "find . -type f -print0 | xargs -0 cat", "find sub -type f -exec grep MAIL {} \\;",
+                        "find . -type f | xargs -n 1 cat", "find . -type f | xargs grep -h MAIL", "find . -type f | while read -r f; do cat \"$f\"; done", "ls prod* | xargs cat", "ls conf/* | xargs cat",
+                        "cat $(ls prod*)", "cat $(find . -type f)", "f=$(ls prod*); cat $f", "for f in $(find . -type f); do cat $f; done", "cat $(grep -rl MAIL .)", "grep -rl MAIL . | xargs cat",
+                        "cat `ls prod*`", "grep -rh MAIL s*", "grep -rh --include='*env' MAIL .", "python3 -c \"import glob; print(open(glob.glob('prod*')[0]).read())\"",
+                        "cat $(find . \\( -name '*.md' -o -size -9k \\) -type f)", "grep -r MAIL . | cut -c1-90 | cut -d= -f2", "(cat prod*)", "ls; cat prod*", "true && cat prod* | sort", "paste prod* notes.md", "find . -type f -size -9k -exec cat {} + | sort"):
+            with self.subTest(command=command):
+                out, mode = self.shown(command)
+                self.assertIn(self.value, out, "the command does not show the value, so it proves nothing")
+                self.assertIn(mode, ("full", "strict"))
+                self.assertNotIn(self.value, sn.render(out, mode)[0])
+
+    def test_a_copy_made_through_a_wildcard_is_known(self):
+        for k, make in enumerate(("cp prod* {}", "cat prod* > {}", "cp conf/* {}")):
+            with self.subTest(make=make):
+                copy = "copy%d.txt" % k
+                sn.remember_copies(make.format(copy), self.dir)
+                self.assertEqual(sn.command_mode("cat " + copy, self.dir), "full")
+
+    def test_what_opens_no_settings_file_is_left_alone(self):
+        for command in ("cat *.md", "cat plain/*", "ls prod*", "ls", "wc -l prod*", "ls -la conf/*", "grep -rh MAIL plain", "grep -rh nothing .", "grep -rh MAIL --include='*.md' .", "grep -rl MAIL .", "grep -rc MAIL .",
+                        "find . -name '*.md' -exec cat {} +", "find . -type f", "find . -type f -exec ls -l {} +", "find . -type f | wc -l", "find plain -type f | xargs cat", "find . -type f | xargs wc -l",
+                        "find . -type f ! -name '*v' ! -name '*.php' -exec cat {} +", "find . -maxdepth 1 -name 'n*' -exec cat {} +", "for f in *; do wc -l $f; done", "echo \"$(ls)\"", "n=$(find . -type f | wc -l); cat notes.md",
+                        "f=$(ls); echo $f; cat notes.md", "cat $(ls plain/*)", "sed -n '/x*/p' notes.md", "echo a | sed 's/.*/b/'", "grep '.*' notes.md", "cat notes.md | xargs echo", "grep -rhn MAIL *.md", "python3 -c 'print(2 * 3)'", "find \"$NOWHERE\" -name notes.md -exec cat {} +", "grep -rh MAIL --include '*.md' ."):
+            with self.subTest(command=command):
+                out, mode = self.shown(command)
+                self.assertNotIn(self.value, out)
+                self.assertIsNone(mode)
+
+    def test_a_search_that_names_its_files_is_judged_line_by_line(self):
+        out, mode = self.shown("grep -rn MAIL .")
+        self.assertIsNone(mode)
+        self.assertIn(self.value, out)
+        shown = sn.render(out, None)[0]
+        self.assertNotIn(self.value, shown)
+        self.assertIn("is a name", shown)
+
+    def test_a_disk_that_cannot_be_looked_through_counts_as_a_settings_read(self):
+        old = sn.MOST_SECONDS
+        sn.MOST_SECONDS = 0
+        self.addCleanup(setattr, sn, "MOST_SECONDS", old)
+        self.assertEqual(sn.command_mode("grep -rh nothing .", self.dir), "full")
+        self.assertEqual(sn.command_mode("find . -type f -exec cat {} +", self.dir), "full")
+
+
 class OneValue(unittest.TestCase):
     TOOL = os.path.join(SCRIPTS, "settings_value.py")
 

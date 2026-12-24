@@ -159,7 +159,7 @@ def _one_value(words):
             return None
         names = [a for a in args[args.index("config") + 1:] if a != "get"]
         asked = "get" in args or any(w.startswith("--get") for w in rest)
-        return names[0] if names and (asked or len(names) == 1) and _secret(names[0]) else None
+        return names[0] if names and (asked or len(names) == 1) and _secret(names[0]) and not names[0].lower().endswith(".signingkey") else None        # which key signs, not the key
     if head == "redis-cli":
         low = [a.lower() for a in args]
         k = low.index("get") if "get" in low else -1
@@ -202,7 +202,7 @@ def _one_value(words):
             return None
         for a in args[:1] if head == "jq" else args:
             last = re.search(r"(?:\.|\[\\?[\"'])(?P<name>[\w-]+)(?:\\?[\"']\])?\??(?:\s*(?://[^|]*|\|\s*(?:tostring|@\w+|\.)))*\s*$", a)
-            if last and _secret(last.group("name")) and not DEPENDS.search(a):
+            if last and _secret(last.group("name")) and not DEPENDS.search(a) and not (last.group("name") == "key" and head == "jq" and _names_things(args[1:])):
                 return last.group("name")
         return None
     if head in ("cat", "head", "tail", "less", "more", "base64", "xxd", "od", "strings", "nl", "tac", "rev"):
@@ -211,6 +211,16 @@ def _one_value(words):
         m = SQL_STRING.search(line)
         return _sql_value(m) if m else None
     return None
+
+
+def _names_things(files):
+    """These files are here, and every "key" in them is a name or a ticket such as ABC-12."""
+    import settings_names as sn
+    paths = [p for f in files for p in sn._places(f, WHERE[0])[0]]
+    if not files or any(sn._places(f, WHERE[0])[1] for f in files) or not all(os.path.isfile(p) and os.path.getsize(p) < 1_000_000 for p in paths):
+        return False
+    held = [v for p in paths for v in re.findall(r"\"key\"\s*:\s*(\"(?:\\.|[^\"\\])*\"|[^\s\",}\]]+|[\[{])", _read(p, None))]
+    return all(re.fullmatch(r"\"(?:[a-z]+(?:[-_. ][a-z]+)*|[A-Z]{2,10}-\d{1,6}|)\"|null|\d{1,5}", v) for v in held)
 
 
 def _sql_value(m):
@@ -233,9 +243,10 @@ def _inside(words):
     head = os.path.basename(words[0])
     if head not in CARRIES and not head.startswith("-"):           # sudo -u bob x: sudo itself is gone by now
         return
+    traced = any(os.path.basename(a) in SHELLS and re.fullmatch(r"-[a-z]*x[a-z]*", b) for a, b in zip(words, words[1:]))
     for i, w in enumerate(words[1:], 1):
         if re.search(r"\s", w):
-            yield w
+            yield "set -x\n" + w if traced else w
         elif not w.startswith("-") and "=" not in w:
             yield words[i:]
 
@@ -432,9 +443,24 @@ def _written_by_the_pipe(segs, k, given):
             return [f for f in files if f]
 
 
+# f(){ ...   function f { ...   case x in x) ...   b|x) ...: the command starts after it
+OPENER = re.compile(r"\s*(?:(?:function\s+[\w.:-]+\s*(?:\(\s*\))?|[\w.:-]+\s*\(\s*\))\s*[{(]\s*|case\s[^;]*?\sin\s+\(?[^\s()]+\)\s*|\(?[\w*?.|\"'\[\]-]+\)[ \t]+(?=[\w./~$\"'\[]))")
+
+
 def _words(text):
     import settings_names as sn
-    return sn._split(text.lstrip(" \t({"))[0]
+    m = OPENER.match(text)
+    return sn._split((text[m.end():] if m else text).lstrip(" \t({"))[0]
+
+
+def _unwrapped(words):
+    """The words from the program that runs: past builtin, command, env X=y, timeout 5."""
+    while len(words) > 1 and os.path.basename(words[0]) in WRAPS - {"xargs", "parallel", "sudo"}:
+        k = 1
+        while k < len(words) - 1 and (words[k].startswith("-") or re.fullmatch(r"[A-Za-z_]\w*=.*|\d+[smhd]?", words[k], re.S)):
+            k += 1
+        words = words[k:]
+    return words
 
 
 QUOTED_HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(?:(?P<q>['\"])(?P<a>[\w.!-]+)(?P=q)|\\\\(?P<b>[\w.!-]+))")
@@ -505,7 +531,7 @@ WEB = {"curl", "wget", "http", "https", "xh"}
 SIGNS_IN = re.compile(r"(?<!\S)(?:-H|--header|-u|--user|--oauth2-bearer|--token|--password|--cert|--key|--cookie|--with-token)[ =]?(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\S+)")
 # text=...  "body": "...   up to here with no other field in between
 MESSAGE = re.compile(r"(?i)(?<![\w-])(?:text|body|message|content|comment|title|description|subject|note|caption|html|markdown|value1)\\?[\"']?\s*[=:](?:(?![\w-]+\\?[\"']?\s*[=:]|&).)*$", re.S)
-WRAPS = {"env", "sudo", "timeout", "nohup", "nice", "time", "command", "stdbuf", "setsid", "ionice", "exec"}
+WRAPS = {"env", "sudo", "timeout", "nohup", "nice", "time", "command", "stdbuf", "setsid", "ionice", "exec", "builtin", "xargs", "parallel"}
 
 
 def _program(words):
@@ -600,6 +626,30 @@ def _fetched_by_name(command, depth, tainted, held, own):
     def back(text):                     # a command inside this one is read on its own, so what was taken out goes back in
         return re.sub("\x01(\\d+)\x01", lambda m: "$(" + subs[int(m.group(1))] + ")", text)
 
+    lists, traced = {}, False
+
+    def pointed(text):                  # ${!n} is the value of the variable whose name n holds
+        def one(m):
+            names = [m.group(1)] + lists.get(m.group(1), []) + [given_here.get(m.group(1), "")]
+            return next(("${%s}" % n for n in names if re.fullmatch(r"\w+", n) and (n in tainted or _secret(n))), m.group(0))
+        return re.sub(r"\$\{!(\w+)(?:\[[^\]]*\])?\}", one, text)
+
+    def holds_one(text):
+        """The secret setting whose value the shell puts into text, or None."""
+        text = pointed(QUOTED.sub(lambda m: " " if m.group(0)[0] in "'\\" else m.group(0), text))
+        for v in VAR.finditer(text):
+            name, op = v.group("a") or v.group("b"), v.group("op") or ""
+            if op[:2] != ":+" and op[:1] != "+" and (name in tainted or name not in own and name not in ("PWD", "OLDPWD") and _secret(name)):
+                return tainted.get(name, name)
+        return next((of(int(n)) for n in re.findall("\x01(\\d+)\x01", text) if of(int(n))), None)
+
+    def copy(names, secret):
+        for name in names:
+            tainted.pop(name, None)
+            if secret:
+                tainted[name] = secret
+                own.discard(name)
+
     ways = _all_folders(segs, WHERE[0])
     for k, seg in enumerate(segs):
         WHERE[0] = ways[k]                  # what stands inside this command runs where this command runs
@@ -607,10 +657,23 @@ def _fetched_by_name(command, depth, tainted, held, own):
         _set_here(seg, given_here, back(seg.text))
         for n in marks:
             of(n)                       # X=$(gh pr comment 1 -b "$API_KEY"): it sends, whatever becomes of X
+        does = _words(seg.text)
+        if does[:1] == ["set"]:
+            for a, b in zip(does[1:], does[2:] + [""]):
+                if re.fullmatch(r"[-+][a-z]*x[a-z]*", a) or re.fullmatch(r"[-+][a-z]*o", a) and b == "xtrace":
+                    traced = a[0] == "-"
+        elif traced and holds_one(seg.text):
+            return holds_one(seg.text)      # set -x: every command is printed with its values filled in
+        if does[:1] == ["for"] and does[2:3] == ["in"]:
+            lists[does[1]] = [w for x in does[3:] for w in (given_here.get(x.strip("${}"), x) if x.startswith("$") else x).split()]
+        kept = _keeps(segs, k)
+        if kept:
+            copy(kept[0], holds_one(kept[1]) or next((holds[os.path.basename(f)] for f in re.findall(r"(?<!<)<(?![<(&])[ \t]*[\"']?([^\s<>|;&()\"']+)", kept[1]) if os.path.basename(f) in holds), None))
         given = GIVEN.match(seg.text)
         if given and not re.search(r"\s\S", re.sub(r"\"[^\"]*\"|'[^']*'|\x01\d+\x01", "", given.group("val"))):
-            secret = next((of(n) for n in marks if of(n)), None) or next((tainted[v.group("a") or v.group("b")] for v in VAR.finditer(given.group("val")) if (v.group("a") or v.group("b")) in tainted), None)
+            secret = next((of(n) for n in marks if of(n)), None) or holds_one(given.group("val"))
             own.discard(given.group("name"))
+            tainted.pop(given.group("name"), None)
             if not secret and COMMON_WORDS.fullmatch(given.group("name")) and _harmless(given.group("val"), subs, own):
                 own.add(given.group("name"))
             if secret:
@@ -626,6 +689,7 @@ def _fetched_by_name(command, depth, tainted, held, own):
             hit = next((holds[n] for n in holds if re.search(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])", _filled(seg.text, given_here))), None)
             if hit:
                 raise Sent(hit)
+        told = pointed(told)
         for v in VAR.finditer(told):
             name = v.group("a") or v.group("b")
             if (v.group("op") or "")[:2] == ":+" or (v.group("op") or "")[:1] == "+" or web and not MESSAGE.search(told[max(0, v.start() - 400):v.start()]):
@@ -663,7 +727,7 @@ def _fetched_by_name(command, depth, tainted, held, own):
             hit = next((holds[os.path.basename(w)] for w in [_filled(x, given_here) for x in _operands(words)] + re.findall(r"<\s*([^\s<>|;&()]+)", seg.text) if os.path.basename(w) in holds), None)
             if hit:
                 return hit
-        hit = _shows(seg, words, head, segs[k + 1:], tainted, own, marks, of, back, depth, held)
+        hit = _shows(seg, words, segs[k + 1:], tainted, own, marks, of, back, depth, held, pointed, holds_one)
         if hit and shown:
             return hit
         if hit:                         # echo "$DB_PASSWORD" > pw.txt: fine until pw.txt is printed
@@ -671,8 +735,66 @@ def _fetched_by_name(command, depth, tainted, held, own):
     return None
 
 
-def _shows(seg, words, head, after, tainted, own, marks, of, back, depth, held):
+def _keeps(segs, k):
+    """(the variables, the text they get) for a command other than NAME=value that fills variables: for, read, mapfile, printf -v, export A=1 B=$C, B=(...)."""
+    seg, words = segs[k], _words(segs[k].text)
+    head = os.path.basename(words[0]) if words else ""
+    listed = re.match(r"\s*(?:(?:export|local|declare|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)\+?=\((.*)\)\s*$", seg.text, re.S)
+    if listed:
+        return [listed.group(1)], listed.group(2)
+    if head == "for" and words[2:3] == ["in"]:
+        return [words[1]], seg.text
+    if head in ("export", "local", "declare", "readonly", "typeset") and len([w for w in words[1:] if "=" in w]) > 1:
+        text = re.sub(r"\s+(?=[A-Za-z_]\w*=)", "\n", seg.text)
+        return [w.split("=")[0] for w in words[1:] if "=" in w], text
+    if head == "printf" and words[1:2] == ["-v"] and len(words) > 3:
+        return [words[2]], seg.text
+    if head in ("read", "mapfile", "readarray"):
+        text = seg.text
+        if re.match(r"\s*(?:while|until)\b", text):
+            text += " " + segs[_loop_end(segs, k)].text         # while read x; do ...; done <<< "$API_KEY"
+        return _filled_by(words), text
+    return None
+
+
+def _filled_by(words):
+    """The variables that this read, mapfile or readarray fills."""
+    out, takes, i = [], "adinNptu" if os.path.basename(words[0]) == "read" else "dnOsucC", 1
+    while i < len(words) and not re.match(r"\d?<", words[i]):
+        w = words[i]
+        if w.startswith("-") and len(w) > 1:
+            at = next((n for n, c in enumerate(w) if n and c in takes), 0)
+            if at and w[at] == "a":
+                out.append(w[at + 1:] or (words[i + 1] if i + 1 < len(words) else ""))
+            i += bool(at) and at == len(w) - 1
+        elif re.fullmatch(r"[A-Za-z_]\w*", w):
+            out.append(w)
+        i += 1
+    return [w for w in out if w] or ["REPLY" if os.path.basename(words[0]) == "read" else "MAPFILE"]
+
+
+def _loop_end(segs, k):
+    """The command that closes the loop which command k opens: done < FILE."""
+    deep = 0
+    for n in range(k, len(segs)):
+        deep += bool(re.match(r"\s*(?:(?:do|then|else)\s+)*(?:for|while|until)\b", segs[n].text)) - bool(re.match(r"\s*done\b", segs[n].text))
+        if deep <= 0:
+            return n
+    return len(segs) - 1
+
+
+def _shows(seg, words, after, tainted, own, marks, of, back, depth, held, pointed, holds_one):
     """The secret setting whose bare value this one command prints, or None."""
+    words = _unwrapped(words)
+    head = os.path.basename(words[0])
+    if head in ("awk", "gawk", "mawk") and re.search(r"print", " ".join(words)):
+        asked = next((n for n in re.findall(r"ENVIRON\[\s*[\"'](\w+)[\"']\s*\]", " ".join(words)) if _secret(n)), None)
+        if asked:
+            return asked
+        for w in words[1:]:
+            m = re.match(r"(?:-v)?(\w+)=(.*)", w, re.S)
+            if m and holds_one(m.group(2)) and re.search(r"print[^;}]*(?<![\w$\"])%s\b" % m.group(1), " ".join(x for x in words[1:] if x != w)):
+                return holds_one(m.group(2))
     if head in ("grep", "egrep", "rg"):
         told = [w for w in words[1:] if not w.startswith("-")]
         name = _name_in(told[0]) if told else None
@@ -685,7 +807,7 @@ def _shows(seg, words, head, after, tainted, own, marks, of, back, depth, held):
     if head in ("echo", "printf", "cat", "tee", "print") or re.search(r"<<<", seg.text):
         said = re.sub(r"(?<!\\)'[^']*'", "", seg.text) if not re.search(r"\"[^\"]*'[^\"]*\"", seg.text) else seg.text
         if head not in ("cat", "tee") and "<<<" not in seg.text or head in SHOWS and "<<<" in seg.text or seg.body:
-            for v in VAR.finditer(re.sub(r"\\[$`]", "  ", said + ("\n" + seg.body if head in ("cat", "tee") else ""))):
+            for v in VAR.finditer(pointed(re.sub(r"\\[$`]", "  ", said + ("\n" + seg.body if head in ("cat", "tee") else "")))):
                 name, op = v.group("a") or v.group("b"), v.group("op") or ""
                 if op[:2] == ":+" or op[:1] == "+" or v.group(0).startswith("${#"):
                     continue
@@ -711,7 +833,7 @@ STAYS_HERE = {"Read", "Grep", "Glob", "LS", "LSP", "ToolSearch", "TaskStop", "Ta
               "ExitWorktree", "ListAgents", "NotebookRead", "ListMcpResourcesTool", "ReadMcpResourceTool", "McpTaskCheck", "CronList", "CronDelete"}
 COMMANDS = {"Bash", "Monitor"}
 SENDS_FILES = re.compile(r"(?i)send\w*file|artifact|saveplugin|upload|attach")
-WRITES = re.compile(r"(?:^|_)(?:create|update|add|post|send|write|edit|set|put|insert|upload|comment|reply|draft|append|save|publish|submit)(?:_|$)", re.I)
+WRITES = re.compile(r"(?:^|_)(?:create|update|add|post|send|write|edit|set|put|insert|upload|comment|reply|draft|append|save|publish|submit|replace|modify|change|patch|merge|move|copy|rename|import|share|forward|commit|push|assign|invite|delete|remove|execute|run)(?:_|$)", re.I)
 ONLY_READS = re.compile(r"(?:^|_)(?:get|list|search|read|fetch|find|query|view|show|download|authenticate|complete)(?:_|$)", re.I)
 SENDERS = {"gh", "curl", "wget", "http", "https", "xh", "lane.sh", "lane_send.sh", "lane_note.py", "deck_write.py", "deck_write.sh", "deck_board.py", "talk_post.py", "gmail_api.py",
            "alert_issues.py", "tmux", "mail", "sendmail", "ntfy"}
@@ -733,6 +855,10 @@ def _strings(obj):
 
 class CannotRead(ValueError):
     """A file that a command sends and that this hook cannot look into."""
+
+
+class CannotTell(ValueError):
+    """A file that a command cuts up and that this hook cannot look into."""
 
 
 def _filled(text, given):
@@ -851,8 +977,8 @@ def _operands(words):
     """The files that cat, sed, grep, jq and the like read: not their options, and not the pattern or the script that comes first."""
     import settings_names as sn
     head, words = os.path.basename(words[0]), [w for w in words if not re.match(r"\d?[<>]", w)]
-    if head in ("grep", "egrep"):
-        return [w for w in sn._grep_words(words)[0][1:] if not w.startswith("-")]
+    if head in sn._GREP_ARGS or head == "ugrep":
+        return [w for w in sn._grep_words(["grep"] + words[1:] if head == "ugrep" else words)[0][1:] if not w.startswith("-")]
     takes = {"head": "nc", "tail": "nc", "cut": "dfcb", "sort": "kto", "nl": "bdfhilnsvw", "sed": "ef", "awk": "Fvf", "jq": "fL"}.get(head, "")
     out, i, script = [], 1, head not in ("sed", "awk", "jq", "tr", "envsubst")
     while i < len(words):
@@ -1017,23 +1143,61 @@ def _cut(words, lines):
     if lines is None:
         return sorted(ranges)
     if kind != "fields":
-        return "\n".join("".join(x[n] for n in range(min(len(x), 100000)) if any(a <= n + 1 <= b for a, b in ranges)) for x in lines)
+        merged = []
+        for a, b in sorted(ranges):
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1][1] = max(b, merged[-1][1])
+            else:
+                merged.append([a, b])
+        raw = [x.encode("utf-8", "replace") for x in lines]                 # cut -c counts bytes too
+        return "\n".join("".join(x[a - 1:b].decode("utf-8", "ignore") for a, b in merged) for x in raw)
     between = apart if between is None else between
     return "\n".join(between.join(y for n, y in enumerate(x.split(apart), 1) if any(a <= n <= b for a, b in ranges)) if apart in x else "" if only else x for x in lines)
 
 
-def _what_is_left(words, text):
-    """What this command of a pipe prints of text, for the few that are easy to tell. None: cannot tell."""
+SIZES = {"": 1, "b": 512, "k": 1024, "kB": 1000, "K": 1024, "KiB": 1024, "KB": 1000, "M": 1 << 20, "MB": 10 ** 6, "MiB": 1 << 20, "G": 1 << 30, "GB": 10 ** 9, "GiB": 1 << 30}
+
+
+def _how_much(words):
+    """(n for lines or c for bytes, the sign, the number) that this head or tail asks for; None when that is not plain."""
+    unit, amount, rest = "n", "10", list(words[1:])
+    while rest:
+        w = rest.pop(0)
+        long, short = re.fullmatch(r"--(lines|bytes)(?:=(.*))?", w), re.fullmatch(r"-([qvzfF]*)([nc])(.*)", w)
+        if long:
+            unit, amount = "n" if long.group(1) == "lines" else "c", long.group(2) if long.group(2) is not None else rest.pop(0) if rest else ""
+        elif short:
+            unit, amount = short.group(2), short.group(3) or (rest.pop(0) if rest else "")
+        elif re.fullmatch(r"[-+]\d+[a-zA-Z]*", w):
+            m = re.fullmatch(r"([-+])(\d+)([bkm]?)(c?)[lqvf]*", w)
+            if not m or m.group(3):
+                return None
+            unit, amount = "c" if m.group(4) else "n", (m.group(1) if m.group(1) == "+" else "") + m.group(2)
+        elif w.startswith("-") and w != "-" and not re.fullmatch(r"-[qvfF]+|--(?:quiet|silent|verbose|follow(?:=\w+)?|retry)", w):
+            return None
+    m = re.fullmatch(r"([-+]?)(\d+)([A-Za-z]*)", amount)
+    return (unit, m.group(1), int(m.group(2)) * SIZES[m.group(3)]) if m and m.group(3) in SIZES else None
+
+
+def _what_is_left(words, text, pieces=False):
+    """What this command of a pipe prints of text, for the few that are easy to tell. None: cannot tell. pieces: text is a long file without most of its middle."""
     head, line = os.path.basename(words[0]), " ".join(words[1:])
     lines = text.split("\n")
     if head == "cut":
         return _cut(words[1:], lines)
-    if head == "tail":
-        m = re.search(r"(?:^|\s)(?:-c|--bytes)[ =]?\s*(\+?)(\d+)(?=\s|$)", line)
-        if m:
-            return text[max(0, int(m.group(2)) - 1):] if m.group(1) else text[-int(m.group(2)):]
-        m = re.search(r"(?:^|\s)-(?:n\s*)?(\d+)(?=\s|$)", line)
-        return "\n".join(lines[-int(m.group(1)) - 1:]) if m else None
+    if head in ("head", "tail"):
+        asked = _how_much(words)
+        if not asked:
+            return None
+        unit, sign, n = asked
+        if pieces:                      # its lines cannot be counted here: all of them, or none that is sure to keep its name
+            return None if unit == "c" and head == "tail" else text
+        whole = text.encode("utf-8", "replace") if unit == "c" else lines[:-1] if lines[-1] == "" else lines
+        if head == "head":
+            part = whole[:max(0, len(whole) - n)] if sign == "-" else whole[:n]
+        else:
+            part = whole[max(0, n - 1):] if sign == "+" else whole[max(0, len(whole) - n):]
+        return part.decode("utf-8", "replace") if unit == "c" else "\n".join(part)
     if head in ("awk", "gawk", "mawk"):
         # one print, whatever its condition: the fields it names, of every line. A condition that changes a field or a print of all of the line: no.
         m = re.fullmatch(r"(?:-F\s*(?P<d>\S+)\s+)?(?P<if>[^{}]*)\{\s*print(?P<what>\s[^{};]*);?\s*\}(?:\s+[^{}]*)?", line, re.S)
@@ -1053,23 +1217,18 @@ def _what_is_left(words, text):
         return "\n".join(out)
     if head == "cat":
         return text
-    if head == "head":
-        m = re.search(r"(?:^|\s)(?:-c|--bytes)[ =]?\s*(\d+)(?=\s|$)", line)
-        if m:
-            return text[:int(m.group(1))]
-        m = re.search(r"(?:^|\s)-(?:n\s*)?(\d+)(?=\s|$)", line)
-        return "\n".join(lines[:int(m.group(1))]) if m else None
     if head == "sed":
         left = _sed(words, lines)
         strips = any(not SED.search(w) or any(not re.sub(r"\\\d|&", "", m.group("new")) for m in SED.finditer(w)) for w in _sed_scripts(words))
         return text if left is None and not strips else left
-    if head in ("grep", "egrep"):
+    if head in ("grep", "egrep", "rg", "ugrep"):
         import settings_names as sn
         flags = "".join(w[1:] for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w))
         kept = list(sn._grep_words(words)[0])
         pattern = next((w for w in words[1:] if w not in kept and not re.fullmatch(r"-[A-Za-z]+|--\S*", w)), "")
-        extended = head == "egrep" or "E" in flags or "P" in flags
-        if set(flags) - set("oiEPnhHasFr") or not pattern or re.search(r"\\K|\[\[:", pattern) or any(re.match(r"--(?!color|text)|-[ABCmef]", w) for w in words[1:]):
+        extended = head != "grep" or "E" in flags or "P" in flags
+        flags += "i" if head == "rg" and "S" in flags else ""
+        if set(flags) - set("oiNnIHSF" if head == "rg" else "oiEPnhHasFrR") or not pattern or re.search(r"\\K|\[\[:", pattern) or any(re.match(r"--(?!color|text)|-[ABCmef]", w) for w in words[1:]):
             return None
         try:
             found_by = re.compile(re.escape(pattern) if "F" in flags else pattern if extended else _extended(pattern), re.I if "i" in flags else 0)
@@ -1094,8 +1253,16 @@ def _values_in(text):
     return {v.strip("\"'`,; "): name for a, b in zip(was, now) if a != b for name, v in _masked(a, b) if v and len(v.strip("\"'`,; ")) >= 6 and _worth_refusing(name, v)}
 
 
-def _files_named(segs, n, places):
-    """(the files that command n reads, True when one of its names cannot be told)."""
+# they print about files, or a text of their own, and nothing that stands in the files they name
+ABOUT_FILES = {"ls", "stat", "du", "wc", "find", "file", "test", "[", "[[", "realpath", "readlink", "basename", "dirname", "echo", "printf", "date", "sha256sum", "sha1sum", "md5sum", "cksum", "cd", "for",
+               "read", "mapfile", "readarray", "git", "gh", "docker", "ssh", "curl", "wget", "ps", "df", "tree", "touch", "mkdir", "rm", "cp", "mv", "chmod", "chown", "tar", "unzip", "zipinfo"}
+RUNS_A_SCRIPT = SHELLS | {"python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "pytest", "npm", "npx", "pnpm", "yarn", "make", "source", "."}
+LISTS = {"ls", "find", "echo", "printf", "sort", "head", "tail", "uniq", "realpath", "readlink", "tac", "shuf"}
+
+
+def _files_named(segs, n, places, subs=()):
+    """The files that command n reads. CannotTell when the name of one of them cannot be told."""
+    import settings_names as sn
     given = _given_by(segs[:n])
     lists = {}
     for seg in segs[:n]:
@@ -1104,46 +1271,165 @@ def _files_named(segs, n, places):
             lists[m.group(1)] = _words(_filled(m.group(2), given))
     words = _words(segs[n].text)
     head = os.path.basename(words[0]) if words else ""
+    greps = head in sn._GREP_ARGS or head == "ugrep"
     names = [w[3:] for w in words if w.startswith("if=")] if head == "dd" else _operands(words) if words else []
-    if not (head in PRINTS_FILES or _drops_the_names(words)) or head in ("grep", "egrep", "rg", "ugrep") and any(re.fullmatch(r"-[A-Za-z]*[lLcq][A-Za-z]*|--(?:files-with\S*|count|quiet)", w) for w in words[1:]):
+    if head in ABOUT_FILES | RUNS_A_SCRIPT and not _drops_the_names(words) or greps and not sn._grep_words(["grep"] + words[1:] if head == "ugrep" else words)[1]:
         names = []                                      # ls -l *.log | awk '{print $5}': it prints about the files, not what is in them
-    names += [m.group("f").strip("\"'") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", segs[n].text)]
-    tree = head in ("rg", "ugrep") or head in ("grep", "egrep") and any(re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*|--recursive", w) for w in words[1:])
-    out, lost = [], False
+    names += [m.group("f").strip("\"'") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", QUOTED.sub(lambda q: q.group(0).replace("<", " "), segs[n].text))]
+    tree = greps and (head in ("rg", "ugrep") and segs[n].sep not in ("|", "|&") or any(re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*|--(?:dereference-)?recursive", w) for w in words[1:]))
+    out = []
     for name in names:
-        if "\n" in name or len(name) > 1000:
+        if "\n" in name or len(name) > 1000 or re.fullmatch(r"\+?\d+", name) and not greps:            # fold -w 12, tail +2
             continue
         name = _filled(name, given)
         loop = next((v for v in VAR.finditer(name) if (v.group("a") or v.group("b")) in lists), None)
         for one in [name.replace(loop.group(0), x) for x in lists[loop.group("a") or loop.group("b")][:200]] if loop else [name]:
             one = os.path.expanduser(os.path.expandvars(one))
-            if "$" in one or "\x01" in one or "`" in one:
-                lost = True
+            one = VAR.sub(lambda v: v.group(0) if v.group("op") or _filled_here(v.group("a") or v.group("b"), segs[:n]) else "", one)      # set nowhere: it is empty
+            if not one:
+                continue
+            if re.fullmatch(r"\$\d", one):                # f(){ cut -d= -f2 "$1"; }; f a.md
+                out += [f for x in segs for w in _words(x.text)[1:] for place in places for f in glob.glob(os.path.join(place, os.path.expanduser(w))) if len(w) < 1000] or _may_mean(one, segs, n, subs, places)
+                continue
+            if re.search(r"[$`\x01]", one):
+                out += _may_mean(one, segs, n, subs, places)
                 continue
             for place in places:
                 path = os.path.join(place, one)
                 if place == _unknown() and not os.path.isabs(one):
-                    lost = True
-                elif re.search(r"[*?\[]", path):
+                    raise CannotTell(os.path.basename(one)[:80])
+                if re.search(r"[*?\[]", path):
                     out += sorted(glob.glob(path))
                 else:
-                    out.append(path)
+                    out += [path] if os.path.exists(path) else _made_from(path, segs[:n])
+    if greps and out + ([] if not tree else ["."]):
+        found = sn._search(words, out, None, 2.5) if out else _search_all(words, places)
+        if found is not None:                       # the search itself says which files it takes a line from
+            return [f for f in dict.fromkeys(found) if os.path.isfile(f)]
     if tree:
-        out = [f for one in out or places for f in (_below(one) if os.path.isdir(one) else [one])]
-    return [f for f in dict.fromkeys(out) if os.path.isfile(f)], lost
+        out = [f for one in out or places for f in (_below(one, head in ("rg", "ugrep")) if os.path.isdir(one) else [one])]
+    return [f for f in dict.fromkeys(out) if os.path.isfile(f)]
 
 
-def _below(folder):
-    """The first 400 files in a folder and the folders in it, not those of git or installed packages, none over a million characters."""
+def _search_all(words, places):
+    """The files a search of the folder itself finds a line in, for every folder it may run in; None when that cannot be told."""
+    import settings_names as sn
+    out = []
+    for place in places:
+        found = None if place == _unknown() else sn._search(words, ["."], place, 2.5)
+        if found is None:
+            return None
+        out += found
+    return out
+
+
+def _filled_here(name, before):
+    """One of these commands gives this variable a value."""
+    return any((GIVEN.match(x.text) or re.match("()", "")).groupdict().get("name") == name or (_keeps(before, k) or ([],))[0].count(name) for k, x in enumerate(before))
+
+
+def _last_given(name, segs, n, back):
+    """The text that the last of the first n commands to set this variable gives it, its $(...) marked; None when none does."""
+    for k in range(n - 1, -1, -1):
+        m = GIVEN.match(segs[k].text)
+        if m and m.group("name") == name:
+            v = m.group("val").strip()
+            made = re.fullmatch(r"\"?\x01(\d+)\x01\"?", v)
+            if made and re.match(r"\s*mktemp\b[^;|&]*$", back[int(made.group(1))]):
+                return "/tmp/mktemp-of-" + name         # new and empty
+            return re.sub(r"(?<!\\)[\"']", "", v)
+    return None
+
+
+def _today(command):
+    """What date +%Y-%m-%d prints now, or None for another command."""
+    m = re.fullmatch(r"\s*date\s+(['\"]?)\+([\w%:.,/ -]+)\1\s*", command)
+    return time.strftime(m.group(2)) if m and not re.search(r"%[^%A-Za-z-]|%-?[NPqs]", m.group(2)) else None
+
+
+def _may_mean(name, segs, n, subs, places, deep=0):
+    """The files that a name with a variable or a $(...) in it may stand for: what ls or find would have named, or every file that fits its fixed part."""
+    import settings_names as sn
+    lost = CannotTell(re.sub("\x01\\d+\x01", "$(...)", name)[:80])
+    if deep > 6:
+        raise lost
+    name = re.sub("\x01(\\d+)\x01", lambda m: _today(subs[int(m.group(1))]) or m.group(0), name)
+    text = VAR.sub(lambda v: v.group(0) if v.group("op") or _last_given(v.group("a") or v.group("b"), segs, n, subs) is None else _last_given(v.group("a") or v.group("b"), segs, n, subs), name)
+    if text != name:
+        return [f for t in dict.fromkeys([text] + text.split()) for f in _may_mean(t, segs, n, subs, places, deep + 1)]
+    where = []
+    for place in places:
+        if place == _unknown() and not os.path.isabs(os.path.expanduser(name)):
+            raise lost
+        where.append("" if place == _unknown() else place)
+    whole = re.fullmatch(r"(?:\$\{?(?P<var>\w+)\}?|\x01(?P<sub>\d+)\x01)(?P<rest>[^$`\x01]*)", name)
+    if not whole:                       # /a/b/$f.md, hand-off-$(date).md: every file that fits
+        fits = os.path.expanduser(re.sub(r"\$\{[^}]*\}|\$\w+|\x01\d+\x01|`[^`]*`", "*", name))
+        if not re.match(r"/[^*/]+/|[^*]{4}", fits):
+            raise lost
+        out = [f for w in where for f in glob.glob(os.path.join(w, fits)) if os.path.isfile(f)]
+        if len(out) > 2000:
+            raise lost
+        return out
+    if whole.group("sub"):
+        sources = [subs[int(whole.group("sub"))]]
+    else:
+        sources = []
+        for k in range(n):
+            kept = _keeps(segs, k)
+            if not kept or whole.group("var") not in kept[0]:
+                continue
+            if os.path.basename(_words(segs[k].text)[0]) == "for":
+                listed = re.sub(r"^.*?\sin\s", "", kept[1], count=1, flags=re.S)
+                sources += ["echo " + re.sub("\x01\\d+\x01", " ", listed)] + [subs[int(m)] for m in re.findall("\x01(\\d+)\x01", listed)]
+            else:
+                sources += [segs[j].text for j in _feeding(segs, k)] + re.findall(r"<\s*<\(([^()]*)\)", kept[1])
+        if not sources:
+            raise lost
+    out = []
+    for source in sources:
+        for seg in sn._parse(source)[0]:
+            does = _words(seg.text)
+            if does and os.path.basename(does[0]) not in LISTS:
+                raise lost
+            for w in does[1:]:
+                w = _filled(w, _given_by(segs[:n]))
+                if w.startswith("-") or re.fullmatch(r"\d+", w):
+                    continue
+                if re.search(r"[$`\x01]", w):
+                    raise lost
+                for at in where:
+                    for path in sorted(glob.glob(os.path.join(at, os.path.expanduser(w))))[:300]:
+                        path += whole.group("rest")
+                        out += [path] if os.path.isfile(path) else _below(path, False) if os.path.isdir(path) else []
+    if not out or len(out) > 2000:
+        raise lost
+    return out
+
+
+def _made_from(path, before):
+    """The files that the commands before put into a file that is not there yet: cp a b; cut -d= -f2 b."""
+    out, short = [], os.path.basename(path)
+    for seg in before:
+        if short in seg.whole:
+            for w in _words(seg.text)[1:]:
+                w = os.path.join(os.path.dirname(path), os.path.expanduser(os.path.expandvars(w)))
+                if len(w) < 1000 and os.path.isfile(w):
+                    out.append(w)
+    return out
+
+
+MOST_FILES = 20_000
+
+
+def _below(folder, tidy):
+    """Every file in a folder and the folders in it. tidy: rg leaves out .git and what a .gitignore names, of which installed packages are the bulk."""
     out = []
     for where, folders, files in os.walk(folder):
-        folders[:] = sorted(f for f in folders if f not in (".git", "node_modules", "__pycache__"))
-        for f in sorted(files):
-            path = os.path.join(where, f)
-            if os.path.isfile(path) and os.path.getsize(path) < 1_000_000:
-                out.append(path)
-            if len(out) >= 400:
-                return out
+        folders[:] = sorted(f for f in folders if not (tidy and f in (".git", "node_modules")))
+        out += [os.path.join(where, f) for f in sorted(files)]
+        if len(out) > MOST_FILES:
+            raise CannotTell("%s holds more than %d files" % (os.path.basename(folder.rstrip("/"))[:80], MOST_FILES))
     return out
 
 
@@ -1157,7 +1443,8 @@ def nameless(command, cwd):
     left without its name, or when the file is one this hook cannot look into."""
     import secret_scrubber as ss
     import settings_names as sn
-    segs = sn._parse(_substitutions(_literal_bodies(command, []))[0])[0]
+    plain, subs = _substitutions(_literal_bodies(command, []))
+    segs = sn._parse(plain)[0]
     ways, read, known, end = None, 0, {}, time.monotonic() + SECONDS / 2
     for k, seg in enumerate(segs):
         words = _words(seg.text)
@@ -1170,21 +1457,22 @@ def nameless(command, cwd):
             last += 1
         ways = ways or _all_folders(segs, cwd)
         for n in range(first, k + 1):
-            files, lost = _files_named(segs, n, ways[n])
-            if lost and LOST is not None:
-                LOST.append(command)
-            for one in files:
+            for one in _files_named(segs, n, ways[n], subs):
                 stages = [_words(x.text) for x in segs[n:last + 1]]
                 try:
-                    whole = _worth_reading(one, stages[0])
-                except (PermissionError, FileNotFoundError):
+                    whole, pieces = _worth_reading(one, stages[0])
+                except FileNotFoundError:
                     continue                            # the command cannot read it either
+                except PermissionError:                 # sudo cut ... can
+                    raise CannotTell(os.path.basename(one)[:80]) from None
+                if "\0" in whole[:4096] and os.path.basename(words[0]) not in ENCODES:
+                    continue                            # a picture or an archive has no lines to cut
                 encoded, bare, text = None, False, whole
                 for stage in stages:
                     if stage and os.path.basename(stage[0]) in ENCODES:
                         encoded = os.path.basename(stage[0])
                         break
-                    left = _what_is_left(stage, text) if stage else text
+                    left = _what_is_left(stage, text, pieces) if stage else text
                     if left is None:
                         bare = bare or _drops_the_names(stage)
                     else:
@@ -1192,6 +1480,8 @@ def nameless(command, cwd):
                 if not encoded:
                     whole = _lines_with(whole, text)            # only what is left can show: the rest of the file needs no look
                 look = text if encoded else whole if text.strip() else ""
+                if not look:
+                    continue
                 if read > 2 * AT_MOST:
                     look = _named_lines(look)
                 if look not in known:
@@ -1214,8 +1504,22 @@ def nameless(command, cwd):
     return None
 
 
-LOST = None
 NAMEISH = re.compile(r"(?i)pass|pwd|secret|token|key|credential|auth|salt|login|bearer|://[^/\s]*:")
+
+
+NUMBER_NAME = re.compile(NAMEISH.pattern + r"|pin|otp|code|pat\b|2fa|mfa|geheim|wort")
+
+
+def _named_number(lines, n, number):
+    """A word for a secret stands in the 80 characters before this number, or in the lines above it when the number starts its line."""
+    line = lines[n]
+    for m in re.finditer(r"(?<!\d)%s(?!\d)" % number, line):
+        before = line[max(0, m.start() - 80):m.start()]
+        if m.start() < 80:
+            before = "\n".join(x[-200:] for x in lines[max(0, n - 6):n]) + "\n" + before
+        if NUMBER_NAME.search(before) or NUMBER_NAME.search(line[m.end():m.end() + 30]):
+            return True
+    return False
 
 
 def _lines_with(whole, left):
@@ -1226,7 +1530,8 @@ def _lines_with(whole, left):
     pieces = {w[i:i + 8] for w in word.findall(left) for i in range(max(1, len(w) - 7))}
     lines, keep, last = whole.split("\n"), [], -1
     for n, line in enumerate(lines):
-        if any(any(w[i:i + 8] in pieces for i in range(max(1, len(w) - 7))) and _worth_refusing("field password", w) for w in word.findall(line)):
+        # a bare number is a value only beside a name; without one it is a time or a size, and a long table is full of those
+        if any((not w.isdigit() or _named_number(lines, n, w)) and any(w[i:i + 8] in pieces for i in range(max(1, len(w) - 7))) and _worth_refusing("field password", w) for w in word.findall(line)):
             keep += lines[max(last + 1, n - 6):n + 3]
             last = max(last, n + 2)
     return "\n".join(keep)
@@ -1239,26 +1544,29 @@ def _named_lines(text):
 
 
 def _worth_reading(path, stage):
-    """A file's text; of a long one its first and last lines and, from the middle, every line that has a word for a secret in it and the two beside it."""
+    """(a file's text, False); of a long one its first and last lines and, from the middle, every line that has a word for a secret in it and the two beside it, and True."""
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
         if size <= 2 * AT_MOST:
-            raw = fh.read()
+            raw, pieces = fh.read(), False
         else:
             head = fh.read(AT_MOST)
             fh.seek(-AT_MOST, 2)
             tail, raw = fh.read(), b""
-            program, line = os.path.basename(stage[0]) if stage else "", " ".join(stage[1:])
-            if program == "tail" and not re.search(r"(?:^|\s)-(?:c|n)?\s*\+|=\+", line):
-                raw = tail
-            elif program == "head" and not re.search(r"(?:^|\s)-(?:c|n)?\s*-\d", line):
-                raw = head
+            program = os.path.basename(stage[0]) if stage else ""
+            unit, sign, n = _how_much(stage) or ("", "?", 0) if program in ("head", "tail") else ("", "?", 0)
+            part = tail if program == "tail" else head
+            if sign == ("-" if program == "tail" else "+"):
+                sign = ""                                   # tail -n -5 is tail -n 5
+            if not sign and n < (len(part) if unit == "c" else part.count(b"\n")):
+                raw, pieces = part, False                                  # all that it prints stands in this piece
             elif size > 60 * 1_000_000:
-                raise CannotRead(os.path.basename(path)[:80])
+                raise CannotTell("%s is too long" % os.path.basename(path)[:80])
             else:
                 fh.seek(AT_MOST)
+                pieces = True
                 raw = head + b"\n" + _named_lines(fh.read(size - 2 * AT_MOST).decode("utf-8", "replace")).encode() + b"\n" + tail
-    return raw.decode("utf-8", "replace")
+    return raw.decode("utf-8", "replace"), pieces
 
 
 def _read(path, cwd):
@@ -1418,6 +1726,25 @@ def _without_the_sign_in(text, words):
     return re.sub("\x01(?P<n>\\d+)\x01|" + r"\$(?:\{[A-Za-z_]\w*[^}]*\}|[A-Za-z_]\w*)", kept, bare)
 
 
+def _asks_only(words):
+    """gh pr view "$n": it names what to look at and tells nobody anything."""
+    return os.path.basename(words[0]) == "gh" and bool(re.match(r"\w[\w-]*(?: (?:view|list|checks|diff|status|download|watch|checkout|clone))\b", " ".join(words[1:3])))
+
+
+def _comes_in(segs, k, places):
+    """The texts of the files that command k reads from its input: < FILE, < <(cat FILE), done < FILE behind its loop, and cat FILE | in front of it."""
+    ends = {k} | ({_loop_end(segs, k)} if re.match(r"\s*(?:while|until)\b", segs[k].text) else set())
+    for n in sorted(ends):
+        text = QUOTED.sub(lambda q: q.group(0).replace("<", " "), segs[n].text)
+        for m in re.finditer(r"<\s*<\((?P<c>[^()]*)\)", text):
+            yield from _files_shown(m.group("c"), places[n], segs[:k])
+        for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", text):
+            if not m.group("f").strip("\"'").startswith("/dev/"):
+                yield _sent_file(m.group("f").strip("\"'"), places[n], segs[:k])
+    for j in _feeding(segs, k):
+        yield from _files_shown(_ungrouped(segs[j].text), places[j], segs[:j])
+
+
 def _bash_texts(command, cwd, before=(), depth=0):
     """(what it is, text) for everything this command writes to a file or sends, and every command inside it. before: what ran ahead of it."""
     import settings_names as sn
@@ -1432,6 +1759,15 @@ def _bash_texts(command, cwd, before=(), depth=0):
             continue
         for sub in _substitutions(seg.text)[1] + [w for w in _inside(words) if isinstance(w, str)]:
             yield from _bash_texts(sub, cwd, segs[:k], depth + 1)
+        handed = os.path.basename(words[0]) in ("xargs", "parallel")
+        if handed:                      # xargs -a FILE, and xargs sh -c 'gh ... {}': what xargs reads becomes the words of the command
+            named = re.search(r"(?<!\S)(?:-a|--arg-file)[ =]?\s*(?P<f>[^\s<>|;&()]+)", seg.text)
+            inner = [w for w in _inside(words) if isinstance(w, str) and any(_sends(_program(_words(x.text) or [""])) for x in sn._parse(w)[0])]
+            if _sends(_program(words)) or inner:
+                if named:
+                    yield "a file it sends", _sent_file(named.group("f").strip("\"'"), places[k], segs[:k])
+                for text in _comes_in(segs, k, places) if inner else ():
+                    yield "a file it sends", text
         words = _program(words)
         head, sends, here = os.path.basename(words[0]), _sends(words), places[k]
         if head == "git" and _git_call(words)[1]:
@@ -1451,6 +1787,12 @@ def _bash_texts(command, cwd, before=(), depth=0):
         read_here += ("\n" + seg.body if seg.body and not QUOTED_HEREDOC.search(seg.text) else "")
         if seg.body and not QUOTED_HEREDOC.search(seg.text):
             inside = inside + _substitutions(seg.body)[1]
+        used = {v.group("a") or v.group("b") for v in VAR.finditer(read_here)} if not _asks_only(words) else set()
+        for j in range(k) if used else ():
+            filler = _words(_ungrouped(segs[j].text))
+            if filler and os.path.basename(filler[0]) in ("read", "mapfile", "readarray") and used & set(_filled_by(filler)):
+                for text in _comes_in(segs, j, places):
+                    yield "a file it sends", text
         for j, value in _given_before(read_here, segs[:k]):
             yield "what it sends", value
             for sub in _substitutions(value)[1]:
@@ -1611,6 +1953,10 @@ def main():
         signal.alarm(0)
         reason = ("value-stop-guard: rule D, this command sends a file that cannot be looked into yet (%s). Write the file in one call and send it in the next, "
                   "and name it by its full path." % e)
+    except CannotTell as e:
+        signal.alarm(0)
+        reason = ("value-stop-guard: rule C, this command prints pieces of a file without the names beside them, and the file cannot be looked into first (%s). "
+                  "Name the file by its full path, or print whole lines (cat, grep, sed -n): those are masked." % e)
     except BaseException as e:            # RecursionError, MemoryError and a missing library included
         print("value-stop-guard: this call could not be checked for passwords (%s), so it is refused. Make it simpler or split it." % type(e).__name__, file=sys.stderr)
         return 2
