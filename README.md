@@ -223,9 +223,9 @@ python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py s
 ```
 
 It needs a `gitleaks` program on `PATH` or in `~/.local/bin`. One run of `install` points git's global `core.hooksPath`
-at the check; each repo's own hooks still run after it. A repo with its own hook setting, or a `.husky` or `.githooks`
-folder, also gets an include line at the end of its `.git/config` so that setting cannot switch the check off; a new clone
-gets the line at its first checkout. A lane's push from inside `lane_hide_secrets.sh` runs the same check outside the
+at the check; each repo's own hooks still run after it. Each of our repos also gets an include line at the end of its
+`.git/config`, so a hook setting it has or gains later (husky) cannot switch the check off; a new clone gets the line at its
+first checkout or commit. A lane's push from inside `lane_hide_secrets.sh` runs the same check outside the
 sandbox. Inside the sandbox the env files are hidden, so there the comparison with known values waits for the push.
 
 **A false alarm** is excused by one reviewed line, printed with the refusal, added to the repo's `.gitleaksignore` and
@@ -237,9 +237,12 @@ What it does not cover:
 
 - `--no-verify` skips every git hook, so GitHub's push protection is the check on the server side;
 - commits made under another account or inside a container, until they are pushed from here;
-- a commented-out setting (a line starting `#` or `;`) is not judged by its name, and a commit message is first read at push;
-- a repo that gains a hook setting without a `.husky` or `.githooks` folder and without a checkout: run `install` again
-  (`status` shows it as NOT LIVE);
+- a commented-out setting (a line starting `#` or `;`) is not judged by its name;
+- a commit message, and commits made by `cherry-pick`, `rebase` or `git am`, are first read at push;
+- git skips a hook that is deleted or no longer executable, and a `core.hooksPath` in a worktree's own config
+  (`extensions.worktreeConfig`) beats the include line;
+- a repo made with `git init` that gets its own hook setting before its first commit: run `install` again (`status` shows
+  it as NOT LIVE);
 - a repo's own `push-to-checkout` or `proc-receive` hook stops running while the check is on.
 
 A tool that writes its hooks into git's hook folder (graphify, git lfs, pre-commit) finds ours there, so run its install

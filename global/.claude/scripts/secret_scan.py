@@ -176,6 +176,10 @@ def raw_diff(out):
         _old_mode, new_mode, old, new, status = fields[i][1:].split()
         two = status[:1] in (b"R", b"C")
         path = os.fsdecode(fields[i + 2 if two else i + 1])
+        if two:
+            import secret_literals as lit
+            if lit.file_class(os.fsdecode(fields[i + 1])) != lit.file_class(path):
+                old = b"0" * 40         # renamed into a kind of file that is judged differently: every line is new
         i += 3 if two else 2
         if status[:1] != b"D" and new_mode != b"160000":
             found[path] = (old.decode(), new.decode())
@@ -228,22 +232,38 @@ def commit_items(commit):
     return items
 
 
+def have_commit(sha):
+    return subprocess.run(["git", "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode == 0
+
+
 def remote_tips(address):
-    """The commits the server at address says it holds and this repo has. None when it cannot be asked: all is read."""
+    """The commits the server at address says it holds, fetched here (no ref moves) so they can be left out of the scan.
+    Only the server is believed, never this repo's notes of it: a remote pointed somewhere new holds nothing. When it
+    cannot be asked, nothing is left out and everything is read."""
     if not address:
         return []
-    r = subprocess.run(["git", "ls-remote", "--heads", "--tags", "--", address], capture_output=True, text=True,
-                       timeout=60)
-    if r.returncode != 0:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        r = subprocess.run(["git", "ls-remote", "--heads", "--tags", "--", address], capture_output=True, text=True,
+                           timeout=60, env=env)
+        if r.returncode != 0:
+            return []
+        heads = [ln.split("\t") for ln in r.stdout.splitlines() if "\t" in ln]
+        unknown = [name for sha, name in heads if not name.endswith("^{}") and not have_commit(sha)]
+        if unknown:
+            subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", address] + unknown,
+                           capture_output=True, timeout=600, env=env)
+    except subprocess.TimeoutExpired:
         return []
-    return [sha for sha in (ln.split("\t")[0] for ln in r.stdout.splitlines())
-            if subprocess.run(["git", "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode == 0]
+    return [sha for sha, _name in heads if have_commit(sha)]
 
 
 def pushed_items(remote, refs):
-    """The items of every commit git is about to send, and the commit each ref ends at."""
+    """The items of every commit git is about to send, and the commit each ref ends at. remote is an address or a name."""
     items, tips, seen = [], [], set()
-    named = remote in git("remote").decode().split()
+    if remote in git("remote").decode().split():
+        remote = os.fsdecode(git("remote", "get-url", "--push", remote)).strip()
+    held = remote_tips(remote)
     for ref in refs.splitlines():
         parts = ref.split()
         if not parts:
@@ -253,13 +273,8 @@ def pushed_items(remote, refs):
         lsha, rsha = parts[1], parts[3]
         if not lsha.strip("0"):
             continue                    # a ref being deleted sends nothing
-        have = rsha.strip("0") and subprocess.run(["git", "cat-file", "-e", rsha + "^{commit}"],
-                                                  capture_output=True).returncode == 0
-        span = [lsha, "--not"] + ([rsha] if have else [])
-        if named:
-            span.append("--remotes=" + remote)
-        else:
-            span += remote_tips(remote)     # a bare address: ask it what it holds, never this repo's own notes
+        have = rsha.strip("0") and have_commit(rsha)
+        span = [lsha, "--not"] + ([rsha] if have else []) + held
         if git("cat-file", "-t", lsha).strip() == b"tag":
             items.append(Item(lsha, "(tag message)", git("cat-file", "tag", lsha)))
         tips.append(lsha)

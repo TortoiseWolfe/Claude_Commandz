@@ -5,13 +5,12 @@ Use when: a person turns the check on or off. One command each way; a lane does 
 
   install_commit_check.py install   copy the check to ~/.local/share/commit-check and point git at it
   install_commit_check.py undo      take git's settings back out and remove the copied files
-  install_commit_check.py status    LIVE ON n of n own repos; run it again after a repo gains its own hook folder
+  install_commit_check.py status    LIVE ON n of n own repos; run install again for any it shows as NOT LIVE
 
 How it reaches a repo: the global setting core.hooksPath. A repo that sets its own core.hooksPath (husky, .githooks)
-would win over that, so each repo of Jonathan's with such a setting, or with a .husky or .githooks folder, gets an include
-section at the END of its .git/config, which wins over the lines above it, survives husky writing its setting later, and
-covers the repo's worktrees. The post-checkout and post-merge hooks add it to a new clone or a repo that gains the folder.
-The repo's own hooks still run.
+would win over that, so each repo of Jonathan's gets an include section at the END of its .git/config, which wins over the
+lines above it, survives husky writing its setting later, and covers the repo's worktrees. A new clone gets it from the
+checking hooks themselves. The repo's own hooks still run.
 Test hooks: COMMIT_CHECK_HOME (where the files go), COMMIT_CHECK_REPOS (where the repos are).
 """
 import os
@@ -67,23 +66,15 @@ def git(*args, cwd=None):
     subprocess.run(["git"] + list(args), check=True, cwd=cwd)
 
 
-def own_setting(repo):
-    return hook.git_out("config", "--local", "--no-includes", "--get", "core.hooksPath", cwd=repo)
-
-
 def live(repo):
     return hook.git_out("config", "--get", "core.hooksPath", cwd=repo) == hooks_dir()
-
-
-def wants(repo):
-    return hook.wants_include(repo, own_setting(repo))
 
 
 def status():
     ours = [r for r in repos() if hook.is_ours(cwd=r)]
     other = [r for r in repos() if not hook.is_ours(cwd=r)]
     there = all(os.path.isfile(os.path.join(home(), f)) for f in FILES)
-    good = [r for r in ours if there and live(r) and (not wants(r) or hook.included(override(), r))]
+    good = [r for r in ours if there and live(r) and hook.included(override(), r)]
     for r in ours:
         if r not in good:
             print("NOT LIVE  %s" % r)
@@ -116,7 +107,7 @@ def install():
         fh.write('[core]\n\thooksPath = "%s"\n' % hooks_dir())
     git("config", "--global", "core.hooksPath", hooks_dir())
     for repo in repos():
-        if wants(repo) and hook.is_ours(cwd=repo):
+        if hook.is_ours(cwd=repo):
             hook.cover(override(), repo)
     return status()
 

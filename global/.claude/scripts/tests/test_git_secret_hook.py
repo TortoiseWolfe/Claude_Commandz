@@ -66,7 +66,7 @@ class Literals(unittest.TestCase):
 
     def test_references_and_empty_values_pass(self):
         for value in ("${DB_PASSWORD}", "$DB_PASSWORD", "${DB_PASSWORD:?set it}", "${DB_PASSWORD:-}", "''", "",
-                      "${{ secrets.DB }}", "{{ db_password }}", "<your-password>", "/run/secrets/db", "!secret db"):
+                      "${{ secrets.DB }}", "{{ db_password }}", "/run/secrets/db", "!secret db"):
             self.assertEqual(lit.find("compose.yml", compose("DB_PASSWORD: " + value)), [], value)
 
     def test_names_that_only_point_at_a_secret_pass(self):
@@ -108,6 +108,24 @@ class Literals(unittest.TestCase):
                      "    command: docker login --password-stdin ghcr.io\n",
                      'url = "postgres://app:${encodeURIComponent(pw)}@db/app"\n'):
             self.assertEqual(lit.find("compose.yml", text), [], text)
+
+    def test_a_word_in_angle_brackets_is_written_out(self):
+        self.assertEqual(self.names("compose.yml", compose("DB_PASSWORD: <changeme>")), ["DB_PASSWORD"])
+
+    def test_other_settings_forms_are_read(self):
+        word = "change" + "me"
+        for path, text in (("pyproject.toml", 'db = { user = "a", password = "%s" }\n'),
+                           ("redis.conf", "requirepass %s\n"),
+                           ("app.json5", "{\n  password: '%s',\n}\n"),
+                           ("app.jsonc", "{password: '%s'}\n"),
+                           ("compose.yml", "      DB_PASSWORD:\n        %s\n"),
+                           (".env", "AZURE_STORAGE_KEY=%s\n")):
+            self.assertTrue(lit.find(path, text % word), path)
+
+    def test_a_mapping_under_a_secret_name_is_not_a_value(self):
+        for text in ("  password:\n    valueFrom:\n      secretKeyRef:\n", "  secret:\n    - name: tls\n",
+                     "  token:\n    ${API_TOKEN}\n"):
+            self.assertEqual(lit.find("k8s.yml", text), [], text)
 
     def test_npmrc_netrc_and_code_fallbacks_are_found(self):
         for path, text in ((".npmrc", "//registry.example.invalid/:_authToken=changeme\n"),
@@ -323,6 +341,12 @@ class Installed(unittest.TestCase):
         self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
         self.assertIn("secret check:", self.commit().stderr)
 
+    def test_a_hook_setting_gained_later_does_not_switch_the_check_off(self):
+        self.on()
+        self.git(self.repo, "config", "core.hooksPath", "elsewhere")
+        self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
+        self.assertIn("secret check:", self.commit().stderr)
+
     def test_a_new_clone_with_husky_is_covered(self):
         self.on()
         os.makedirs(os.path.join(self.repo, ".husky"))
@@ -335,6 +359,25 @@ class Installed(unittest.TestCase):
         self.write("repos/copy", "compose.yml", compose("DB_PASSWORD: changeme"))
         self.git(clone, "add", "compose.yml")
         self.assertIn("secret check:", self.git(clone, "commit", "-m", "add").stderr)
+
+    def test_a_push_to_a_new_server_reads_everything(self):
+        self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
+        self.assertEqual(self.commit().returncode, 0)
+        self.git(self.repo, "push", "-q", "origin", "HEAD:main")
+        self.on()
+        new = os.path.join(self.root, "new.git")
+        self.git(self.root, "init", "-q", "--bare", new)
+        self.git(self.repo, "remote", "set-url", "origin", new)
+        r = self.git(self.repo, "push", "origin", "HEAD:main")
+        self.assertIn("secret check:", r.stderr)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_a_rename_into_a_settings_file_is_read(self):
+        self.stage("compose.yml.example", compose("DB_PASSWORD: changeme"))
+        self.assertEqual(self.commit().returncode, 0)
+        self.on()
+        self.git(self.repo, "mv", "compose.yml.example", "compose.yml")
+        self.assertIn("secret check:", self.commit().stderr)
 
     def test_the_include_stays_last_when_the_repo_already_has_one(self):
         self.git(self.repo, "config", "include.path", "/nonexistent")

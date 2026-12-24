@@ -6,8 +6,8 @@ words included, where gitleaks (which judges by shape) says nothing.
 
     find(path, text) -> [(line number, kind, name), ...]     never a value
 
-A variable reference (${X}, $X, {{ x }}, ${{ secrets.X }}, %X%, <slot>) or an empty value passes. ${X:-word} does not:
-the word after :- is a literal. The words that make a name secret are shared with secret_scrubber.py and
+A variable reference (${X}, $X, {{ x }}, ${{ secrets.X }}, %X%) or an empty value passes. ${X:-word} and <word> do not:
+they are written out. The words that make a name secret are shared with secret_scrubber.py and
 known_secrets_scan.py, not copied.
 """
 import os
@@ -58,7 +58,7 @@ INLINE_EQ = re.compile(r"""(?<![\w.$])(?:-{1,2})?(?P<name>""" + NAME + r""")=(?!
                            (?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{[^}\n]*\}[^\s"',;\]}]*|[^\s"',;\]}&]+)""", re.X)
 INLINE_QUOTED = re.compile(r"""(?P<q>["'])(?P<name>""" + NAME + r""")(?P=q)\s*(?::|=>|,(?=\s*["'])(?<=define\(.))\s*
                                (?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|-?\d[\d.]*)""", re.X)
-FLOW_PAIR = re.compile(r"""[{,]\s*(?P<name>""" + NAME + r""")\s*:\s+(?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,{}\[\]"']+)""")
+FLOW_PAIR = re.compile(r"""[{,]\s*(?P<name>""" + NAME + r""")(?:\s*:\s+|\s*=(?!=)\s*)(?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,{}\[\]"']+)""")
 CODE_ASSIGN = re.compile(r"""(?<![\w$-])(?:\$)?(?P<name>""" + NAME + r""")(?:\[\s*["'](?P<sub>[\w.-]+)["']\s*\])?
                              \s*(?::\s*(?:str|string)\s*)?(?:=(?!=)|:|=>)\s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)""", re.X)
 DEFINE = re.compile(r"""define\(\s*(["'])(?P<name>""" + NAME + r""")\1\s*,\s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')""")
@@ -76,7 +76,8 @@ REFERENCE = re.compile(r"""\$\{\{[^}\n]*\}\}                 # ${{ secrets.X }}
                          | %[A-Za-z_]\w*%""", re.X)
 REF_START = ("!secret", "!env", "!vault", "op://", "vault:", "ENC[", "env:", "process.env", "os.environ", "file:")
 SAFE_PATH = re.compile(r"^(?:\.{1,2}/|~/|/run/secrets/|/etc/|/var/|/run/)[\w./-]*$")
-SLOT = re.compile(r"^<[^<>]{0,60}>$")
+# "requirepass word" in a redis or slapd settings file
+DIRECTIVE = re.compile(r"""^\s*(?P<name>requirepass|masterauth|rootpw)\s+(?P<val>"[^"\n]*"|'[^'\n]*'|\S+)\s*(?:\#.*)?$""")
 # ${DB_PASSWORD:-word} anywhere on a line: the word is written out under the inner name.
 DEFAULT = re.compile(r"\$\{(?P<name>[A-Za-z_]\w*):?[-=](?P<val>[^{}$\n]+)\}")
 # --password word, --requirepass word in a command
@@ -124,13 +125,13 @@ def name_kind(name):
         return None
     if words & ABOUT_WORDS and not (SECRET_END.search(snake) or last in ("pass", "pw", "pwd")):
         return None
-    if words & scrub.PASSWORD_WORDS - {"pass"} or re.search(r"passw(?:or)?d|passphrase", snake) or last in ("pass", "pw", "requirepass"):
+    if words & scrub.PASSWORD_WORDS - {"pass"} or re.search(r"passw(?:or)?d|passphrase", snake) or last in ("pass", "pw", "requirepass", "masterauth", "rootpw"):
         return "password"
     if "secret" in snake:
         return "secret"
     if re.search(r"(?:token$|token_?\d*$|^token)", snake) or "token" in words:
         return "token"
-    if re.search(r"(?:api|private|secret|access|signing|master|auth)_?key", snake):
+    if re.search(r"(?:api|private|secret|access|signing|master|auth)_?key|(?:azure_?storage|storage_?account)_?key", snake):
         return "secret"
     if last == "key" or re.search(r"_key_?\d+$", snake) or (snake.endswith("key") and re.search(r"(?:api|app|jwt|ingest)key$", snake)):
         return None if words & DATA_KEYS else "key"
@@ -149,7 +150,7 @@ def is_literal(value, kind):
     v = value.strip()
     if not v or v.lower() in NOT_VALUES:
         return False
-    if SLOT.match(v) or v.startswith(REF_START) or SAFE_PATH.match(v):
+    if v.startswith(REF_START) or SAFE_PATH.match(v):
         return False
     if re.match(r"^[*.…•_-]+$", v) or re.match(r"^(?:%[sdr]|%\(\w+\)s|\{\w*\})$", v):
         return False            # a mask, or the slot a format string fills
@@ -203,10 +204,12 @@ def _line_of(text, offset):
 def _assignments_plain(path, lines, cls):
     """(line, name, value) from yaml, env, ini, toml, Dockerfile and json text."""
     low = path.lower()
-    is_json = low.endswith((".json", ".json5", ".jsonc"))
+    is_json = low.endswith(".json")                 # json5 and jsonc allow unquoted names, so they are read as settings
+    slashes = low.endswith((".json5", ".jsonc"))
     is_yaml = low.endswith((".yml", ".yaml"))
     pending = None                                  # (name, indent) from a "name: X" line
     block = None                                    # (line, name, indent) of "NAME: |"
+    below = None                                    # (name, indent) of a secret "NAME:" whose value may be on the next line
     for n, line in enumerate(lines, 1):
         indent = len(line) - len(line.lstrip())
         stripped = line.strip()
@@ -215,8 +218,17 @@ def _assignments_plain(path, lines, cls):
                 yield n, block[1], stripped
                 continue
             block = None
-        if not stripped or (not is_json and stripped.startswith(("#", ";"))):
+        if not stripped or (not is_json and stripped.startswith(("#", ";"))) or (slashes and stripped.startswith(("//", "/*", "*"))):
             continue
+        if below:
+            # a value alone on the line under its name; a nested mapping, list or anchor is not one
+            if indent > below[1] and not re.match(r"""(?:-\s|[^:"']+:(?:\s|$)|[\[{*&!|>])""", stripped):
+                yield n, below[0], _plain_value(stripped)
+            below = None
+        if low.endswith((".conf", ".cnf")):
+            m = DIRECTIVE.match(line)
+            if m:
+                yield n, m.group("name"), unquote(m.group("val"))
         for m in DEFAULT.finditer(line):
             yield n, m.group("name"), m.group("val").strip("\"'")
         for m in FLAG.finditer(line):
@@ -234,6 +246,8 @@ def _assignments_plain(path, lines, cls):
             m = LINE_PAIR.match(line)
             if m:
                 raw = m.group("val").strip()
+                if is_yaml and (not raw or raw.startswith("#")) and name_kind(m.group("name")) not in (None, "bare"):
+                    below = (m.group("name"), indent)
                 if is_yaml and re.match(r"^[|>][+-]?\d*\s*(?:#.*)?$", raw):
                     # a secret name: the whole block is its value. Any other block is read line by line.
                     if name_kind(m.group("name")) not in (None, "bare"):

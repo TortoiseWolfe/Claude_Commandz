@@ -228,6 +228,8 @@ if [ "$(git config --global --get core.hooksPath 2>/dev/null || true)" = "$check
 fi
 
 # 4. Run the command with the settings files hidden.
+gh_bin="$(command -v gh 2>/dev/null || true)"; gh_sum=""
+[ -z "$gh_bin" ] || gh_sum="$(sha256sum <"$gh_bin" 2>/dev/null | cut -d' ' -f1)"
 started="$(mktemp)"; touch -d '1 second ago' "$started"
 trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"' EXIT
 # With a write scope (issue 540) the command also gets its own process-id space and a fresh /proc: otherwise /proc/<pid of any process the same user runs
@@ -239,6 +241,9 @@ else
 fi
 rc=$?
 # A failure to set up shows as exit 97 or 98 from the inner step; the command's own exit code passes through.
+# Everything below runs outside the sandbox: system programs first, so one the command left in a folder it can write
+# (~/.local/bin) does not run in place of git, python3 or sha256sum.
+PATH="/usr/local/bin:/usr/bin:/bin:$PATH"; export PATH; hash -r
 
 # 4b. A push the lane asked for (issue 395). Inside the namespace the settings files read empty, so the pre-push hook's known-secrets check
 # (known_secrets_scan.py --strict) has no values to compare against and refuses with "nothing to check against": the check cannot run there, and a
@@ -355,10 +360,13 @@ WRAP
   if [ -f "$hand/out.log" ] && [ ! -L "$hand/out.log" ]; then printf '%s\n' "$push_out" >>"$hand/out.log"; fi
   say "PUSHED $branch (the pre-push check ran outside the sandbox, with the real secret values visible)"
   # The pull request is opened on the repository the push went to (-R), never on whatever the checkout's remotes say now.
-  if [ -n "$slug" ] && command -v gh >/dev/null 2>&1; then
-    pr_n="$(cd "$checkout" && gh pr list -R "$slug" --head "$branch" --state open --json number -q '.[0].number' 2>/dev/null || true)"
+  if [ -n "$gh_bin" ] && [ "$(sha256sum <"$gh_bin" 2>/dev/null | cut -d' ' -f1)" != "$gh_sum" ]; then
+    say "PUSHED $branch; no pull request opened: the gh program changed while the lane ran"; gh_bin=""
+  fi
+  if [ -n "$slug" ] && [ -n "$gh_bin" ]; then
+    pr_n="$(cd "$checkout" && "$gh_bin" pr list -R "$slug" --head "$branch" --state open --json number -q '.[0].number' 2>/dev/null || true)"
     if [ -z "$pr_n" ]; then
-      pr_n="$(cd "$checkout" && gh pr create -R "$slug" --fill --head "$branch" 2>/dev/null | tail -n 1 || true)"
+      pr_n="$(cd "$checkout" && "$gh_bin" pr create -R "$slug" --fill --head "$branch" 2>/dev/null | tail -n 1 || true)"
       [ -z "$pr_n" ] || say "PUSHED $branch; pull request $pr_n"
     fi
   fi

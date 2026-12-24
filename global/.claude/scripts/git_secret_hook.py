@@ -6,8 +6,8 @@ Use when: never by hand. install_commit_check.py points git's core.hooksPath at 
 
   pre-commit, pre-merge-commit   secret_scan.py --staged
   pre-push                       secret_scan.py --pushed <remote>
-  post-checkout, post-merge      in a repo with a .husky or .githooks folder or its own hook setting, adds the include line
-                                 that keeps this check the last word (a new clone gets it before anything installs husky)
+  post-checkout, post-merge      in one of our repos, adds the include line that keeps this check the last word (so do
+                                 pre-commit and pre-push): a hook setting the repo gains later cannot switch it off
   check-push <address>           the push check alone, no other hook run (lane_hide_secrets.sh, for a lane's push)
   every hook                     then the hook the repo had before (its own core.hooksPath, else .git/hooks)
 
@@ -22,8 +22,9 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 OWNERS = {"tortoisewolfe", "turtlewolfe"}
 COMMIT_HOOKS = ("pre-commit", "pre-merge-commit")
+# The hooks that add the include line to one of our repos.
 COVERING = ("post-checkout", "post-merge")
-HOOK_FOLDERS = (".husky", ".githooks")
+COVERS_AT = COVERING + COMMIT_HOOKS + ("pre-push",)
 FORGES = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "codeberg.org"}
 # host, owner and nothing but a repo name after them: any other address shape is treated as ours
 HOSTED = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^/@]*@)?(?P<h1>[^/:]+)(?::\d+)?/|(?:[\w.-]+@)?(?P<h2>[\w.-]{2,}):)"
@@ -33,11 +34,6 @@ HOSTED = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^/@]*@)?(?P<h1>[^/:]+)(?::\d+
 def git_out(*args, cwd=None):
     r = subprocess.run(["git"] + list(args), capture_output=True, text=True, cwd=cwd)
     return r.stdout.rstrip("\n") if r.returncode == 0 else None
-
-
-def wants_include(top, own):
-    """True for a repo that has, or is likely to get, a hook folder setting of its own, which would beat the global one."""
-    return bool(own) or any(os.path.isdir(os.path.join(top, d)) for d in HOOK_FOLDERS)
 
 
 def included(override, cwd=None):
@@ -115,10 +111,8 @@ def main(argv=None):
             return 2
         return 1 if is_ours(extra=args) and check(["--pushed", args[0]], fed) != 0 else 0
     override = os.path.join(HERE, "override.gitconfig")
-    if name in COVERING and os.path.isfile(override):
-        top = git_out("rev-parse", "--show-toplevel")
-        own = git_out("config", "--local", "--no-includes", "--get", "core.hooksPath")
-        if top and wants_include(top, own) and is_ours():
+    if name in COVERS_AT and os.path.isfile(override):
+        if git_out("rev-parse", "--git-common-dir") and is_ours(extra=args[1:2] if name == "pre-push" else ()):
             try:
                 cover(override)
             except OSError as e:
@@ -128,7 +122,8 @@ def main(argv=None):
             print("Commit refused: nothing was committed. (the check: %s)" % HERE, file=sys.stderr)
             return 1
     if name == "pre-push" and is_ours(extra=args[1:2]):
-        if check(["--pushed", args[0] if args else ""], fed) != 0:
+        # the address git is sending to, not the remote's name: only the server knows what it already holds
+        if check(["--pushed", args[1] if len(args) > 1 else args[0] if args else ""], fed) != 0:
             print("Push refused: nothing was sent. (the check: %s)" % HERE, file=sys.stderr)
             return 1
     hook = repo_hook(name)
