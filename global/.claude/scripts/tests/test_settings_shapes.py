@@ -1171,6 +1171,43 @@ class SeventhReview(Hidden):
             for how, out in self.both_ways(self.fill(shape, "") + '"' + after + '"\n'):
                 self.assertIn(after, out, how + shape[:30])
 
+    def test_a_list_that_stands_in_a_comment(self):
+        for shape in ('# {K}s = ["{V}"]\n', '// "{K}s": ["{V}"]\n', '/* "{K}s": ["{V}"] */\n', '  # {K}s: ["a", "{V}"]\n', 'x = 1  # {K}s = ["{V}"]\n', '# "{K}s": [\n#   "a",\n#   "{V}"\n# ]\n',
+                      '// "{K}s": [\n//   "{V}",\n//   "b"\n// ]\n', '# "name": "{K}",\n# "value": [\n#   "{V}"\n# ]\n', '// {"name": "{K}", "value": ["{V}"]}\n'):
+            for _ in range(5):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.assertNotIn(v, out, how + shape)
+        for plain in ("# values: [a, b]\nplain\nmore text\n", "// value: [ a\nnext\nb ]\n", '# "value": [\nx\ny\n'):       # its bracket is blanked in the calm text: no error, no change
+            for how, out in self.both_ways(plain):
+                self.assertEqual(plain, out, how)
+
+    def test_a_list_over_lines_that_end_in_a_backslash(self):
+        v = self.value()
+        text = self.fill("curl https://x.example \\\n -d '{\"{K}s\": [ \\\n {\"a\": [ \\\n" + "".join(" %d, \\\n" % i for i in range(7)) + " 8 ]}, \\\n \"{V}\" \\\n ]}'\n", v)
+        for how, out in self.both_ways(text):
+            self.assertNotIn(v, out, how)
+
+    def test_a_list_whose_bracket_stands_on_its_own_line(self):
+        for shape in ('var {K}s = new List<string>\n{\n    "a",\n    "{V}"\n};\n', 'var {K}s = new[]\n{\n    "a",\n    "{V}"\n};\n', '\t{K}s: []string{\n\t\t"a",\n\t\t"{V}",\n\t},\n', '{K}s := []string{"a", "{V}"}\n',
+                      "{K}S = (\n    'a',\n    '{V}',\n)\n", '"name": "{K}",\n"value": [  # the old ] one\n  "a",\n  "{V}"\n]\n', '"{K}s": [ /* the old\n "{V}"\n]\n'):
+            for _ in range(5):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.assertNotIn(v, out, how + shape)
+
+    def test_the_nearest_name_in_the_object_counts(self):
+        text = self.fill('{"name": "{K}", "name": "site_title", "value": ["Blue7Kettle42"]}\n', "")
+        for how, out in self.both_ways(text):
+            self.assertIn("Blue7Kettle42", out, how)
+
+    def test_lines_after_a_list_that_is_never_closed(self):
+        f = ss.LineFilter(2)
+        f.needles = []
+        out = b"".join(f.feed(x.encode()) for x in ["const secrets = [\n"] + ["1) step done\n"] * 600 + ["the end\n"]).decode()
+        self.assertIn("the end", out)
+        self.assertNotIn("withheld", out)
+
     def test_a_passphrase_that_looks_like_a_numbered_name(self):
         for shape in ("API_KEY:\n  {V}\n", "API_KEY: |\n  {V}\n", "API_KEY:\n  - {V}\n", "- name: API_KEY\n  value: |\n    {V}\n", '{"API_KEY": ["{V}"]}\n', '"JWT_SECRET": [\n  "{V}"\n]\n'):
             for _ in range(5):
@@ -1190,7 +1227,7 @@ class SeventhReview(Hidden):
         k = self.fill("{K}", "")
         for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
                      "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, '"%s": [' % k * 8000, '"name":"%s","value":["x' % k * 3000, "' \"%s\": [\n" % k * 4000, "salt: saltValue, " + "a:bytes" * 40 + "!", '"name":"%s",\n"value": [ a,\n' % k * 3000, "salt: saltBytes, " + "g:org.springframework" * 40 + " !", "- key: %s\nvalues: [\n" % k * 2000, "- key: %s\n  values:\n  - a\n" % k * 3000, "%s: | # c\n" % k * 4000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1", '"%s": [ ' % k * 4000 + "\n", '"name":"a","value": [ ' * 3000 + "\n", "%s = new " % k * 6000 + "\n", "%s=( " % k * 6000 + "\n",
-                     "%s: " % k + "[" * 60000 + "}" * 60000 + "\n", "%s = new " % k + "a<" * 60000 + "\n", "%s: [ # " % k * 6000 + "\n"):
+                     "%s: " % k + "[" * 60000 + "}" * 60000 + "\n", "%s = new " % k + "a<" * 60000 + "\n", "%s: [ # " % k * 6000 + "\n", '"%s": [ ' % k + " /* a" * 40000 + "\n", "%s = new List<string>\n" % k * 8000):
             start = time.monotonic()
             try:
                 ss.scrub_text(text, 2, [])
