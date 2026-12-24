@@ -746,7 +746,7 @@ wc_check "stale recycle lock: j (its lock)" "stale-lock j"; wc_check "context un
 wc_check "thrash: lane l was recycled 3 times" "recycle-thrash l"; wc_check "recycle failed: m: no handoff" "recycle-failed m"
 wc_check "update failed: n: x" "update-failed n"; wc_check "tier: lane o is on opus" "tier o"
 wc_check "green: p's pull request 5 in r has" "green-pr p"; wc_check "spend: lane q has cost" "spend q"; wc_check "spend: the hub has cost" "spend hub"
-wc_check "hub context: 150K, past" "hub-context -"; wc_check "unanswered: your question" "unanswered -"; wc_check "bridge: down" "bridge -"
+wc_check "hub context: 150K, past" "hub-context -"; wc_check "unanswered: your question" "unanswered -"; wc_check "bridge: down" "bridge -"; wc_check "stuck: lane x: claude is STOPPED" "stuck -"
 wc_check "outbox: 2 posts" "outbox -"; wc_check "undelivered: messages" "undelivered -"; wc_check "ask: open receptionist questions:" "ask-open -"
 wc_check "ask: a new 'Jonathan via OpenClaw:' line" "ask-openclaw -"; wc_check "client talk: a co-op" "client-talk -"; wc_check "note: x" "note -"
 wc_check "check passed: true" "check-passed -"; wc_check "something new" "other -"; wc_check "start load: s (its fresh session held 39K)" "start-load s"
