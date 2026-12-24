@@ -835,7 +835,24 @@ SEVENTH_REVIEW = {
     "drawn table, a quoted name": "\u2502 '{K}' \u2502 {V} \u2502",
     "xml, property and value": 'property="{K}" value="{V}"',
     "xml, one attribute a line": '<add id="{K}"\n  a="x"\n  b="1"\n  value="{V}" />',
+    "markdown, bold name": "**{P}**: {V}",
+    "markdown, both bold": "**{P}:** **{V}**",
+    "table, a name of two words": "| API Key | {V} |",
+    "fallback, another name on the left": 'x = process.env.{K} || "{V}";',
+    "fallback, no name on the left": "jwt.sign(p, process.env.JWT_SECRET ?? '{V}')",
+    "fallback, python get": "x = os.environ.get('{K}') or '{V}'",
+    "fallback, python index": "x = os.environ['{K}'] or '{V}'",
+    "fallback, python default": "x = os.getenv('{K}', '{V}')",
+    "fallback, deno": 'x = Deno.env.get("{K}") ?? "{V}"',
+    "fallback, php": "$x = $_ENV['{K}'] ?? '{V}';",
+    "fallback, a field": "connect(cfg.dbPassword || '{V}')",
+    "php, value inside": "'{K}' => ['value' => '{V}'],",
+    "php, array() inside": "'{K}' => array('type' => 'x', 'value' => '{V}'),",
+    "php, value inside, one a line": "'{K}' => [\n  'type' => 'x',\n  'value' => '{V}',\n],",
+    "xml, value inside a property": '<property name="{K}"><value>{V}</value></property>',
+    "xml, value inside, one a line": '<property name="{K}">\n  <value>{V}</value>\n</property>',
     "a password after tests": "tests {P}: {V}",
+    "a password after tests, and words": "tests {P}: {V} for bob",
     "a password beside a verdict": '{"user": "bob", "pass": "{V}", "fail": 3}',
     "a password in a table": "| bob | Pass | {V} |",
     "salt": "salt: {V},",
@@ -930,10 +947,60 @@ class SeventhReview(Hidden):
             self.hidden(v, str(ss.scrub_obj({a: name, "Type": "x", b: v}, 2, [])[0]), a)
         self.assertEqual(ss.scrub_obj({"username": "token", "value": "blue-500x"}, 2, [])[0], {"username": "token", "value": "blue-500x"})
 
+    def test_a_salt_is_a_word_too(self):
+        """A plain word, or a value that goes on after a comma, is the salt itself. Only a variable or a type is left alone."""
+        small, big = ("".join(secrets.choice(a) for _ in range(14)) for a in (string.ascii_lowercase, string.ascii_uppercase))
+        for name in ("pass" + "word_salt", "encryption_salt", "salt"):
+            for sep in (": ", "=", " = "):
+                for end in ("", ",", ";", "}", ")", " // note"):
+                    for v in (small, big, "salt" + small) if end not in (",", ";") else ():      # a word and a code ending: a type, on main too
+                        self.hidden(v[-14:], ss.scrub_text(name + sep + v + end, 2, [])[0], name + sep + "V" + end)
+                    v = self.value()
+                    for first in ("Monkey", "saltPepper", "string"):
+                        self.hidden(v, ss.scrub_text(name + sep + first + "," + v + end, 2, [])[0], name + sep + first + ",V" + end)
+
+    def test_a_command_over_numbered_lines(self):
+        """grep -n, grep -C and cat -n each put their own prefix before the lines of one command."""
+        for one, two in (("12:", "13:"), ("12-", "13-"), ("    12\t", "    13\t")):
+            v = self.value()
+            text = one + "curl \\\n" + two + "  -u %s:%s \\\n" % ("bob", v)
+            self.hidden(v, ss.scrub_text(text, 2, [])[0], one)
+            self.hidden(v, self.stream([x + "\n" for x in text.split("\n")]), one)
+
+    def test_a_star_inside_a_value(self):
+        for line in ("| API Key | {V} |", "**{P}**: {V}", "**{P}:** **{V}**"):
+            for stars in ("*", "**"):
+                v = self.value()
+                v = v[:9] + stars + v[10:]
+                self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], line)
+
+    def test_a_repeated_line_is_judged_once_and_each_value_on_its_own(self):
+        f = ss.LineFilter(2)
+        f.needles = []
+        start = time.monotonic()
+        for line in ('"Name": "{P}",\n', "{P}:\n", '"Name": "{P}",\n"Type": "x",\n'):
+            f.feed((self.fill(line, "") * 12000).encode())
+        self.assertLess(time.monotonic() - start, 5)
+        for _ in range(600):                            # more lines than it remembers
+            v = self.value()
+            self.hidden(v, f.feed((self.fill("{K}={V}", v) + "\n").encode()).decode(), "after many")
+
+    def test_a_label_holds_a_plain_name_only(self):
+        v = self.value()
+        for key in ("DB_" + "PASSWORD", "pw" + "d", "to" + "ken"):
+            for sep in ("=", ": ", " ", " = '"):
+                for a, b in (("Name", "Value"), ("key", "Value"), ("name", "value")):
+                    pair = {a: key + sep + v, b: "abcdef9"}
+                    self.hidden(v, str(ss.scrub_obj(pair, 2, [])[0][b]), a + sep)
+                    if sep != " ":
+                        self.hidden(v, str(ss.scrub_obj(pair, 2, [])[0]), a + sep)
+                        self.hidden(v, ss.scrub_text('{"%s": "%s", "%s": "abcdef9"}' % (a, pair[a], b), 2, [])[0], a + sep)
+        self.assertEqual(ss._mask("field $databases[a.b]:c-d"), "<redacted:" + "field $databases[a.b]:c-d>")
+
     def test_many_fields_stay_fast(self):
         k = self.fill("{K}", "")
         for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
-                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "option_name | %s\n" % k * 8000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
+                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
             start = time.monotonic()
             ss.scrub_text(text, 2, [])
             self.assertLess(time.monotonic() - start, 5, text[:20])

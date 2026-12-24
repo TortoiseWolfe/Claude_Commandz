@@ -137,8 +137,12 @@ KEY_HDR = re.compile(r"""(?P<pre>(?<![\w-])(?:x-api-key|api-key|apikey|x-auth-to
                          (?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)(?P<val>[A-Za-z0-9._~+/=-]{8,})""", re.I | re.X)
 
 
+PLAIN_NAME = re.compile(r"(?:field )?[\w.$:\[\]-]{0,80}")
+
+
 def _mask(label):
-    return "<redacted:%s>" % label
+    """The label may hold a setting's plain name only: of "DB_PASSWORD=v" it keeps what stands before the = sign."""
+    return "<redacted:%s>" % PLAIN_NAME.match(label).group(0)
 
 
 # A header value that is code, not a credential: req.headers.authorization, supabaseAnonKey, import.meta.env.VITE_API_KEY.
@@ -633,7 +637,7 @@ TESTS_PASS = re.compile(r"(?i)\b(?:tests?|suites?|checks?|specs?|builds?)[ ]+$")
 def _random_token(v):
     """One word that is no verdict, ticket (FR-011), version or short commit: beside PASS it is a password after all."""
     v = v.strip("`\"',;} ")
-    if re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+\S*|[0-9a-f]{7,12}", v):
+    if re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+(?:-[a-z]{1,6}\.?\d{0,3})?|[0-9a-f]{7,12}", v):
         return False
     return len(v) >= 6 and (_mixed(v) or _jumbled(v) or _mixed_up(v))
 
@@ -678,18 +682,26 @@ def _code_operator(rest, field_name="", sep="", quoted_name=False):
     return not (_colon(sep) and not quoted_name and m.group("op") in ("or", "and", "if", "in", "is"))
 
 
+SALT_TYPE = re.compile(r"^(?:string|bytes|str|Buffer|BufferSource|ArrayBuffer|(?:Big)?(?:Uint|Int)(?:8|16|32|64)Array)$")
 SALT_CODE = re.compile(r"(?P<core>[A-Za-z_][\w.]*)[ \t]*(?:[,;)}]|//|$)")
 
 
 def _salt_variable(name, value):
-    """salt: saltBase64,   encryption_salt: keyPair.salt,   a variable or a type, not a salt."""
+    """salt: saltBase64,   encryption_salt: keyPair.salt,   a variable or a type, not a salt. A plain word is taken for a salt, and
+    so is a value that goes on after the comma: only code may follow."""
     m = SALT_CODE.match(value.strip())
     if not m or not _words(name)[0].endswith("salt") or name.isupper():
         return False
+    after = value.strip()[m.end("core"):].lstrip(" \t,;)}]")
+    glued = re.match(r"[ \t]*[,;)}\]]+\w", value.strip()[m.end("core"):])
+    if glued or any(_random_atom(w) for w in re.findall(r"\w+", after)):
+        return False
     core = m.group("core")
-    if WORD_VALUE.match(core):
-        return not _jumbled(core)
-    return "salt" in core.lower() and not HAS_DIGIT.search(TECH_WORD.sub("", re.sub(r"(?i)(?<=salt)\d$", "", core)))
+    if SALT_TYPE.match(core):
+        return True
+    parts = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+", TECH_WORD.sub("", core))
+    return (re.search(r"(?i:salt)(?![a-z])", core) is not None and not HAS_DIGIT.search(re.sub(r"(?i)(?<=salt)\d$", "", TECH_WORD.sub("", core)))
+            and len(parts) <= 5 and all(len(p) <= 9 for p in parts) and not any(_jumbled(a) for a in core.split(".")))
 
 
 # { pass: 'text-success', fail: 'text-danger' }: the colours and words of a test's outcome.
@@ -738,7 +750,8 @@ def _annotation(val, bare_key, label, as_written=False):
     first = FIRST_WORD.match(val)
     if ((ANNOT_TYPE.match(val.rstrip()) and ("|" in val or "[" in val) and _typeish(val))
             or (first and first.group(1) in TYPE_WORDS)):
-        return val
+        glued = re.match(r"\w+[,;)}\]]+(?=\w)(\S+)", val)            # string,Zz9V: the value goes on
+        return None if glued and any(map(_random_atom, re.findall(r"\w+", glued.group(1)))) else val
     return None
 
 
@@ -754,6 +767,7 @@ _QVAL = r"(?P<vq>" + _Q + r")(?P<val>(?:(?!(?P=vq))(?:\\.|[^\\\n]))*)"
 _QNAME = r"(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)"
 QUOTED_SHAPES = [
     re.compile(_QNAME + r"\s*[:=]\s*\{[^{}\n]{0,400}?" + _Q + r"(?i:value|default|plaintext)" + _Q + r"\s*:\s*" + _QVAL),       # "name": {"type": "string", "value": "v"}
+    re.compile(_QNAME + r"\s*=>\s*(?:\[|array\()[^\[\]()]{0,400}?" + _Q + r"(?i:value|default|plaintext)" + _Q + r"\s*=>\s*" + _QVAL),               # 'name' => ['value' => 'v']
     re.compile(r"\bs:\d{1,6}:(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq);s:\d{1,6}:(?P<vq>" + _Q + r")(?P<val>(?:(?!(?P=vq)[;}])[^\n])*)"),      # s:4:"pass";s:9:"v";
     re.compile(r"(?:" + _QNAME + r"|(?<![\w$.-]):?" + _NAME.replace("?P<name>", "?P<name2>") + r")\s*=>\s*" + _QVAL),   # 'name' => 'v'
     re.compile(r"\b(?i:define|putenv|setenv|set|add|config|ini_set)\w*\(\s*" + _QNAME + r"\s*,\s*" + _QVAL),             # define('N', 'v')
@@ -764,6 +778,8 @@ QUOTED_SHAPES = [
     re.compile(r"\b(?i:key|name|id|property)=(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)[^<>\n]{0,200}?\b(?i:value)=" + _QVAL),     # key="N" value="v"
 ]
 OR_ELSE = re.compile(r"(?:\|\||\?\?|\?:|\bor\b)[ \t]*" + _QVAL)                      # password = env.X || "v"
+# the setting whose fallback this is, right before the ||:  process.env.X   env["X"]   os.environ.get('X')   cfg.dbPassword
+ENV_BEFORE = re.compile(r"(?P<env>\b_?(?:env|ENV|environ|SERVER)(?:\??\.|\??\.?\[[ ]*" + _Q + r")|\b(?:getenv|env|get)\([ ]*" + _Q + r")?(?<![\w$-])" + _NAME.replace(".:-]", "-]") + r"(?:" + _Q + r"[ ]*[\])])?!?[ \t]*$")
 NAME_BEFORE = re.compile(r"(?<![\w$.-])" + _NAME + r"[ \t]*(?::=|[:=])(?![=>])[^;]*$")
 VALUE_THEN_KEY = re.compile(r"\bvalue=" + _QVAL + r"(?P=vq)[^<>\n]{0,200}?\b(?:key|name|id|property)=(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)")
 QUOTED_PAIR = re.compile(r"(?P<nq>" + _Q + r")(?P<dash>-{0,2})" + _NAME + r"(?P=nq)[ \t]*,\s*" + _QVAL)      # "name", "v"   ["--password", "v"]
@@ -772,6 +788,7 @@ _GT = r"(?<!=)>"          # the end of a tag, not the arrow in onChange={e => ..
 XML_FIELD = re.compile(r"(?P<lead>^" + _LEAD + r")?<(?!redacted:)" + _NAME + r"(?:\s[^<>]{0,400})?" + _GT +
                        r"(?:<!\[CDATA\[)?(?P<val>" + _TXT + r"{1,4000})(?P<end>\]\]>|<\\?/|$)", re.M)
 XML_NAMED = re.compile(r"<\w[^<>\n]{0,200}?\b(?i:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}" + _GT + r"(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
+XML_INSIDE = re.compile(r"<\w[^<>\n]{0,200}?\b(?i:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}(?<!/)" + _GT + r"(?:\s*|[ \t]*\r?\n" + _LEAD + r")<(?:value|string)>(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
 XML_SIBLING = re.compile(r"<(?:name|key)>\s*" + _NAME + r"\s*</(?:name|key)>(?:\s*|[ \t]*\r?\n" + _LEAD + r")<(?:value|string)>(?P<val>" + _TXT + r"{1,4000})(?=<|$)", re.M)
 # mysql's \G output:  option_name: smtp_password / option_value: v
 _ITEM = r"^" + _LEAD + r"(?:-[ \t]+)?[\"']?(?:\w{0,20}_|config)?"
@@ -781,10 +798,10 @@ ROW_BY_ROW = re.compile(_ITEM + r"(?:name|key)" + _IS + r"(?P<nq>[\"']?)" + _NAM
 ROW_NAME = re.compile(_ITEM + r"(?:name|key)" + _IS + r"(?P<nq>[\"']?)" + _NAME + r"(?P=nq)[ \t]{0,40},?[ \t]{0,40}\r?$", re.M | re.I)
 ROW_END = re.compile(r"^" + _LEAD + r"(?:-[ \t]|[\"']?(?:\w{0,20}_|config)?(?:name|key)\b|\r?$|-\[)", re.I)      # the next item starts here
 # password: |   or   password:   with the value below it, past blank lines and comments. After | or > every deeper line is value.
-NAME_ALONE = re.compile(r"^(?P<lead>" + _LEAD + r")(?:-[ \t]+|(?:variable|output|resource|secret)[ ]+)?(?P<nq>[\"']?)" + _NAME + r"(?P=nq)(?:[ \t]{0,9}[:=]?[ \t]{0,9}(?P<brace>\{)[ \t]{0,40}|:[ \t]{0,40}(?P<block>[|>][+-]?\d?[+-]?[ \t]{0,40})?)(?:[ \t]#[^\n]*)?\r?$", re.M)
+NAME_ALONE = re.compile(r"^(?P<lead>" + _LEAD + r")(?:-[ \t]+|(?:variable|output|resource|secret)[ ]+)?(?P<nq>[\"']?)" + _NAME + r"(?P=nq)(?:[ \t]{0,9}(?:[:=]?[ \t]{0,9}(?=\{)|=>[ \t]{0,9}(?=\[|array\())(?P<brace>\{|\[|array\()[ \t]{0,40}|:[ \t]{0,40}(?P<block>[|>][+-]?\d?[+-]?[ \t]{0,40})?)(?:[ \t]#[^\n]*)?\r?$", re.M)
 LINE_LEAD = re.compile(r"^" + _LEAD)
 NOT_A_VALUE = re.compile(r"[\w.\"'-]{1,80}:(?:\s|$)")                    # a "key: x" of its own
-VALUE_LINE = re.compile(r"(?P<q>[\"']?)(?i:value|plaintext|plain|default|data|content|current)(?P=q)[ \t]*[:=][ \t]*(?P<v>\S.*|$)")     # db_password:  then  value: v
+VALUE_LINE = re.compile(r"(?P<q>[\"']?)(?i:value|plaintext|plain|default|data|content|current)(?P=q)[ \t]*(?:=>|[:=])[ \t]*(?P<v>\S.*|$)")     # db_password:  then  value: v
 OPENS_BLOCK = re.compile(r"(?:[|>][+-]?\d?[+-]?|<<[-~]?[\"']?(?P<stop>\w+)[\"']?|(?P<quotes>\"\"\"|''\')|)(?:[ \t]+#.*)?$")      # value: |   value: <<EOF
 COMMENT_AFTER = re.compile(r"(?P<q>[\"'])(?:(?!(?P=q)).)*(?P=q)(?=[ \t]*[,;]?[ \t]*(?:#|//))|[^\s\"'#]\S*(?=[ \t]+(?:#|//))")
 LIST_ITEM = re.compile(r"-[ \t]+")                                      # passwords:  then  - v  on each line
@@ -901,7 +918,9 @@ def _open_block(text, last):
 def _still_open(text, last):
     """last, a whole line, comes after the lines in text: can the line after it still hold the value of a NAME: in text?"""
     named = SIDE.search(text)
-    if named and named.group("named") and named.group("vq") and secret_name(named.group("val"))[0] and not re.match(r"[^\[{(]*[\]})]", last):
+    again = SIDE.search(last) if named else None        # the same field once more: another object
+    if (named and named.group("named") and named.group("vq") and secret_name(named.group("val"))[0] and not re.match(r"[^\[{(]*[\]})]", last)
+            and not (again and again.group("key") == named.group("key"))):
         return True                     # "Name": "DB_PASSWORD",   then "Type": "String",   the value may be on the next line
     row = ROW_NAME.search(text)
     if row and secret_name(row.group("name").rsplit(":", 1)[-1])[0] and not ROW_END.match(last):
@@ -937,7 +956,7 @@ ROWS.append(re.compile(r"[" + _BAR + r"][ ]*(?P<nq>[\"'`]?)" + _NAME + r"(?P=nq)
                        r"](?:[^\n" + _BAR + r"]{0,4000}?[^\s" + _BAR + r"])?)(?P=vq)(?=\s*(?:[" + _BAR + r"]|$))", re.M))
 # | API Key | v |    **API key**: v    a name of two to four words
 WORDED = re.compile(r"(?P<bar>[|" + _BAR + r"]|(?P<bold>\*\*|__))[ ]*(?P<name>[A-Za-z][\w-]{0,30}(?:[ ][A-Za-z][\w-]{0,30}){0,3})[ ]*"
-                    r"(?(bold):?(?P=bold)[ ]*:?|[|" + _BAR + r"])[ ]*(?P<vq>[\"'`]?)(?P<val>[^\s|" + _BAR + r"\"'`*]{3,4000})(?P=vq)(?=[ ]*(?:[|" + _BAR + r"]|\r?$))", re.M)
+                    r"(?(bold):?(?P=bold)[ ]*:?|[|" + _BAR + r"])[ ]*\*{0,2}(?P<vq>[\"'`]?)(?P<val>(?:[^\s|" + _BAR + r"\"'`*]|\*+(?=[^\s*|" + _BAR + r"\"'`])){3,4000})(?P=vq)\*{0,2}(?=[ ]*(?:[|" + _BAR + r"]|\r?$))", re.M)
 REGEX_GROUP = re.compile(r"\(\?(?:[:=!]|<[=!]|P<|[aimsux]+[:)])")
 UNION_PART = re.compile(r"(?P<q>[\"'`])(?P<v>[\w.:-]*)(?P=q)[;,)}\]>\s]*$")
 _GAP = r"(?:[^\n|;]|(?<=\\)\n|(?<=\\\r)\n)"          # inside one command: a line that ends in a backslash goes on
@@ -962,7 +981,7 @@ _CMD = lambda word, flag, stop=r"\s": re.compile(r"\b" + word + r"\b(?:(?!\b" + 
 CLI_VALUES += [
     _CMD(r"mysqladmin", r"password" + _SP + r"+(?!-)" + _ARG),
     _CMD(r"(?:useradd|usermod)", r"(?:-p" + _SP + r"*|--password(?:=|" + _SP + r"+))" + _ARG),
-    re.compile(r"\b7z[ar]?[ \t]+[a-z]\b" + _GAP + r"{0,4000}?\s-p(?=\S)" + _ARG, re.M),
+    re.compile(r"\b7z[ar]?[ \t]+[a-z]\b(?:(?!\b7z[ar]?[ \t]+[a-z]\b)" + _GAP + r"){0,4000}?\s-p(?=\S)" + _ARG, re.M),
     _CMD(r"zip", r"(?:-P" + _SP + r"*|--password(?:=|" + _SP + r"+))" + _ARG),
     _CMD(r"ldap(?:search|modify|add|delete|whoami|passwd)", r"-[ws]" + _SP + r"+" + _ARG),
     _CMD(r"(?:smbclient|rpcclient|net)", r"(?:-U|--user)(?:=|" + _SP + r")*[\"']?[^\s%\"'$]{1,200}%(?P<val>[^\s\"']{3,})"),
@@ -1069,7 +1088,11 @@ def _settings_shapes(text):
 
     def or_else(m):
         s, a = m.string, m.start()
-        named = NAME_BEFORE.search(s[max(s.rfind("\n", 0, a) + 1, a - 200):a])
+        near = s[max(s.rfind("\n", 0, a) + 1, a - 200):a]
+        read = ENV_BEFORE.search(near)
+        if read and (read.group("env") or _dataish(m.group("val"))) and _shape_value(read.group("name"), m.group("val"), True, not m.group("vq").endswith('"')):
+            return cut(m, "field " + read.group("name"))
+        named = NAME_BEFORE.search(near)
         nm = named.group("name") if named else ""
         return cut(m, "field " + nm) if nm and _shape_value(nm, m.group("val"), True, not m.group("vq").endswith('"')) else m.group(0)
 
@@ -1110,6 +1133,8 @@ def _settings_shapes(text):
         nm, v = m.group("name").replace(" ", "_"), m.group("val")
         if not secret_name(nm.rsplit("_", 1)[-1])[0]:
             return m.group(0)           # **Token savings**: 40,000/day
+        if REGEX_GROUP.search(m.string, max(m.string.rfind("\n", 0, m.start()) + 1, m.start() - 400), m.end()):
+            return m.group(0)           # (?:password|token|api[_-]?key)\s*   a pattern
         return cut(m, "field " + nm) if _dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm)) else m.group(0)
 
     def valued(m):
@@ -1176,6 +1201,7 @@ def _settings_shapes(text):
         text = XML_FIELD.sub(element, text)
         text = XML_NAMED.sub(spaced, text)
         text = XML_SIBLING.sub(attribute, text)
+        text = XML_INSIDE.sub(attribute, text)
         text = XML_OWN_LINE.sub(spaced, text)
         text = XML_NAMED_OWN_LINE.sub(spaced, text)
     if VALUE_WORD.search(text):
@@ -1383,7 +1409,7 @@ def _fields(text):
         rest = REST_OF_LINE.match(s, m.start("val")).group(0).rstrip()
         if _verdict_line(m.group("name"), m.group("sep"), rest):
             return m.group(0)
-        if _salt_variable(m.group("name"), rest) or VERDICT_NAME.match(m.group("name")) and TESTS_PASS.search(prefix[-40:]) and not _random_token(rest) or len(prefix) < 2000 and _outcome(m.group("name"), val.strip("\"',;} "), prefix + rest):
+        if _salt_variable(m.group("name"), rest) or VERDICT_NAME.match(m.group("name")) and TESTS_PASS.search(prefix[-40:]) and not any(map(_random_token, [rest] + rest.split()[:1])) or len(prefix) < 2000 and _outcome(m.group("name"), val.strip("\"',;} "), prefix + rest):
             return m.group(0)
         if at_line_start and _colon(m.group("sep")) and _annotation(rest, bare, "x", _ends_in_password(m.group("name"))) is not None:
             return m.group(0)       # name: TYPE  (line_field already judged it)
@@ -1570,9 +1596,17 @@ class LineFilter:
         self.failed = False
         self.needles = None
         self.context = ""           # what came just before: a whole line with its line end, or a flushed partial line
+        self.seen = {}              # short text -> the same text scrubbed: a log that repeats a line is not judged a thousand times
 
     def _scrub(self, text):
-        return scrub_text(text, self.tier, self.needles)[0]
+        if len(text) > 500:
+            return scrub_text(text, self.tier, self.needles)[0]
+        out = self.seen.get(text)
+        if out is None:
+            if len(self.seen) >= 500:
+                self.seen.clear()
+            out = self.seen[text] = scrub_text(text, self.tier, self.needles)[0]
+        return out
 
     def _after(self, before, body):
         """body scrubbed on its own, then again as the text that follows before, so the context can only mask more. Only the
