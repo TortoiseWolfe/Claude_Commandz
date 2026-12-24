@@ -237,12 +237,18 @@ def _collect_changed_paths(real_dir, base_ref):
 
 
 def _only_the_commit_check(real_dir, scope):
-    """True when every include.path at this scope of the repo's config is the commit check's own settings file, which install_commit_check.py
-    writes into each own repo. Any other value, alone or beside it, stays refused."""
+    """True when every include.path at this scope of the repo's config is the commit check's own settings file, which
+    install_commit_check.py writes into each own repo, and that file still says nothing but where its hooks are."""
     home = os.path.realpath(os.environ.get("COMMIT_CHECK_HOME") or os.path.expanduser("~/.local/share/commit-check"))
+    own = os.path.join(home, "override.gitconfig")
     got = run(["git", "-C", str(real_dir), "config", "-z", scope, "--no-includes", "--get-all", "include.path"])
     values = got.stdout.split("\0")[:-1]
-    return got.returncode == 0 and bool(values) and all(v == os.path.join(home, "override.gitconfig") for v in values)
+    if got.returncode != 0 or not values or any(v != own for v in values):
+        return False
+    if os.path.islink(own) or not os.path.isfile(own):
+        return False
+    says = run(["git", "-C", home, "config", "-z", "--no-includes", "--file", own, "--list"])
+    return says.returncode == 0 and says.stdout == "core.hookspath\n" + os.path.join(home, "hooks") + "\0"
 
 
 def _find_unsafe_git_config_key(stdout_text, allowed=()):

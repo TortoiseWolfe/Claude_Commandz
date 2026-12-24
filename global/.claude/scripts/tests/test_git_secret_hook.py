@@ -141,6 +141,7 @@ class Literals(unittest.TestCase):
         for path, text in (("app.jsonc", '{\n  "API_TOKEN":"%s",\n}\n'),
                            ("app.json5", "{\n  'API_TOKEN':'%s',\n}\n"),
                            ("app.json5", "{password:'%s'}\n"),
+                           ("app.json5", "{\n  password:'%s',\n}\n"),
                            ("values.yaml", '  "API_TOKEN":"%s",\n')):
             self.assertTrue(lit.find(path, text % word), path)
 

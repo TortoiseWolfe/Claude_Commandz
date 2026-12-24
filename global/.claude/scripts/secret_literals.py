@@ -59,6 +59,8 @@ INLINE_EQ = re.compile(r"""(?<![\w.$])(?:-{1,2})?(?P<name>""" + NAME + r""")=(?!
 INLINE_QUOTED = re.compile(r"""(?P<q>["'])(?P<name>""" + NAME + r""")(?P=q)\s*(?::|=>|,(?=\s*["'])(?<=define\(.))\s*
                                (?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|-?\d[\d.]*)""", re.X)
 FLOW_PAIR = re.compile(r"""[{,]\s*(?P<name>""" + NAME + r""")(?:\s*:(?:\s+|(?=["']))|\s*=(?!=)\s*)(?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,{}\[\]"']+)""")
+# NAME:"value" with no space, alone at the start of a line, as JSON5 allows
+COMPACT_PAIR = re.compile(r"""^\s*(?P<name>""" + NAME + r""")\s*:(?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*')""")
 CODE_ASSIGN = re.compile(r"""(?<![\w$-])(?:\$)?(?P<name>""" + NAME + r""")(?:\[\s*["'](?P<sub>[\w.-]+)["']\s*\])?
                              \s*(?::\s*(?:str|string)\s*)?(?:=(?!=)|:|=>)\s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)""", re.X)
 DEFINE = re.compile(r"""define\(\s*(["'])(?P<name>""" + NAME + r""")\1\s*,\s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')""")
@@ -273,6 +275,9 @@ def _assignments_plain(path, lines, cls):
             m = DOCKER_SPACE.match(line)
             if m and os.path.basename(low).startswith("dockerfile"):
                 yield n, m.group("name"), _plain_value(m.group("val"))
+            m = COMPACT_PAIR.match(line)
+            if m and not paired:
+                yield n, m.group("name"), unquote(m.group("val"))
             for m in FLOW_PAIR.finditer(line):
                 yield n, m.group("name"), unquote(m.group("val"))
         for m in INLINE_EQ.finditer(line):
