@@ -18,6 +18,7 @@ SCRIPTS = os.path.join(HERE, "..")
 sys.path.insert(0, SCRIPTS)
 import secret_scrubber as ss  # noqa: E402
 import settings_names as sn  # noqa: E402
+from tmpdirs import fresh_dir  # noqa: E402
 
 ALNUM = string.ascii_letters + string.digits
 
@@ -92,7 +93,7 @@ LINES = {
 
 class Modes(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = fresh_dir(self)
         p = mock.patch.object(sn, "LEDGER", os.path.join(self.tmp, "ledger"))
         p.start()
         self.addCleanup(p.stop)
