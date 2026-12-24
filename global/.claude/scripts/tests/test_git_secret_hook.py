@@ -136,6 +136,14 @@ class Literals(unittest.TestCase):
             self.assertTrue(lit.find(path, text % word), path)
         self.assertEqual(lit.find("gitleaks.toml", "secretGroup = 1\n"), [])
 
+    def test_a_compact_pair_at_the_start_of_a_line_is_read(self):
+        word = "change" + "me"
+        for path, text in (("app.jsonc", '{\n  "API_TOKEN":"%s",\n}\n'),
+                           ("app.json5", "{\n  'API_TOKEN':'%s',\n}\n"),
+                           ("app.json5", "{password:'%s'}\n"),
+                           ("values.yaml", '  "API_TOKEN":"%s",\n')):
+            self.assertTrue(lit.find(path, text % word), path)
+
     def test_a_mapping_under_a_secret_name_is_not_a_value(self):
         for text in ("  password:\n    valueFrom:\n      secretKeyRef:\n", "  secret:\n    - name: tls\n",
                      "  token:\n    ${API_TOKEN}\n"):

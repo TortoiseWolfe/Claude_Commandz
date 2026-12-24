@@ -238,6 +238,7 @@ What it does not cover:
 - `--no-verify` skips every git hook, so GitHub's push protection is the check on the server side;
 - commits made under another account or inside a container, until they are pushed from here;
 - a commented-out setting (a line starting `#` or `;`) is not judged by its name;
+- items of a list under a secret name (`API_KEYS:` then `- word`) are not judged by that name;
 - a commit message, and commits made by `cherry-pick`, `rebase` or `git am`, are first read at push;
 - git skips a hook that is deleted or no longer executable, and a `core.hooksPath` in a worktree's own config
   (`extensions.worktreeConfig`) beats the include line;

@@ -58,7 +58,7 @@ INLINE_EQ = re.compile(r"""(?<![\w.$])(?:-{1,2})?(?P<name>""" + NAME + r""")=(?!
                            (?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{[^}\n]*\}[^\s"',;\]}]*|[^\s"',;\]}&]+)""", re.X)
 INLINE_QUOTED = re.compile(r"""(?P<q>["'])(?P<name>""" + NAME + r""")(?P=q)\s*(?::|=>|,(?=\s*["'])(?<=define\(.))\s*
                                (?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|-?\d[\d.]*)""", re.X)
-FLOW_PAIR = re.compile(r"""[{,]\s*(?P<name>""" + NAME + r""")(?:\s*:\s+|\s*=(?!=)\s*)(?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,{}\[\]"']+)""")
+FLOW_PAIR = re.compile(r"""[{,]\s*(?P<name>""" + NAME + r""")(?:\s*:(?:\s+|(?=["']))|\s*=(?!=)\s*)(?P<val>"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s,{}\[\]"']+)""")
 CODE_ASSIGN = re.compile(r"""(?<![\w$-])(?:\$)?(?P<name>""" + NAME + r""")(?:\[\s*["'](?P<sub>[\w.-]+)["']\s*\])?
                              \s*(?::\s*(?:str|string)\s*)?(?:=(?!=)|:|=>)\s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)""", re.X)
 DEFINE = re.compile(r"""define\(\s*(["'])(?P<name>""" + NAME + r""")\1\s*,\s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')""")
@@ -241,6 +241,7 @@ def _assignments_plain(path, lines, cls):
             m = DIRECTIVE.match(line)
             if m:
                 yield n, m.group("name"), unquote(m.group("val"))
+        paired = not is_json and LINE_PAIR.match(line)     # what starts such a line is read once, as a line pair
         for m in DEFAULT.finditer(line):
             yield n, m.group("name"), m.group("val").strip("\"'")
         for m in FLAG.finditer(line):
@@ -275,11 +276,11 @@ def _assignments_plain(path, lines, cls):
             for m in FLOW_PAIR.finditer(line):
                 yield n, m.group("name"), unquote(m.group("val"))
         for m in INLINE_EQ.finditer(line):
-            if not is_json and line[:m.start()].strip() in ("", "-", "export", "ENV", "ARG"):
-                continue                            # already read as a line pair
+            if paired and line[:m.start()].strip() in ("", "-", "export", "ENV", "ARG"):
+                continue
             yield n, m.group("name"), unquote(m.group("val"))
         for m in INLINE_QUOTED.finditer(line):
-            if not is_json and line[:m.start()].strip() in ("", "-"):
+            if paired and line[:m.start()].strip() in ("", "-"):
                 continue
             yield n, m.group("name"), unquote(m.group("val"))
 
