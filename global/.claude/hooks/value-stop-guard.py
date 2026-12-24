@@ -37,7 +37,11 @@ MOST = 4_000_000                          # characters of one text; more is refu
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ash", "ksh"}
 CARRIES = SHELLS | {"ssh", "docker", "podman", "docker-compose", "kubectl", "su", "sudo", "eval", "xargs", "timeout", "env", "nsenter", "chroot", "wsl", "wsl.exe"}
-# what shows its input again, as it is or in a form that can be turned back
+# what reads a value and prints nothing of it. Every other program after a | is taken to show what it reads.
+SILENT = {"wc", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "md5sum", "b2sum", "cksum", "sum", "true", ":", "test", "[", "cmp", "mysql", "mariadb", "psql", "redis-cli",
+          "passwd", "chpasswd", "ssh-add", "clip.exe", "wl-copy", "xclip", "xsel", "pbcopy"}
+SILENT_WITH = re.compile(r"^(?:docker|podman)\b.*\slogin\b.*--password-stdin|^gh\s+(?:secret|variable)\s+set\b|^gh\s+auth\s+login\b|^(?:npx\s+)?(?:wrangler|vercel|supabase|flyctl|fly)\b.*\bsecrets?\b.*\b(?:put|set|import)\b"
+                         r"|^(?:pass|vault|op|secret-tool)\s+(?:insert|store|write|item\s+create)\b", re.S)
 SHOWS = {"cat", "head", "tail", "tr", "rev", "base64", "base32", "xxd", "od", "hexdump", "sed", "awk", "gawk", "cut", "tee", "sort", "uniq", "nl", "fold", "less", "more",
          "grep", "egrep", "rg", "jq", "column", "strings", "paste", "xargs", "python3", "python", "node", "perl", "ruby", "php"}
 SECRET_FILE = re.compile(r"^/(?:var/)?run/secrets/[^/]+$|^/etc/secrets/")
@@ -214,18 +218,52 @@ VAR = re.compile(r"\$(?:\{(?P<a>[A-Za-z_]\w*)(?P<op>[^}]*)\}|(?P<b>[A-Za-z_]\w*)
 GIVEN = re.compile(r"^\s*(?:(?:export|local|declare|readonly|typeset)\s+(?:-\w+\s+)*)?(?P<name>[A-Za-z_]\w*)=(?P<val>.*)$", re.S)
 
 
+QUOTED = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S)
+
+
+def _arrows(text):
+    """The command with every > that stands in quotes or after a backslash taken out: those send nothing to a file."""
+    return QUOTED.sub(lambda m: m.group(0).replace(">", " "), text)
+
+
+def _silent(words, depth=0):
+    """The program these words run reads its input and prints nothing of it. env, sudo, timeout, docker exec and sh -c are looked through."""
+    if not words or depth > 6:
+        return False
+    head, line = os.path.basename(words[0]), " ".join(words)
+    if head in ("grep", "egrep", "rg"):
+        return any(w in ("--quiet", "--count", "--silent") or re.fullmatch(r"-[A-Za-z]*[qc][A-Za-z]*", w) for w in words[1:]) and not any(re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*", w) and "q" not in w for w in words[1:])
+    if head == "jq":
+        return bool(re.search(r"\blength\b|\btype\b|\bhas\(|keys", line))
+    if head in SILENT or SILENT_WITH.search(" ".join([head] + words[1:])):
+        return True
+    if head in SHELLS:
+        i = next((i for i, w in enumerate(words[1:], 1) if re.fullmatch(r"-[a-z]*c", w)), 0)
+        if not i or i + 1 >= len(words) or re.search(r"[;&|`$<>\n]", words[i + 1]):
+            return False
+        return _silent(_words(words[i + 1]), depth + 1)
+    if head in CARRIES - {"eval", "xargs"} or head.startswith("-"):      # sudo -u bob x: sudo itself is gone by now
+        i = 1
+        while i < len(words):           # sudo -u bob, timeout 5, docker exec -i db: the first word that names a known program runs
+            w = words[i]
+            if re.search(r"\s", w):
+                return not re.search(r"[;&|`$<>\n]", w) and _silent(_words(w), depth + 1)
+            if os.path.basename(w) in SILENT | SHOWS | SHELLS | CARRIES | {"grep", "egrep", "rg", "jq"} or head in ("env", "sudo") and not w.startswith("-") and "=" not in w and words[i - 1] not in ("-u", "-g", "-S"):
+                return _silent(words[i:], depth + 1)
+            i += 1
+    return False
+
+
 def _shown_to_the_screen(segs, k):
     """What command k prints reaches the screen: no > file, and every program after it in the pipe shows what it reads."""
     while True:
-        text = re.sub(r"\s?2>(?:&1|\s*/dev/null)", " ", segs[k].text)
-        if re.search(r"(?<![0-9<])1?>{1,2}\|?\s*(?!&)(?!\s*/dev/(?:stdout|stderr|tty))\S", text):
+        text = re.sub(r"\s?2>(?:&1|\s*/dev/null)", " ", _arrows(segs[k].text))
+        if re.search(r"(?<![0-9<=-])1?>{1,2}\|?\s*(?!&)(?!\s*[\"']?/(?:dev/(?:stdout|stderr|tty|fd/)|proc/))\S", text):
             return False
         if k + 1 >= len(segs) or segs[k + 1].sep not in ("|", "|&"):
             return True
         k += 1
-        words = _words(segs[k].text)
-        head = os.path.basename(words[0]) if words else ""
-        if head not in SHOWS or head in ("grep", "egrep", "rg") and re.search(r"\s-\w*[qc]", segs[k].text) or head == "jq" and re.search(r"\blength\b|\btype\b|\bhas\(|keys", segs[k].text):
+        if _silent(_words(segs[k].text)):
             return False
 
 
@@ -335,7 +373,7 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
                 own.add(name)
         if seg.body:
             runs = k
-            while os.path.basename(words[0]) in ("cat", "tee") and runs + 1 < len(segs) and segs[runs + 1].sep in ("|", "|&") and not re.search(r"(?<![0-9<])>", segs[runs].text):
+            while os.path.basename(words[0]) in ("cat", "tee") and runs + 1 < len(segs) and segs[runs + 1].sep in ("|", "|&") and not re.search(r"(?<![0-9<])>", _arrows(segs[runs].text)):
                 runs += 1
                 words = _words(segs[runs].text) or words
             if _shown_to_the_screen(segs, runs):
@@ -375,7 +413,9 @@ OUT_TOOLS = {"SendMessage", "SendToProject", "SendToProjectContext", "Agent", "T
 ONLY_READS = re.compile(r"(?:^|_)(?:get|list|search|read|fetch|find|query|view|show|download|authenticate|complete)(?:_|$)", re.I)
 SENDERS = {"gh", "curl", "wget", "http", "https", "xh", "lane.sh", "lane_send.sh", "lane_note.py", "deck_write.py", "deck_write.sh", "deck_board.py", "talk_post.py", "gmail_api.py",
            "alert_issues.py", "tmux", "mail", "sendmail", "ntfy"}
-BODY_FILE = re.compile(r"^(?:--(?:body-file|file|notes-file|input|data|data-binary|data-raw|data-urlencode|json|message-file|text-file)=?|-[FdT])(?P<rest>.*)$")
+BODY_FILE = re.compile(r"^(?P<opt>--(?:body-file|file|notes-file|input|data|data-binary|data-raw|data-urlencode|json|message-file|text-file|post-file|upload-file)(?![\w-])=?|-[FdT])(?P<rest>.*)$", re.S)
+OWN_FILE = {"gh", "git", "deck_write.py", "talk_post.py", "gmail_api.py", "lane_note.py"}          # their -F FILE names a file; curl's -F and -d take @FILE
+PRINTS_FILES = {"cat", "head", "tail", "sed", "grep", "egrep", "awk", "jq", "tac", "nl", "sort", "tr", "cut", "envsubst"}
 
 
 def _strings(obj):
@@ -387,6 +427,80 @@ def _strings(obj):
     elif isinstance(obj, list):
         for v in obj:
             yield from _strings(v)
+
+
+class CannotRead(ValueError):
+    """A file that a command sends and that this hook cannot look into."""
+
+
+def _sent_file(name, folders, given, must=True, made=(), before=()):
+    """The text of a file a command sends. folders: where the command may run; given: the variables this command line sets itself.
+    must: a file that is not found refuses the call, for nobody could say what it holds."""
+    import settings_names as sn
+    if name in made:
+        return ""
+    if must and _changed_before(name, before):
+        raise CannotRead(os.path.basename(name)[:80])
+    path = VAR.sub(lambda m: given.get(m.group("a") or m.group("b"), m.group(0)) if not m.group("op") else m.group(0), name)
+    paths, lost = sn._places(path, folders)
+    there = [p for p in paths if os.path.isfile(p)]
+    if (not there or lost) and must or "$" in os.path.expandvars(path) and must:
+        raise CannotRead(os.path.basename(name)[:80])
+    return "\n".join(t for t in (_read(p, None) for p in there) if "\0" not in t[:4096])          # a picture or an archive has no lines to judge
+
+
+def _made_here(segs):
+    """The files that cat > FILE <<EOF or tee FILE <<EOF writes in this command line. What goes into them is judged as the text it writes."""
+    made = set()
+    for seg in segs:
+        words = _words(seg.text)
+        if seg.body and words and os.path.basename(words[0]) in ("cat", "tee"):
+            made |= {m.group("f").strip("\"'") for m in re.finditer(r"(?<![0-9<])>{1,2}\|?\s*(?P<f>[^\s<>|;&()]+)", _arrows(seg.text))}
+            made |= {w for w in words[1:] if words[0].endswith("tee") and not w.startswith(("-", "<", ">"))}
+    return made
+
+
+LEAVES_ALONE = PRINTS_FILES | {"ls", "wc", "test", "[", "[[", "stat", "file", "echo", "printf", "git", "gh", "curl", "diff", "cmp", "sha256sum", "md5sum", "realpath", "basename", "dirname", "less"} - {"tr"}
+
+
+def _changed_before(name, segs):
+    """One of these commands may write to the file of this name: it says the name and is not one that only looks at files."""
+    short = os.path.basename(name)
+    for seg in segs:
+        if short not in seg.whole or GIVEN.match(seg.text) and " " not in seg.text.strip():
+            continue
+        words = [w for w in _words(seg.text) if w not in ("!", "if", "then", "do", "while", "until", "else", "elif", "{", "(")]
+        if words and (os.path.basename(words[0]) not in LEAVES_ALONE or os.path.basename(words[0]) == "sed" and re.search(r"\s-\w*i|\s--in-place", seg.text)):
+            return True
+        if any(short in part for part in re.split(r">{1,2}\|?", _arrows(seg.text))[1:]):
+            return True
+    return False
+
+
+def _set_here(segs):
+    """{name: value} for each NAME=/a/plain/path in the command line."""
+    given = {}
+    for seg in segs:
+        m = GIVEN.match(seg.text)
+        if m:
+            v = VAR.sub(lambda x: given.get(x.group("a") or x.group("b"), x.group(0)), m.group("val").strip().strip("\"'"))
+            given[m.group("name")] = v if not re.search(r"[`\s]|\$\(", v) else "$" + m.group("name")
+    return given
+
+
+def _files_shown(command, folders, given, made=(), before=()):
+    """The texts of the files that a command such as cat FILE prints, for what it prints is sent."""
+    import settings_names as sn
+    for seg in sn._parse(command)[0]:
+        words = _words(seg.text)
+        m = re.match(r"\s*<\s*(?P<f>[^\s<>|;&()]+)\s*$", seg.text)
+        if m:                           # $(<FILE)
+            yield _sent_file(m.group("f").strip("\"'"), folders, given, True, made, before)
+        elif words and os.path.basename(words[0]) in PRINTS_FILES:
+            plain = os.path.basename(words[0]) == "cat" and not seg.body
+            for w in words[1:]:
+                if not w.startswith(("-", "<", ">")) and "\n" not in w and len(w) < 1000 and not re.fullmatch(r"\d+|/dev/\S+", w):
+                    yield _sent_file(w, folders, given, plain and ">" not in seg.text, made, before)
 
 
 def _read(path, cwd):
@@ -485,7 +599,8 @@ def _bash_texts(command, cwd):
     """(what it is, text) for everything this command writes to a file or sends."""
     import settings_names as sn
     segs, sure = sn._parse(command)
-    for seg in segs:
+    places, given, made = sn._folders(segs, cwd), _set_here(segs), _made_here(segs)
+    for k, seg in enumerate(segs):
         words = _words(seg.text)
         if not words:
             continue
@@ -500,14 +615,30 @@ def _bash_texts(command, cwd):
                 yield "the text it writes", " ".join(words[1:])
             continue
         yield "what it sends", "\n".join(words[1:])
+        bare, inside = _substitutions(seg.text)
+        for sub in inside:
+            for text in _files_shown(sub, places[k], given, made, segs[:k]):
+                yield "a file it sends", text
+        for m in re.finditer(r"(?<!<)<(?![<(&])\s*(?P<f>[^\s<>|;&()]+)", _arrows(bare).replace("\x01", " ")):
+            if QUOTED.sub("", bare).count("<"):
+                yield "a file it sends", _sent_file(m.group("f").strip("\"'"), places[k], given, True, made, segs[:k])
+        j = k
+        while segs[j].sep in ("|", "|&") and j:
+            j -= 1
+            for text in _files_shown(segs[j].text, places[j], given, made, segs[:j]):
+                yield "a file it sends", text
         for i, w in enumerate(words[1:], 1):
             m = BODY_FILE.match(w)
             if not m:
                 continue
-            name = m.group("rest") or (words[i + 1] if i + 1 < len(words) else "")
-            name = name[name.index("@") + 1:] if "@" in name and (name.startswith("@") or "=@" in name) else name if head in ("gh", "git", "deck_write.py", "talk_post.py", "gmail_api.py", "lane_note.py") else ""
-            if name and name != "-" and "\n" not in name and len(name) < 1000:
-                yield "the file it sends (%s)" % os.path.basename(name), _read(name, cwd)
+            opt, name = m.group("opt").rstrip("="), m.group("rest") or (words[i + 1] if i + 1 < len(words) else "")
+            at = re.match(r"(?:[\w.\[\]-]*=)?[@<](?P<f>.+)$", name)
+            if at:
+                name = at.group("f").split(";")[0] if head == "curl" else at.group("f")
+            elif not (head in OWN_FILE and opt not in ("-d", "-T", "--json", "--data") and not (opt == "-F" and words[1:2] == ["api"]) or opt in ("--post-file", "--upload-file") or head == "curl" and opt == "-T"):
+                name = ""
+            if name and name != "-" and "\n" not in name and len(name) < 1000 and not name.startswith("\x01") and not re.match(r"/dev/(?:stdin|fd/|null)|<\(", name):
+                yield "the file it sends (%s)" % os.path.basename(name), _sent_file(name, places[k], given, True, made, segs[:k])
     if not sure:
         yield "what it sends", command if re.search(r"\b(?:gh|curl|git\s+commit)\b", command) else ""
 
@@ -531,10 +662,11 @@ def outgoing(tool, ti, cwd):
 
 OFF_FILE = "shell-scrub-off"
 MASKER = "output-scrubber.py"
+ONLY_LOOKS = {"cat", "cut", "uniq", "nl", "less", "head", "tail", "grep", "egrep", "wc", "sort", "true"}
 LOOKS = {"ls", "test", "[", "[[", "stat", "cat", "head", "tail", "file", "wc", "grep", "egrep", "rg", "find", "rm", "unlink", "echo", "printf", "git", "gh", "true", ":"}
 
 
-def switches_off(tool, ti):
+def switches_off(tool, ti, depth=0):
     """True when this call would make the off switch of the Bash filter."""
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         path = str(ti.get("file_path") or ti.get("notebook_path") or "")
@@ -544,12 +676,22 @@ def switches_off(tool, ti):
         return False
     import settings_names as sn
     segs, sure = sn._parse(command)
-    for seg in segs:
-        if OFF_FILE not in seg.text:
+    if depth > 6 or any(switches_off("Bash", {"command": s}, depth + 1) for s in _substitutions(command)[1]):
+        return True                     # echo $(touch NAME)
+    for k, seg in enumerate(segs):
+        if OFF_FILE not in seg.whole:
             continue
+        if OFF_FILE not in seg.text:
+            if _runs_its_input(_words(seg.text) or [""]) or k + 1 < len(segs) and segs[k + 1].sep in ("|", "|&") and _runs_its_input(_words(segs[k + 1].text) or [""]):
+                return True             # a script that is run at once; a text about it passes
+            continue
+        if k + 1 < len(segs) and segs[k + 1].sep in ("|", "|&") and os.path.basename((_words(segs[k + 1].text) or [""])[0]) not in ONLY_LOOKS:
+            return True                 # echo NAME | xargs touch
         words = [w for w in _words(seg.text) if w not in ("!", "if", "then", "while", "do", "else", "elif", "{", "(")]
-        if re.search(r">[>|&]?\s*[^\s;|&<>]*" + OFF_FILE, seg.text) or not words or os.path.basename(words[0]) not in LOOKS:
+        if re.search(r">[>|&]?\s*[^\s;|&<>]*" + OFF_FILE, _arrows(seg.text)) or not words or os.path.basename(words[0]) not in LOOKS:
             return True
+        if os.path.basename(words[0]) in ("echo", "printf") and re.search(r">(?!&|\s*/dev/null)", _arrows(seg.text)):
+            return True                 # its name in a file, for a command that reads names
         if os.path.basename(words[0]) == "find" and re.search(r"-(?:exec|ok|fprint)", seg.text):
             return True
     return not sure
@@ -592,6 +734,10 @@ def main():
             return 2
         reason = judge(json.loads(sys.stdin.read()))
         signal.alarm(0)
+    except CannotRead as e:
+        signal.alarm(0)
+        reason = ("value-stop-guard: rule D, this command sends a file that cannot be looked into yet (%s). Write the file in one call and send it in the next, "
+                  "and name it by its full path." % e)
     except BaseException as e:            # RecursionError, MemoryError and a missing library included
         print("value-stop-guard: this call could not be checked for passwords (%s), so it is refused. Make it simpler or split it." % type(e).__name__, file=sys.stderr)
         return 2

@@ -1323,6 +1323,13 @@ guard_unmasked_engine() {   # <folder>...
     while IFS= read -r client; do
       root="$(canonical_dir "$(expand_home_path "$client")" 2>/dev/null || true)"
       [ -n "$root" ] || continue
+      # A checkout of the client's repo that stands somewhere else, and a folder that holds one (~/repos/.worktrees itself).
+      while IFS= read -r copy; do
+        [ -n "$copy" ] && copy="$(realpath -m -- "$copy" 2>/dev/null)" && [ -n "$copy" ] || continue
+        if path_within "$copy" "$real"; then
+          echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
+        fi
+      done < <(git -C "$root" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
       if path_within "$real" "$root" || path_within "$root" "$real" || { [ -n "$common" ] && path_within "$common" "$root"; }; then
         echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
       fi

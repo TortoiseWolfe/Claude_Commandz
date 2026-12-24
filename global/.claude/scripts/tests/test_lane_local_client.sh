@@ -77,7 +77,7 @@ ln -s "$SENDER_REPO" "$TMP/link-to-client"
 for eng in codex copilot agy opencode local; do
   lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "own-$eng" "$OWN" sonnet "$PROMPT"
   assert_exit 0 "$LAST_RC" "$eng starts in a folder of our own"
-  for target in "$SENDER_REPO" "$LISTED_REPO" "$LISTED_REPO/sub" "$CD_REPO" "$PROTECTED_WT" "$TMP/link-to-client" "$HOME_T/repos" "$HOME_T"; do
+  for target in "$SENDER_REPO" "$LISTED_REPO" "$LISTED_REPO/sub" "$CD_REPO" "$PROTECTED_WT" "$TMP/worktrees" "$TMP/link-to-client" "$HOME_T/repos" "$HOME_T"; do
     lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "blk-$eng" "$target" sonnet "$PROMPT"
     assert_exit 1 "$LAST_RC" "$eng is refused on $target"
     assert_contains "$LAST_OUT" "refusing engine $eng" "$eng refusal names the engine on $target"
@@ -85,7 +85,7 @@ for eng in codex copilot agy opencode local; do
     assert_exit 1 "$LAST_RC" "$eng is refused on $target with --allow-client"
     assert_contains "$LAST_OUT" 'its output cannot be masked' "$eng: the refusal of $target says why"
   done
-  for target in "$SENDER_REPO" "$CD_REPO" "$PROTECTED_WT" "$HOME_T/repos"; do
+  for target in "$SENDER_REPO" "$CD_REPO" "$PROTECTED_WT" "$TMP/worktrees" "$HOME_T/repos"; do
     lane "$NO_AI_EMPTY" --dry-run --allow-client --engine "$eng" --add-dir "$target" "add-$eng" "$OWN" sonnet "$PROMPT"
     assert_exit 1 "$LAST_RC" "$eng is refused with $target as --add-dir"
   done

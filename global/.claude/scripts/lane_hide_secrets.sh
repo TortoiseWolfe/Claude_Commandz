@@ -160,8 +160,17 @@ mkdir -m 700 "$listfile.ssh" && : >"$listfile.ssh/real" && {
 [ "$*" != -V ] || exec "$real" -V
 host="$("$real" -G "$@" 2>/dev/null | awk '$1 == "hostname" {print tolower($2); exit}')"
 via="$("$real" -G "$@" 2>/dev/null | awk '$1 ~ /^proxy(command|jump)$/ && $2 != "none" {print; exit}')"
+# ssh keeps the first value it meets for an option, so these hold over the caller's and the config's. -S, -J and -W are not options of that kind:
+# they are read back below, where -G has worked out all of them together.
+only=(-o "HostName=$host" -o CanonicalizeHostname=no -o ProxyCommand=none -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o KnownHostsCommand=none -o ForwardAgent=no)
 case "$host" in
-  github.com|ssh.github.com) [ -n "$via" ] || exec "$real" "$@" ;;
+  github.com|ssh.github.com)
+    if [ -z "$via" ] && all="$("$real" "${only[@]}" -G "$@" 2>/dev/null)" && awk -v want="$host" '
+         $1 == "hostname" && tolower($2) == want {named = 1}
+         $1 ~ /^(proxycommand|proxyjump|controlpath)$/ && $2 != "none" {other = 1}
+         END {exit !(named && !other)}' <<<"$all"; then
+      exec "$real" "${only[@]}" "$@"
+    fi ;;
 esac
 echo "ssh: refused in this lane. What this engine reads on a server cannot be masked, so it may reach GitHub only. Give the step to a Claude lane." >&2
 exit 97
@@ -192,6 +201,22 @@ IFS=: read -r -a extra <<<"${LANE_HIDE_EXTRA_ROOTS:-}"
 for r in ${extra[@]+"${extra[@]}"}; do [ -n "$r" ] && roots+=("$r"); done
 [ -d "${LANE_HIDE_REPOS:-$HOME/repos}" ] && roots+=("${LANE_HIDE_REPOS:-$HOME/repos}")
 python3 -I "$SCRIPT_DIR/lane_secret_paths.py" hide "${roots[@]}" >"$listfile" || die "could not list the settings files; the lane is not started"
+# The ssh limit is a program, and an engine could start another copy of ssh. So the keys go as well: every private key in ~/.ssh but the ones ssh would
+# use for GitHub, and the agent, which holds keys for any host.
+if [ -d "$HOME/.ssh" ]; then
+  sshconf=(); [ ! -f "$HOME/.ssh/config" ] || sshconf=(-F "$HOME/.ssh/config")
+  forgithub="$(ssh ${sshconf[@]+"${sshconf[@]}"} -G git@github.com 2>/dev/null | awk '$1 == "identityfile" {sub(/^[^ ]+ /, ""); print}' || true)"
+  while IFS= read -r -d '' key; do
+    grep -qa -m1 -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$key" 2>/dev/null || continue
+    keep=0
+    while IFS= read -r used; do
+      [ -n "$used" ] && [ "$(readlink -f -- "${used/#\~/$HOME}")" = "$(readlink -f -- "$key")" ] && keep=1
+    done <<<"$forgithub"
+    [ "$keep" = 1 ] || printf 'F%s\0' "$(readlink -f -- "$key")" >>"$listfile"
+  done < <(find "$HOME/.ssh" -maxdepth 2 \( -type f -o -type l \) -print0 2>/dev/null)
+fi
+if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then printf 'F%s\0' "$(readlink -f -- "$SSH_AUTH_SOCK")" >>"$listfile"; fi
+unset SSH_AUTH_SOCK SSH_AGENT_PID
 
 # 3. Secrets the lane is granted by name, read before anything is hidden.
 if [ -n "${LANE_SECRET_ENV:-}" ]; then
