@@ -42,7 +42,7 @@ class LaneBoardTests(unittest.TestCase):
         done_line = "DONE 10 Dec | PRs 122 and 123 merged"
         self.assertEqual(lane_board._group("stopped", lane_board._line1_word(done_line), "", "written"), "idle")
         self.assertEqual(lane_board._group("stopped", "QUEUE EMPTY", "", "written"), "idle")
-        self.assertEqual(lane_board._group("stopped", "BLOCKED", "", "written"), "failed")
+        self.assertEqual(lane_board._group("stopped", "BLOCKED", "", "written"), "blocked")
         self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "working")  # busy now beats a stale line 1
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
         self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
@@ -226,13 +226,13 @@ class LaneBoardTests(unittest.TestCase):
                 {"group": "working", "state": "working"}, {"group": "failed", "state": "stopped"},
                 {"group": "idle", "state": "done"}]
         self.assertEqual(lane_board.lane_summary(rows),
-                         "Lane board · 2 waiting (1 busy) · 1 failed · 1 working · 1 idle")
+                         "Lane board · 2 waiting (1 busy) · 0 blocked · 1 failed · 1 working · 1 idle")
         self.assertEqual(lane_board.lane_summary([{"group": "idle", "state": "done"}]),
-                         "Lane board · 0 waiting · 0 failed · 0 working · 1 idle")
-        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as failed
+                         "Lane board · 0 waiting · 0 blocked · 0 failed · 0 working · 1 idle")
+        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as blocked, not failed (23 Dec 2026)
         group = lane_board._group("working", "BLOCKED", "", "written")
         self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working"}]),
-                         "Lane board · 0 waiting · 1 failed · 0 working · 0 idle")
+                         "Lane board · 0 waiting · 1 blocked · 0 failed · 0 working · 0 idle")
 
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.
@@ -240,7 +240,7 @@ class LaneBoardTests(unittest.TestCase):
             (self.fx["state"] / "openclaw-dispatch.json").read_text())["lanes"])
         rows = self.lanes()
         groups = [row["group"] for row in rows]
-        self.assertEqual(groups, sorted(groups, key={"waiting": 0, "failed": 1, "working": 2, "idle": 3}.get))
+        self.assertEqual(groups, sorted(groups, key={"waiting": 0, "blocked": 1, "failed": 2, "working": 3, "idle": 4}.get))
         waiting = [row for row in rows if row["group"] == "waiting"]
         self.assertEqual([row["name"] for row in waiting], ["dialog-fixture", "step-fixture"])
         self.assertEqual(next(row for row in rows if row["name"] == "dialog-fixture")["state"], "dialog")
@@ -538,14 +538,14 @@ class LaneBoardTests(unittest.TestCase):
         names, _ = on_card()
         self.assertNotIn("dialog-fixture", names, "BLOCKED on line 1 takes a lane off the card even with its window open")
 
-    def test_a_blocked_lane_with_no_window_is_on_the_board_as_failed_and_other_windowless_lanes_stay_off(self):
+    def test_a_blocked_lane_with_no_window_is_on_the_board_as_blocked_and_other_windowless_lanes_stay_off(self):
         # 11 Dec 2026: coop-deck-weekly-1208 and coop-stalled were BLOCKED, had no tmux window and were missing from the board
         self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | made-up thing it waits for")
         self._add_windowless_lane("nowin-done", "DONE 9:00 AM | made-up")
         self._add_windowless_lane("nowin-old", "BLOCKED 9:00 AM | made-up", age_days=9)
         rows = {r["name"]: r for r in self.lanes()}
         self.assertIn("nowin-blocked", rows)
-        self.assertEqual((rows["nowin-blocked"]["state"], rows["nowin-blocked"]["group"]), ("no window", "failed"))
+        self.assertEqual((rows["nowin-blocked"]["state"], rows["nowin-blocked"]["group"]), ("no window", "blocked"))
         self.assertTrue(rows["nowin-blocked"]["report_line1"].startswith("BLOCKED"))
         self.assertNotIn("nowin-done", rows, "a finished lane with no window is history, not on the board")
         self.assertNotIn("nowin-old", rows, "a BLOCKED line over 7 days old is history")

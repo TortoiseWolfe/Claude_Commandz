@@ -39,7 +39,7 @@ SPEND_INTERVAL = 5 * 60
 TICK_INTERVAL = 55
 HTML_INTERVAL = 5 * 60
 AGE_LIMITS = {"statusline": 30 * 60, "calibration": 26 * 3600, "estimate": 90 * 60}
-GROUP_ORDER = {"waiting": 0, "failed": 1, "working": 2, "idle": 3}
+GROUP_ORDER = {"waiting": 0, "blocked": 1, "failed": 2, "working": 3, "idle": 4}
 NO_SPEND = "no spend recorded today"
 UNSET = object()
 
@@ -154,7 +154,11 @@ def _row_folder(row, name, lanes_dir):
 
 
 def _line1_word(line):
-    return lb.line1_reading(line or "")[0]
+    word = lb.line1_reading(line or "")[0]
+    if word:
+        return word
+    first = lbn.first_word(line)          # the two words the page knows as finished and lane_brief's state list does not
+    return first if first in ("SUPERSEDED", "CLOSED") else ""
 
 
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
@@ -268,14 +272,18 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
     if line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
         return "waiting"
     # a BLOCKED line 1 puts the lane under Blocked even while its window is busy (13 Dec 2026, issue 227: a lane showed Working and
-    # BLOCKED at once). Any other busy lane is working: an older FAILED on line 1 is stale until the lane writes a new one
+    # BLOCKED at once). Any other busy lane is working: an older FAILED on line 1 is stale until the lane writes a new one.
+    # Blocked is not failed (23 Dec 2026: "52 failed" held every blocked lane, one of them busy at the time)
+    if line1_word == "BLOCKED":
+        return "blocked"
     if state == "working":
-        return "failed" if line1_word == "BLOCKED" else "working"
-    if state == "stopped":
-        return "idle" if line1_word in FINISHED else "failed"
-    if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
+        return "working"
+    # a report that says the work is finished beats the exit code of the wrapper that ran it
+    if line1_word in FINISHED or line1_word in ("SUPERSEDED", "CLOSED") or (line1_word == "PARKED" and state == "stopped"):
+        return "idle"
+    if (state in ("error", "stopped") or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or (state == "no window" and report_verdict == "not yet")
-            or line1_word in ("BLOCKED", "FAILED")):
+            or line1_word == "FAILED"):
         return "failed"
     return "idle"
 
@@ -647,11 +655,13 @@ def record_history(path, counts, now_ts):
     return kept
 
 
-def trend_block(rows, counts, now_ts):
+def trend_block(rows, counts, now_ts, unknown=()):
     """The model's "trend": per count, now, yesterday (the last reading at least a day old; the first reading when the history is younger, with
     "exact": false), the change, and HISTORY_LINE_DAYS end-of-day values for the line. Days with no row repeat the last reading."""
     out = {}
     day = 86400
+    if unknown:      # a count with a whole machine missing is a floor: no change and no line may be drawn from it
+        return {key: {"now": counts[key], "unknown": list(unknown)} for key in HISTORY_FIELDS}
     for key in HISTORY_FIELDS:
         base, exact = None, True
         for t, c in rows:
@@ -679,7 +689,7 @@ def lane_summary(lanes):
     counts = {g: sum(r.get("group") == g for r in lanes) for g in GROUP_ORDER}
     busy = sum(r.get("group") == "waiting" and r.get("state") == "working" for r in lanes)
     waiting = f"{counts['waiting']} waiting" + (f" ({busy} busy)" if busy else "")
-    return f"Lane board · {waiting} · {counts['failed']} failed · {counts['working']} working · {counts['idle']} idle"
+    return f"Lane board · {waiting} · {counts['blocked']} blocked · {counts['failed']} failed · {counts['working']} working · {counts['idle']} idle"
 
 
 def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None):
@@ -1320,12 +1330,12 @@ def render_html(model):
     gauges = model.get("gauges") or {}
     week = gauges.get("week") or {}
     spend = gauges.get("spend") or {}
-    lane_groups = {g: [r for r in lanes if r.get("group") == g] for g in ("failed", "working", "idle")}
+    lane_groups = {g: [r for r in lanes if r.get("group") == g] for g in ("blocked", "failed", "working", "idle")}
     needs_summary = f"Needs you: {len(needs_lanes)} lane(s), {len(needs_cards)} card(s)"
     week_percent = _percent((week.get("headline") or {}).get("percent"))
     spend_summary = NO_SPEND if spend.get("no_spend") else _percent(spend.get("hub_usd"))
     gauge_summary = f"Week: {week_percent}; spend today: {spend_summary}"
-    lane_summary = "Lanes: " + ", ".join(f"{len(lane_groups[g])} {g}" for g in ("failed", "working", "idle"))
+    lane_summary = "Lanes: " + ", ".join(f"{len(lane_groups[g])} {g}" for g in ("blocked", "failed", "working", "idle"))
     cards = model.get("cards") or []
     cards_by_id = {card.get("id"): card for card in cards}
     card_summary = f"Cards and punch lists: {len(cards)} open"
@@ -1368,7 +1378,7 @@ def render_html(model):
                    f'<h3>Spend today</h3><ul>{spend_lines}</ul>'
                    f'<p>Ledger {_age(spend.get("ingested_at"), "read")}</p>{console_line}')
     lane_body_parts = []
-    for group in ("failed", "working", "idle"):
+    for group in ("blocked", "failed", "working", "idle"):
         lane_body_parts.extend(_lane_row(row, cards_by_id) for row in lane_groups[group])
     lane_body = "".join(lane_body_parts) or "<p>No lanes on this machine.</p>"
     card_body = "".join(_card_row(card) for card in sorted(cards, key=lambda c: (c.get("board", 0), c.get("id", 0))))
@@ -1430,7 +1440,9 @@ def _publish_model(web, text):
         pass
 
 
-HISTORY_KEYS = ("intake_hist",)   # cache keys that are a record of the past, kept across a full tick
+# Cache keys kept across a full tick: the record of the past, and the last good reading of everything read from somewhere else.
+# A full tick asks again anyway; with these gone a refused read left nothing to show, and nothing read as 0 (23 Dec 2026).
+HISTORY_KEYS = ("intake_hist", "intake", "intake_flow", "intake_today", "intake_out", "intake_prs", "intake_jlist", "intake_mail", "intake_deck", "machines")
 
 
 def _read_cache(path):
@@ -1464,7 +1476,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         problems = []
         local_lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
         here = hd.this_machine()
-        remote = (machines.read_remote(now_ts, cache, problems, runner=remote_runner, full=full) if read_remote
+        local_reader = None if remote_runner is not None else machines.clone_reader(home_dir() / "repos")
+        remote = (machines.read_remote(now_ts, cache, problems, runner=remote_runner, full=full, local_reader=local_reader) if read_remote
                   else machines.no_reading())
         lanes = machines.merge_lanes(local_lanes, remote, here)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
@@ -1473,13 +1486,15 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
-                                           waits_path=target / intake.CARD_WAITS_FILE)
+                                           waits_path=target / intake.CARD_WAITS_FILE, p0_path=target / intake.P0_FILE)
         old_model = _load_json(model_path, {})
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
-        history = record_history(target / "history.tsv", counts, now_ts)
+        # the other machine asked for and never read: its lanes are missing from every count, so no row is kept and no trend is drawn
+        unread = [remote["name"]] if read_remote and remote["state"] in ("none", "heartbeat") else []
+        history = _history_rows(target / "history.tsv") if unread else record_history(target / "history.tsv", counts, now_ts)
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
-                 "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts, unread), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
             model["built_at"] = old_model.get("built_at", now_ts)
@@ -1520,6 +1535,31 @@ def deck_refresh(board_ids=None, now=None):
     return 0 if successes else 1
 
 
+def p0_command(action, item_id, text, target):
+    path = target / intake.P0_FILE
+    now_ts = now_epoch(None)
+    try:
+        if action == "add" and item_id and len(text) == 2:
+            target.mkdir(parents=True, exist_ok=True, mode=0o700)
+            intake.p0_add(path, item_id, text[0], text[1], now_ts)
+        elif action == "close" and item_id and len(text) == 1:
+            intake.p0_close(path, item_id, text[0], now_ts)
+        elif action == "list" and not item_id:
+            items = intake.p0_open(path)
+            if items is None:
+                raise intake.P0Error("the P0 list cannot be read")
+            for item in items:
+                print("%s\t%s\tcloses when: %s" % (item["id"], item["title"], item["closes_when"]))
+            print("%d open" % len(items))
+        else:
+            print("lane_board: p0 add ID TITLE CLOSES_WHEN | p0 close ID PROOF | p0 list", file=sys.stderr)
+            return 2
+    except intake.P0Error as exc:
+        print("lane_board: %s" % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1534,6 +1574,11 @@ def main(argv=None):
     export_parser.add_argument("--out")
     sub.add_parser("open")
     sub.add_parser("model")
+    p0_parser = sub.add_parser("p0", help="the P0 list: open until closed with proof")
+    p0_parser.add_argument("action", choices=("add", "close", "list"))
+    p0_parser.add_argument("id", nargs="?")
+    p0_parser.add_argument("text", nargs="*", help="add: title, then the line that closes it. close: an https link or a file that exists")
+    p0_parser.add_argument("--out-dir")
     args = parser.parse_args(argv)
     if args.command == "tick":
         return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True)
@@ -1544,6 +1589,8 @@ def main(argv=None):
         else:
             sys.stdout.write(text)
         return 0
+    if args.command == "p0":
+        return p0_command(args.action, args.id, args.text, board_dir(args.out_dir))
     if args.command == "deck-refresh":
         return deck_refresh(args.boards)
     if args.command == "open":

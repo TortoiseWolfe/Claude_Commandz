@@ -625,8 +625,8 @@ test("18. the Harmonic Egg count sits in the intake beside the Deck count, and s
   assert(/Harmonic Egg: 23 open issues, read 10 min ago/.test(p.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
   assert.strictEqual(p.doc.querySelectorAll('#gauges [data-key="harmonic-egg"], #gauges [data-key="deck-cards"]').length, 0, "neither is a dial any more");
   const none = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: null, as_of: null, age_limit_s: 10800, what: "open issues"}]}));
-  assert(/no reading/.test(none.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
-  assert.strictEqual(none.doc.querySelector('#sources [data-key="s:harmonic-egg"] .n').textContent, "—");
+  assert(/unknown, never read/.test(none.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
+  assert.strictEqual(none.doc.querySelector('#sources [data-key="s:harmonic-egg"] .n').textContent, "?");
   const old = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: 23, as_of: NOW - 5 * 3600, age_limit_s: 10800, what: "open issues"}]}));
   assert(/STALE/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').textContent) && /stale/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
 });
@@ -1397,4 +1397,78 @@ test("227. every card names its machine, a BLOCKED line 1 is never under Working
     assert(meta.includes(mach), key + " names its machine " + mach + ": " + meta);
   }
   assert(!p.doc.querySelectorAll(".tile").some(t => t.dataset.key === "long-dead"), "the dead lane is not drawn as a tile at all");
+});
+
+// ---- 23 Dec 2026: the board never shows a missing reading as 0 ----
+const unreadModel = () => {
+  const base = gaugeModel();
+  const intake = base.intake;
+  intake.sources = [
+    {key: "harmonic-egg", name: "Harmonic Egg", what: "open issues", count: null, as_of: null, last: {n: 86, at: NOW - 3600}},
+    {key: "claude-commandz", name: "Claude_Commandz", what: "open issues", count: null, as_of: null, last: null},
+  ];
+  intake.movement = Object.assign({}, intake.movement, {
+    total: 47, unknown: ["Harmonic Egg", "Claude_Commandz"],
+    by_source: [{key: "harmonic-egg", name: "Harmonic Egg", what: "open issues", n: null, last: {n: 86, at: NOW - 3600}},
+                {key: "claude-commandz", name: "Claude_Commandz", what: "open issues", n: null, last: null},
+                {key: "deadlines", name: "Dated work", what: "dated items", n: 40, last: {n: 40, at: NOW}}],
+    change: {unknown: ["Harmonic Egg", "Claude_Commandz"], stale: []},
+  });
+  return base;
+};
+
+test("50. a source with no reading says unknown with its last reading and time, never 0 or a dash", async () => {
+  const p = await openPage([working("real-1")], {}, unreadModel());
+  const tile = k => p.doc.querySelector('#sources [data-key="s:' + k + '"]');
+  assert(/unknown, last read 86 /.test(tile("harmonic-egg").textContent), tile("harmonic-egg").textContent);
+  assert(/unknown, last read 86 /.test(tile("harmonic-egg").getAttribute("aria-label")));
+  assert(/unknown, never read/.test(tile("claude-commandz").textContent), tile("claude-commandz").textContent);
+  assert.strictEqual(tile("harmonic-egg").querySelector(".n").textContent, "?");
+});
+
+test("51. a total with sources unknown is a floor: at least N, no down, no invented change", async () => {
+  const p = await openPage([working("real-1")], {}, unreadModel());
+  const box = p.doc.getElementById("total");
+  assert.strictEqual(box.querySelector(".tot-n").textContent, "at least 47");
+  assert(/2 sources unknown/.test(box.querySelector(".tot-what").textContent), box.querySelector(".tot-what").textContent);
+  const src = box.querySelector(".tot-src").textContent;
+  assert(/Harmonic Egg unknown \(last read 86 /.test(src) && /Claude_Commandz unknown \(never read\)/.test(src) && !/null/.test(src), src);
+  const change = box.querySelector(".tot-change");
+  assert(/not worked out/.test(change.textContent) && /Harmonic Egg/.test(change.textContent) && !/down/.test(change.textContent), change.textContent);
+  assert(!change.classList.contains("down") && !change.classList.contains("up"));
+  assert(/at least 47 items/.test(box.getAttribute("aria-label")));
+  const old = unreadModel();
+  old.intake.movement = Object.assign({}, old.intake.movement, {unknown: [], change: {unknown: [], stale: ["Dated work"]}});
+  const q = await openPage([working("real-1")], {}, old);
+  assert(/Dated work/.test(q.doc.querySelector("#total .tot-change").textContent) && /old/.test(q.doc.querySelector("#total .tot-change").textContent));
+});
+
+test("52. flag columns are floors while a source is unknown, and a P0 is open until proven closed", async () => {
+  const model = unreadModel();
+  model.intake.counts = Object.assign({}, model.intake.counts, {P0: {all: 2, ready: 0, held: 2, proof: 2}});
+  const p = await openPage([working("real-1")], {}, model);
+  const col = p.doc.querySelector('#flags [data-key="f:P0"]');
+  assert.strictEqual(col.querySelector("h3 .n").textContent, "at least 2");
+  const sums = col.querySelector(".fsum").textContent;
+  assert(/2 open until proven closed/.test(sums) && !/held by a lane/.test(sums) && /0 waiting on a person/.test(sums), sums);
+});
+
+test("53. the other machine's lanes stay up with the time of their list, and its chip counts blocked", async () => {
+  const at = NOW - 3 * 3600;
+  const machines = [
+    {name: "TEST", this: true, state: "this", lanes: 0, working: 0, waiting: 0, failed: 0, blocked: 0},
+    {name: "NCC-74656", this: false, state: "stale", lanes: 53, working: 2, waiting: 1, failed: 3, blocked: 4, list_age: 3 * 3600, list_at: at},
+  ];
+  const p = await openPage([working("mine")], {}, {machines});
+  const words = p.doc.querySelectorAll("#machines .machine-chip")[1].textContent;
+  assert(/53 lanes/.test(words) && /4 blocked/.test(words) && /3 failed/.test(words), words);
+  assert(/list from [A-Z][a-z]{2},? \d{1,2}:\d{2} [AP]M/.test(words), words);
+});
+
+test("54. a trend that lacks a machine says it is not worked out, with no arrow and no line", async () => {
+  const trend = {blocked: {now: 1, unknown: ["NCC-74656"]}, waiting: {now: 0, unknown: ["NCC-74656"]}};
+  const p = await openPage([blocked("alpha", 3600)], {}, {trend});
+  const row = p.doc.querySelector('#counts [data-key="c:blocked"] .trend');
+  assert(/not worked out: NCC-74656 unknown/.test(row.textContent) && !/down|up |yesterday/.test(row.textContent), row.textContent);
+  assert(!row.querySelector("svg"));
 });

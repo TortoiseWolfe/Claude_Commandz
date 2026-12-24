@@ -544,7 +544,7 @@ def lane_folder(row):
 
 
 def wanted_lane(lane, now):
-    if lane.get("group") in ("working", "waiting", "failed"):
+    if lane.get("group") in ("working", "waiting", "blocked", "failed"):
         return True
     t = lane.get("report_time")
     return bool(t) and now - t <= ACTIVE_DAYS * DAY

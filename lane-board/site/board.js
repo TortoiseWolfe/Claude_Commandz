@@ -288,11 +288,14 @@ function machineText(m) {
   const parts = [m.lanes + (m.lanes === 1 ? " lane" : " lanes")];
   if (m.working) parts.push(n("working", "working"));
   if (m.waiting) parts.push(n("waiting", "waiting"));
+  if (m.blocked) parts.push(n("blocked", "blocked"));
   if (m.failed) parts.push(n("failed", "failed"));
   const secs = s => ageText(Date.now() / 1000 - s);
   if (m.this) return parts.join(" · ");
-  if (m.state === "fresh") return parts.join(" · ") + " · list " + secs(m.list_age);
-  if (m.state === "stale") return parts.join(" · ") + " · last seen " + secs(m.list_age) + ", the list is old";
+  // its lanes stay up however old the list is, and the chip says which list they come from (23 Dec 2026)
+  const from = () => "list from " + (typeof m.list_at === "number" ? clockText(m.list_at) : secs(m.list_age));
+  if (m.state === "fresh") return parts.join(" · ") + " · " + from();
+  if (m.state === "stale") return parts.join(" · ") + " · " + from() + ", it is old";
   if (m.state === "heartbeat") return "up, " + m.heartbeat_lanes + (m.heartbeat_lanes === 1 ? " lane" : " lanes") + " by its heartbeat " + secs(m.heartbeat_age) + " · no lane list yet";
   return "no reading";
 }
@@ -851,7 +854,7 @@ function ticketNode(t) {
   // dated work says its full due time and who has it; anything else keeps the day count
   const dueBit = t.due_text ? t.due_text + (t.due_rel ? " · " + t.due_rel : "")
     : typeof t.due_in === "number" ? (t.due_in < 0 ? (-t.due_in) + " d late" : t.due_in === 0 ? "due today" : "due in " + t.due_in + " d") : null;
-  const bits = [t.held ? "held: " + (t.held_why || "waiting on " + (t.waiting_on || "someone")) : t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"), dueBit,
+  const bits = [t.source === "p0" ? t.held_why : t.held ? "held: " + (t.held_why || "waiting on " + (t.waiting_on || "someone")) : t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"), dueBit,
                 t.owner ? "owner " + t.owner : null,
                 typeof t.age_days === "number" ? "waiting " + t.age_days + " d" : null].filter(Boolean);
   const meta = el("div", "t-meta", bits.join(" · "));
@@ -860,16 +863,22 @@ function ticketNode(t) {
   return a;
 }
 
+// A source with no reading is unknown, never 0: say what it last held, and when (23 Dec 2026).
+function lastText(last) {
+  return last && typeof last.n === "number" && typeof last.at === "number" ? "last read " + last.n + " at " + clockText(last.at) : "never read";
+}
 function sourceNode(s, model) {
   const nowS = Date.now() / 1000;
   const aged = typeof s.as_of === "number" && (nowS < s.as_of || nowS - s.as_of > (s.age_limit_s || 3 * 3600));
+  const unknown = "unknown, " + lastText(s.last);
   const read = typeof s.as_of === "number" ? "read " + ageText(s.as_of) : "no reading";
   const link = s.url ? safeLink(s.url) : null;
   const box = el(link ? "a" : "div", "source" + (aged || typeof s.count !== "number" ? " stale" : ""));
   box.dataset.key = "s:" + s.key;
   if (link) { box.href = link.href; box.target = "_blank"; box.rel = "noopener noreferrer"; } else box.setAttribute("role", "img");
-  let words = s.name + ": " + (typeof s.count === "number" ? s.count + " " + s.what : "no reading") + (aged ? ", stale" : "") + ", " + read;
-  let detail = s.what + " · " + read + (aged ? " · STALE" : "");
+  const counted = typeof s.count === "number";
+  let words = s.name + ": " + (counted ? s.count + " " + s.what : unknown) + (aged ? ", stale" : "") + ", " + read;
+  let detail = s.what + " · " + (counted ? read : unknown) + (aged ? " · STALE" : "");
   if (s.key === "deck") {
     // the Deck's own states, as the old Deck dial's key said them
     const bucket = c => /progress|active|process/i.test(c.stack || "") ? 0 : /next|pending/i.test(c.stack || "") ? 1 : /complet/i.test(c.stack || "") ? 3 : 2;
@@ -893,7 +902,7 @@ function sourceNode(s, model) {
   }
   box.setAttribute("aria-label", words);
   const fl = el("span", "fl" + (net > 0 ? " grows" : ""), flowText || "week: no reading");
-  box.append(el("b", "n", typeof s.count === "number" ? String(s.count) : "—"), el("span", "nm", s.name), el("span", "dt", detail), fl);
+  box.append(el("b", "n", counted ? String(s.count) : "?"), el("span", "nm", s.name), el("span", "dt", detail), fl);
   setTip(box, s.tip || [s.name, words].join("\n"));
   return box;
 }
@@ -912,15 +921,19 @@ function intakeNodes(intake, model) {
   // ready jobs wait for a slot; they never use one up, so they are not part of the subtraction
   const sub = slots + " slots − " + working + " working = " + open + " open" + (working > slots ? " (" + (working - slots) + " over)" : "") + "; " + plural(readyJobs, "ready job", "ready jobs") + " waiting (" + readyClient + " client, " + readyNon + " non-client)";
   const sources = (intake.sources || []).map(s => sourceNode(s, model));
+  // with a source unknown every column is a floor
+  const floor = ((intake.movement || {}).unknown || []).length ? "at least " : "";
   const columns = FLAG_ORDER.map(flag => {
     const mine = (intake.tickets || []).filter(t => t.flag === flag);
     const c = counts[flag] || {all: 0, ready: 0};
     const col = el("section", "fcol f-" + flag);
     col.dataset.key = "f:" + flag;
-    col.setAttribute("aria-label", flag + ": " + plural(c.all, "ticket", "tickets") + ", " + c.ready + " ready");
+    col.setAttribute("aria-label", flag + ": " + floor + plural(c.all, "ticket", "tickets") + ", " + c.ready + " ready");
     const head = el("h3");
-    head.append(el("b", "flag", flag), el("span", "n", String(c.all)), el("span", "w", (intake.flags || {})[flag] || ""));
-    const sums = el("p", "fsum", c.all ? c.ready + " ready" + (c.held ? " · " + c.held + " held by a lane or a window" : "") + " · " + (c.all - c.ready - (c.held || 0)) + " waiting on a person" : "none waiting");
+    head.append(el("b", "flag", flag), el("span", "n", floor + c.all), el("span", "w", (intake.flags || {})[flag] || ""));
+    const proof = c.proof || 0, held = (c.held || 0) - proof;
+    const sums = el("p", "fsum", c.all ? c.ready + " ready" + (proof ? " · " + proof + " open until proven closed" : "") + (held > 0 ? " · " + held + " held by a lane or a window" : "") +
+      " · " + (c.all - c.ready - (c.held || 0)) + " waiting on a person" : floor ? "none known" : "none waiting");
     const open_ = expandedFlags.has(flag);
     const shown = open_ ? mine : mine.slice(0, FLAG_SHOWN);
     col.append(head, sums, ...shown.map(ticketNode));
@@ -940,9 +953,15 @@ function intakeNodes(intake, model) {
 // The In total, tallied: the flags added up, where the tickets come from, what finished and how the total moved (lane_board_intake.build_movement).
 function partsText(group) {
   const bits = (group.parts || []).map(p => typeof p.n === "number" ? p.name + " " + p.n + " " + p.what : p.name + ": no reading");
-  return group.total + (bits.length ? " (" + bits.join(", ") + ")" : "") + (group.partial ? " · some parts still learning or unread" : "");
+  const floor = (group.parts || []).some(p => typeof p.n !== "number") ? "at least " : "";
+  return floor + group.total + (bits.length ? " (" + bits.join(", ") + ")" : "") + (group.partial ? " · some parts still learning or unread" : "");
 }
 function changeText(c) {
+  // one source unknown or old means no from, to or delta for the total: name which
+  if (c && (c.unknown || c.stale)) {
+    const why = [(c.unknown || []).length ? c.unknown.join(", ") + " unknown" : "", (c.stale || []).length ? c.stale.join(", ") + " old" : ""].filter(Boolean);
+    return "Total since midnight: not worked out (" + why.join("; ") + ")";
+  }
   if (!c || typeof c.delta !== "number") return "Total since midnight: no reading yet";
   const move = c.delta < 0 ? "down " + (-c.delta) : c.delta > 0 ? "up " + c.delta : "unchanged";
   // a board that has only just started counting has no midnight to compare with: say so, and say what it has seen since
@@ -956,22 +975,24 @@ function renderTotal(intake) {
   box.hidden = false;
   const part = cls => box.querySelector("." + cls) || box.appendChild(el("span", cls));
   const flags = FLAG_ORDER.map(f => ((m.by_flag || {})[f] || 0) + " " + f).join(" + ");
-  const srcs = (m.by_source || []).map(s => s.n + " " + s.name + " " + s.what).join(" + ");
+  const unknown = m.unknown || [];
+  const total = (unknown.length ? "at least " : "") + m.total;
+  const srcs = (m.by_source || []).map(s => typeof s.n === "number" ? (s.partial ? "at least " : "") + s.n + " " + s.name + " " + s.what : s.name + " unknown (" + lastText(s.last) + ")").join(" + ");
   const closed = m.closed || {};
   const today = "Finished today: " + partsText(closed.today || {total: 0, parts: []});
   const week = "Finished in the last " + (closed.week_days || 7) + " days: " + partsText(closed.week || {total: 0, parts: []});
   const change = changeText(m.change);
   const n = box.querySelector(".tot-n") || box.appendChild(el("b", "tot-n"));
-  setText(n, String(m.total));
-  setText(part("tot-what"), "items waiting in In, every flag added up");
-  setText(part("tot-sum"), flags + " = " + m.total);
-  setText(part("tot-src"), srcs + " = " + m.total);
+  setText(n, total);
+  setText(part("tot-what"), "items waiting in In, every flag added up" + (unknown.length ? " · " + plural(unknown.length, "source", "sources") + " unknown" : ""));
+  setText(part("tot-sum"), flags + " = " + total);
+  setText(part("tot-src"), srcs + " = " + total);
   setText(part("tot-today"), today);
   setText(part("tot-week"), week);
   const ch = part("tot-change");
   setText(ch, change);
   ch.className = "tot-change" + (m.change && m.change.delta < 0 ? " down" : m.change && m.change.delta > 0 ? " up" : "");
-  box.setAttribute("aria-label", [m.total + " items waiting in In", flags, today, week, change].join(". "));
+  box.setAttribute("aria-label", [total + " items waiting in In", flags, today, week, change].join(". "));
 }
 
 function renderIntake(model) {
@@ -1074,6 +1095,8 @@ function trendWords(label, shown, t, older) {
 function trendFor(model, key, label, shown, older) {
   const t = model.trend && model.trend[key];
   if (!t) return null;
+  // a machine the board could not read: this count is a floor and there is nothing to compare it with
+  if (t.unknown && t.unknown.length) return {text: label + " at least " + shown + ", change not worked out: " + t.unknown.join(", ") + " unknown", delta: 0, line: null};
   return {text: trendWords(label, shown, t, older), delta: shown - t.yesterday, line: t.line};
 }
 function sparkline(values) {
