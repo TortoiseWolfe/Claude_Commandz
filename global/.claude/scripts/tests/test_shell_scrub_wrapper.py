@@ -2,6 +2,7 @@
 prefix.sh '<eval '...' < /dev/null && pwd -P >| cwdfile>', one argument. Every secret here is made up.
 All state paths (off switch, heartbeat, wrapper, known-values cache) are redirected into a temp folder through env overrides."""
 import os
+import random
 import select
 import shlex
 import shutil
@@ -108,6 +109,17 @@ class Filtering(Base):
             self.assertEqual(rc, 0, cmd)
             self.assertIn("COLOUR", out, cmd)
             self.assertNotIn("plainvalue7", out + err, cmd)
+
+    def test_a_weak_password_whose_name_is_cut_off(self):
+        word = "".join(random.choice("abcdefghijkmnop") for _ in range(14))
+        with open(os.path.join(self.tmp, "config.yml"), "w") as fh:
+            fh.write("db_host: localhost\ndb_" + "password: " + word + "\n")
+        for cmd in ("awk '{print $2}' config.yml", "a=$(grep password config.yml); echo ${a##* }", "while read -r _ v; do echo $v; done < config.yml", "ls *.yml | xargs awk '{print $2}'"):
+            rc, out, err, _ = self.run_cmd(cmd)
+            self.assertEqual(rc, 0, cmd)
+            self.assertIn("<redacted:file-secret>", out, cmd)
+            self.assertNotIn(word, out + err, cmd)
+            self.assertTrue("localhost" in out or "grep" in cmd, cmd)
 
     def test_signal_death_code(self):
         rc, _, _, _ = self.run_cmd("kill -9 $$")

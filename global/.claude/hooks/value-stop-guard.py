@@ -22,10 +22,12 @@ Rule F: the file that switches the Bash filter off (shell-scrub-off) is made by 
 Fails closed: a crash, a missing library or 8 seconds without an answer refuses the call and says why.
 """
 import glob
+import itertools
 import json
 import os
 import re
 import signal
+import subprocess
 import time
 import sys
 
@@ -296,6 +298,7 @@ def _substitutions(command):
 
 
 VAR = re.compile(r"\$(?:\{(?P<a>[A-Za-z_]\w*)(?P<op>[^}]*)\}|(?P<b>[A-Za-z_]\w*))")
+PLACE = re.compile(r"\$(?:\{(?P<a>[@*1-9])(?P<op>[^}]*)\}|(?P<b>[@*1-9]))")                # what set -- "$x" gave
 GIVEN = re.compile(r"^\s*(?:(?:export|local|declare|readonly|typeset)\s+(?:-\w+\s+)*)?(?P<name>[A-Za-z_]\w*)=(?P<val>.*)$", re.S)
 
 
@@ -432,20 +435,22 @@ def _start(text):
     return text
 
 
+_BLOCKS = itertools.count(1)               # a block number is never used twice: commands of two texts are read as one list
+
+
 def _parsed(command):
     """settings_names._parse, and for every command: path, the blocks it stands in (each branch of an if or a case is one of its own); ahead, those of the
     next command; sure, False when it may be left out or runs in a shell of its own (a && x=1, x=1 | b, x=1 &)."""
     import settings_names as sn
     segs, whole = sn._parse(command)
-    stack, fresh = [], 0                                # [what opened it, its number]
+    stack = []                          # [what opened it, its number]
     for k, seg in enumerate(segs):
         rest = seg.text
         while True:
             m = LEAD.match(rest)
             if not m:
                 break
-            kind = m.lastgroup
-            fresh += 1
+            kind, fresh = m.lastgroup, next(_BLOCKS)
             if kind == "close" and stack:
                 stack.pop()
             elif kind in ("other", "choice") and stack:
@@ -454,8 +459,7 @@ def _parsed(command):
                 stack.append([m.group().strip()[:1], fresh])
             rest = rest[m.end():]
         if re.match(r"\s*(?:for|select)\s", rest):
-            fresh += 1
-            stack.append(["f", fresh])
+            stack.append(["f", next(_BLOCKS)])
         seg.path = tuple(n for _, n in stack)
         after = segs[k + 1].sep if k + 1 < len(segs) else ""
         seg.sure = not re.match(r"&&|\|", seg.sep) and not re.match(r"\|(?!\|)|&(?!&)", after)
@@ -730,7 +734,7 @@ def _fetched_by_name(command, depth, tainted, held, own):
     def holds_one(text):
         """The secret setting whose value the shell puts into text, or None."""
         text = pointed(QUOTED.sub(lambda m: " " if m.group(0)[0] in "'\\" else m.group(0), text))
-        for v in VAR.finditer(text):
+        for v in _variables(text):
             name, op = v.group("a") or v.group("b"), v.group("op") or ""
             if op[:2] != ":+" and op[:1] != "+" and (name in tainted or name not in own and name not in ("PWD", "OLDPWD") and _secret(name)):
                 return tainted.get(name, name)
@@ -769,9 +773,23 @@ def _fetched_by_name(command, depth, tainted, held, own):
             return holds_one(seg.text)      # set -x: every command is printed with its values filled in
         if does[:1] == ["for"] and does[2:3] == ["in"]:
             lists[does[1]] = [w for x in does[3:] for w in (given_here.get(x.strip("${}"), x) if x.startswith("$") else x).split()]
+        other = re.match(r"(?:declare|local|typeset)\s+-\w*n\w*\s+(\w+)=[\"']?(\w+)", _start(seg.text))
+        if other and (other.group(2) in tainted or other.group(2) not in own and _secret(other.group(2))):         # declare -n r=API_KEY
+            copy([other.group(1)], tainted.get(other.group(2), other.group(2)), True)
+            continue
         kept = _keeps(segs, k)
         if kept:
-            copy(kept[0], holds_one(kept[1]) or next((holds[os.path.basename(f)] for f in re.findall(r"(?<!<)<(?![<(&])[ \t]*[\"']?([^\s<>|;&()\"']+)", kept[1]) if os.path.basename(f) in holds), None), seg.sure)
+            if re.search(r"\bread(?:array)?\b|\bmapfile\b", seg.text) and seg.sep in ("|", "|&"):
+                fed = _fetched(_pipe_before(segs, k, back), depth + 1, dict(tainted), held, set(own))
+                if fed:
+                    copy(kept[0], fed, seg.sure)
+                    kept = None
+        if kept:
+            filled = holds_one(kept[1])
+            source = _pipe_before(segs, k, back) if seg.sep in ("|", "|&") else back(kept[1])
+            if not filled and ONLY_NAMES.search(source):            # cut -d= -f1 .env | while read key; do ...: names, no values
+                own.update(kept[0])
+            copy(kept[0], filled or next((holds[os.path.basename(f)] for f in re.findall(r"(?<!<)<(?![<(&])[ \t]*[\"']?([^\s<>|;&()\"']+)", kept[1]) if os.path.basename(f) in holds), None), seg.sure)
         given = _gives(seg.text)
         if given and not re.search(r"\s\S", re.sub(r"\"[^\"]*\"|'[^']*'|\x01\d+\x01", "", given.group("val"))):
             secret = next((of(n) for n in marks if of(n)), None) or holds_one(given.group("val"))
@@ -794,7 +812,7 @@ def _fetched_by_name(command, depth, tainted, held, own):
             if hit:
                 raise Sent(hit)
         told = pointed(told)
-        for v in VAR.finditer(told):
+        for v in _variables(told):
             name = v.group("a") or v.group("b")
             if (v.group("op") or "")[:2] == ":+" or (v.group("op") or "")[:1] == "+" or web and not MESSAGE.search(told[max(0, v.start() - 400):v.start()]):
                 continue
@@ -834,6 +852,8 @@ def _fetched_by_name(command, depth, tainted, held, own):
         hit = _shows(seg, words, segs[k + 1:], tainted, own, marks, of, back, depth, held, pointed, holds_one)
         if hit and shown:
             return hit
+        if hit and any(REPORT.search(f) for f in files):
+            raise Sent(hit)             # echo "$DB_PASSWORD" >> report.md
         if hit:                         # echo "$DB_PASSWORD" > pw.txt: fine until pw.txt is printed
             holds.update(dict.fromkeys(files, hit))
     return None
@@ -853,12 +873,30 @@ def _keeps(segs, k):
         return [w.split("=")[0] for w in words[1:] if "=" in w], text
     if head == "printf" and words[1:2] == ["-v"] and len(words) > 3:
         return [words[2]], seg.text
+    if head == "set" and "--" in words:         # set -- "$API_KEY"; echo "$1"
+        return ["@", "*"] + [str(n) for n in range(1, 10)], seg.text
     if head in ("read", "mapfile", "readarray"):
         text = seg.text
         if re.match(r"\s*(?:while|until)\b", text):
             text += " " + segs[_loop_end(segs, k)].text         # while read x; do ...; done <<< "$API_KEY"
         return _filled_by(words), text
     return None
+
+
+ONLY_NAMES = re.compile(r"""\bcut\s+(?:-d\s*(?:'[=:]'|"[=:]"|[=:])\s+-f\s*1|-f\s*1\s+-d\s*(?:'[=:]'|"[=:]"|[=:]))(?![\d,-])[^|;&]*\)?\s*$
+    |\bjq\s+(?:-\w+\s+)*(?:'(?:\.[\w.]*\s*\|\s*)?keys(?:_unsorted)?(?:\[\])?'|"keys(?:_unsorted)?(?:\[\])?")[^|;&]*\)?\s*$""", re.X)
+
+
+def _pipe_before(segs, k, back):
+    """The commands whose output command k reads, as one line."""
+    n = k
+    while n and segs[n].sep in ("|", "|&"):
+        n -= 1
+    return " | ".join(back(_start(s.text)) for s in segs[n:k])
+
+
+def _variables(text):
+    return itertools.chain(VAR.finditer(text), PLACE.finditer(text))
 
 
 def _filled_by(words):
@@ -911,7 +949,7 @@ def _shows(seg, words, after, tainted, own, marks, of, back, depth, held, pointe
     if head in ("echo", "printf", "cat", "tee", "print") or re.search(r"<<<", seg.text):
         said = re.sub(r"(?<!\\)'[^']*'", "", seg.text) if not re.search(r"\"[^\"]*'[^\"]*\"", seg.text) else seg.text
         if head not in ("cat", "tee") and "<<<" not in seg.text or head in SHOWS and "<<<" in seg.text or seg.body:
-            for v in VAR.finditer(pointed(re.sub(r"\\[$`]", "  ", said + ("\n" + seg.body if head in ("cat", "tee") else "")))):
+            for v in _variables(pointed(re.sub(r"\\[$`]", "  ", said + ("\n" + seg.body if head in ("cat", "tee") else "")))):
                 name, op = v.group("a") or v.group("b"), v.group("op") or ""
                 if op[:2] == ":+" or op[:1] == "+" or v.group(0).startswith("${#"):
                     continue
@@ -1350,8 +1388,8 @@ def _what_is_left(words, text, pieces=False):
     return None
 
 
-def _values_in(text):
-    """{a value that is masked in text and worth it: its kind}"""
+def _values_in(text, every=False):
+    """{a value that is masked in text and worth it: its kind}. every: a plain word counts too, as in a file that holds settings and no prose or code."""
     import secret_scrubber as ss
     out = ss.scrub_text(text, 2)[0]
     was, now = text.split("\n"), out.split("\n")
@@ -1360,7 +1398,7 @@ def _values_in(text):
     if len(was) != len(now):                            # a private key: a text over several lines became one mark
         left = set(now)
         return {x.strip(): "a text over several lines" for x in was if x not in left and len(x.strip()) >= 6}
-    return {v.strip("\"'`,; "): name for a, b in zip(was, now) if a != b for name, v in _masked(a, b) if v and len(v.strip("\"'`,; ")) >= 6 and _worth_refusing(name, v)}
+    return {v.strip("\"'`,; "): name for a, b in zip(was, now) if a != b for name, v in _masked(a, b) if v and len(v.strip("\"'`,; ")) >= 6 and (every and "<redacted:" not in v or _worth_refusing(name, v))}
 
 
 # they print about files, or a text of their own, and nothing that stands in the files they name
@@ -1368,6 +1406,30 @@ ABOUT_FILES = {"ls", "stat", "du", "wc", "find", "file", "test", "[", "[[", "rea
                "read", "mapfile", "readarray", "git", "gh", "docker", "ssh", "curl", "wget", "ps", "df", "tree", "touch", "mkdir", "rm", "cp", "mv", "chmod", "chown", "tar", "unzip", "zipinfo"}
 RUNS_A_SCRIPT = SHELLS | {"python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "pytest", "npm", "npx", "pnpm", "yarn", "make", "source", "."}
 LISTS = {"ls", "find", "echo", "printf", "sort", "head", "tail", "uniq", "realpath", "readlink", "tac", "shuf"}
+
+
+def _there(path):
+    """The file or folder exists. CannotTell when it stands in a folder that this hook cannot look into, and sudo can."""
+    try:
+        os.stat(path)
+        return True
+    except PermissionError:
+        raise CannotTell(os.path.basename(path)[:80])
+    except (OSError, ValueError):
+        return False
+
+
+def _fitting(path):
+    """The files that a name with wildcards fits. CannotTell when one of the folders it looks in is shut to this hook."""
+    parts = path.split("/")
+    first = next(k for k, part in enumerate(parts) if re.search(r"[*?\[]", part))
+    for k in range(first, len(parts)):
+        if not re.search(r"[*?\[]", parts[k]) and k > first:
+            continue
+        for folder in [f for f in glob.glob("/".join(parts[:k])) or ["/".join(parts[:k])] if _there(f or "/") and os.path.isdir(f or "/")]:
+            if not os.access(folder or "/", os.R_OK | os.X_OK):
+                raise CannotTell(os.path.basename(folder)[:80])
+    return sorted(glob.glob(path))
 
 
 def _files_named(segs, n, places, subs=()):
@@ -1409,13 +1471,13 @@ def _files_named(segs, n, places, subs=()):
                 if place == _unknown() and not os.path.isabs(one):
                     raise CannotTell(os.path.basename(one)[:80])
                 if re.search(r"[*?\[]", path):
-                    out += sorted(glob.glob(path))
+                    out += _fitting(path)
                 else:
-                    out += [path] if os.path.exists(path) else _made_from(path, segs[:n])
+                    out += [path] if _there(path) else _made_from(path, segs[:n])
     if greps and out + ([] if not tree else ["."]):
-        found = sn._search(words, out, None, 2.5) if out else _search_all(words, places)
+        found = sn._search(words, out, None, SECONDS / 2) if out else _search_all(words, places)
         if found is not None:                       # the search itself says which files it takes a line from
-            shut = next((f for f in found if os.path.exists(f) and not os.access(f, os.R_OK)), None)
+            shut = next((f for f in found if _there(f) and not os.access(f, os.R_OK)), None)
             if shut:                                    # sudo grep can read it, this hook cannot
                 raise CannotTell(os.path.basename(shut)[:80])
             return [f for f in dict.fromkeys(found) if os.path.isfile(f)]
@@ -1429,7 +1491,7 @@ def _search_all(words, places):
     import settings_names as sn
     out = []
     for place in places:
-        found = None if place == _unknown() else sn._search(words, ["."], place, 2.5)
+        found = None if place == _unknown() else sn._search(words, ["."], place, SECONDS / 2)
         if found is None:
             return None
         out += found
@@ -1506,10 +1568,18 @@ def _may_mean(name, segs, n, subs, places, deep=0):
                 sources += [segs[j].text for j in _feeding(segs, k)] + re.findall(r"<\s*<\(([^()]*)\)", kept[1])
         if not sources:
             raise lost
-    out = []
+    out, nothing = [], False
     for source in sources:
         for seg in _parsed(source)[0]:
             does = _words(seg.text)
+            if does and os.path.basename(does[0]) == "git":
+                for at in where:
+                    named = _git_names(does, at)
+                    if named is None:
+                        raise lost
+                    out += [f + whole.group("rest") for f in named]
+                nothing = True
+                continue
             if does and os.path.basename(does[0]) not in LISTS:
                 raise lost
             for w in does[1:]:
@@ -1522,9 +1592,26 @@ def _may_mean(name, segs, n, subs, places, deep=0):
                     for path in sorted(glob.glob(os.path.join(at, os.path.expanduser(w))))[:300]:
                         path += whole.group("rest")
                         out += [path] if os.path.isfile(path) else _below(path, False) if os.path.isdir(path) else []
-    if not out or len(out) > 2000:
+    if not out and not nothing or len(out) > 2000:
         raise lost
     return out
+
+
+def _git_names(words, folder):
+    """The files that git diff --name-only or git ls-files names, or None when this is not a plain list."""
+    sub = words[3:] if words[1:2] == ["-C"] else words[1:]
+    folder = os.path.join(folder, os.path.expanduser(words[2])) if words[1:2] == ["-C"] else folder
+    plain = r"--(?:name-only|cached|staged|others|modified|exclude-standard|relative|no-renames|diff-filter=\w+|format=|pretty=(?:format:)?)|-[como]|-\d+|--"
+    if not folder or not (sub[:1] == ["ls-files"] or sub[:1] in (["diff"], ["show"], ["log"]) and "--name-only" in sub) or any(re.search(r"[$`\x01]", w) or w.startswith("-") and not re.fullmatch(plain, w) for w in sub):
+        return None
+    run = lambda *a: subprocess.run(["git", "-c", "core.fsmonitor=false", *a], cwd=folder, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+    try:
+        got = run(*sub, *(["--no-ext-diff"] if sub[0] != "ls-files" and "--" not in sub else []))
+        top = folder if sub[0] == "ls-files" or "--relative" in sub else os.fsdecode(run("rev-parse", "--show-toplevel").stdout).strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    names = [n for n in os.fsdecode(got.stdout).split("\n") if n]
+    return [f for n in names for f in {os.path.join(top, n), os.path.join(folder, n)} if os.path.isfile(f)]
 
 
 def _made_from(path, before):
@@ -1565,6 +1652,9 @@ def _unknown():
     return sn.UNKNOWN
 
 
+DATA_FILE = re.compile(r"(?i)\.(?:ya?ml|toml|ini|conf|cfg|cnf|properties|env|tfvars|credentials?)$|(?:^|/)(?:config|settings|secrets?|credentials)\.json$")
+
+
 def nameless(command, cwd):
     """(the program, the kind of value) when this command line cuts a file on this machine that holds a value in such a way that a piece of the value is
     left without its name, or when the file is one this hook cannot look into."""
@@ -1572,7 +1662,7 @@ def nameless(command, cwd):
     import settings_names as sn
     plain, subs = _substitutions(_literal_bodies(command, []))
     segs = _parsed(plain)[0]
-    ways, read, known, end = None, 0, {}, time.monotonic() + SECONDS / 2
+    ways, read, known, end = None, 0, {}, time.monotonic() + SECONDS * 0.7
     for k, seg in enumerate(segs):
         words = _words(seg.text)
         if not words or not _drops_the_names(words) or not _shown_to_the_screen(segs, k):
@@ -1586,6 +1676,8 @@ def nameless(command, cwd):
         for n in range(first, k + 1):
             for one in _files_named(segs, n, ways[n], subs):
                 stages = [_words(x.text) for x in segs[n:last + 1]]
+                if time.monotonic() > end:             # reading comes before the look-through and takes time of its own
+                    return os.path.basename(words[0]), "more text than can be looked through; name fewer files"
                 try:
                     whole, pieces = _worth_reading(one, stages[0])
                 except FileNotFoundError:
@@ -1611,13 +1703,14 @@ def nameless(command, cwd):
                     continue
                 if read > 2 * AT_MOST:
                     look = _named_lines(look)
-                if look not in known:
+                if not {(look, True), (look, False)} & set(known):
                     read += len(look)
                 if read > 8 * AT_MOST or time.monotonic() > end:
                     return os.path.basename(words[0]), "more text than can be looked through; name fewer files"
-                if look not in known:
-                    known[look] = _values_in(look)
-                values = known[look]
+                data = not sn.NO_SETTINGS.fullmatch(os.path.basename(one)) and DATA_FILE.search(one)
+                if (look, bool(data)) not in known:
+                    known[look, bool(data)] = _values_in(look, bool(data))
+                values = known[look, bool(data)]
                 if encoded:
                     if values:
                         return encoded, next(iter(values.values()))
@@ -1801,8 +1894,9 @@ def _random_word(w):
     return bool(plain and len(w) >= 8 and SIGNS.search(w[1:]) and re.search(r"\d", w) and re.search(r"[A-Za-z]", w) and not re.search(r"\w=\w", w))
 
 
-def _given_before(text, before, seen=()):
+def _given_before(text, before, seen=(), told=None):
     """[(k, value)] for every variable in text that the commands before it may have given a value: BODY=$(cat notes.md)"""
+    told = set() if told is None else told
     for v in VAR.finditer(text):
         name = v.group("a") or v.group("b")
         if name in seen:
@@ -1810,8 +1904,10 @@ def _given_before(text, before, seen=()):
         for k in range(len(before) - 1, -1, -1):
             m = _gives(before[k].text)
             if m and m.group("name") == name:
-                yield k, m.group("val")
-                yield from _given_before(m.group("val"), before[:k], tuple(seen) + (name,))
+                if k not in told:       # a2="$a1 $a1": once is enough
+                    told.add(k)
+                    yield k, m.group("val")
+                    yield from _given_before(m.group("val"), before[:k], tuple(seen) + (name,), told)
                 if before[k].sure and set(before[k].path) <= set(before[-1].ahead):
                     break
 
@@ -1820,8 +1916,13 @@ CLOSES = re.compile(r"^\s*(?:[})]|(?:done|fi|esac)\b)|\)\s*$")
 OPENS = re.compile(r"^\s*(?:[{(]|(?:for|while|until|if|case)\b)")
 
 
+FUNCTION = re.compile(r"\s*(?:function\s+(?P<a>[\w:.-]+)(?:\s*\(\s*\))?|(?P<b>[\w:.-]+)\s*\(\s*\))\s*[{(]")
+
+
 def _ungrouped(text):
-    """One command of ( ...; ... ) without the bracket that opens or closes the group."""
+    """One command of ( ...; ... ) without the bracket that opens or closes the group, and of f(){ ...; } without what opens the function."""
+    if FUNCTION.match(text):
+        return _start(text)
     text = re.sub(r"^\s*\((?!\()\s*", "", text)
     plain = QUOTED.sub("", text)
     return re.sub(r"\)\s*$", "", text) if plain.count(")") > plain.count("(") else text
@@ -1832,6 +1933,15 @@ def _feeding(segs, k):
     while k and segs[k].sep in ("|", "|&"):
         k -= 1
         yield k
+        called = (_words(_ungrouped(segs[k].text)) or [""])[0]
+        for n in range(k):              # f(){ cat .env; }; f | gh ...: what the function prints
+            m = FUNCTION.match(segs[n].text)
+            if m and called in (m.group("a"), m.group("b")):
+                while n < k:
+                    yield n
+                    n += 1
+                    if re.match(r"\s*[})]", segs[n].text):
+                        break
         if CLOSES.search(segs[k].text) and not OPENS.search(segs[k].text):
             while k:
                 k -= 1
@@ -1886,6 +1996,134 @@ def _comes_in(segs, k, places):
         yield from _files_shown(_ungrouped(segs[j].text), places[j], segs[:j])
 
 
+# a file that people read: a report, a log, a page
+REPORT = re.compile(r"(?i)(?:^|/)(?:[^/]*\.(?:md|markdown|html?|log|rst|adoc)|(?:report|hand-?off)[^/]*)$")
+WHOLE_FILE = re.compile(r"\s*(?:cat\s[^|;&]*|<\s*[^\s|;&<>]+)\s*")
+
+
+def _posted_whole(text, segs, k, places):
+    """curl -d "$(cat prod.env)": the files of more than one line that a web command posts as they are. A key in a file of one line is how it signs in."""
+    text = SIGNS_IN.sub(" ", text)
+    subs = [(places[max(0, k - 1)], k, sub) for sub in _substitutions(text)[1]] + [(places[j], j, sub) for j, v in _given_before(text, segs[:k]) for sub in _substitutions(v)[1]]
+    for at, n, sub in subs:
+        if WHOLE_FILE.fullmatch(sub):
+            try:
+                texts = list(_files_shown(sub, at, segs[:n]))
+            except CannotRead:
+                if re.search(r"[\w\]]=\s*(?:\$\(|\$\{?\w)", text):
+                    continue            # -d "client_secret=$(cat key.txt)": one field, as a sign-in has it
+                raise
+            yield from (t for t in texts if len([x for x in t.split("\n") if x.strip()]) > 1)
+
+
+def _ends_in_a_report(segs, k):
+    """What command k prints goes into a report, by its own > or tee, or by that of the { ... }, ( ... ) or loop it stands in."""
+    given = _given_by(segs[:k])
+    if any(REPORT.search(f) for f in _written_by_the_pipe(segs, k, given)):
+        return True
+    if _to_a_file(segs[k].text, given):
+        return False
+    mine = segs[k].path
+    for n in range(k + 1, len(segs)):
+        if segs[n].path != mine[:len(segs[n].path)] or len(segs[n].path) >= len(mine):
+            continue                    # still in the block, or in another one inside it
+        if re.match(r"\s*(?:\}|done\b|fi\b|esac\b|\))", segs[n].text) and any(REPORT.search(f) for f in _written_by_the_pipe(segs, n, given)):
+            return True
+        mine = segs[n].path
+        if not mine:
+            break
+    return False
+
+
+def _values_through(segs, k, places, earlier):
+    """The lines whose value is still there after command k and the pipe behind it: cat prod.env | grep DB | cut -d= -f2."""
+    words = _words(_ungrouped(segs[k].text))
+    if not words or os.path.basename(words[0]) not in PRINTS_FILES:
+        return
+    words = [re.sub(r"^([^(]*?)\)+$", r"\1", w) for w in words]
+    named = [w for w in _operands(words) if w] + [m.group("f") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", _arrows(QUOTED.sub(lambda q: q.group(0).replace("<", " "), segs[k].text)))]
+    given, lists = _given_by(list(earlier) + segs[:k]), {}
+    for seg in list(earlier) + segs[:k]:
+        m = re.match(r"\s*(?:do\s+)?for\s+(\w+)\s+in\s+(.*)", seg.text, re.S)
+        if m:
+            lists[m.group(1)] = _words(_filled(m.group(2), given))[:50]
+    loops = lambda x: next((v for v in VAR.finditer(x) if (v.group("a") or v.group("b")) in lists), None)
+    for name in [x.replace(loops(x).group(0), one) for x in named if loops(x) for one in lists[loops(x).group("a") or loops(x).group("b")]] + [x for x in named if not loops(x)]:
+        name = name.strip("\"'")
+        if "\n" in name or len(name) > 1000 or name.startswith("/dev/"):
+            continue
+        for one in [f for p in places for f in sorted(glob.glob(os.path.join(p, os.path.expanduser(name))))[:50]] if re.search(r"[*?\[]", name) else [name]:
+            try:
+                text = _sent_file(one, places, earlier)
+            except CannotRead:
+                continue                # it is not there: what it will hold is judged when it is written
+            values, left, n = _values_in(text), text, k
+            while values:
+                does = _words(_ungrouped(segs[n].text))
+                now = _what_is_left(does, left) if does else None
+                left = left if now is None else now
+                if n + 1 >= len(segs) or segs[n + 1].sep not in ("|", "|&") or _to_a_file(segs[n].text) and os.path.basename((does or [""])[0]) != "tee":
+                    break
+                n += 1
+            values = [v for v in values if v in left]
+            if values:
+                yield "\n".join(x for x in text.split("\n") if any(v in x for v in values))
+
+
+def _into_a_report(segs, k, places):
+    """The texts with a value in them that command k puts into a report: cat prod.env >> report.md, echo "$x" | tee -a run.log, cp prod.env notes.md."""
+    words = _program(_words(_ungrouped(segs[k].text)))
+    head = os.path.basename(words[0]) if words else ""
+    if head in ("cp", "mv"):
+        names = _operands(words)
+        if len(names) > 1 and REPORT.search(names[-1]):
+            for name in names[:-1]:
+                if not REPORT.search(name) and not re.search(r"[*?\[]", name):
+                    try:
+                        yield _sent_file(name, places[k], segs[:k])
+                    except CannotRead:
+                        pass            # it is not there yet
+        return
+    if head not in PRINTS_FILES | {"echo", "printf"} or not _ends_in_a_report(segs, k):
+        return
+    if head in PRINTS_FILES:
+        yield from _values_through(segs, k, places[k], segs[:k])
+    texts = [(max(0, k - 1), k, segs[k].text)] + [(j, j, v) for j, v in _given_before(segs[k].text, segs[:k])]
+    for at, n, text in texts:
+        if n < k:
+            yield text
+        for sub in _substitutions(text)[1]:
+            inner = _parsed(sub)[0]
+            for i in range(len(inner)):
+                yield from _values_through(inner, i, places[at], segs[:n])
+
+
+TAKES_FILES = re.compile(r"gh (?:gist (?:create|add|edit)|release (?:create|upload))\b|(?:curl|wget)\b.*(?:-T|-F|-d|--upload-file|--form|--data[\w-]*|--json|--post-file|--body-file)|gh\b.*(?:-F|--body-file|--notes-file|--input)", re.S)
+
+
+def _named_by_a_list(segs, k, places):
+    """The settings files whose names a list hands to a command that sends them: ls .env | xargs gh gist create, find . -name .env -exec curl -T {} URL."""
+    import settings_names as sn
+    words = _words(_ungrouped(segs[k].text))
+    head = os.path.basename(words[0])
+    if head == "find":
+        readers, files, _ = sn._find_lists(words, places[k], ()) if any(_sends(_program(words[n + 1:]) or [""]) for n, w in enumerate(words) if re.fullmatch(r"-(?:exec|ok)(?:dir)?", w)) else ([], [], 0)
+        if not any(TAKES_FILES.match(" ".join(_program(r))) for r in readers if r):
+            return
+    elif head in ("xargs", "parallel") and TAKES_FILES.match(" ".join(_program(words))):
+        files = []
+        for j in _feeding(segs, k):
+            does = _words(_ungrouped(segs[j].text))
+            files += sn._listed(does, places[j], (), _given_by(segs[:j]))[0] + [f for w in does[1:] for f in sn._places(w, places[j])[0] if os.path.basename(does[0]) in ("ls", "echo", "printf") and sn._is_settings(f, ())] if does else []
+    else:
+        return
+    for f in dict.fromkeys(files):
+        if f == sn.UNSEEN:
+            raise CannotRead("a file in a folder this hook cannot look into")
+        if os.path.isfile(f):
+            yield _as_lines(_read(f, None))
+
+
 def _bash_texts(command, cwd, before=(), depth=0):
     """(what it is, text) for everything this command writes to a file or sends, and every command inside it. before: what ran ahead of it."""
     import settings_names as sn
@@ -1909,6 +2147,10 @@ def _bash_texts(command, cwd, before=(), depth=0):
                     yield "a file it sends", _sent_file(named.group("f").strip("\"'"), places[k], segs[:k])
                 for text in _comes_in(segs, k, places) if inner else ():
                     yield "a file it sends", text
+        for text in _named_by_a_list(segs, k, places):
+            yield "a file it sends", text
+        for text in _into_a_report(segs, k, places):
+            yield "the report or log it writes", text
         words = _program(words)
         head, sends, here = os.path.basename(words[0]), _sends(words), places[k]
         if head == "git" and _git_call(words)[1]:
@@ -1939,6 +2181,11 @@ def _bash_texts(command, cwd, before=(), depth=0):
             for sub in _substitutions(value)[1]:
                 for text in _files_shown(sub, places[j], segs[:j]):
                     yield "a file it sends", text
+        if head in WEB:
+            for j, value in _given_before(seg.text, segs[:k]):
+                yield "what it sends", value
+            for text in _posted_whole(seg.text, segs, k, places):
+                yield "a file it sends", text
         for name in _gh_files(words):
             yield "the file it sends (%s)" % os.path.basename(name), _sent_file(name, here, segs[:k])
         for sub in inside:
@@ -1955,6 +2202,10 @@ def _bash_texts(command, cwd, before=(), depth=0):
                 yield "what it sends", "\n".join(fed[1:])
             for text in _files_shown(made, places[j], segs[:j]):
                 yield "a file it sends", text
+            if re.match(r"\s*(?:done|\})", made):          # while read l; do echo $l; done < FILE | gh ...
+                for m in re.finditer(r"(?<![<\d])<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", QUOTED.sub(lambda q: q.group(0).replace("<", " "), made)):
+                    if not m.group("f").strip("\"'").startswith("/dev/"):
+                        yield "a file it sends", _sent_file(m.group("f").strip("\"'"), places[j], segs[:j])
         for i, w in enumerate(words[1:], 1):
             m = BODY_FILE.match(w)
             if not m:

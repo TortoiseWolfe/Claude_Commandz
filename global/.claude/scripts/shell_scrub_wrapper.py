@@ -101,8 +101,14 @@ def load_filters(cmd):
         typed = sn.typed_command(cmd)
         sn.remember_copies(typed)           # first: "cp .env x; cat x" reads the copy in the same command
         mode = sn.command_mode(typed)
-        sn.NamesOnly(mode, ss.LineFilter(2))
-        return (lambda: sn.NamesOnly(mode, ss.LineFilter(2))), None
+        values = sn.secret_values(typed) + list(ss.known_needles())
+
+        def make():
+            inner = ss.LineFilter(2)
+            inner.needles = values
+            return sn.NamesOnly(mode, inner)
+        make()
+        return make, None
     except BaseException as exc:    # noqa: BLE001 - anything: stay closed
         return None, type(exc).__name__
 

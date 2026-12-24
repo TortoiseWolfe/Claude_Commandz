@@ -330,6 +330,36 @@ class NotNamed(unittest.TestCase):
                 self.assertIn(mode, ("full", "strict"))
                 self.assertNotIn(self.value, sn.render(out, mode)[0])
 
+    def test_a_reader_that_may_get_one_file_alone(self):
+        for path, text in {"one/a.env": "MAIL_HOST=%s\n" % self.value, "one/.h1": "x\n", "one/.h2": "x\n", "three/y.txt": "other\n", "g/prod.env": "MAIL_HOST=%s\n" % self.value, "g/n.txt": "x\n"}.items():
+            os.makedirs(os.path.dirname(os.path.join(self.dir, path)), exist_ok=True)
+            with open(os.path.join(self.dir, path), "w") as fh:
+                fh.write(text)
+        for a in (["init", "-q"], ["add", "prod.env"]):
+            subprocess.run(["git", "-C", os.path.join(self.dir, "g")] + a, check=True)
+        for command in ("cd one && ls | xargs grep MAIL", "cd g && git ls-files | xargs grep MAIL", "find one three -type f | sort | xargs -n 3 grep MAIL", "find one -name a.env | xargs -L 3 grep MAIL",
+                        "find one -name a.env | xargs --max-args=3 grep MAIL", "find one -name a.env | xargs -rn3 grep MAIL", "grep --files-without-match NOPE one/a* | xargs cat"):
+            with self.subTest(command=command):
+                out, mode = self.shown(command)
+                self.assertTrue(self.value in out or "sort" in command, "the command does not show the value, so it proves nothing")
+                self.assertIn(mode, ("full", "strict"))
+        for w in (["grep", "-e", "-sMAIL"], ["grep", "--", "-sMAIL"], ["grep", "-he", "-sMAIL"]):
+            self.assertIsNone(sn._search(w + ["notes.md"], ["notes.md"], self.dir))
+
+    def test_counting_names_runs_nothing_but_a_list(self):
+        made = os.path.join(self.dir, "made")
+        for command in ("fd . -x touch made", "git rm ls-files", "git -c core.fsmonitor='touch made' ls-files", "rg --files --pre 'touch made'"):
+            self.assertEqual(sn._names_printed(sn._words(command), self.dir), 1, command)
+        self.assertFalse(os.path.exists(made))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_a_search_that_names_a_folder_it_cannot_open(self):
+        os.makedirs(os.path.join(self.dir, "e", "shut"))
+        os.chmod(os.path.join(self.dir, "e", "shut"), 0)
+        self.addCleanup(os.chmod, os.path.join(self.dir, "e", "shut"), 0o700)
+        for command in ("sudo grep -rl MAIL e | xargs sudo cat", "sudo find e -name '*.env' | xargs sudo cat"):
+            self.assertEqual(sn.command_mode(command, self.dir), "full", command)
+
     @unittest.skipIf(os.geteuid() == 0, "root can read every file")
     def test_a_folder_that_only_sudo_can_read_counts_as_settings(self):
         shut = os.path.join(self.dir, "shut")
@@ -337,6 +367,36 @@ class NotNamed(unittest.TestCase):
         os.chmod(shut, 0)
         self.addCleanup(os.chmod, shut, 0o700)
         self.assertEqual(sn.command_mode("sudo grep -rh MAIL shut", self.dir), "full")
+
+    def test_the_values_in_a_file_are_known_before_it_is_opened(self):
+        word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(14))
+        os.makedirs(os.path.join(self.dir, "deep"))
+        with open(os.path.join(self.dir, "deep", "config.yml"), "w") as fh:
+            fh.write("db_host: localhost\ndb_" + "password: " + word + "\n")
+        for command in ("awk '{print $2}' deep/config.yml", "a=$(cat deep/config.yml); echo ${a##* }", "while read _ v; do echo $v; done < deep/config.yml", "find . -name '*.yml' | xargs awk '{print $2}'",
+                        "for f in deep/*; do awk '{print $2}' $f; done", "cd deep; awk '{print $2}' config.yml", "F=deep/config.yml; perl -ne 1 $F", "python3 -c \"open('deep/config.yml')\"", "find deep -type f -exec awk '{print $2}' {} \\;"):
+            self.assertIn((word, "file-secret"), sn.secret_values(command, self.dir), command)
+        self.assertEqual(sn.secret_values("ls deep; cat plain/a.md", self.dir), [])
+
+    def test_history_of_a_settings_file_that_is_cut_up(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.dir, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        for name in ("prod.env", "x.md"):
+            with open(os.path.join(self.dir, name), "w") as fh:
+                fh.write("A=1\n")
+            git("add", "-f", name)
+            git("commit", "-q", "--no-verify", "-m", name)
+        self.assertIsNone(sn.command_mode("git show | cut -d= -f2", self.dir))
+        self.assertEqual(sn.command_mode("git show HEAD~1 | cut -d= -f2", self.dir), "strict")
+        self.assertEqual(sn.command_mode("git log -p -2 | awk -F= '{print $2}'", self.dir), "strict")
+        self.assertIsNone(sn.command_mode("git log --oneline | cut -c1-9", self.dir))
+        with open(os.path.join(self.dir, "prod.env"), "w") as fh:
+            fh.write("A=2\n")
+        self.assertEqual(sn.command_mode("git diff -U0 | cut -d= -f2", self.dir), "strict")
+
+    def test_a_config_file_on_a_server(self):
+        self.assertEqual(sn.command_mode("docker exec web awk '{print $2}' /app/config.yml", self.dir), "strict")
+        self.assertEqual(sn.command_mode("ssh host cat /srv/config.yml", self.dir), "full")
 
     def test_a_copy_made_through_a_wildcard_is_known(self):
         for k, make in enumerate(("cp prod* {}", "cat prod* > {}", "cp conf/* {}")):

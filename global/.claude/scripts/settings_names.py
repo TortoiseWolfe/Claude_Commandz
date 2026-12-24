@@ -9,6 +9,7 @@ check, not just a line in the rules."
 
 command_mode(command, cwd)     "full", "strict", "env" or None for a shell command
 tool_mode(tool, tool_input)    the same for Read, Grep, Edit, Write, WebFetch and connector (MCP) calls
+secret_values(command, cwd)    the values beside secret names in the files a shell command can open, to be masked wherever they show
 render(text, mode)             (new text, how many lines changed)
 NamesOnly(mode, inner)         a stream filter with LineFilter's interface, for shell_scrub_wrapper.py
 
@@ -44,6 +45,8 @@ _EDGE = r"(?<![\w.-])"
 _END = r"(?![\w-]|\.\w)"
 FULL_RE = re.compile(_EDGE + FULL_FILE + _END, re.I)
 ENV_RE = re.compile(_EDGE + ENV_FILE + _END, re.I)
+REMOTE_FILE = re.compile(_EDGE + r"config\.(?:ya?ml|json|toml|ini)" + _END, re.I)      # on a server or in a container nothing can look into it first
+REMOTE = {"ssh", "docker", "podman", "docker-compose", "kubectl", "lxc", "nsenter"}
 NOT_A_FILE = re.compile(r"(?:process|import\.meta|os|Deno|Bun)\.env\b", re.I)      # process.env.X is code, not a file
 
 # ---- which commands print settings without naming a file
@@ -457,6 +460,8 @@ def _reads_settings(text, words, cwd, ledger):
     if (FULL_RE.search(text) or FULL_CMD.search(text) or ENV_ALONE.search(text) or words and os.path.basename(words[0]) == "env" and len(words) == 1
             or any(_is_copy(w, cwd, ledger) for w in words + inside)):
         return "full"
+    if words and os.path.basename(words[0]) in REMOTE and REMOTE_FILE.search(text):
+        return "full"
     return "env" if ENV_RE.search(text) or ENV_CMD.search(text) else None
 
 
@@ -486,8 +491,13 @@ def _braces(word, most=64):
     return out
 
 
+_EVERY = False                          # True while secret_values looks for every file that could hold a password, not for settings files alone
+
+
 def _is_settings(path, ledger):
     name = os.path.basename(path)
+    if _EVERY:
+        return not NO_SETTINGS.fullmatch(name)
     return bool(FULL_RE.fullmatch(name) or ENV_RE.fullmatch(name) or ledger and _in_ledger(path, "/", ledger))
 
 
@@ -559,6 +569,17 @@ def _below(folder, ledger, deep=True, hidden=True, only=(), follow=False):
     return out
 
 
+def _dash_word_is_a_value(words):
+    """grep -e -s, grep -- -s: the last word looks like an option and is a pattern or a file."""
+    takes = _GREP_ARGS.get(os.path.basename(words[0])) or ""
+    for k, w in enumerate(words[1:-1], 1):
+        if w == "--":
+            return any(x.startswith("-") for x in words[k + 1:])
+        if re.fullmatch(r"-[A-Za-z]+", w) and w[-1] in takes + "ef" and not any(c in takes + "ef" for c in w[1:-1]) and words[k + 1].startswith("-"):
+            return True
+    return False
+
+
 def _search(words, targets, cwd=None, seconds=None):
     """The files among or below these targets in which this grep or rg finds a line, or None when that cannot be tried. It runs the search itself, for names only."""
     head = os.path.basename(words[0])
@@ -568,8 +589,10 @@ def _search(words, targets, cwd=None, seconds=None):
         return None
     if any(re.match(r"-[A-Za-z]*f", w) for w in args):
         return None                     # -f words.txt: a file it reads its patterns from, which is not one it searches
-    if any(args.count(w) > 1 for w in _grep_words(words)[0][1:]):
+    if any(args.count(w) > 1 for w in _grep_words(words)[0][1:]) or _dash_word_is_a_value(words):
         return None
+    if any(w == "--files-without-match" or head != "rg" and re.fullmatch(r"-[A-Za-z]*L[A-Za-z]*", w) for w in args):
+        return None                     # the files it does NOT find a line in
     if head != "rg":                    # -s would hide which files it could not open
         args = [w for w in (re.sub(r"^(-[^-ABCmdDe]*?)s", r"\1", w) for w in args) if w != "-"]
     args = [w for w in args if w != "--no-messages"]
@@ -620,15 +643,15 @@ def _opened(reader, files, total, cwd, cut):
     return files
 
 
-ONE_EACH = re.compile(r"-(?:[0rtpx]*(?:[nL]1|I.*|i.*|l1?))|--(?:max-args=1|max-lines(?:=1)?|replace(?:=.*)?)")
+IN_GROUPS = re.compile(r"-[0rtpxo]*[nLlIis].*|--(?:max-args|max-lines|max-chars|replace)(?:=.*)?")
 
 
-def _one_each(words):
-    """This xargs starts its command once for every name: -n1, -n 1, -L 1, -I{}. parallel always does."""
+def _in_groups(words):
+    """This xargs may start its command for one name alone: -n1, -I{}, and -n 50, whose last group may be one. parallel always does."""
     if os.path.basename(words[0]) == "parallel":
         return True
     options = words[:len(words) - len(_after_xargs(words))]
-    return any(ONE_EACH.fullmatch(w) for w in options) or any(re.fullmatch(r"-[0rtpx]*[nL]|--max-args|--max-lines", a) and b == "1" for a, b in zip(options, options[1:]))
+    return any(IN_GROUPS.fullmatch(w) for w in options[1:])
 
 
 def _after_xargs(words):
@@ -667,21 +690,37 @@ def _find_lists(words, cwd, ledger):
         try:
             if any(re.search(r"\$[A-Za-z_{(]|`", w) for w in test):
                 raise OSError
-            got = subprocess.run(test, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS).stdout
+            got = subprocess.run(test, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=MOST_SECONDS, env=dict(os.environ, LC_ALL="C"))
         except (OSError, ValueError, subprocess.SubprocessError):
             files = files + [UNSEEN]
             continue
-        names = [os.path.normpath(os.path.join(here, os.fsdecode(n))) for n in got.split(b"\0") if n]
+        names = [os.path.normpath(os.path.join(here, os.fsdecode(n))) for n in got.stdout.split(b"\0") if n]
         opens.append(len(names))
+        files += [UNSEEN] if b"Permission denied" in got.stderr else []       # sudo find can
         files += [n for n in names if _is_settings(n, ledger) and not os.path.isdir(n)]
     return readers, files, _fewest(opens)
 
 
-def _names_in(folder):
+def _names_in(folder, hidden):
     try:
-        return len(os.listdir(folder))
+        return sum(1 for n in os.listdir(folder) if hidden or not n.startswith("."))
     except OSError:
         return 0
+
+
+def _names_printed(words, cwd):
+    """How many names git ls-files or rg --files prints: it is run to count them. 1 when that cannot be told, as one file alone is read without its name."""
+    head, rest = os.path.basename(words[0]), words[3:] if words[1:2] == ["-C"] else words[1:]
+    plain = r"-[a-zA-Z.]+|--(?:files|hidden|no-ignore|cached|others|modified|exclude-standard|glob=.*)"
+    if any(re.search(r"[$`\x01]", w) for w in words) or not (head == "git" and rest[:1] == ["ls-files"] or head == "rg" and "--files" in rest) or any(w.startswith("-") and not re.fullmatch(plain, w) for w in rest):
+        return 1                        # it runs before anyone allowed the command, so nothing but a list is run: no fd -x, no rg --pre
+    words, counts = [head] + words[1:], []
+    for here in cwd if isinstance(cwd, tuple) else (cwd,):
+        try:
+            counts.append(len(subprocess.run(words, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS).stdout.splitlines()) if here != UNKNOWN else 1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 1
+    return min(counts, default=1)
 
 
 def _listed(words, cwd, ledger, given):
@@ -698,7 +737,8 @@ def _listed(words, cwd, ledger, given):
             hits.append(names)
         else:
             if hits:                    # it ran: these are the names it prints
-                return [n for names in hits for n in names if _is_settings(n, ledger)], _fewest(len(names) for names in hits)
+                shut = [UNSEEN] if any(os.path.isdir(n) or not os.access(n, os.R_OK) for names in hits for n in names) else []
+                return shut + [n for names in hits for n in names if _is_settings(n, ledger)], _fewest(len(names) for names in hits)
         found, total = _on_disk(kept, cwd, ledger, given)
         if _recursive(head, words):
             found += [f for w in kept or ["."] for at in _places(w, cwd)[0] if os.path.isdir(at) for f in _below(at, ledger)]
@@ -717,7 +757,7 @@ def _listed(words, cwd, ledger, given):
             below = [f for at in tops for f in _below(at, ledger, deep, hidden, (), follow)]
             asked = [w for w in plain[plain.index("ls-files") + 1:]] if "ls-files" in plain else []
             found += [f for f in below if not asked or f == UNSEEN or any(fnmatch.fnmatchcase(f, at.rstrip("/") + end) for w in asked for at in _places(w, cwd)[0] for end in ("", "/*"))]
-            total += _fewest([_names_in(at) for at in tops])
+            total = total + _fewest([_names_in(at, hidden) for at in tops]) if head == "ls" and not deep else _names_printed(words, cwd)
         return found, total
     return [], 0
 
@@ -786,7 +826,7 @@ def _unnamed(segs, k, here, ledger):
             files, total = _listed(words, here, ledger, given)
             rest = segs[segs.index(s) + 1:]
             reader = _after_xargs(does) if name in ("xargs", "parallel") else [":"] if _all_quiet(rest) else None
-            out += _opened(reader, files, 1 if name in ("xargs", "parallel") and _one_each(does) else total, at, cut)
+            out += _opened(reader, files, 1 if name in ("xargs", "parallel") and _in_groups(does) else total, at, cut)
             break
     if head == "find":
         if any(w in ("-exec", "-execdir", "-ok", "-okdir") for w in words):
@@ -897,6 +937,88 @@ def _opens_names(seg):
     return not sure or head not in FILTERS or head in ("sed", "awk") and bool(OPENS_NAMES.search(seg.text)) or "$(" in seg.text or "`" in seg.text
 
 
+OPENS_MORE = re.compile(r"\b(?:xargs|parallel|read|mapfile|readarray)\b|-exec|-ok|[$`*?\[{]")
+MOST_FILES, MOST_TEXT = 200, 1_000_000
+
+
+def secret_values(command, cwd=None):
+    """The passwords, keys and tokens that stand beside their names in the files this command can open. Whatever then cuts the name off
+    (awk, a variable, a loop, xargs), the filter knows the value itself: [(value, "file-secret")]."""
+    global _EVERY, MOST_SECONDS
+    import secret_scrubber as ss
+    segs, sure = _parse(command)
+    folders = _folders(segs, cwd) if sure else [(cwd or os.getcwd(),)] * len(segs)
+    every = tuple(dict.fromkeys(f for one in folders for f in one)) or (cwd or os.getcwd(),)
+    given, paths = _given_names(segs), []
+    for word in dict.fromkeys(re.split(r"[\s'\"<>=:;|&(),]+", command)):
+        word = re.sub(r"\$\{?(\w+)\}?", lambda m: given.get(m.group(1), m.group(0)), word)
+        if word and len(word) < 1000 and not word.startswith("-") and not NO_SETTINGS.fullmatch(os.path.basename(word)):
+            paths += _places(word, every)[0]
+    if sure and OPENS_MORE.search(command):
+        was = MOST_SECONDS
+        _EVERY, MOST_SECONDS = True, 1.0
+        try:
+            for k, here in enumerate(folders):
+                paths += _unnamed(segs, k, here, ())
+            paths += _substituted(command, segs, folders, ())
+        finally:
+            _EVERY, MOST_SECONDS = False, was
+    out, end, files = set(), time.time() + MOST_SECONDS, 0
+    for path in dict.fromkeys(paths):
+        if time.time() > end or files >= MOST_FILES:
+            break
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > MOST_TEXT:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except (OSError, ValueError):
+            continue
+        files += 1
+        if "\0" not in text:
+            out |= _beside_names(ss, text)
+    return [(v, "file-secret") for v in sorted(out, key=lambda v: -len(v))]
+
+
+def _beside_names(ss, text):
+    """The values that the scrubber masks in this text."""
+    clean, out = ss.scrub_text(text, 2)[0], set()
+    was, now = text.split("\n"), clean.split("\n")
+    if len(was) != len(now):            # a private key became one mark
+        left = set(now)
+        return {x.strip() for x in was if x not in left and len(x.strip()) >= 16}
+    for a, b in zip(was, now):
+        if a != b:
+            m = re.fullmatch("(.*?)".join(re.escape(x) for x in re.split(r"<redacted:[^<>]*>", b)), a, re.S)
+            out |= {v.strip("\"'`,; ") for v in (m.groups() if m else ())}
+    return {v for v in out if len(v) >= 6 and "<redacted:" not in v}
+
+
+HISTORY = re.compile(r"\bgit\b[^|;&\n]*\s(?:diff|show|log|stash)\b")
+EXAMPLE = re.compile(r"(?i)example|sample|template|dist\b")
+
+
+def _history(seg, cwd, ledger):
+    """A git diff, show or log -p whose changes are to a settings file, though the line does not name one."""
+    words, sure = _split(seg.text)
+    rest = words[3:] if words[1:2] == ["-C"] else words[1:]
+    if not sure or not rest or os.path.basename(words[0]) != "git" or any(re.search(r"[$`]", w) for w in words):
+        return False
+    sub = rest[0]
+    if sub not in ("diff", "show", "log", "stash") or sub in ("log", "stash") and not any(re.match(r"-(?:p|u|U\d|G|S|L)|--patch", w) for w in rest):
+        return False
+    keep = [w for w in rest[1:] if not w.startswith("-") or w in ("--", "--cached", "--staged", "--all") or re.match(r"-(?:\d|n)|--(?:since|until|author)=", w)]
+    for here in cwd if isinstance(cwd, tuple) else (cwd or os.getcwd(),):
+        try:
+            got = subprocess.run(["git", "-c", "core.fsmonitor=false"] + words[1:3] * (words[1] == "-C") + [sub] + ["--name-only", "--no-ext-diff"] + ["--format="] * (sub != "diff") + keep, cwd=None if here == UNKNOWN else here, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return True
+        if any(_is_settings(n, ledger) and not EXAMPLE.search(os.path.basename(n)) for n in os.fsdecode(got.stdout).split("\n")):
+            return True
+    return False
+
+
 def command_mode(command, cwd=None):
     """How the output of this shell command must be shown."""
     ledger = _ledger()
@@ -924,6 +1046,8 @@ def command_mode(command, cwd=None):
                 modes += [_reads_settings(f, [f], here, ledger) for f in _unnamed(segs, k, here, ledger)]
         if "full" not in modes:
             modes += [_reads_settings(f, [f], None, ledger) for f in _substituted(command, segs, folders, ledger)]
+        if "full" not in modes and HISTORY.search(command) and SLICES.search(command) and any(_history(s, f, ledger) for s, f in zip(segs, folders)):
+            modes.append("full")
     if "full" in modes:
         return "strict" if SLICES.search(command) else "full"
     return "env" if "env" in modes else None
