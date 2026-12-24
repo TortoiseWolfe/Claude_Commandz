@@ -133,4 +133,4 @@ done
 ```
 
 Then review `git status`, drop intentionally-excluded files (see below), and commit.
-
+# runner_restart.sh and runner_restart_task.py (added 23 Dec 2026, authored here; workspace#310: the tower's runner-only restart: runner_restart.sh starts the Harmonic Egg runner when its listener is down and leaves a live one alone, never re-registers, never touches Forgejo or co-op jobs; --restart is the by-hand proof step and refuses while a Harmonic Egg run is in progress or queued or the runner is busy; runner_restart_task.py registers \AFA\RunnerRestart (sign-in and every 15 minutes, no password) without re-enabling \AFA\TowerKeeper) tests in tests/test_runner_restart_task.py. Edit the repo copy, then install: cp global/.claude/scripts/runner_restart.sh global/.claude/scripts/runner_restart_task.py ~/.claude/scripts/ and register with python3 ~/.claude/scripts/runner_restart_task.py install
