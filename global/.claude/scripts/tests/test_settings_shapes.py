@@ -324,6 +324,7 @@ THIRD_REVIEW = {
     "a setting named stdin": "{P}_stdin={V}",
     "mysql, far apart": "mysql " + "-hx " * 300 + "-p{V} db",
     "redis, far apart": "redis-cli " + "-hx " * 300 + "-a {V}",
+    "mysql, a path that says mysql": "mysql --defaults-extra-file=/etc/mysql/my.cnf -S /var/lib/mysql/x.sock -u bob -p{V} db",
     "docker login, far apart": "docker login " + "-hx " * 300 + "-p {V}",
     "{C}, far apart": "{C} " + "-Hxxx " * 100 + "-u bob:{V}",
     "php arrow, value below": "'{P}' =>\n  '{V}',",
@@ -368,7 +369,8 @@ class ThirdReview(unittest.TestCase):
             self.assertNotIn(v, self.stream([self.fill(text, v)]), text)
 
     def test_a_line_that_comes_in_two_pieces(self):
-        for parts in (["{P}=", "{V}\n"], ["DB_PASS", "WORD={V}\n"], ["'{P}' => '", "{V}',\n"], ["{P}:", "\n", "  {V}\n"]):
+        for parts in (["{P}=", "{V}\n"], ["DB_PASS", "WORD={V}\n"], ["'{P}' => '", "{V}',\n"], ["{P}:", "\n", "  {V}\n"],
+                      ["{P}:\n", "  ", "{V}\n"], ["option_name: {M}\n", "option_", "value: ", "{V}\n"], ["{C} -s \\\n", "  -u ", "bob:", "{V}\n"]):
             v = made_up()
             self.assertNotIn(v, self.stream([self.fill(p, v) for p in parts], flush=True), parts)
 
@@ -383,6 +385,21 @@ class ThirdReview(unittest.TestCase):
         out = self.stream(["-----BEG", "IN " + kind + "\n" + v + "\n", "-----END " + kind + "\nafter\n"], flush=True)
         self.assertNotIn(v, out)
         self.assertIn("after", out)
+
+    def test_a_second_key_on_the_line_of_a_whole_one(self):
+        v, kind = made_up(), "RSA PRIV" + "ATE KEY-----"
+        whole = "-----BEGIN " + kind + "abc-----END " + kind
+        for parts in ([whole + " ", "-----BEGIN " + kind + "\n", v + "\n"], [whole + " -----BEGIN " + kind + "\n" + v + "\n"],
+                      ["-----BEGIN " + kind + "\nabc\n-----END " + kind + " -----BEGIN " + kind + "\n" + v + "\n"]):
+            for flush in (False, True):
+                self.assertNotIn(v, self.stream(parts, flush), parts)
+
+    def test_ordinary_text_is_the_same_however_it_is_cut(self):
+        text = ORDINARY + "password:\n  type: string\ntoken count: 5\n\n  key words here\\\n more\r\nend"
+        for _ in range(40):
+            cuts = sorted(secrets.randbelow(len(text)) for _ in range(12))
+            parts = [text[a:b] for a, b in zip([0] + cuts, cuts + [len(text)])]
+            self.assertEqual(self.stream(parts), text)
 
     def test_ordinary_lines_come_through_the_stream_unchanged(self):
         text = ORDINARY + "password:\n  type: string\npassword:\n  - one1\ntoken count: 5\nnext line\n- name: DB_PASSWORD\n  valueFrom: x\n"
@@ -411,6 +428,104 @@ class ThirdReview(unittest.TestCase):
             start = time.monotonic()
             ss.scrub_text(text, 2, [])
             self.assertLess(time.monotonic() - start, 5, text[:20])
+
+
+# {V} is the value of the shape, then a second setting on the same line: masking the first must not hide the second one's name.
+SWALLOW = ["sshpass -p {V},{T}: {W}", "sshpass -p{V};{P}: {W}", "mysql -u root -p{V},{T}: {W}", "mysql -u root -p{V};{T}: {W}", "login -p {V}){T}: {W}",
+           "redis-cli -a {V},{T}: {W}", "{C} -u bob:{V},{T}: {W}", "mysql -pfoo{V}&&echo,{P}: {W}", "--{P} {V},{T}: {W}", "--{P} {V},{T} = {W}",
+           'requirepass\t{V} && x, user_{P}: "{W}"', 'smtp_{P}\t{V} x user_{P}="{W}"', "smtp_{P},{V},user_{P}='{W}'", 'smtp_{P} | {V} x user_{P}="{W}"',
+           "sshpass -p {V},--{P} {W}", "docker login -u bob -p {V};{P} = {W}"]
+# Shapes the blind review of 55ce9c74 still saw, and what turned up beside them.
+FOURTH_REVIEW = {
+    "a comment between": "  {P}:\n    # the mail login\n    {V}",
+    "a blank line between": "  {P}:\n\n    {V}",
+    "a block's second line": "  {P}: |\n    first line\n    {V}",
+    "a block, numbered lines": "9-  {P}: |\n10-    first line\n11-    {V}",
+    "a list": "{P}s:\n  - {V}",
+    "a list's second item": "{P}s:\n- one\n- {V}",
+    "a dash in the value": "{P}:\n  {V}-ab",
+    "a colon in the value, in a block": "{P}: |\n  {V}:ab",
+    "or else": 'const {P} = process.env.X || "{V}";',
+    "or else, python": "{P} = os.environ.get('X') or '{V}'",
+    "chpasswd": "echo 'root:{V}' | chpasswd",
+    "chpasswd, sudo": "echo root:{V} | sudo chpasswd",
+    "htpasswd": "htpasswd -b f admin {V}",
+    "htpasswd, no file": "htpasswd -nbB admin {V}",
+    "named tag, value below": '<entry key="{P}">\n  {V}\n</entry>',
+    "brackets": '{P} = (\n    "{V}"\n)',
+    "inside a log line": "auth failed {P}={V} user=bob",
+    "mysql over two lines": "mysql -u root \\\n  -p{V} db",
+    "redis over two lines": "redis-cli -h x \\\n  -a {V} ping",
+    "login over three lines": "docker login \\\n  -u bob \\\n  -p {V} registry.example",
+    "flag over two lines": "tool --{P} \\\n  {V}",
+}
+
+
+class FourthReview(ThirdReview):
+    """The same tools as above, on the findings of the fourth reading."""
+
+    def value(self):
+        return "".join(secrets.choice(ALNUM) for _ in range(13)) + "7"
+
+    def test_every_shape_in_whole_text(self):
+        for name, line in FOURTH_REVIEW.items():
+            for _ in range(20):
+                v = self.value()
+                self.assertNotIn(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
+
+    def test_every_shape_line_by_line(self):
+        for name, line in FOURTH_REVIEW.items():
+            for _ in range(5):
+                v = self.value()
+                out = self.stream([self.fill(line, v) + "\n"])
+                self.assertNotIn(v, out, name)
+                self.assertEqual(out.count("\n"), line.count("\n") + 1, name)
+
+    def test_a_masked_value_does_not_hide_the_name_of_the_next_one(self):
+        for line in SWALLOW:
+            for _ in range(20):
+                v, w = self.value(), self.value()
+                text = self.fill(line, v).replace("{T}", "tok" + "en").replace("{W}", w)
+                for out in (ss.scrub_text(text, 2, [])[0], self.stream([text + "\n"])):
+                    self.assertNotIn(v, out, line)
+                    self.assertNotIn(w, out, line)
+
+    def test_a_second_setting_after_every_shape(self):
+        for name, shape in list(SHAPES.items()) + list(THIRD_REVIEW.items()) + list(FOURTH_REVIEW.items()):
+            for sep in (" ", ", ", "; ", "\n"):
+                v, w = self.value(), self.value()
+                first = self.fill(shape.replace("%%", "%").replace("%s", "{V}"), v)
+                out = ss.scrub_text(first + sep + self.fill('smtp_{P}="{V}"', w), 2, [])[0]
+                self.assertNotIn(w, out, (name, sep))
+
+    def test_text_that_stays(self):
+        for text in ('<input name="{P}" />\n\'{P}\' => env(\'X1\'),', '<input name="{P}">\nword1two', "{P}s:\n  - name: x1\n", "{P}:\n\nfile2go is next",
+                     "{P}: |\nfile2go is next", "f({P}=confirmPassword)", "const {P} = a || b;", "echo hello | chpasswd", "mysql -u root \\\n  -p db"):
+            text = self.fill(text, "")
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+            self.assertEqual(self.stream([text]), text)
+
+    def test_a_quiet_moment_inside_a_letter(self):
+        raw = "caf\u00e9 ol\u00e9 \u20ac5 \U0001f600 done\n".encode()
+        for i in range(1, len(raw)):
+            lf = ss.LineFilter(2)
+            lf.needles = []
+            self.assertEqual(lf.feed(raw[:i]) + lf.flush_partial() + lf.feed(raw[i:]) + lf.finish(), raw)
+
+    def test_the_line_filter_stays_fast(self):
+        p = "password"
+        for line in ("key \\\n", "pass \\\n", "  --" + p + " x \\\n", "curl \\\n", p + ":\n", p + ": |\n", "  " + p + ":\n    # x\n", "<" + p + ">\n", "- " + p + "\n"):
+            lf = ss.LineFilter(2)
+            lf.needles = []
+            start = time.monotonic()
+            lf.feed((line * (20000 // len(line))).encode())
+            lf.finish()
+            self.assertLess(time.monotonic() - start, 5, line)
+        for text in (p + ": |\n" + "    x\n" * 20000, (p + ":\n\n") * 10000, (p + " = a || ") * 8000, (p + ":\n- a\n") * 8000):
+            start = time.monotonic()
+            ss.scrub_text(text, 2, [])
+            self.assertLess(time.monotonic() - start, 5, text[:20])
+
 
 if __name__ == "__main__":
     unittest.main()

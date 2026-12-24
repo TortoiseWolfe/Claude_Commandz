@@ -665,8 +665,11 @@ QUOTED_SHAPES = [
     re.compile(r"\[\s*(?P<nq>(?:" + _Q + r")?)" + _NAME + r"(?P=nq)\s*\]\s*=(?![=>])\s*" + _QVAL),                        # $a['name'] = 'v'
     re.compile(_QNAME + r"\s*(?:=>|,)\s*(?:getenv|env|\$_ENV|\$_SERVER)\b[^\n;]{0,120}?(?:\?:|\?\?)\s*" + _QVAL),              # 'name' => getenv('N') ?: 'v'
     re.compile(r"\$(?:[A-Za-z_]\w*->)?" + _NAME + r"\s*=(?![=>])\s*(?:getenv\b[^\n;]{0,120}?(?:\?:|\?\?)\s*)?" + _QVAL),                                             # $name = 'v'
+    re.compile(r"(?<![\w$.-])" + _NAME + r"[ \t]*=[ \t]*(?:\(|\\)[ \t]*\r?\n" + _LEAD + _QVAL),                              # p = (  then "v" on the next line
     re.compile(r"\b(?:key|name|id|property)=(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)[^<>\n]{0,200}?\bvalue=" + _QVAL),     # key="N" value="v"
 ]
+OR_ELSE = re.compile(r"(?:\|\||\?\?|\?:|\bor\b)[ \t]*" + _QVAL)                      # password = env.X || "v"
+NAME_BEFORE = re.compile(r"(?<![\w$.-])" + _NAME + r"[ \t]*(?::=|[:=])(?![=>])[^;]*$")
 VALUE_THEN_KEY = re.compile(r"\bvalue=" + _QVAL + r"(?P=vq)[^<>\n]{0,200}?\b(?:key|name|id|property)=(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)")
 QUOTED_PAIR = re.compile(r"(?P<nq>" + _Q + r")(?P<dash>-{0,2})" + _NAME + r"(?P=nq)[ \t]*,\s*" + _QVAL)      # "name", "v"   ["--password", "v"]
 _GT = r"(?<!=)>"          # the end of a tag, not the arrow in onChange={e => ...}
@@ -678,12 +681,78 @@ XML_SIBLING = re.compile(r"<(?:name|key)>\s*" + _NAME + r"\s*</(?:name|key)>(?:\
 _ITEM = r"^" + _LEAD + r"(?:-[ \t]+)?[\"']?(?:\w{0,20}_|config)?"
 ROW_BY_ROW = re.compile(_ITEM + r"(?:name|key)[\"']?:[ \t]*(?P<nq>[\"']?)" + _NAME + r"(?P=nq)[ \t]{0,40}\r?\n" + _ITEM[1:] +
                         r"value[\"']?:[ \t]*(?P<val>\S[^\n]*)", re.M | re.I)
-# password: |   or   password:   with the value on the next line; not when that line is a "key: x" or a "- x" of its own
-NEXT_LINE = re.compile(r"^" + _LEAD + r"(?:-[ \t]+)?(?P<nq>[\"']?)" + _NAME + r"(?P=nq):[ \t]{0,40}(?:[|>][+-]?\d?[ \t]{0,40})?\r?\n" + _LEAD +
-                       r"(?!-[ \t]|[\w.\"'-]{1,80}:(?:\s|$))(?P<val>\S[^\n]*)", re.M)
+# password: |   or   password:   with the value below it, past blank lines and comments. After | or > every deeper line is value.
+NAME_ALONE = re.compile(r"^(?P<lead>" + _LEAD + r")(?:-[ \t]+)?(?P<nq>[\"']?)" + _NAME + r"(?P=nq):[ \t]{0,40}(?P<block>[|>][+-]?\d?[+-]?[ \t]{0,40})?(?:[ \t]#[^\n]*)?\r?$", re.M)
+LINE_LEAD = re.compile(r"^" + _LEAD)
+NOT_A_VALUE = re.compile(r"[\w.\"'-]{1,80}:(?:\s|$)")                    # a "key: x" of its own
+LIST_ITEM = re.compile(r"-[ \t]+")                                      # passwords:  then  - v  on each line
+
+
+def _line_parts(line, like):
+    """(where the text starts, how deep it is indented). A grep or cat -n prefix counts only when it looks like the one on the name's
+    own line (like), so the first half of a value such as Zz9-abc is never taken for a file name."""
+    lead = LINE_LEAD.match(line).group(0)
+    prefix = lead.rstrip(" ")
+    if not prefix.strip() or re.sub(r"\d+", "0", prefix).replace(":", "-").strip() != like:
+        return len(line) - len(line.lstrip()), len(line) - len(line.lstrip())
+    return len(lead), len(lead) - len(prefix)
+
+
+def _below_names(text, judge):
+    """judge(name, value) for each line that holds the value of a NAME: on a line above it; the lines it says yes to are masked."""
+    out, done, pos = [], 0, 0
+    while True:
+        m = NAME_ALONE.search(text, pos)
+        if not m:
+            break
+        lead, at, gap, items = m.group("lead"), m.end() + 1, False, False
+        prefix = lead.rstrip(" ")
+        like, depth = re.sub(r"\d+", "0", prefix).replace(":", "-").strip(), len(lead) - len(prefix)
+        pos = m.end()
+        while at < len(text):
+            stop = text.find("\n", at)
+            stop = len(text) if stop < 0 else stop
+            line = text[at:stop]
+            start, deep = _line_parts(line, like)
+            v = line[start:].rstrip()
+            item = LIST_ITEM.match(v) if not m.group("block") else None
+            if v and (deep < depth or deep == depth and not item) and (m.group("block") or gap or items):
+                break
+            if items and v and not item:
+                break
+            if item:
+                items, start, v = True, start + item.end(), v[item.end():]
+            if v and (m.group("block") or not v.startswith("#")):
+                if m.group("block") or not NOT_A_VALUE.match(v):
+                    new = judge(m.group("name").rsplit(":", 1)[-1], v)
+                    if new is not None:
+                        out += [text[done:at + start], new]
+                        done = at + start + len(v)
+                    pos = max(pos, min(stop, len(text)))
+                if not m.group("block") and not items:
+                    break
+            gap = True
+            at = stop + 1
+    return "".join(out) + text[done:] if out else text
+
+
+def _still_open(text, last):
+    """last, a whole line, comes after the lines in text: can the line after it still hold the value of a NAME: in text?"""
+    m = NAME_ALONE.search(text)
+    if not m:
+        return False
+    lead = m.group("lead")
+    prefix = lead.rstrip(" ")
+    start, deep = _line_parts(last, re.sub(r"\d+", "0", prefix).replace(":", "-").strip())
+    v = last[start:].strip()
+    return not v or (deep > len(lead) - len(prefix) if m.group("block") else v.startswith("#") or bool(LIST_ITEM.match(v)))
+
+
 # rows inside a JSON string, where a line end and a tab are written \n and \t
 ESCAPED_ROW = re.compile(r"(?:\\[nrt]|(?<=[\"']))" + _NAME + r"(?:\\t|[ ]?\|[ ]?|,)(?P<val>(?:(?!\\[nrt])[^\s\"'|,]){3,4000})(?=\\[nrt\"]|[\"'|,\s]|$)")
 XML_OWN_LINE = re.compile(r"<(?!redacted:)" + _NAME + r"(?:\s[^<>\n]{0,400})?" + _GT + r"[ \t]*\r?\n" + _LEAD + r"(?P<val>[^\s<][^<\n]{2,4000})\r?\n" + _LEAD + r"</")
+XML_NAMED_OWN_LINE = re.compile(r"<(?!input\b|meta\b|param\b)\w[^<>\n]{0,200}?\b(?:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}(?<!/)" + _GT + r"[ \t]*\r?\n" + _LEAD +
+                                r"(?P<val>[^\s<][^<\n]{2,4000})\r?\n" + _LEAD + r"</")
 _ROW_LEAD = r"(?:^" + _LEAD + r"|[|,\t][ ]*)(?P<nq>[\"'`]?)" + _NAME + r"(?P=nq)"
 ROWS = [
     re.compile(_ROW_LEAD + r"[ ]*\|[ ]*(?P<vq>[\"']?)(?P<val>[^|\s](?:[^|\n]{0,4000}?[^|\s])?)(?P=vq)(?=\s*(?:\||$))", re.M),
@@ -692,21 +761,26 @@ ROWS = [
     re.compile(_ROW_LEAD + r"\t+[ ]*(?P<vq>[\"']?)(?P<val>[^\s\"'][^\t\n\"']{0,4000})(?P=vq)(?=\s|$)", re.M),
     re.compile(r"^" + _LEAD + r"(?:[\w-]+[ ]+)?(?P<nq>)" + _NAME + r"[ ]+(?P<vq>[\"']?)(?P<val>[^\s\"']{8,})(?P=vq);?[^\S\n]*$", re.M),   # requirepass v
 ]
+_GAP = r"(?:[^\n|;]|(?<=\\)\n|(?<=\\\r)\n)"          # inside one command: a line that ends in a backslash goes on
+_SP = r"(?:[ \t]|\\\r?\n)"
 _ARG = r"(?P<val>'[^'\n]*(?:'|$)|\"(?:[^\"\\\n]|\\.)*(?:\"|$)|(?:\\.|[^\s'\"\\])+)"
 CLI_VALUES = [
-    re.compile(r"\b(?:mysql|mariadb)[\w.-]{0,60}[\"']?[\s,](?:(?!\b(?:mysql|mariadb))[^\n|;]){0,4000}?(?<=[\s\"'])-p" + _ARG, re.M),
-    re.compile(r"\bsshpass[\s\"',\\]+-p(?:" + _Q + r"\s*,\s*|[ \t]*)" + _ARG, re.M),
-    re.compile(r"\bredis-cli\b(?:(?!\bredis-cli\b)[^\n|;]){0,4000}?[\s\"']-a(?:" + _Q + r"\s*,\s*|[ \t]+)" + _ARG, re.M),
-    re.compile(r"\blogin\b(?:(?!\blogin\b)[^\n|;]){0,4000}?[\s\"']-p(?:" + _Q + r"\s*,\s*|[ \t]+)" + _ARG, re.M),
-    re.compile(r"\bcurl\b(?:(?!\bcurl\b)(?:[^\n|;]|(?<=\\)\n)){0,4000}?\s(?:-u|--user)[ \t=]*(?P<cq>[\"'])(?:(?!(?P=cq))[^\n:]){1,200}:(?P<val>(?:(?!(?P=cq))[^\n])+)"),
-    re.compile(r"\bcurl\b(?:(?!\bcurl\b)(?:[^\n|;]|(?<=\\)\n)){0,4000}?\s(?:-u|--user)[ \t=]*[^\s:\"']{1,200}:" + _ARG, re.M),
+    re.compile(r"\b(?:mysql|mariadb)[\w.-]{0,60}[\"']?[\s,](?:(?!\b(?:mysql|mariadb)[\w.-]{0,60}[\"']?[\s,])" + _GAP + r"){0,4000}?(?<=[\s\"'])-p" + _ARG, re.M),
+    re.compile(r"\bsshpass[\s\"',\\]+-p(?:" + _Q + r"\s*,\s*|" + _SP + r"*)" + _ARG, re.M),
+    re.compile(r"\bredis-cli\b(?:(?!\bredis-cli\b)" + _GAP + r"){0,4000}?[\s\"']-a(?:" + _Q + r"\s*,\s*|" + _SP + r"+)" + _ARG, re.M),
+    re.compile(r"\blogin\b(?:(?!\blogin\b)" + _GAP + r"){0,4000}?[\s\"']-p(?:" + _Q + r"\s*,\s*|" + _SP + r"+)" + _ARG, re.M),
+    re.compile(r"\bcurl\b(?:(?!\bcurl\b)" + _GAP + r"){0,4000}?\s(?:-u|--user)(?:=|" + _SP + r")*(?P<cq>[\"'])(?:(?!(?P=cq))[^\n:]){1,200}:(?P<val>(?:(?!(?P=cq))[^\n])+)"),
+    re.compile(r"\bcurl\b(?:(?!\bcurl\b)" + _GAP + r"){0,4000}?\s(?:-u|--user)(?:=|" + _SP + r")*[^\s:\"']{1,200}:" + _ARG, re.M),
     re.compile(r"(?:^" + _LEAD + r"|\b(?i:config[ \t]+set)[ \t]+)(?i:requirepass|masterauth)[ \t]+" + _ARG + r"(?=[^\S\n]*$)", re.M),   # redis.conf
     re.compile(r"\blogin[ \t]+\S+[ \t]+password[ \t]+" + _ARG, re.M),                                   # .netrc
     re.compile(r"^" + _LEAD + r"[^:\s/]{1,200}:(?:5432|5433|6432|3306|\*):[^:\s]{1,100}:[^:\s]{1,100}:(?P<val>\S(?:[^\n]*\S)?)", re.M),   # .pgpass
     re.compile(r"\b(?i:identified(?:\s+with\s+\S+)?\s+(?:by|as)(?:\s+password)?|password)\s+(?P<val>'(?![ ][+.])(?:[^'\n]|'')*'?)"),   # SQL
+    re.compile(r"\becho\b[ \t]+(?:-\w+[ \t]+)?(?P<cq>[\"']?)[\w.$-]{1,64}:(?P<val>[^\n|\"']{3,400}?)(?P=cq)[ \t]*\|[ \t]*(?:sudo[ \t]+)?chpasswd\b"),
+    re.compile(r"\bhtpasswd[ \t]+(?=(?:-\w+[ \t]+)*-\w*b)(?:-\w+[ \t]+)*(?:(?<!n )(?<!n[a-zA-Z] )(?<!n[a-zA-Z]{2} )[^\s-]\S*[ \t]+)?[^\s-]\S*[ \t]+" + _ARG),
     re.compile(r"\b(?i:set\s+password)\b[^\n;'=]{0,200}(?:'[^'\n]*'[^\n;'=]{0,80}){0,4}=\s*(?i:password\s*\(\s*)?(?P<val>'(?:[^'\n]|'')*'?)"),   # SET PASSWORD = 'v'
 ]
-FLAG_SPACE = re.compile(r"(?<![^\s\"'(])--?" + _NAME + r"[ \t]+(?P<val>'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"-][^\s'\"]*)")
+COMMAND_WORD = re.compile(r"\b(?:mysql|mariadb|sshpass|redis-cli|login|curl|htpasswd)")
+FLAG_SPACE = re.compile(r"(?<![^\s\"'(,;)&|])--?" + _NAME + r"" + _SP + r"+(?P<val>'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"-][^\s'\"]*)")
 REFERENCE = re.compile(r"^(?:\$\{[^}]*\}|\$\(.*|\$[A-Za-z_]\w*|\$[\d@*#?!$]|%[sdr]|%\(\w+\)s|%\w+%|<[^<>]*>|\{\{.*|\{\w*\}|@[\w./-]+)$")
 
 
@@ -745,6 +819,20 @@ def _dataish(v, name=""):
     return _jumbled(v, name) or _mixed_up(v) or len(v) >= 6 and bool(HAS_DIGIT.search(v) or re.search(r"[^\w.\-/:`]", v))
 
 
+NEXT_NAME = re.compile(r"(?:^|(?<=[^\w.$-]))-{0,2}(?P<name>[A-Za-z_][\w.-]{0,80})[ \t]*(?P<sep>(?:[:=]>?)?)[ \t]*$")
+
+
+def _next_name(raw, after):
+    """How many characters at the end of an unquoted value are the name of the next setting (V,token: then its own value). They stay,
+    so the rules that come later still see that name and mask what follows it."""
+    m = NEXT_NAME.search(raw)
+    if not m or not m.start() or not secret_name(m.group("name"))[0]:
+        return 0
+    if not m.group("sep") and not re.match(r"\s*[:=\"']|\s+\S", after):
+        return 0
+    return len(raw) - m.start() + (raw[m.start() - 1] in ",;)&|")
+
+
 def _settings_shapes(text):
     """The shapes of settings files, database rows and command lines. (new text, count)"""
     if not NAME_HINT.search(text):
@@ -756,6 +844,8 @@ def _settings_shapes(text):
         n += 1
         s, a, b = m.group(0), m.start("val") - m.start(), m.end("val") - m.start()
         raw = m.group("val")
+        if raw[:1] not in "\"'":
+            b -= _next_name(raw, m.string[m.end("val"):m.end("val") + 8])
         if raw[:1] in "\"'" and len(raw) >= 2 and "vq" not in m.re.groupindex:
             return s[:a] + raw[0] + _mask(label) + (raw[0] if raw[-1] == raw[0] else "") + s[b:]
         return s[:a] + _mask(label) + s[b:]
@@ -768,6 +858,12 @@ def _settings_shapes(text):
         nm = name_of(m)
         written = not m.group("vq").endswith('"')          # PHP fills in "$name", never '$name'
         return cut(m, "field " + nm) if _shape_value(nm, m.group("val"), True, written) else m.group(0)
+
+    def or_else(m):
+        s, a = m.string, m.start()
+        named = NAME_BEFORE.search(s[max(s.rfind("\n", 0, a) + 1, a - 200):a])
+        nm = named.group("name") if named else ""
+        return cut(m, "field " + nm) if nm and _shape_value(nm, m.group("val"), True, not m.group("vq").endswith('"')) else m.group(0)
 
     def attribute(m):
         nm = name_of(m)
@@ -795,11 +891,18 @@ def _settings_shapes(text):
         nm, v = name_of(m), m.group("val")
         return cut(m, "field " + nm) if _dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm)) else m.group(0)
 
-    def next_line(m, named):
-        """The value stands alone on the line below its name, to the end of that line. named: that line says value: itself."""
+    def valued(m):
+        """The value stands alone on the line below its name, and that line says value: itself."""
         nm, v = name_of(m), m.group("val").strip().rstrip(",;").strip("\"'")
-        hit = _shape_value(nm, v, True) if named else _dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm))
-        return cut(m, "field " + nm) if hit else m.group(0)
+        return cut(m, "field " + nm) if _shape_value(nm, v, True) else m.group(0)
+
+    def below(nm, line):
+        nonlocal n
+        v = line.strip().rstrip(",;").strip("\"'")
+        if not (_dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm))):
+            return None
+        n += 1
+        return _mask("field " + nm)
 
     def cli(m):
         raw = m.group("val")
@@ -821,6 +924,7 @@ def _settings_shapes(text):
     for rx in QUOTED_SHAPES[:-1]:
         text = rx.sub(quoted, text)
     text = QUOTED_SHAPES[-1].sub(attribute, text)
+    text = OR_ELSE.sub(or_else, text)
     text = VALUE_THEN_KEY.sub(attribute, text)
     text = QUOTED_PAIR.sub(listed, text)
     if "<" in text:
@@ -828,8 +932,9 @@ def _settings_shapes(text):
         text = XML_NAMED.sub(spaced, text)
         text = XML_SIBLING.sub(attribute, text)
         text = XML_OWN_LINE.sub(spaced, text)
-    text = ROW_BY_ROW.sub(lambda m: next_line(m, True), text)
-    text = NEXT_LINE.sub(lambda m: next_line(m, False), text)
+        text = XML_NAMED_OWN_LINE.sub(spaced, text)
+    text = ROW_BY_ROW.sub(valued, text)
+    text = _below_names(text, below)
     if "\\" in text:
         text = ESCAPED_ROW.sub(row, text)
     for rx in ROWS:
@@ -939,7 +1044,7 @@ def _tier2(text):
                 return m.group(0)   # colorToken: 'primary'   (a password-named field still masks "hunter")
         elif not _bare_is_secret(inner, bare):
             return m.group(0)
-        elif _is_word(inner) and not (m.group("dash") or (m.group("sep") == "=" and ENV_FIELD_NAME.match(m.group("name")))):
+        elif _is_word(inner) and not _jumbled(inner) and not (m.group("dash") or (m.group("sep") == "=" and ENV_FIELD_NAME.match(m.group("name")))):
             return m.group(0)       # privateKey: CryptoKey  /  secrets=x; but not --password=hunter or PGPASSWORD=hunter
         n += 1
         return "%s%s%s%s%s%s%s%s" % (m.group("dash") or "", m.group("q"), m.group("name"), m.group("q"),
@@ -1039,6 +1144,9 @@ def withhold(obj):
 
 
 # ---------------------------------------------------------------------------------------------- --filter
+HALF_CHAR = re.compile(rb"(?:[\xc2-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf4][\x80-\xbf]{0,2})$")
+
+
 class LineFilter:
     """Stream filter on bytes: feed(bytes) -> bytes, finish() -> bytes.
     Holds a partial line until its newline arrives (a line longer than MAX_LINE bytes is cut after the last safe blank
@@ -1070,25 +1178,51 @@ class LineFilter:
     def _after(self, before, body):
         """body scrubbed on its own, then again as the text that follows before, so the context can only mask more. Only the
         part that belongs to body is returned."""
-        body = self._scrub(body)
+        scrubbed = self._scrub(body)
         if not before:
-            return body
-        if not before.endswith("\n"):               # the same line, already half shown
-            shown, out = self._scrub(before), self._scrub(before + body)
-            return out[len(shown):] if out.startswith(shown) else _mask("split-line")
+            return scrubbed
+        shown = self._scrub(before).rsplit("\n", 1)[-1]        # the part of this same line that is already out, or ""
         close = "\n</" if before.rstrip().endswith(">") else ""      # <password> alone on its line: the end tag is still to come
-        out = self._scrub(before + body + close)
+        out = self._scrub(before + scrubbed + close)
         if close and out.endswith(close):
             out = out[:-len(close)]
-        return out.rsplit("\n", 1)[-1]
+        if out == before + scrubbed:    # the two together hide nothing more
+            return scrubbed
+        out = out.rsplit("\n", 1)[-1]
+        return out[len(shown):] if out.startswith(shown) else _mask("split-line")
 
     def _keep(self, before, body, end):
-        """The context for the next piece."""
-        same_line = before and not before.endswith("\n")
-        text = (before if same_line or body.endswith("\\") else "") + body + end
-        if len(text) > self.CONTEXT:
-            return "" if end else text[-self.CONTEXT:]
+        """The context for the next piece: this line, and the one line above it that it still belongs to: the NAME: whose value may
+        yet come, or the command that a backslash carries on. One line, so a long command costs no more per line than a short one.
+        While a line is still coming in, what stood above it stays (password: / <blanks> / the value, in three pieces)."""
+        lines = (before + body).split("\n")
+        last, above = lines[-1], lines[:-1]
+        if end and above:
+            named = [x for x in above if NAME_ALONE.search(x)][-1:]
+            if named and _still_open(named[0], last):
+                above = named
+            elif above[-1].rstrip("\r").endswith("\\"):
+                above = [x for x in above if COMMAND_WORD.search(x)][-1:]
+            else:
+                above = []
+        head = "".join(x + "\n" for x in above)
+        if len(head) + len(last) > self.CONTEXT:
+            if end:
+                return ""
+            head, last = head if len(head) <= self.CONTEXT else "", last[-self.CONTEXT:]
+        text = head + last + end
         return text if not end or NAME_HINT.search(text) else ""
+
+    @staticmethod
+    def _open_key(text):
+        """The first BEGIN marker with no END after it, past the key blocks that are whole. None when every block is closed."""
+        pos = 0
+        while True:
+            m = PEM_BEGIN.search(text, pos)
+            closed = m and PEM_END.search(text, m.end())
+            if not closed:
+                return m
+            pos = closed.end()
 
     def _text(self, body, end):
         before, self.context = self.context, ""
@@ -1105,11 +1239,11 @@ class LineFilter:
             if not m:
                 return ""
             self.in_pem = False
-            out, _ = scrub_text(body[m.end():], self.tier, self.needles)
-            return out + end if out else ""
-        half = "" if before.endswith("\n") else before     # a BEGIN marker may have come in two pieces
-        m = PEM_BEGIN.search(half + body)
-        if m and not PEM_END.search(half + body, m.end()):
+            rest = body[m.end():]
+            return self._line(rest, end, "") if rest else ""
+        half = before.rsplit("\n", 1)[-1]           # a BEGIN marker may have come in two pieces
+        m = self._open_key(half + body)
+        if m:
             self.in_pem = True
             return self._after(before, body[:max(0, m.start() - len(half))]) + _mask("private-key") + end
         return self._after(before, body) + end
@@ -1186,14 +1320,17 @@ class LineFilter:
         del buf[:pos]
         return b"".join(out)
 
-    def flush_partial(self):
+    def flush_partial(self, last=False):
         if not self.buf or (self.in_pem and not self.failed):
             return b""
-        raw, self.buf = bytes(self.buf), bytearray()
-        return self._one(raw)
+        raw = bytes(self.buf)
+        half = None if last else HALF_CHAR.search(raw)      # the first bytes of a character whose others are still to come
+        stop = half.start() if half else len(raw)
+        self.buf = bytearray(raw[stop:])
+        return self._one(raw[:stop]) if stop else b""
 
     def finish(self):
-        out = self.flush_partial()
+        out = self.flush_partial(True)
         if self.in_pem:
             self.buf = bytearray()
         return out
