@@ -586,6 +586,7 @@ class FifthReview(ThirdReview):
 
     def value(self, sign=""):
         v = [secrets.choice(ALNUM) for _ in range(14)] + ["7"]
+        v[2] = secrets.choice(string.ascii_lowercase)       # without one it can read as a constant, once in some thousands: MAX_RETRIES9(
         if sign:
             v[4] = v[9] = sign
         return "".join(v)
@@ -1083,12 +1084,171 @@ class SeventhReview(Hidden):
                         self.hidden(v, ss.scrub_text('{"%s": "%s", "%s": "abcdef9"}' % (a, pair[a], b), 2, [])[0], a + sep)
         self.assertEqual(ss._mask("field $databases[a.b].c-d"), "<redacted:" + "field $databases[a.b].c-d>")
 
+    def both_ways(self, text):
+        return (("whole", ss.scrub_text(text, 2, [])[0]), ("line by line", self.stream(text.splitlines(True))))
+
+    def test_a_comment_or_a_block_between_name_and_value(self):
+        for shape in ("- name: {K}\n  # from the vault\n  value: {V}\n", "- name: {K}  # main\n  value: {V}\n", "    - name: {K}\n      # a\n      # b\n      value: \"{V}\"\n",
+                      "- name: {K}\n  value: |\n    {V}\n", "- name: {K}\n  value: >-\n    abc\n    {V}\n", "- name: {K}\n  # c\n  value: |\n    {V}\n",
+                      "12:- name: {K}\n13:  value: |\n14:    {V}\n"):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.hidden(v, out, how + " " + shape)
+        v = self.value()
+        text = self.fill("- name: {K}\n  value: |\n    ${{K}}\n  other: {V}\n", v)
+        for how, out in self.both_ways(text):
+            self.assertEqual(out, text, how)
+
+    def test_a_value_in_a_list(self):
+        for shape in ('{"{K}": ["{V}"]}', '{"{K}": ["abc", "{V}"]}', '{\n  "{K}": [\n    "{V}"\n  ]\n}\n', '{\n  "{K}": [\n    "abc",\n    "{V}"\n  ]\n}\n', "{K}: [{V}, x]\n",
+                      "'{K}' => ['{V}'],\n", "'{K}' => array('{V}'),\n", '{"name": "{K}", "value": ["{V}"]}', '{\n  "name": "{K}",\n  "value": [\n    "{V}"\n  ]\n}\n',
+                      '{"Name": "{K}", "Type": "x", "Values": ["{V}"]}', '{"value": ["{V}"], "name": "{K}"}'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.hidden(v, out, how + " " + shape)
+        v = self.value()
+        for shape in ("'{K}' => ['required', 'min:8', 'confirmed'],\n", '{"name": "{K}", "tags": ["a1b2c3d4e5f6"]}', '{"name": "{K}"}, {"name": "color", "value": ["{V}"]}',
+                      '[{"name": "color", "value": ["{V}"]}, {"name": "{K}"}]'):
+            text = self.fill(shape, v)
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text, shape)
+
+    def test_a_long_list_and_lists_inside_blocks(self):
+        filler = ", ".join('"abc"' for _ in range(1200))
+        lines = "".join('    "abc",\n' for _ in range(600))
+        for shape in ('{"{K}": [' + filler + ', "{V}"]}', '{\n  "{K}": [\n' + lines + '    "{V}"\n  ]\n}\n', '{"{K}": ["' + "ab " * 1330 + '", "{V}"]}',
+                      '{\n  "name": "{K}",\n  "value": [\n    "abc",\n    "abd",\n    "{V}"\n  ]\n}\n', '{\n  "{K}": ["abc",\n    "abd",\n    "{V}"]\n}\n',
+                      '{\n  "name": "{K}",\n  "value": ["abc",\n    "{V}"]\n}\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.hidden(v, out, how + " " + shape[:60])
+        one, two = self.value(), self.value()       # a name and a block inside the block of another name: both values, and nothing is said twice
+        text = self.fill("- name: {K}\n  value: |\n    - name: {K}\n      value: |\n        ", "") + one + "\n    " + two + "\nlast: line\n"
+        for how, out in self.both_ways(text):
+            self.hidden(one, out, how)
+            self.hidden(two, out, how)
+            self.assertEqual(out.count("last: line"), 1, how)
+            self.assertEqual(out.count("\n"), text.count("\n"), how)
+        text = self.fill('{K} = [\n  "abc",\n', "") + "".join('x%d = "%s"\n' % (i, self.value()) for i in range(400))        # nothing closes it: what stands far below is not its value
+        self.assertEqual(ss.scrub_text(text, 2, [])[0].splitlines()[-1], text.splitlines()[-1])
+
+    def test_a_note_on_the_opening_line_and_lists_in_other_languages(self):
+        for shape in ('{K} = [  # note\n  "{V}",\n]\n', '"{K}": [ // note\n  "{V}"\n]\n', '{K}: # note\n  # more\n  {V}\n', '{K}: | # note\n  {V}\n', '{K}: |2-\n  {V}\n',
+                      '- name: {K}\n  value: | # note\n    {V}\n', '- name: {K}\n  value: |- # x\n    {V}\n', '- name: {K}\n  value: |2-\n    {V}\n',
+                      '- key: {K}\n  values: ["{V}"]\n', '- key: {K}\n  values:\n    - {V}\n', '- name: {K}\n  values:\n  - abc\n  - {V}\n',
+                      "${K} = ['{V}'];\n", "${K} = array('{V}');\n", 'String[] {K} = {"{V}"};\n', '${K} = @("{V}")\n', "$c['{K}'] = ['{V}'];\n"):
+            for _ in range(5):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.hidden(v, out, how + " " + shape[:60])
+        for text in ("sec" + "rets:\n  - db_" + "password\n  - api_" + "key_2\n", "salt: saltBytes, iterations: 100000, hash: 'SHA-256'\n", "key: value\nvalues: [a1b2c3d4e5f6]\n"):
+            for how, out in self.both_ways(text):
+                self.assertEqual(out, text, how)
+
+    def test_code_beside_a_salt_and_a_raw_pattern(self):
+        for text in ("salt: saltValue, iterations: 100000\n", "encryption_salt: keyPair.salt, iv: keyPair.iv\n", "  salt: Uint8Array, iv: Uint8Array\n",
+                     'KEYS = r"(?:^|_)key|' + 'password|secret_value"\n'):
+            for how, out in self.both_ways(text):
+                self.assertEqual(out, text, how)
+        v = self.value()
+        for text in ("salt: saltValue, iv: " + v, "salt: saltValue, " + v, 'KEYS = r"(?:^|_)key|' + "password|" + v + '"'):
+            self.hidden(v, ss.scrub_text(text, 2, [])[0], text[:12])
+
+    def test_objects_notes_and_many_names_around_a_list(self):
+        tags, keys = ", ".join('{"key": "t%d"}' % i for i in range(12)), "".join('"key": "t%d", ' % i for i in range(9))
+        thing = '  {\n    "label": "x"\n  },\n'
+        for shape in ('{"name": "{K}", "tags": [' + tags + '], "value": ["{V}"]}\n', '"name": "{K}", ' + keys + '"value": ["{V}"]\n', '"name": "{K}",\n' + keys.replace(", ", ",\n") + '"value": [\n  "{V}"\n]\n',
+                      '"{K}": [\n' + thing + '  "{V}"\n]\n', '"{K}": [\n' + thing * 3 + '  {\n    "a": [\n 1\n ]\n },\n  "{V}"\n]\n', '"name": "{K}",\n"value": [\n' + thing + '  "{V}"\n]\n',
+                      '"name": "{K}",\n"tags": [\n' + thing + '],\n"value": [\n  "{V}"\n]\n', '{K} = [  # the old ] list\n  "{V}"\n]\n', '{K} = [\n  # the old ] list\n  "{V}"\n]\n', '"{K}": [ // was ] here\n  "{V}"\n]\n',
+                      '{K} = [\n  "a", /* ] */\n  "{V}"\n]\n', '"{K}": [\n  }\n  "{V}"\n]\n', "- name: {K}\n  values:\n    - abc\n    # c\n    - {V}\n", "- name: {K}\n  values:\n" + "    - abc\n" * 300 + "    - {V}\n",
+                      "declare -a {K}=( # n\n  {V}\n)\n", "{K}=(\n  {V}\n  b\n)\n", 'String[] {K} = new String[] {"{V}"};\n', 'var {K} = new[] { "{V}" };\n', 'var {K} = new string[] {\n  "{V}"\n};\n',
+                      'var {K} = new List<string> { "a", "{V}" };\n', '{K} = List.of("{V}");\n', '{K} = Arrays.asList(\n  "a",\n  "{V}");\n', 'const {K} = new Set(["{V}"]);\n', "${K} = array( // n\n  'first' => '{V}',\n);\n"):
+            for _ in range(3):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.hidden(v, out, how + " " + shape[:70])
+        after = self.value()                        # the list is closed: the next line is not in it
+        for shape in ('"{K}": [\n' + thing + ']\n', '"{K}": [\n  "a" # ( \n]\n'):
+            for how, out in self.both_ways(self.fill(shape, "") + '"' + after + '"\n'):
+                self.assertIn(after, out, how + shape[:30])
+
+    def test_a_list_that_stands_in_a_comment(self):
+        for shape in ('# {K}s = ["{V}"]\n', '// "{K}s": ["{V}"]\n', '/* "{K}s": ["{V}"] */\n', '  # {K}s: ["a", "{V}"]\n', 'x = 1  # {K}s = ["{V}"]\n', '# "{K}s": [\n#   "a",\n#   "{V}"\n# ]\n',
+                      '// "{K}s": [\n//   "{V}",\n//   "b"\n// ]\n', '# "name": "{K}",\n# "value": [\n#   "{V}"\n# ]\n', '// {"name": "{K}", "value": ["{V}"]}\n'):
+            for _ in range(5):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.assertNotIn(v, out, how + shape)
+        for plain in ("# values: [a, b]\nplain\nmore text\n", "// value: [ a\nnext\nb ]\n", '# "value": [\nx\ny\n'):       # its bracket is blanked in the calm text: no error, no change
+            for how, out in self.both_ways(plain):
+                self.assertEqual(plain, out, how)
+
+    def test_a_list_over_lines_that_end_in_a_backslash(self):
+        v = self.value()
+        text = self.fill("curl https://x.example \\\n -d '{\"{K}s\": [ \\\n {\"a\": [ \\\n" + "".join(" %d, \\\n" % i for i in range(7)) + " 8 ]}, \\\n \"{V}\" \\\n ]}'\n", v)
+        for how, out in self.both_ways(text):
+            self.assertNotIn(v, out, how)
+
+    def test_a_list_whose_bracket_stands_on_its_own_line(self):
+        for shape in ('var {K}s = new List<string>\n{\n    "a",\n    "{V}"\n};\n', 'var {K}s = new[]\n{\n    "a",\n    "{V}"\n};\n', '\t{K}s: []string{\n\t\t"a",\n\t\t"{V}",\n\t},\n', '{K}s := []string{"a", "{V}"}\n',
+                      "{K}S = (\n    'a',\n    '{V}',\n)\n", '"name": "{K}",\n"value": [  # the old ] one\n  "a",\n  "{V}"\n]\n', '"{K}s": [ /* the old\n "{V}"\n]\n'):
+            for _ in range(5):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.assertNotIn(v, out, how + shape)
+
+    def test_brackets_in_a_comment_over_several_lines(self):
+        for shape in ('"{K}s": [ /* the old\n  a ] one */\n  "a",\n  "{V}"\n]\n', '"{K}s": [\n  /* the old\n     x\n     y\n     one ] was\n     here ] */\n  "a",\n  "{V}"\n]\n', '"{K}s": [ /* the old [\n  one ] ] */\n  "a",\n  "{V}"\n]\n',
+                      '"name": "{K}",\n"value": [ /* old\n  ]\n */\n  "{V}"\n]\n', '"{K}s": [ /* never ended\n  ]\n  "{V}"\n', '# "{K}s": [\n#   ["a"\n#    ],\n#   "{V}"\n# ]\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.assertNotIn(v, out, how + shape)
+        for how, out in self.both_ways(self.fill("const {K}s = [\n  'a' /* x\n */ ];\nls dist/* [b]\n" + "plain line [1] here\n" * 50 + "the end\n", "")):
+            self.assertIn("plain line [1] here\nthe end", out, how)
+
+    def test_a_list_that_stands_in_a_comment_ends_there(self):
+        for shape in ('# {K}s = [\n#   "{V}",\n# ]\n', '// {K}s: [\n//   "{V}"\n// ]\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape + "plain_line_one\nplain_line_two\n", v)):
+                self.assertNotIn(v, out, how + shape)
+                self.assertIn("plain_line_one\nplain_line_two", out, how + shape)
+
+    def test_the_nearest_name_in_the_object_counts(self):
+        text = self.fill('{"name": "{K}", "name": "site_title", "value": ["Blue7Kettle42"]}\n', "")
+        for how, out in self.both_ways(text):
+            self.assertIn("Blue7Kettle42", out, how)
+
+    def test_lines_after_a_list_that_is_never_closed(self):
+        f = ss.LineFilter(2)
+        f.needles = []
+        out = b"".join(f.feed(x.encode()) for x in ["const secrets = [\n"] + ["1) step done\n"] * 600 + ["the end\n"]).decode()
+        self.assertIn("the end", out)
+        self.assertNotIn("withheld", out)
+
+    def test_a_passphrase_that_looks_like_a_numbered_name(self):
+        for shape in ("API_KEY:\n  {V}\n", "API_KEY: |\n  {V}\n", "API_KEY:\n  - {V}\n", "- name: API_KEY\n  value: |\n    {V}\n", '{"API_KEY": ["{V}"]}\n', '"JWT_SECRET": [\n  "{V}"\n]\n'):
+            for _ in range(5):
+                v = "".join(secrets.choice(string.ascii_lowercase) for _ in range(6)) + "-river-sec" + "ret-lamp-" + str(10 + secrets.randbelow(90))
+                for how, out in self.both_ways(shape.replace("{V}", v)):
+                    self.assertNotIn(v, out, how + shape)
+
+    def test_brackets_without_end_are_withheld_line_by_line(self):
+        f = ss.LineFilter(2)
+        f.needles, v, start = [], self.value(), time.monotonic()
+        out = b"".join(f.feed(x.encode()) for x in [self.fill('"{K}": [\n', "")] + ["{\n"] * 3000 + ['"%s"\n' % v])
+        self.assertNotIn(v, out.decode())
+        self.assertIn("withheld", out.decode())
+        self.assertLess(time.monotonic() - start, 5)
+
     def test_many_fields_stay_fast(self):
         k = self.fill("{K}", "")
         for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
-                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
+                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, '"%s": [' % k * 8000, '"name":"%s","value":["x' % k * 3000, "' \"%s\": [\n" % k * 4000, "salt: saltValue, " + "a:bytes" * 40 + "!", '"name":"%s",\n"value": [ a,\n' % k * 3000, "salt: saltBytes, " + "g:org.springframework" * 40 + " !", "- key: %s\nvalues: [\n" % k * 2000, "- key: %s\n  values:\n  - a\n" % k * 3000, "%s: | # c\n" % k * 4000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1", '"%s": [ ' % k * 4000 + "\n", '"name":"a","value": [ ' * 3000 + "\n", "%s = new " % k * 6000 + "\n", "%s=( " % k * 6000 + "\n",
+                     "%s: " % k + "[" * 60000 + "}" * 60000 + "\n", "%s = new " % k + "a<" * 60000 + "\n", "%s: [ # " % k * 6000 + "\n", '"%s": [ ' % k + " /* a" * 40000 + "\n", "%s = new List<string>\n" % k * 8000):
             start = time.monotonic()
-            ss.scrub_text(text, 2, [])
+            try:
+                ss.scrub_text(text, 2, [])
+            except ValueError:          # past the work limit: the callers withhold the text
+                pass
             self.assertLess(time.monotonic() - start, 5, text[:20])
 
 
