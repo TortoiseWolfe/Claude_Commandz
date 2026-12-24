@@ -721,6 +721,19 @@ class SixthReview(Hidden):
             text = self.fill(text, "")
             self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
 
+    def test_digits_only_in_structured_replies(self):
+        name, d = "DB_" + "PASSWORD", "".join(secrets.choice("123456789") for _ in range(12))
+        for obj in ({name: d}, {"name": name, "value": d}, {"key": name, "value": int(d)}, [{"option_name": "smtp_pass", "option_value": d}]):
+            self.assertNotIn(d, str(ss.scrub_obj(obj, 2, [])[0]))
+        for obj in ({"name": "LOG_LEVEL", "value": d}, {"name": name, "value": True}, {"name": name, "value": 8}):
+            self.assertEqual(ss.scrub_obj(obj, 2, [])[0], obj)
+
+    def test_the_padding_of_a_base64_value_is_no_name(self):
+        for tail in ("+my" + "Token=", "/x" + "Password="):
+            text = self.fill("{K}=", "") + self.value() + tail
+            for after in ("", "\n"):
+                self.assertNotIn(tail[1:-1], ss.scrub_text(text + after, 2, [])[0])
+
     def test_structured_replies(self):
         """Rows as lists, numbers, and a value one level below its name."""
         name, number = self.fill("{P}", ""), secrets.randbelow(9 * 10 ** 11) + 10 ** 11
@@ -765,7 +778,8 @@ class SixthReview(Hidden):
     def test_long_runs_stay_fast(self):
         p = self.fill("{P}", "")
         for text in ("otpauth://x?" * 20000, p + "=" + "a(" * 40000, p + "=$" + "aB" * 40000, ("<add key=" * 20000), (p + ":\n  value: |\n    a\n") * 3000,
-                     "gh secret set " + "--a b " * 15000, "\\\\\\\"" * 20000):
+                     "gh secret set " + "--a b " * 15000, "\\\\\\\"" * 20000,
+                     '\\"value\\": \\"' + "\\" * 90, '\\"name\\": \\"DB_' + 'PASSWORD\\", \\"value\\": \\"' + "\\" * 20000 + "x"):
             start = time.monotonic()
             ss.scrub_text(text, 2, [])
             self.assertLess(time.monotonic() - start, 5, text[:20])

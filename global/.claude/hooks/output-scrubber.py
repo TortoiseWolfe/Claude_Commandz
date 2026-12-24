@@ -140,11 +140,19 @@ def emit_context(event, text):
 def failed_call(payload, tool):
     """PostToolUseFailure: updatedToolOutput is ignored there, so a secret in a failed call's output cannot be masked.
     Scan every string except tool_input; on a hit write a count-only alert line and tell the model (additionalContext)."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
         rest = {k: v for k, v in payload.items() if k != "tool_input"}
         _, count = ss.scrub_obj(rest, 2)
-    except (Exception, Timeout):
+        signal.alarm(0)
+    except (Exception, Timeout) as exc:       # not checked is not the same as clean: say so
+        signal.alarm(0)
+        alert(payload, tool, 0, "failed-call-not-checked " + type(exc).__name__)
+        emit_context("PostToolUseFailure",
+                     "Security notice: the output of this failed %s command could not be checked for passwords, keys or tokens (%s). "
+                     "Do not repeat it, quote it or write it anywhere." % (tool, type(exc).__name__))
         return 0
     if not count:
         return 0

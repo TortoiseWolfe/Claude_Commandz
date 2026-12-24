@@ -454,7 +454,7 @@ ENV_FIELD_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 PASSWORD_WORDS = {"password", "passwd", "pwd", "passphrase", "pass"}
 # {"name": "JWT_SECRET", "value": "..."}  (also "key"/"value", either order); plain and backslash-escaped quotes.
 PAIR_RES = []
-for _q, _in in (('"', r'(?:[^"\\\n]|\\.)*'), ('\\\\"', r'(?:[^"\\\n]|\\\\(?:\\["\\])?)*')):
+for _q, _in in (('"', r'(?:[^"\\\n]|\\.)*'), ('\\\\"', r'(?:[^"\\\n]|\\\\\\"|\\\\)*')):
     _name = r'%s(?:\w{0,20}_|config)?(?:name|key)%s\s*:\s*%s(?P<n>[^"\\\n]{1,80})%s' % (_q, _q, _q, _q)
     _value = r'%s(?:\w{0,20}_|config)?value%s\s*:\s*%s(?P<v>%s)%s' % (_q, _q, _q, _in, _q)
     PAIR_RES.append(re.compile(_name + r'\s*,\s*' + _value))
@@ -964,6 +964,8 @@ def _next_name(raw, after):
     m = NEXT_NAME.search(raw)
     if not m or not secret_name(m.group("name"))[0]:
         return 0
+    if m.group("sep") == "=" and raw[m.start() - 1] in "+/" and not after.strip():
+        return 0                        # V/xToken=  at the end: the last piece of a base64 value, and = is its padding
     if not m.group("sep") and not re.match(r"\s*[:=]", after) and not (raw[m.start()] == "-" and re.match(r"\s+\S", after)):
         return 0                        # Acme@Password2024 is all value
     return len(raw) - m.start() + (raw[m.start() - 1] in ",;)&|+/?")
@@ -1142,7 +1144,7 @@ def _each_field(text, judge):
     return "".join(out) + text[done:] if out else text
 
 
-TWICE = re.compile(r"\\{3,}(?=[\"'])")
+TWICE = re.compile(r"(?<!\\)\\{3,}(?=[\"'])")
 MASKED = re.compile(r"<redacted[^<>\n]{0,200}>")
 
 
@@ -1348,12 +1350,12 @@ def scrub_obj(obj, tier=2, needles=None):
     if isinstance(obj, dict):
         out, total = {}, 0
         pair_value = None       # {"name": "JWT_SECRET", "value": "..."}: the value is secret when the name is
-        value_keys = [k for k, v in obj.items() if isinstance(k, str) and isinstance(v, str) and VALUE_KEY.search(k)]
+        value_keys = [k for k, v in obj.items() if isinstance(k, str) and isinstance(v, (str, int)) and not isinstance(v, bool) and VALUE_KEY.search(k)]
         if tier >= 2 and value_keys:
             for nk, nv in obj.items():
                 if isinstance(nk, str) and isinstance(nv, str) and NAME_KEY.search(nk):
                     ok, bare = secret_name(nv)
-                    if ok and any(literal_secret(obj[k], bare, _ends_in_password(nv)) for k in value_keys):
+                    if ok and any(isinstance(obj[k], str) and literal_secret(obj[k], bare, _ends_in_password(nv)) or _all_digits(nv, obj[k]) for k in value_keys):
                         pair_value = nv
                         break
         for k, v in obj.items():
@@ -1363,7 +1365,7 @@ def scrub_obj(obj, tier=2, needles=None):
                 continue
             if tier >= 2 and isinstance(v, str) and isinstance(k, str):
                 ok, bare = secret_name(k)
-                if ok and literal_secret(v, bare, _ends_in_password(k)) and "\n" not in v:
+                if ok and (literal_secret(v, bare, _ends_in_password(k)) and "\n" not in v or _all_digits(k, v)):
                     out[k] = _mask("field " + k)    # a structured reply: {"jwt_secret": "..."}
                     total += 1
                     continue

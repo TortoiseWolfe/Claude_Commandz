@@ -237,6 +237,14 @@ class Hook(unittest.TestCase):
         r = self.failure("x", tool_response={"stderr": "got " + FAKE_JWT})
         self.assertIn("additionalContext", r.stdout)
 
+    def test_a_failed_call_that_cannot_be_checked_says_so(self):
+        for depth in (1500, 3000):
+            raw = json.dumps({"hook_event_name": "PostToolUseFailure", "session_id": "sess-1", "tool_name": "Bash", "error": "x"})[:-1]
+            r = self.run_hook(None, raw=raw + ', "tool_response": ' + "[" * depth + '"y"' + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("could not be checked", r.stdout)
+            self.assertIn("failed-call-not-checked", self.alert_lines()[-1])
+
     def test_failed_call_without_secret_is_silent(self):
         self.silent(self.failure("Exit code 2\ncommand not found: foo"))
         self.assertEqual(self.alert_lines(), [])
