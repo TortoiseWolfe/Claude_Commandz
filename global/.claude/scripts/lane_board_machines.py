@@ -18,6 +18,10 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from report_line import FINISHED  # noqa: E402
 
 SCHEMA = "lanes-1"
 REMOTE = {"name": "NCC-74656", "repo": "TortoiseWolfe/workspace", "dir": "hub/tower"}
@@ -124,7 +128,20 @@ def _gh_raw(path, runner=None):
     return result.stdout if result.returncode == 0 else None
 
 
-def read_remote(now_ts, cache, problems, runner=None, full=False):
+def clone_reader(repos, runner=None):
+    """A reader of the same two files from this machine's own clone, as last fetched (git show origin/main:<path>; nothing is fetched or
+    written). For when GitHub refuses the read: an older list with its time beats no list. -> reader(path) giving text or None."""
+    def read(path):
+        cmd = ["git", "-C", str(repos), "show", "origin/main:" + path]
+        try:
+            result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=20, errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout if result.returncode == 0 else None
+    return read
+
+
+def read_remote(now_ts, cache, problems, runner=None, full=False, local_reader=None):
     """The tower's side as the board shows it: {name, heartbeat, list_at, lanes, state, note}. state is one of
     fresh (list under 45 minutes old), stale (last seen), heartbeat (only the one-line heartbeat is published), none (no reading).
     A failed read keeps the last good one, and says so."""
@@ -153,6 +170,20 @@ def read_remote(now_ts, cache, problems, runner=None, full=False):
         entry["list_missing"] = True
     elif raw_list is not None:
         entry.pop("list_missing", None)
+    if local_reader is not None and raw_list is None:
+        text = local_reader(LIST_PATH)
+        if text is not None:
+            try:
+                held = validate_lane_file(text)
+                if held["built_at"] > (entry.get("list") or {}).get("built_at", 0):
+                    entry["list"] = held
+                    entry.pop("list_missing", None)
+            except LaneListError as exc:
+                problems.append(f"{REMOTE['name']} lane list in the clone refused: {exc}")
+    if local_reader is not None and raw_beat is None:
+        beat = parse_heartbeat(local_reader(HEARTBEAT_PATH))
+        if beat and beat["at"] > (entry.get("heartbeat") or {}).get("at", 0):
+            entry["heartbeat"] = beat
     entry["read_at"] = now_ts if got else float(last.get("read_at", 0))
     slot[REMOTE["name"]] = entry
     return _shape(entry, now_ts)
@@ -160,7 +191,7 @@ def read_remote(now_ts, cache, problems, runner=None, full=False):
 
 def no_reading():
     """What a board built without a GitHub read (a test, or an offline build) holds for the other machine."""
-    return {"name": REMOTE["name"], "state": "none", "list_age": None, "lanes": [], "heartbeat": None, "heartbeat_age": None}
+    return {"name": REMOTE["name"], "state": "none", "list_age": None, "list_at": None, "lanes": [], "heartbeat": None, "heartbeat_age": None}
 
 
 def _shape(entry, now_ts):
@@ -174,8 +205,19 @@ def _shape(entry, now_ts):
         state, age, lanes = "heartbeat", now_ts - beat["at"], []
     else:
         state, age, lanes = "none", None, []
-    return {"name": REMOTE["name"], "state": state, "list_age": age, "lanes": lanes, "heartbeat": beat,
+    return {"name": REMOTE["name"], "state": state, "list_age": age, "list_at": lst["built_at"] if lst else None, "lanes": lanes, "heartbeat": beat,
             "heartbeat_age": (now_ts - beat["at"]) if beat else None}
+
+
+def _regroup(row):
+    """The other machine may run an older board that files blocked and finished lanes under failed; read its report line the same way as ours."""
+    group = row.get("group")
+    if group != "failed":
+        return group
+    word = (str(row.get("report_line1") or "").split("|")[0].split() or [""])[0].rstrip(":,.")
+    if word == "BLOCKED":
+        return "blocked"
+    return "idle" if word in FINISHED or word in ("SUPERSEDED", "CLOSED") else group
 
 
 def merge_lanes(local, remote, local_name):
@@ -193,6 +235,7 @@ def merge_lanes(local, remote, local_name):
         if r["name"] in taken:
             r["name"] = f"{r['name']}@{REMOTE['name']}"
         r.setdefault("fingerprint", "")
+        r["group"] = _regroup(r)
         out.append(r)
     return out
 
@@ -201,10 +244,11 @@ def machine_rows(local_name, local_lanes, remote):
     """The two entries of model.machines the page draws as the machine strip."""
     def counts(rows):
         return {"lanes": len(rows), "working": sum(1 for r in rows if r.get("group") == "working"),
+                "blocked": sum(1 for r in rows if r.get("group") == "blocked"),
                 "waiting": sum(1 for r in rows if r.get("group") == "waiting"), "failed": sum(1 for r in rows if r.get("group") == "failed")}
     rows = [dict(name=local_name, this=True, state="fresh", **counts(local_lanes))]
-    tower = dict(name=REMOTE["name"], this=False, state=remote["state"], list_age=remote["list_age"],
-                 heartbeat_age=remote["heartbeat_age"], **counts(remote["lanes"]))
+    tower = dict(name=REMOTE["name"], this=False, state=remote["state"], list_age=remote["list_age"], list_at=remote.get("list_at"),
+                 heartbeat_age=remote["heartbeat_age"], **counts(merge_lanes([], remote, local_name)))
     if remote["heartbeat"]:
         tower["heartbeat_lanes"] = remote["heartbeat"]["lanes"]
         tower["idle_min"] = remote["heartbeat"]["idle_min"]

@@ -748,9 +748,14 @@ class Movement(unittest.TestCase):
         self.assertEqual((by["harmonic-egg"]["count"], by["harmonic-egg"]["in_list"]), (2, 1))
         self.assertIn("session-prime", by["harmonic-egg"]["left_out_why"])
         self.assertEqual((by["deck"]["count"], by["deck"]["in_list"]), (3, 1))
-        self.assertEqual(by["deck"]["left_out_why"], "1 a lane is already working, 1 already in Completed")
+        self.assertEqual(by["deck"]["left_out_why"], "1 last worked by a lane that has stopped, 1 already in Completed")
         counts = {s["key"]: s["n"] for s in out["movement"]["by_source"]}
         self.assertEqual((counts["harmonic-egg"], counts["deck"]), (by["harmonic-egg"]["in_list"], by["deck"]["in_list"]), "the In breakdown is the listed count")
+
+    def test_the_deck_tile_never_says_a_finished_lane_is_still_working_a_card(self):
+        cards = [card(1, lanes=["busy"]), card(2, lanes=["stuck"]), card(3, lanes=["done"]), card(4, lanes=["done", "gone"])]
+        lanes = [{"name": "busy", "group": "working"}, {"name": "stuck", "group": "blocked"}, {"name": "done", "group": "idle"}]
+        self.assertEqual(li._deck_left_out_why(cards, lanes), "2 an open lane has, 2 last worked by a lane that has stopped")
 
     def test_the_deck_tile_week_is_the_activity_feed_count_the_finished_line_shows(self):
         feed = {"v": [{"at": NOW - 3600, "id": n, "board": 2, "title": "made-up card"} for n in range(8)]}

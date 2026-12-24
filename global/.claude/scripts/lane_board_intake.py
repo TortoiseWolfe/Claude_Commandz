@@ -400,7 +400,8 @@ def _part(key, name, what, n, exact=True):
 
 def _sum_parts(parts):
     known = [p for p in parts if p["n"] is not None]
-    return {"total": sum(p["n"] for p in known), "parts": parts, "partial": len(known) < len(parts) or any(not p["exact"] for p in known)}
+    return {"total": sum(p["n"] for p in known), "parts": parts, "partial": len(known) < len(parts) or any(not p["exact"] for p in known),
+            "unknown": [p["name"] for p in parts if p["n"] is None]}
 
 
 def _left_since(snaps, cutoff, finished):
@@ -411,29 +412,83 @@ def _left_since(snaps, cutoff, finished):
     return len([i for i in base["ids"] if finished(i)]), exact
 
 
-def total_change(hist, total, now_ts, midnight):
-    """The In total against the last reading before local midnight (the first reading of the board when it is younger).
-    -> {"from", "to", "delta", "since", "midnight"}, or None when hist is missing. One reading is kept when the total changes or every 6 hours."""
+def source_readings(hist, key, now_ts):
+    """The kept readings of one source, oldest first: {"t": when the source was read, "n": its rows in the In list, "count": what its tile said}."""
+    store = hist.get("_src") if isinstance(hist, dict) else None
+    rows = store.get(key) if isinstance(store, dict) else None
+    return [s for s in rows or [] if isinstance(s, dict) and _number(s.get("t")) is not None and _number(s.get("n")) is not None
+            and 0 <= now_ts - s["t"] <= FLOW_KEEP]
+
+
+def keep_reading(hist, key, now_ts, at, n, count):
+    """Add one good reading when it differs from the last one, or every 6 hours; "at" is when the source itself was last read.
+    A missing or partial reading is never passed here."""
+    kept = source_readings(hist, key, now_ts)
+    if not kept or kept[-1]["n"] != n or kept[-1].get("count") != count or now_ts - kept[-1]["t"] >= 6 * 3600:
+        kept.append({"t": now_ts, "n": n, "count": count})
+    kept[-1]["at"] = min(at, now_ts)
+    hist.setdefault("_src", {})[key] = kept
+
+
+def total_change(hist, parts, unknown, stale, now_ts, midnight):
+    """How the In total moved since local midnight, each source compared only with its own earlier reading and then added up.
+    parts: the by_source entries. With any source unknown or stale there is no from, to or delta: -> {"unknown": [...], "stale": [...]}.
+    -> None when hist is missing. (23 Dec 2026: one total across all sources read "279 to 47" when two sources had no reading.)"""
     if hist is None:
         return None
-    kept = [s for s in hist.get("_total", []) if isinstance(s, dict) and _number(s.get("t")) is not None and _number(s.get("n")) is not None
-            and 0 <= now_ts - s["t"] <= FLOW_KEEP]
-    if not kept or kept[-1]["n"] != total or now_ts - kept[-1]["t"] >= 6 * 3600:
-        kept.append({"t": now_ts, "n": total})
-    hist["_total"] = kept
-    base, exact = snap_base(kept, midnight)
-    return {"from": int(base["n"]), "to": total, "delta": total - int(base["n"]), "since": base["t"], "midnight": bool(exact)}
+    hist.pop("_total", None)
+    if unknown or stale:
+        return {"unknown": list(unknown), "stale": list(stale)}
+    old = new = 0
+    since, exact_all = None, True
+    for part in parts:
+        base, exact = snap_base(source_readings(hist, part["key"], now_ts) or [{"t": now_ts, "n": part["n"]}], midnight)
+        old += int(base["n"])
+        new += part["n"]
+        since = base["t"] if since is None else max(since, base["t"])
+        exact_all = exact_all and exact
+    return {"from": old, "to": new, "delta": new - old, "since": since if since is not None else now_ts, "midnight": bool(exact_all)}
 
 
-def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, cards, hist, deck_done=...):
-    """tickets: every ticket (before the per-flag cap). -> the model's intake["movement"] block: the total, its parts, what closed, how it moved."""
+def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, cards, hist, deck_done=..., sources=(), p0=(), p0_broken=False):
+    """tickets: every ticket (before the per-flag cap). sources: the tiles, which say what was read. -> the model's intake["movement"] block:
+    the total (a floor when a source is unknown), its parts, what closed, how it moved."""
     midnight, week_cut = local_midnight(now_ts), now_ts - FLOW_DAYS * 86400
     total = len(tickets)
-    by_source = []
+    tiles = {s["key"]: s for s in sources}
+    by_source, unknown, stale = [], [], []
     for src in sources_cfg:
         what = {"issues": "open issues", "deck": "Deck cards no lane is working", "deadlines": "dated items"}.get(src.get("kind"))
-        if what:
-            by_source.append({"key": src["key"], "name": src["name"], "what": what, "n": sum(1 for t in tickets if t["source"] == src["key"])})
+        if not what:
+            continue
+        key, name = src["key"], src["name"]
+        tile = tiles.get(key, {})
+        n, count, as_of = sum(1 for t in tickets if t["source"] == key), tile.get("count"), tile.get("as_of")
+        part = {"key": key, "name": name, "what": what, "n": n}
+        kept = source_readings(hist, key, now_ts)
+        if count is None:                      # no reading: never a 0
+            part["n"] = None
+            unknown.append(name)
+        elif tile.get("missing"):              # read in part (some Deck boards have no listing): a floor
+            part["partial"] = True
+            unknown.append(name)
+        elif as_of is not None and now_ts - as_of > tile.get("age_limit_s", ISSUE_AGE_LIMIT):
+            stale.append(name)
+        elif hist is not None:
+            keep_reading(hist, key, now_ts, as_of if as_of is not None else now_ts, n, count)
+            kept = source_readings(hist, key, now_ts)
+        last = kept[-1] if kept else None
+        part["last"] = {"n": last["n"], "at": last.get("at", last["t"])} if last else None
+        if tile:
+            tile["last"] = {"n": last.get("count", last["n"]), "at": last.get("at", last["t"])} if last else None
+        by_source.append(part)
+    if p0_broken:
+        unknown.append("P0 list")
+    if p0 or p0_broken:
+        n = None if p0_broken else len(p0)
+        by_source.insert(0, {"key": "p0", "name": "P0 list", "what": "open until proven closed", "n": n, "last": None})
+        if n is not None and hist is not None:
+            keep_reading(hist, "p0", now_ts, now_ts, n, n)
     done_ids = {"deadlines-%s" % r.get("id") for r in deadline_rows or [] if isinstance(r, dict) and not r.get("_bad") and r.get("state") == "done"}
     open_cards = {"%s-%s" % (c.get("board"), c.get("id")) for c in cards or [] if "complet" not in str(c.get("stack", "")).lower()}
     day, week = [], []
@@ -460,9 +515,9 @@ def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, ca
             for cut, out in ((midnight, day), (week_cut, week)):
                 n, exact = _left_since(snaps, cut, lambda i: i not in open_cards)
                 out.append(_part(key, name, "Deck cards completed", n, exact))
-    return {"total": total, "by_flag": {f: sum(1 for t in tickets if t["flag"] == f) for f in FLAGS}, "by_source": by_source,
+    return {"total": total, "by_flag": {f: sum(1 for t in tickets if t["flag"] == f) for f in FLAGS}, "by_source": by_source, "unknown": unknown,
             "closed": {"today": _sum_parts(day), "week": _sum_parts(week), "week_days": FLOW_DAYS},
-            "change": total_change(hist, total, now_ts, midnight), "midnight": midnight}
+            "change": total_change(hist, by_source, unknown, stale, now_ts, midnight), "midnight": midnight}
 
 
 # ---------------------------------------------------------------- the Out side: finished jobs, not finished lanes
@@ -1389,16 +1444,21 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
 
 
-def _deck_left_out_why(cards):
-    """Why the Deck tile counts more cards than the In list holds: cards a lane is working, and cards already in Completed."""
+def _deck_left_out_why(cards, lanes=None):
+    """Why the Deck tile counts more cards than the In list holds: cards a lane holds, and cards already in Completed. 24 Dec 2026: the tile said
+    "22 a lane is already working" when 1 of the 22 had a lane that was still open, so a finished or failed lane is named as stopped."""
+    open_lanes = {l.get("name") for l in lanes or [] if isinstance(l, dict) and l.get("group") in ("working", "waiting", "blocked")}
     done = sum(1 for c in cards if "complet" in str(c.get("stack", "")).lower())
-    held = sum(1 for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower())
-    bits = [b for b in ("%d a lane is already working" % held if held else "", "%d already in Completed" % done if done else "") if b]
+    held = [c for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower()]
+    live = sum(1 for c in held if open_lanes.intersection(c["lanes"]))
+    bits = [b for b in ("%d an open lane has" % live if live else "",
+                        "%d last worked by a lane that has stopped" % (len(held) - live) if len(held) > live else "",
+                        "%d already in Completed" % done if done else "") if b]
     return ", ".join(bits) or "cards no lane can take"
 
 
 def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None, card_waits=None,
-                 open_prs=None, jonathan_list=None):
+                 open_prs=None, jonathan_list=None, p0=(), p0_broken=False, deck_missing=()):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
     hist: the cache's snapshot dict; card_waits: {(board, id): who} from card_wait_marks();
     open_prs: {source key: open pull requests or None}; jonathan_list: {(owner/repo lower, number)} or None. -> the model's intake block."""
@@ -1425,24 +1485,31 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             for c in cards or []:
                 boards[c.get("board")] = boards.get(c.get("board"), 0) + 1
             top_board = max(boards, key=lambda b: (boards[b], -(b or 0))) if boards else None
-            sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
+            # no card at all and a board with no listing is no reading, not 0; every board read and empty is a real 0
+            unread = cards is None or (not cards and bool(deck_missing))
+            sources.append({"key": key, "name": src["name"], "count": None if unread else len(cards), "missing": sorted(deck_missing),
+                            "as_of": min(reads) if reads else None,
                             "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
-                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or []),
+                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or [], lanes),
                             "flow": snapshot_flow(key, ["%s-%s" % (c.get("board"), c.get("id")) for c in cards] if cards else None, now_ts, hist),
                             "url": deck_board_url(deck, top_board),
                             "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
                                                                          "Click to open the busiest board in the Deck"])})
         elif kind == "deadlines":
             mine = deadline_tickets(src, deadline_rows, now_ts, rules)
-            sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
+            sources.append({"key": key, "name": src["name"], "count": len(mine) if deadline_rows is not None else None,
+                            "as_of": now_ts if deadline_rows is not None else None,
                             "age_limit_s": 24 * 3600, "client": False, "what": "dated items", "url": "",
                             "flow": snapshot_flow(key, [t["id"] for t in mine] if deadline_rows is not None else None, now_ts, hist),
                             "tip": make_tip(src["name"] + ": dated items in the next 14 days", ["From hub/deadlines.tsv", "Click to list every dated item in the search"])})
         else:
             continue
         tickets.extend(mine)
+    p0 = list(p0 or [])
+    tickets.extend(p0_ticket(item, now_ts) for item in p0)
     tickets.sort(key=sort_key)
-    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist, (out_in or {}).get("deck", ...))
+    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist, (out_in or {}).get("deck", ...),
+                              sources=sources, p0=p0, p0_broken=p0_broken)
     week_parts = {p["key"]: p for p in movement["closed"]["week"]["parts"]}
     for src in sources:                    # one source of truth for the Deck's week: the same count the Finished line shows
         part = week_parts.get(src["key"])
@@ -1456,6 +1523,8 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
         counts[t["flag"]]["ready"] += 1 if t["ready"] else 0
         # 18 Dec 2026: a row a lane owns or that waits for its window is "held"; it is not waiting on a person (P1 read "0 ready, 13 waiting on a person" with all 13 lane-held)
         counts[t["flag"]]["held"] += 1 if (t.get("held") and not t["ready"]) else 0
+        if t["source"] == "p0":
+            counts[t["flag"]]["proof"] = counts[t["flag"]].get("proof", 0) + 1
     kept, per_flag = [], {f: 0 for f in FLAGS}
     for t in tickets:                      # already sorted: the first TICKET_CAP of each flag stay
         per_flag[t["flag"]] += 1
@@ -1472,7 +1541,8 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
 
 
-def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None):
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None,
+                   p0_path=None):
     rules = rules or load_rules(problems=problems)
     issue_lists, flows, today, open_prs = {}, {}, {}, {}
     for src in rules.get("sources", []):
@@ -1499,10 +1569,107 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     if owner and not out_in["gh"]:
         problems.append("Out read failed: %s finished work unavailable" % owner)
     card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
+    p0 = p0_open(p0_path) if p0_path else []
+    if p0 is None:
+        problems.append("P0 list cannot be read: what is open on it is unknown, not nothing")
+    deck_missing = sorted({int(m.group(1)) for m in (DECK_NO_LISTING.search(str(x)) for x in problems) if m})
     his = jonathan_list_for(now_ts, cache, full=full, runner=runner) if any(s.get("kind") == "issues" for s in rules.get("sources", [])) else None
     return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
-                        open_prs=open_prs, jonathan_list=his,
+                        open_prs=open_prs, jonathan_list=his, p0=p0 or [], p0_broken=p0 is None, deck_missing=deck_missing,
                         hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
+
+
+# ---------------------------------------------------------------- the P0 list: open until closed with proof
+# Jonathan, 23 Dec 2026: an open security matter stays at P0 until it is proven closed. The list is written by a person or the hub with
+# `lane_board.py p0 add|close`, never guessed from the text of a report or an issue. It lives only in the board's own folder.
+DECK_NO_LISTING = re.compile(r"Deck read failed: board (\d+): no usable cached listing")
+P0_FILE = "p0.json"
+P0_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,59}")
+# what may never be written into the list: a link, a host or file address, or anything shaped like a key
+P0_FORBIDDEN = (("a link", re.compile(r"(?i)https?:|\bwww\.")),
+                ("an IP address", re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")),
+                ("a file address", re.compile(r"(?<![\w])/[\w.-]+/|\b[\w-]+\.[A-Za-z]{2,}/|\.(?:zip|sql|gz|tar|tgz|env|bak|csv|json)\b")),
+                ("something shaped like a key", re.compile(r"(?=[A-Za-z0-9_+=-]*\d)[A-Za-z0-9_+=-]{24,}")))
+
+
+class P0Error(Exception):
+    """A safe-to-display reason the P0 list was not read or changed. It never repeats the refused text."""
+
+
+def p0_load(path):
+    """-> every item, open and closed; [] when there is no list yet; raises P0Error when the list is there and cannot be read."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise P0Error("the P0 list cannot be read") from exc
+    try:
+        items = json.loads(text)["items"]
+        assert isinstance(items, list)
+        assert all(isinstance(i, dict) and all(isinstance(i.get(k), str) for k in ("id", "title", "closes_when")) for i in items)
+    except (ValueError, KeyError, TypeError, AssertionError) as exc:
+        raise P0Error("the P0 list is not in its own form") from exc
+    return items
+
+
+def p0_open(path):
+    """-> the items not yet closed with proof, or None when the list cannot be read (unknown, never "none")."""
+    try:
+        return [i for i in p0_load(path) if not i.get("closed")]
+    except P0Error:
+        return None
+
+
+def _p0_save(path, items):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps({"items": items}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+
+
+def _p0_words(text, what):
+    words = " ".join(str(text).split())
+    if not words or len(words) > 140:
+        raise P0Error("the %s must be 1 to 140 characters" % what)
+    for name, pattern in P0_FORBIDDEN:
+        if pattern.search(words):
+            raise P0Error("the %s holds %s; say it in plain words" % (what, name))
+    return words
+
+
+def p0_add(path, item_id, title, closes_when, now_ts):
+    if not P0_ID.fullmatch(str(item_id)):
+        raise P0Error("the id must be a short name of letters, numbers, dots and dashes")
+    title, closes_when = _p0_words(title, "title"), _p0_words(closes_when, "closing line")
+    items = p0_load(path)
+    if any(i["id"] == item_id and not i.get("closed") for i in items):
+        raise P0Error("%s is already open" % item_id)
+    items.append({"id": item_id, "title": title, "closes_when": closes_when, "opened": now_ts, "closed": None})
+    _p0_save(path, items)
+
+
+def p0_close(path, item_id, proof, now_ts):
+    """Proof is something that can be opened: an https link, or the full path of a file that exists."""
+    proof = str(proof).strip()
+    if not (re.fullmatch(r"https://\S+", proof) or (proof.startswith("/") and Path(proof).is_file())):
+        raise P0Error("closing needs proof: an https link or the full path of a file that exists")
+    items = p0_load(path)
+    hit = [i for i in items if i["id"] == item_id and not i.get("closed")]
+    if not hit:
+        raise P0Error("%s is not open on the list" % item_id)
+    hit[0]["closed"] = {"at": now_ts, "proof": proof}
+    _p0_save(path, items)
+
+
+def p0_ticket(item, now_ts):
+    opened = _number(item.get("opened"))
+    why = "open until proven closed: " + item["closes_when"]
+    return {"id": "p0-" + item["id"], "source": "p0", "ref": "P0", "title": item["title"], "url": "", "flag": "P0", "ready": False,
+            "waiting_on": "proof", "held": True, "held_why": why, "age_days": int((now_ts - opened) // 86400) if opened else None,
+            "due": "", "due_in": None, "why": why, "rank": 0, "tip": make_tip(item["title"], ["P0", why])}
 
 
 # ---------------------------------------------------------------- start-now: the lane filler dispatcher

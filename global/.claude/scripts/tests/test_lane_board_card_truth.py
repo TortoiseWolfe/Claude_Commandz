@@ -105,7 +105,7 @@ class CurrentFolder(unittest.TestCase):
 
 class BlockedIsNeverWorking(unittest.TestCase):
     def test_a_busy_window_with_a_blocked_line_1_is_not_in_the_working_group(self):
-        self.assertEqual(lane_board._group("working", "BLOCKED", "", "written"), "failed")
+        self.assertEqual(lane_board._group("working", "BLOCKED", "", "written"), "blocked")
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
 
     def test_a_blocked_row_from_the_other_machine_is_not_counted_as_working(self):
