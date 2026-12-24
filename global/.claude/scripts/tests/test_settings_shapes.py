@@ -1205,6 +1205,34 @@ class SeventhReview(Hidden):
         for how, out in self.both_ways(self.fill("const {K}s = [\n  'a' /* x\n */ ];\nls dist/* [b]\n" + "plain line [1] here\n" * 50 + "the end\n", "")):
             self.assertIn("plain line [1] here\nthe end", out, how)
 
+    def test_a_slash_star_that_is_no_comment(self):
+        for top in ("ls -d /*\n", "rm -rf /tmp/a /*\nout\n", "ls -d /*\n*/5 * * * * root job\n"):
+            for shape in ('"{K}s": [ # old ]\n  "{V}"\n]\n', '"{K}s": [ // old ]\n  "a",\n  "{V}"\n]\n', '"{K}s": [ /* old ] */\n  "a",\n  "{V}"\n]\n', '"name": "{K}",\n"value": [ # old ]\n  "{V}"\n]\n'):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(top + shape, v)):
+                    self.assertNotIn(v, out, how + top + shape)
+
+    def test_a_comment_that_ends_on_a_line_of_its_own(self):
+        for shape in ('"{K}s": [ /* a\n b */\n  [\n  "k" /* c */ ],\n  "{V}"\n]\n', '"{K}s": [ /* a\n b */\n  [\n 1,\n 2,\n  3 /* c */ ],\n  4,\n  "{V}"\n]\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.assertNotIn(v, out, how + shape)
+
+    def test_two_comments_around_a_bracket(self):
+        for shape in ('"{K}s": [ /* a\n b */\n [ /* c\n d */ 1 ],\n "{V}"\n]\n', '"{K}s": [ /* a\n b */\n [ 1,\n /* c\n d */\n 2 ],\n "{V}"\n]\n', '"{K}s": [ /* a\n b */ [\n 1, /* c ]\n d ] */\n 2 ],\n 3,\n "{V}"\n]\n',
+                      '"{K}s": [ /* a\n b */\n [\n 1 /* c\n d */ ], /* e\n f */\n "{V}"\n]\n', 'ls -d /*\n"{K}s": [ /* a\n ] b */\n "{V}"\n]\n', 'ls -d /* x\n{K}s = [\n /* old ]\n one ] */\n "{V}"\n]\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.assertNotIn(v, out, how + shape)
+
+    def test_lines_after_such_a_list_pass(self):
+        for shape in ('"{K}s": [ /* the old\n one */\n "{V}",\n "b"\n]\n', '{K}: [ /* a\n b */\n "{V}"\n]\n'):
+            v = self.value()
+            for line in ("DB_HOST=db.internal.example\n", "2026-12-01 INFO [x] started a=b\n"):
+                for how, out in self.both_ways(self.fill(shape, v) + line * 50):
+                    self.assertNotIn(v, out, how + shape)
+                    self.assertEqual(out.count(line), 50, how + shape)
+
     def test_a_list_that_stands_in_a_comment_ends_there(self):
         for shape in ('# {K}s = [\n#   "{V}",\n# ]\n', '// {K}s: [\n//   "{V}"\n// ]\n'):
             v = self.value()
