@@ -93,14 +93,15 @@ FALLBACK = re.compile(r"""(?:process\.env(?:\.|\[\s*["'])(?P<a>\w+)(?:["']\s*\])
                           \s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`$\n]*`)""", re.X)
 
 
-# a string (kept) or a comment (blanked), for the file kinds with /* */ and // comments
-STRING_OR_COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|(/\*.*?\*/|//[^\n]*)""", re.S)
+# The file kinds with /* */ and // comments are read twice: as written, and with the comment marks taken off. Nothing is
+# ever left out, so a mark inside a string or a pattern can only add a reading, never hide one.
 SLASH_COMMENTS = (".json5", ".jsonc", ".js", ".mjs", ".cjs", ".ts", ".php")
+INLINE_BLOCK = re.compile(r"/\*.*?\*/")
+LEADING_MARKS = re.compile(r"^\s*(?:(?:\*/|/\*+|\*+|//+)\s*)+")
 
 
-def uncommented(text):
-    """The same lines with comments blanked. A "/*" inside a string is not a comment, and one never closed is left in."""
-    return STRING_OR_COMMENT.sub(lambda m: m.group(1) or re.sub(r"[^\r\n]", " ", m.group(2)), text)
+def without_comment_marks(line):
+    return LEADING_MARKS.sub("", INLINE_BLOCK.sub(" ", line))
 
 
 def file_class(path):
@@ -131,6 +132,8 @@ def name_kind(name):
     last = parts[-1]
     if snake == "key":
         return "bare"
+    if snake == "secret_group":
+        return None             # gitleaks' own setting: which part of a match is the value
     if known.PUBLIC_KEY.search(name) and not known.STRONG_SECRET_KEY.search(name):
         return None
     if words & ABOUT_WORDS and not (SECRET_END.search(snake) or last in ("pass", "pw", "pwd")):
@@ -313,9 +316,12 @@ def find(path, text):
                 found.add((n, URL_LITERAL, "URL"))
     if cls is None:
         return sorted(found)
+    def assignments(rows):
+        return _assignments_code(rows) if cls == "code" else _assignments_plain(path, rows, cls)
+
+    pairs = list(assignments(lines))
     if path.lower().endswith(SLASH_COMMENTS):
-        lines = uncommented(text).splitlines()
-    pairs = _assignments_code(lines) if cls == "code" else _assignments_plain(path, lines, cls)
+        pairs += assignments([without_comment_marks(row) for row in lines])
     for n, name, value in pairs:
         kind = name_kind(name)
         if kind and is_literal(value, kind):

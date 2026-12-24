@@ -122,14 +122,18 @@ class Literals(unittest.TestCase):
                            (".env", "AZURE_STORAGE_KEY=%s\n")):
             self.assertTrue(lit.find(path, text % word), path)
 
-    def test_a_comment_does_not_hide_the_rest_of_its_line(self):
+    def test_a_comment_does_not_hide_a_value(self):
         word = "change" + "me"
         for path, text in (("app.jsonc", '{\n  /* x */ "password": "%s"\n}\n'),
                            ("app.json5", "{\n  /* a\n  */ password: '%s',\n}\n"),
                            ("tsconfig.jsonc", '{"include": ["**/*.ts"],\n "password": "%s"}\n'),
                            ("config.js", "/* x */ const password = '%s';\n")):
             self.assertTrue(lit.find(path, text % word), path)
-        self.assertEqual(lit.find("config.js", "// const password = 'x1';\n/*\n * password: 'x1'\n */\n"), [])
+        for path, text in (("config.js", "const re = /a\\/*b/; const password = '%s'; /* c */\n"),
+                           ("config.php", "# conf/*.php\n$password = '%s';\n// */\n"),
+                           ("config.js", "// const password = '%s';\n")):
+            self.assertTrue(lit.find(path, text % word), path)
+        self.assertEqual(lit.find("gitleaks.toml", "secretGroup = 1\n"), [])
 
     def test_a_mapping_under_a_secret_name_is_not_a_value(self):
         for text in ("  password:\n    valueFrom:\n      secretKeyRef:\n", "  secret:\n    - name: tls\n",
