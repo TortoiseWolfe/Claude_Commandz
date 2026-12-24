@@ -1450,6 +1450,23 @@ def _no_room(cmd, **kw):
 _no_room.skipped = True
 
 
+class _WhenRoom:
+    """Stands in for gh on a turn that must leave room. gh_room is asked once, and only when a reader is about to use GitHub
+    (or to settle whether its saved answer stands), so a tick with nothing to ask costs nothing."""
+
+    def __init__(self):
+        self._skip = None
+
+    @property
+    def skipped(self):
+        if self._skip is None:
+            self._skip = not gh_room.check(need=50)[0]
+        return self._skip
+
+    def __call__(self, cmd, **kw):
+        return _no_room(cmd, **kw) if self.skipped else subprocess.run(cmd, **kw)
+
+
 def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote=False, remote_runner=None, keep_github=False):
     """read_remote is on only for the real command line (main) or a test that hands in remote_runner: a bare tick() never asks GitHub.
     keep_github (the 5-minute refresh): read everything on this machine again but ask GitHub only as often as each reader's own
@@ -1478,8 +1495,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
                 cache["gauges"] = {"harmonic_egg": egg}
         gh_full = full and not keep_github
         # only the real command line asks gh_room (a test hands in its own runner); a --full run a person typed is never skipped
-        skip_github = read_remote and remote_runner is None and (keep_github or not full) and not gh_room.check(need=50)[0]
-        gh_runner = _no_room if skip_github else None
+        gh_runner = _WhenRoom() if read_remote and remote_runner is None and (keep_github or not full) else None
         if not full and not lane and not force and now_ts - float(cache.get("last_tick", 0)) < TICK_INTERVAL:
             return 0
         problems = []

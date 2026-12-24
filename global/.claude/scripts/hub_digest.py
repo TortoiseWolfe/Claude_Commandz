@@ -216,7 +216,8 @@ def green_pr_rows(now_ts, min_hours=GREEN_PR_MIN_HOURS_OPEN, gh=None, cache=None
         except (OSError, ValueError, KeyError, TypeError):
             return []
 
-    if rows is None and not gh_room.check(need=200, gh=gh)[0]:
+    # with no repo to sweep nothing is asked, not even how much room is left
+    if rows is None and _read_repo_patterns(MERGE_REPOS_PATH) and not gh_room.check(need=200, gh=gh)[0]:
         rows = last()
     if rows is None:
         repos = {r.lower(): r for r in merge_repos(gh)}

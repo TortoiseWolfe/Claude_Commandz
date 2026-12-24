@@ -122,6 +122,14 @@ class BoardKeepsGitHubAnswers(unittest.TestCase):
         self.assertEqual(self.saved(False), {})
         self.assertEqual(self.saved(True), {"intake_prs": {"o/r": 1}, "gauges": {"harmonic_egg": {"count": 3}}})
 
+    def test_room_is_asked_only_when_a_reader_is_about_to_use_github_and_once(self):
+        with mock.patch.object(lb.gh_room, "check", return_value=(False, "skipped: why")) as check:
+            runner = lb._WhenRoom()
+            self.assertEqual(check.call_count, 0)
+            self.assertEqual(runner(["gh", "api", "x"]).returncode, gh_room.SKIP)
+            self.assertTrue(runner.skipped)
+            self.assertEqual(check.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

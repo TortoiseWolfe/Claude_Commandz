@@ -209,7 +209,7 @@ def prs_for(repo, now_ts, cache, full=False, runner=None):
     cached = entry if isinstance(entry, dict) else {}
     good = isinstance(cached.get("prs"), list) and _number(cached.get("as_of")) is not None
     checked = _number(cached.get("checked_at"))
-    if good and (_skipped(runner) or (not full and checked is not None and 0 <= now_ts - checked < PR_INTERVAL)):
+    if good and ((not full and checked is not None and 0 <= now_ts - checked < PR_INTERVAL) or _skipped(runner)):
         return cached["prs"]
     prs = run_pr_list(repo, runner)
     if prs is not None:
@@ -253,7 +253,7 @@ def jonathan_list_for(now_ts, cache, full=False, runner=None):
     store = cache.setdefault("intake_jlist", {}) if isinstance(cache, dict) else {}
     checked, saved = _number(store.get("checked_at")), store.get("items")
     good = isinstance(saved, list)
-    if good and (_skipped(runner) or (not full and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL)):
+    if good and ((not full and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL) or _skipped(runner)):
         return {(str(a), int(b)) for a, b in saved}
     got = run_jonathan_list(runner)
     if got is not None:
