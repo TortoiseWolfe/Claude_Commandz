@@ -285,8 +285,21 @@ def known_needles():
     return known.needles_for(secrets)
 
 
+def span(it, start, end):
+    """The lines start..end of an item, the whole of what a finding covers."""
+    return "\n".join(it.lines[start - 1:max(start, end)])
+
+
+def pem_end(it, start):
+    """The line a private key block ends on; the last line when it has no end marker."""
+    for n in range(start, len(it.lines) + 1):
+        if "-----END" in it.lines[n - 1]:
+            return n
+    return len(it.lines)
+
+
 def check_items(items, workdir, needles):
-    """[(item, line, kind, excuse line or None)] for the added lines of items."""
+    """[(item, line, kind, excusable, gitleaks mark, the text an excuse is pinned to)] for the added lines of items."""
     import known_secrets_scan as known
     import secret_literals as lit
     found = []
@@ -307,7 +320,7 @@ def check_items(items, workdir, needles):
             raise CannotRun("gitleaks named a file this check did not write")
         it = items[int(num)]
         if it.added.intersection(range(start, max(start, end) + 1)):
-            found.append((it, start, "gitleaks: " + rule, True, "%s:%s" % (rule, start)))
+            found.append((it, start, "gitleaks: " + rule, True, "%s:%s" % (rule, start), span(it, start, end)))
     for it in items:
         order = sorted(it.added)
         buf = "\n".join(it.lines[n - 1] for n in order).encode("utf-8", "surrogateescape")
@@ -316,32 +329,37 @@ def check_items(items, workdir, needles):
             at = buf.find(needle) if meta not in hit else -1
             if at >= 0:
                 hit.add(meta)
-                found.append((it, order[buf.count(b"\n", 0, at)], "known value: %s from %s" % (meta[1], meta[0]), False, None))
+                found.append((it, order[buf.count(b"\n", 0, at)], "known value: %s from %s" % (meta[1], meta[0]), False, None, ""))
         if b"\0" in it.data[:8000] and it.data[:2] not in (b"\xff\xfe", b"\xfe\xff"):
             continue
         for n, kind, name in lit.find(it.path, it.text):
-            if n in it.added:
+            end = pem_end(it, n) if kind == lit.PEM_KIND else n
+            if it.added.intersection(range(n, end + 1)):      # a new body under an old BEGIN line counts
                 label = "%s (%s)" % (kind, name) if kind == lit.LITERAL else kind
-                found.append((it, n, label, True, None))
+                found.append((it, n, label, True, None, span(it, n, end)))
         base = os.path.basename(it.path)
         if known.ENV_NAME.match(base) and not known.ENV_SKIP.search(base):
+            valued = []
             for n in order:
                 m = ENV_LINE.match(it.lines[n - 1])
                 if m and lit.is_literal(lit._plain_value(m.group(1)), "password"):
-                    found.append((it, n, "a .env file with values in it", True, None))
-                    break
+                    valued.append(n)
+            if valued:          # one finding; its excuse is pinned to every value line, so a new one is refused again
+                found.append((it, valued[0], "a .env file with values in it", True, None,
+                              "\n".join(it.lines[n - 1] for n in valued)))
     return found
 
 
 def unexcused(found, allowed):
     """(commit, path, line, kind, the line that would excuse it) for what is left.
 
-    One entry excuses one line of one file, whatever check named it, and stops counting the moment that line changes."""
+    One entry excuses one finding in one file, whatever check named it, and stops counting the moment any line of it
+    changes."""
     left = []
-    for it, n, label, excusable, gitleaks_mark in found:
+    for it, n, label, excusable, gitleaks_mark, covered in found:
         entry = None
         if excusable:
-            entry = "%s:secret-check:%s" % (it.path, line_print(it.lines[n - 1]))
+            entry = "%s:secret-check:%s" % (it.path, line_print(covered))
             old = "%s:%s" % (it.path, gitleaks_mark)        # entries gitleaks itself wrote keep working
             if entry in allowed or (gitleaks_mark and (old in allowed or "%s:%s" % (it.commit, old) in allowed)):
                 continue

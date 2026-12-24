@@ -9,7 +9,7 @@ Use when: never by hand. install_commit_check.py points git's core.hooksPath at 
   every hook                     then the hook the repo had before (its own core.hooksPath, else .git/hooks)
 
 Refuses (exit 1) on a finding AND when the check could not run. The check covers Jonathan's own repos: a repo whose every
-remote is hosted under someone else's account only gets its own hooks run.
+remote is on a known forge under someone else's account only gets its own hooks run.
 """
 import os
 import re
@@ -19,8 +19,10 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 OWNERS = {"tortoisewolfe", "turtlewolfe"}
 COMMIT_HOOKS = ("pre-commit", "pre-merge-commit")
-STDIN_HOOKS = ("pre-push", "post-rewrite")
-HOSTED = re.compile(r"^(?:(?!file:)[a-z+]+://(?:[^/@]*@)?[^/]+/|(?:[\w.-]+@)?[\w.-]{2,}:(?!//))/?([^/]+)/", re.I)
+FORGES = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "codeberg.org"}
+# host, owner and nothing but a repo name after them: any other address shape is treated as ours
+HOSTED = re.compile(r"^(?:(?:https?|ssh|git)://(?:[^/@]*@)?(?P<h1>[^/:]+)(?::\d+)?/|(?:[\w.-]+@)?(?P<h2>[\w.-]{2,}):)"
+                    r"(?P<owner>[\w.-]+)/[\w.-]+/?$", re.I)
 
 
 def git_out(*args, cwd=None):
@@ -29,16 +31,20 @@ def git_out(*args, cwd=None):
 
 
 def is_ours(cwd=None, extra=()):
-    """True unless every remote address is hosted under somebody else's account. No remote, a folder address: ours."""
+    """True unless every remote address is a known forge under somebody else's account. Anything else is ours."""
     out = git_out("config", "--get-regexp", r"^remote\..*\.(url|pushurl)$", cwd=cwd)
     urls = [ln.split(" ", 1)[1] for ln in (out or "").split("\n") if " " in ln] + [u for u in extra if u]
     if not urls:
         return True
     for url in urls:
-        m = HOSTED.match(url)
-        if not m or m.group(1).lower() in OWNERS:
+        if not is_foreign(url):
             return True
     return False
+
+
+def is_foreign(url):
+    m = HOSTED.match(url)
+    return bool(m) and (m.group("h1") or m.group("h2")).lower() in FORGES and m.group("owner").lower() not in OWNERS
 
 
 def check(mode, refs=None):
@@ -77,7 +83,7 @@ def main(argv=None):
         print(__doc__, file=sys.stderr)
         return 2
     name, args = argv[0], argv[1:]
-    fed = sys.stdin.buffer.read() if name in STDIN_HOOKS else None
+    fed = sys.stdin.buffer.read() if name == "pre-push" else None
     if name in COMMIT_HOOKS and is_ours():
         if check(["--staged"]) != 0:
             print("Commit refused: nothing was committed. (the check: %s)" % HERE, file=sys.stderr)

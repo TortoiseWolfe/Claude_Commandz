@@ -28,7 +28,13 @@ FILES = ["git_secret_hook.py", "secret_scan.py", "secret_literals.py", "known_se
          "redact_view.py"]
 HOOKS = ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg",
          "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "post-rewrite",
-         "pre-auto-gc", "sendemail-validate"]
+         "pre-auto-gc", "sendemail-validate", "pre-receive", "update", "post-receive", "post-update",
+         "reference-transaction", "post-index-change"]
+# push-to-checkout and proc-receive are left out on purpose: git changes what it does when such a hook merely exists.
+CHECKED = ("pre-commit", "pre-merge-commit", "pre-push")
+# Every other hook only passes on to the repo's own, so python is started only when there is one (some fire very often).
+ONLY_IF_OWN = ('own=$(git config --local --no-includes --type=path --get core.hooksPath) || '
+               'own="$(git rev-parse --git-common-dir)/hooks"\n[ -x "$own/%s" ] || exit 0\n')
 SKIP = {".worktrees", "node_modules", ".git"}
 
 
@@ -101,7 +107,8 @@ def install():
         path = os.path.join(hooks_dir(), name)
         with open(path, "w") as fh:
             # if the script or python is gone, exec fails and git refuses: closed, not open
-            fh.write('#!/bin/sh\nexec %s -I %s %s "$@"\n' % (shlex.quote(sys.executable), shlex.quote(script), name))
+            guard = "" if name in CHECKED else ONLY_IF_OWN % name
+            fh.write('#!/bin/sh\n%sexec %s -I %s %s "$@"\n' % (guard, shlex.quote(sys.executable), shlex.quote(script), name))
         os.chmod(path, 0o755)
     with open(override(), "w") as fh:
         fh.write('[core]\n\thooksPath = "%s"\n' % hooks_dir())

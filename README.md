@@ -226,7 +226,9 @@ It needs a `gitleaks` program on `PATH` or in `~/.local/bin`, and one run of `in
 global `core.hooksPath`; each repo's own hooks still run after it.
 
 **A false alarm** is excused by one reviewed line, printed with the refusal, added to the repo's `.gitleaksignore` and
-staged. It covers that line of that file only, and stops counting when the line changes.
+staged. It covers that one finding in that file only (the line, or the whole of a multi-line key or `.env` file), and stops
+counting when any of it changes. An entry gitleaks itself wrote there (`file:rule:line`, with or without the commit in
+front) keeps working.
 
 What it does not cover: `--no-verify` skips every git hook, so GitHub's push protection is the check on the server side.
 A tool that writes its hooks into git's hook folder (graphify, git lfs, pre-commit) finds ours there, so run its install

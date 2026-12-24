@@ -91,12 +91,17 @@ class WhoseRepo(unittest.TestCase):
     def test_owner_is_read_from_every_address_form(self):
         for url, owner in (("https://github.com/TortoiseWolfe/x.git", "TortoiseWolfe"),
                            ("git@github.com:Someone/x.git", "Someone"),
-                           ("ssh://git@host.example:222/Org/x.git", "Org")):
-            self.assertEqual(hook.HOSTED.match(url).group(1), owner)
+                           ("ssh://git@host.example:222/Org/x.git", "Org"),
+                           ("https://github.com/Org/x", "Org")):
+            self.assertEqual(hook.HOSTED.match(url).group("owner"), owner)
 
-    def test_a_folder_address_is_ours(self):
-        for url in ("/srv/git/x.git", "file:///srv/git/x.git", "../x.git"):
-            self.assertIsNone(hook.HOSTED.match(url), url)
+    def test_only_a_known_forge_under_another_account_is_left_alone(self):
+        for url in ("https://github.com/Someone/x.git", "git@github.com:Someone/x.git"):
+            self.assertTrue(hook.is_foreign(url), url)
+        for url in ("/srv/git/x.git", "file:///srv/git/x.git", "../x.git", "https://github.com/TurtleWolfe/x",
+                    "ssh://git@myserver/home/me/x.git", "me@myserver:/srv/git/x.git", "me@myserver:srv/x.git",
+                    "https://git.example.org/Someone/x.git", "gh:Someone/x.git"):
+            self.assertFalse(hook.is_foreign(url), url)
 
 
 class Installed(unittest.TestCase):
@@ -194,6 +199,37 @@ class Installed(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "push", "-q", "origin", "main").returncode, 0)
         self.stage("compose.yml", compose("DB_PASSWORD: letmein"))
         self.assertNotEqual(self.commit().returncode, 0)
+
+    def test_excusing_a_private_key_does_not_excuse_the_next_one(self):
+        def pem(letter):
+            return "-----BEGIN %s KEY-----\n%s\n-----END %s KEY-----\n" % ("PRIVATE", letter * 64, "PRIVATE")
+        self.on()
+        self.stage("key.txt", pem("A"))
+        line = [x for x in self.commit().stderr.split("\n") if "false alarm?" in x][0].split(":  ", 1)[1]
+        self.stage(".gitleaksignore", line + "\n")
+        self.assertEqual(self.commit().returncode, 0)
+        self.stage("key.txt", pem("B"))
+        self.assertNotEqual(self.commit().returncode, 0)
+
+    def test_an_excused_env_file_is_refused_again_for_a_new_value(self):
+        self.on()
+        self.stage(".env", "REGION=somewhere\n")
+        line = [x for x in self.commit().stderr.split("\n") if "false alarm?" in x][0].split(":  ", 1)[1]
+        self.stage(".gitleaksignore", line + "\n")
+        self.assertEqual(self.commit().returncode, 0)
+        self.stage(".env", "REGION=somewhere\nDB_PASSWORD=changeme\n")
+        self.assertNotEqual(self.commit().returncode, 0)
+
+    def test_a_receiving_repo_keeps_its_own_server_hook(self):
+        hooks = os.path.join(self.bare, "hooks")
+        os.makedirs(hooks, exist_ok=True)
+        with open(os.path.join(hooks, "pre-receive"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 9\n")
+        os.chmod(os.path.join(hooks, "pre-receive"), 0o755)
+        self.on()
+        self.stage("new.txt", "nothing secret\n")
+        self.assertEqual(self.commit().returncode, 0)
+        self.assertNotEqual(self.git(self.repo, "push", "origin", "main").returncode, 0)
 
     def test_broken_or_missing_gitleaks_refuses(self):
         self.on()
