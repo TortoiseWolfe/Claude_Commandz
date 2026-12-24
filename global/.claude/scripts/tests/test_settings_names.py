@@ -408,7 +408,14 @@ class NotNamed(unittest.TestCase):
             git("stash", "push", "-q")
         self.assertIsNone(sn.command_mode("git stash show -p | cut -d= -f2", self.dir))
         self.assertEqual(sn.command_mode("git stash show -p stash@{1} | cut -d= -f2", self.dir), "strict")
+        self.assertEqual(sn.command_mode("git stash show -p 1 | cut -d= -f2", self.dir), "strict")
+        self.assertIsNone(sn.command_mode("git stash show -p 0 | cut -d= -f2", self.dir))
         self.assertEqual(sn.command_mode("git stash list -p | cut -d= -f2", self.dir), "strict")
+        self.assertEqual(sn.command_mode("git diff no-such-branch | cut -d= -f2", self.dir), "strict")
+        with open(os.path.join(self.dir, "new.env"), "w") as fh:
+            fh.write("A=3\n")
+        git("stash", "push", "-q", "-u")
+        self.assertEqual(sn.command_mode("git stash show -p -u | cut -d= -f2", self.dir), "strict")
 
     def test_a_config_file_on_a_server(self):
         self.assertEqual(sn.command_mode("docker exec web awk '{print $2}' /app/config.yml", self.dir), "strict")

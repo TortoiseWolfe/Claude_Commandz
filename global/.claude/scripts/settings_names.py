@@ -1015,7 +1015,10 @@ def git_names(sub, rest, folder):
             raise ValueError("a filter that cannot be switched off")
         off.append(name + ("=false" if name.endswith(".required") else "="))
     safe = [] if sub == "ls-files" else ["--name-only", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"]
-    return os.fsdecode(run(*[x for o in off for x in ("-c", o)], sub, *safe, *rest).stdout)
+    got = run(*[x for o in off for x in ("-c", o)], sub, *safe, *rest)
+    if got.returncode:                  # git could not say: nobody may take that for an empty list
+        raise subprocess.SubprocessError("git %s gave no list" % sub)
+    return os.fsdecode(got.stdout)
 
 
 def _history(seg, cwd, ledger):
@@ -1033,7 +1036,12 @@ def _history(seg, cwd, ledger):
             folder = os.path.join("" if here == UNKNOWN else here, os.path.expanduser(words[2]) if words[1] == "-C" else "") or None
             if sub == "stash":          # stash list -p shows them all, stash show -p one
                 one = [w for w in keep if not w.startswith("-") and w != "show"][:1] or ["stash@{0}"]
-                got = git_names("log", ["--format=", "-m", "--first-parent"] + (["-g", "refs/stash"] if "list" in keep else ["-1", one[0]]), folder)
+                one = "stash@{%s}" % one[0] if one[0].isdigit() else one[0]
+                got = git_names("log", ["--format=", "-m", "--first-parent"] + (["-g", "refs/stash"] if "list" in keep else ["-1", one]), folder)
+                try:                    # the files that git did not know yet stand in a commit of their own
+                    got += "" if "list" in keep else "\n" + git_names("log", ["--format=", "--root", "-1", one + "^3"], folder)
+                except subprocess.SubprocessError:
+                    pass
             else:
                 got = git_names(sub, ["--format="] * (sub != "diff") + keep, folder)
         except (OSError, ValueError, subprocess.SubprocessError):

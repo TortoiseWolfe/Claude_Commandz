@@ -1575,7 +1575,7 @@ def _may_mean(name, segs, n, subs, places, deep=0):
         for seg in _parsed(source)[0]:
             does = _words(seg.text)
             if does and os.path.basename(does[0]) == "git":
-                if not all(_changes_nothing(x) for x in segs[:n]):          # git add x.md; for f in $(git diff --name-only): the list is another one by then
+                if not all(_changes_nothing(x, subs) for x in segs[:n]):          # git add x.md; for f in $(git diff --name-only): the list is another one by then
                     raise lost
                 for at in where:
                     named = _git_names(does, at)
@@ -1601,17 +1601,28 @@ def _may_mean(name, segs, n, subs, places, deep=0):
     return out
 
 
-def _changes_nothing(seg):
-    """A command that makes, changes and stages no file, as far as its name tells."""
+CHANGES_NOTHING = {"cat", "head", "tail", "grep", "egrep", "jq", "tac", "nl", "tr", "cut", "cd", "echo", "printf", "for", "while", "do", "done", "if", "then", "fi", "test", "[", "[[",
+                   "true", "set", "ls", "wc", "stat", "file", "basename", "dirname", "read", "export", "date", "pwd"}
+
+
+def _changes_nothing(seg, subs, deep=0):
+    """A command that makes, changes and stages no file, as far as its name tells; what stands in its $(...) is looked at as well."""
     words = _words(seg.text)
     head = os.path.basename(words[0]) if words else ""
-    if re.search(r"(?<![0-9<])>(?!\s*(?:/dev/null|&))|\d>(?!\s*(?:/dev/null|&))", _arrows(seg.text)):
+    if deep > 5 or "`" in seg.text or "GIT_" in seg.text or re.search(r"<\(|>(?!\s*/dev/null(?![\w/.-])|&(?:\d|-)(?![\w/.-]))", _arrows(seg.text)):
         return False
+    for inner in re.findall("\x01(\\d+)\x01", seg.text):
+        text, more = _substitutions(subs[int(inner)])
+        if not all(_changes_nothing(x, more, deep + 1) for x in _parsed(text)[0]):
+            return False
     if head == "git":
-        return next((w for w in (words[3:] if words[1:2] == ["-C"] else words[1:])), "") in ("diff", "show", "log", "status", "ls-files", "rev-parse", "fetch", "branch", "merge-base")
-    if head == "sed":
-        return not any(re.match(r"-[a-zA-Z]*i|--in-place", w) for w in words)
-    return not words or bool(_gives(seg.text)) or head in PRINTS_FILES | {"cd", "echo", "printf", "for", "while", "do", "done", "if", "then", "fi", "test", "[", "[[", "true", "set", "ls", "wc", "stat", "file", "basename", "dirname", "read", "export"}
+        rest = words[3:] if words[1:2] == ["-C"] else words[1:]
+        return rest[:1] == ["fetch"] or "".join(rest[:1]) in ("diff", "show", "log", "status", "ls-files", "rev-parse", "merge-base") and not any(w.startswith("--output") for w in rest)
+    if head == "sed":                   # its w and e write a file and run a command; -n 1,5p and s/a/b/ do neither
+        return all(re.fullmatch(r"-[nErsuz]+|[\d,$;pqd ]+|s([/|#,]).*\1.*\1[gpI\d]*|[\w./~-]+", w) and not re.match(r"[we]", w) for w in words[1:])
+    if head == "sort":
+        return not any(re.match(r"-[a-zA-Z]*o|--o", w) for w in words)
+    return not words or bool(_gives(seg.text)) or head in CHANGES_NOTHING
 
 
 def _git_names(words, folder):
@@ -2052,6 +2063,12 @@ def _ends_in_a_report(segs, k):
     return False
 
 
+def _as_far_as_seen(name, places, before):
+    """What a file that this line itself changes holds now, and what the commands before put into it."""
+    paths = [os.path.join(at, os.path.expanduser(name)) for at in places if at != _unknown()]
+    return "\n".join(_as_lines(_read(p, None)) for p in dict.fromkeys([p for p in paths if os.path.isfile(p)] + [q for p in paths for q in _made_from(p, before)]))
+
+
 def _values_through(segs, k, places, earlier):
     """The lines whose value is still there after command k and the pipe behind it: cat prod.env | grep DB | cut -d= -f2."""
     words = _words(_ungrouped(segs[k].text))
@@ -2073,8 +2090,7 @@ def _values_through(segs, k, places, earlier):
             try:
                 text = _sent_file(one, places, earlier)
             except CannotRead:          # another program writes it in this line: what goes into it is looked at, and what it holds now
-                text = "\n".join(_as_lines(_read(p, None)) for at in places if at != _unknown() for p in dict.fromkeys(
-                    [q for q in [os.path.join(at, os.path.expanduser(one))] if os.path.isfile(q)] + _made_from(os.path.join(at, os.path.expanduser(one)), list(earlier) + segs[:k])))
+                text = _as_far_as_seen(one, places, list(earlier) + segs[:k])
             values, left, n = _values_in(text), text, k
             while values:
                 does = _words(_ungrouped(segs[n].text))
@@ -2100,7 +2116,7 @@ def _into_a_report(segs, k, places):
                     try:
                         yield _sent_file(name, places[k], segs[:k])
                     except CannotRead:
-                        pass            # it is not there yet
+                        yield _as_far_as_seen(name, places[k], segs[:k])
         return
     if head not in PRINTS_FILES | {"echo", "printf"} or not _ends_in_a_report(segs, k):
         return

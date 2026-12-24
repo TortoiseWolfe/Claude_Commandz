@@ -833,7 +833,10 @@ class EleventhReview(unittest.TestCase):
         self.put("a.txt", "two\n")
         end = "for f in $(git diff --cached --name-only); do cut -d= -f2 $f; done"
         self.check(("git add b.txt; " + end, "cp x b.txt && " + end, "echo a > b.txt; " + end), True)
+        self.check(tuple(x + "; " + end for x in ("echo $(git add b.txt)", "x=`git add b.txt`", "ls >&b.txt", "ls &> b.txt", "sort -ob.txt a.txt", "sort a.txt --output=b.txt", "sed -n 'w b.txt' a.txt",
+                                                  "sed 's/a/b/w b.txt' a.txt", "awk '{print > \"b.txt\"}' a.txt", "git diff --output=b.txt", "export GIT_DIR=/x")), True)
         self.check(("cd . && git status 2>/dev/null; " + end, "git fetch -q 2>&1; echo now; " + end), False)
+        self.check(tuple(x + "; " + end for x in ("echo $(git rev-parse HEAD)", "sed -n 1,5p a.txt", "sed 's/a/b/g' a.txt | head -3", "sort a.txt 2>&1 | head", "x=$(date +%F)")), False)
 
     def test_git_starts_no_program_of_the_repository(self):
         git = lambda *a: subprocess.run(["git", "-C", self.dir.name, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -861,8 +864,9 @@ class EleventhReview(unittest.TestCase):
     def test_a_file_made_in_this_line_goes_into_a_report(self):
         self.put("prod.env", "DB_" + "PASSWORD=" + made_up() + "\n")
         self.put("plain.txt", "one\n")
-        self.check(("cp prod.env x.txt; cat x.txt >> report.md", "sed -n 1,9p prod.env > x.txt; cat x.txt >> report.md", "sort prod.env -o prod.env; cat prod.env >> report.md"), True)
-        self.check(("cp plain.txt x.txt; cat x.txt >> report.md", "python3 t.py > x.txt; tail -5 x.txt >> report.md"), False)
+        self.check(("cp prod.env x.txt; cat x.txt >> report.md", "sed -n 1,9p prod.env > x.txt; cat x.txt >> report.md", "sort prod.env -o prod.env; cat prod.env >> report.md",
+                    "cp prod.env x.txt; cp x.txt report.md", "sort prod.env -o prod.env; mv prod.env report.md"), True)
+        self.check(("cp plain.txt x.txt; cat x.txt >> report.md", "python3 t.py > x.txt; tail -5 x.txt >> report.md", "cp plain.txt x.txt; cp x.txt report.md"), False)
 
     def test_many_long_files_are_refused_in_time(self):
         os.makedirs(os.path.join(self.dir.name, "many"))
