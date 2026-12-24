@@ -62,25 +62,38 @@ SCREEN_LINES = 4
 SCREEN_CHARS = 200
 
 
+WITHHELD = "(screen text withheld: the secret scrubber could not run)"
+
+
 def scrub(text):
-    """The repo's own secret scrubber, so a key or token the pane happened to show is masked before it reaches the log, the toast or the hub. If the scrubber cannot
-    be loaded, every long token-like word is masked instead (never the raw text)."""
-    try:
-        here = os.path.dirname(os.path.abspath(__file__))
-        if here not in sys.path:
-            sys.path.insert(0, here)
-        import secret_scrubber
-        return secret_scrubber.scrub_text(text)[0]
-    except Exception:
-        return re.sub(r"[A-Za-z0-9_\-+/=.]{24,}", "<masked>", text)
+    """The repo's own secret scrubber, so a key or token the pane happened to show is masked before it reaches the log, the toast or the hub. Raises when the
+    scrubber cannot run: the caller then shows a fixed notice and none of the text."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import secret_scrubber
+    return secret_scrubber.scrub_text(text)[0]
 
 
 def clean_screen(screen, n=SCREEN_LINES):
-    """The last n lines of a pane as untrusted data: nothing for a login or key question, else secrets masked, control characters removed, each line capped."""
+    """The last n lines of a pane as untrusted data. The WHOLE captured screen is scrubbed first (a key block or a token can start above the lines kept), then the
+    last n lines are cut and capped. Nothing for a login or key question; a fixed notice, never partly masked text, when the scrubber fails."""
     if SECRET_PROMPT_RE.search(screen):
         return ["(a login or key question: its text is not recorded)"]
-    lines = [l.strip() for l in CONTROL_RE.sub("", screen).splitlines() if l.strip()][-n:]
-    return [l[:SCREEN_CHARS] for l in scrub("\n".join(lines)).splitlines() if l.strip()]
+    try:
+        masked = scrub(CONTROL_RE.sub("", screen))
+    except Exception:
+        return [WITHHELD]
+    return [l.strip()[:SCREEN_CHARS] for l in masked.splitlines() if l.strip()][-n:]
+
+
+def clean_text(text, cap=300):
+    """A headline or any one-line fact: control characters and newlines become spaces, so no text can start a line of its own."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).strip()[:cap]
+
+
+def tail_lines(text, n):
+    return "\n".join(text.splitlines()[-n:])
 
 
 def now():
@@ -211,8 +224,11 @@ def lane_windows():
     return rows
 
 
-def pane_text(name, n=15):
-    out = tmux("capture-pane", "-p", "-t", "%s:%s" % (lane_session(), name))
+PANE_ROWS = 60  # a screen's worth, scrubbed whole; a dialog is looked for in its last 15 lines
+
+
+def pane_text(name, n=PANE_ROWS):
+    out = tmux("capture-pane", "-p", "-J", "-t", "%s:%s" % (lane_session(), name))  # -J: a wrapped row is one line, so a token is never cut in two
     # tmux pads a short screen with blank lines below the text: the last n lines that say something, not the last n rows
     return "\n".join([l for l in (out or "").splitlines() if l.strip()][-n:]) if out is not None else ""
 
@@ -300,7 +316,7 @@ def check_lanes(procs, t):
             found["dead:%s" % name] = {"min": DEAD_MIN, "screen": lambda s=screen: clean_screen(s), "text": "lane %s: no claude in its window (the window runs %s)" % (name, cmd or "nothing")}
         elif cl is not None and cmd and not (cmd in ("claude", "node") or re.fullmatch(r"\d+\.\d+\.\d+", cmd)):
             found["dead:%s" % name] = {"min": DEAD_MIN, "text": "lane %s: claude (process %d) runs in the background of its window (window shows %s), so it will stop at the terminal. Fix: lane_pause.sh continue %s" % (name, cl.pid, cmd, name)}
-        if cl is not None and DIALOG_RE.search(screen):
+        if cl is not None and DIALOG_RE.search(tail_lines(screen, 15)):
             found["dialog:%s" % name] = {"min": DIALOG_MIN, "screen": lambda s=screen: clean_screen(s), "text": "lane %s is waiting at a question" % name}
         if cl is not None and cl.state not in ("T", "t") and row:
             line1 = report_line1(row["report"])
@@ -370,7 +386,7 @@ def check_hub(procs, lane_pids):
         tr = os.path.join(base, re.sub(r"[^A-Za-z0-9]", "-", cwd), sid + ".jsonl")
         pend = tool_pending(tr, procs, p.pid) if os.path.exists(tr) else None
         if pend:
-            found["hub-prompt:%d" % p.pid] = {"min": HUB_PROMPT_MIN, "since": pend[1], "sid": re.sub(r"[^A-Za-z0-9-]", "", sid), "text": "the session in %s (process %d) has waited %d minutes at a question before running a %s command: likely a permission or Blast Radius prompt. It needs a person at its window." % (cwd, p.pid, (now() - pend[1]) / 60, pend[0])}
+            found["hub-prompt:%d" % p.pid] = {"min": HUB_PROMPT_MIN, "since": pend[1], "sid": re.sub(r"[^A-Za-z0-9-]", "", sid), "screen": lambda c=cwd: clean_screen("folder: " + clean_text(c)), "text": "the hub (an interactive session, process %d) has waited %d minutes at a question before running a %s command: likely a permission or Blast Radius prompt. It needs a person at its window." % (p.pid, (now() - pend[1]) / 60, pend[0])}
     return found
 
 
@@ -387,7 +403,7 @@ def check_hook_marks(t):
         if tr and mtime(tr) > m.get("time", 0) + 1:
             os.unlink(f)  # the session went on: someone answered
             continue
-        found["hook-prompt:%s" % os.path.basename(f)[:-5]] = {"min": HOOK_WAIT_MIN, "since": m.get("time", t), "text": "a session in %s is waiting for permission (%s)" % (m.get("cwd", "?"), (m.get("message") or "")[:120])}
+        found["hook-prompt:%s" % os.path.basename(f)[:-5]] = {"min": HOOK_WAIT_MIN, "since": m.get("time", t), "screen": lambda m=m: clean_screen("folder: %s | %s" % (clean_text(m.get("cwd", "?")), clean_text((m.get("message") or "")[:120]))), "text": "a session is waiting for permission"}
     return found
 
 
@@ -435,6 +451,7 @@ def private_open(path, mode="w"):
 def tell(text, screen, t, dry):
     """text is the headline (our own words: a lane name, a process number); screen is the pane's last lines, already scrubbed, and is only ever data. The alert
     file holds the headline on line 1 and each screen line after it, so lane_watch.sh can show the screen lines the way it shows a dialog wake's."""
+    text = clean_text(text)
     line = "%s %s" % (clock12(t), text)
     if dry:
         print("WOULD ALERT: " + line + "".join("\n    screen: " + l for l in screen))

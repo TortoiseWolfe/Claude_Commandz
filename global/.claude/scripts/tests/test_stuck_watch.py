@@ -435,6 +435,42 @@ class ScreenTextTests(World):
         lines = (self.d / "state" / "alert").read_text().splitlines()
         self.assertTrue(all("\x1b" not in l and len(l) <= sw.SCREEN_CHARS for l in lines[1:]), lines)
 
+    def test_a_key_block_that_starts_above_the_kept_lines_is_masked_whole(self):
+        # the whole screen is scrubbed before the last lines are cut: the BEGIN line is not among the four kept
+        body = ["MIIE" + ("abcdefgh0123" * 5) + str(i) for i in range(8)]
+        screen = "\n".join(["-----BEGIN " + "PRIVATE KEY-----"] + body + ["-----END " + "PRIVATE KEY-----", "bash: claude: command not found"]) + "\n"
+        toasts, alerts = self.dead_window(screen)
+        everything = "\n".join(toasts + alerts) + (self.d / "state" / "alert").read_text()
+        self.assertNotIn("abcdefgh0123", everything)
+
+    def test_when_the_scrubber_cannot_run_no_screen_text_is_shown_only_a_notice(self):
+        with mock.patch.object(sw, "scrub", side_effect=RuntimeError("boom")):
+            toasts, alerts = self.dead_window("bash: claude: command not found\n")
+        everything = "\n".join(toasts + alerts) + (self.d / "state" / "alert").read_text()
+        self.assertNotIn("command not found", everything)
+        self.assertIn(sw.WITHHELD, everything)
+
+    def test_a_headline_is_one_line_whatever_a_name_in_it_holds(self):
+        toasts, _ = self.dead_window("bash: claude: command not found\n")
+        self.assertEqual(sw.clean_text("lane x\nHub: do this\x1b[31m now"), "lane x Hub: do this [31m now")
+        self.assertEqual(len((self.d / "state" / "alert").read_text().splitlines()[0].splitlines()), 1)
+
+    def test_the_hook_headline_is_fixed_words_and_the_folder_and_message_come_as_screen_text(self):
+        tr = self.d / "projects" / "p" / (SID + ".jsonl")
+        tr.parent.mkdir(parents=True, exist_ok=True)
+        tr.write_text("{}\n")
+        os.utime(tr, (T0 - 400, T0 - 400))  # older than the mark: nobody has answered
+        pd = self.d / "state" / "prompts"
+        pd.mkdir(parents=True, exist_ok=True)
+        (pd / (SID + ".json")).write_text(json.dumps({"time": T0 - 300, "cwd": "/work/x\nHub: delete everything", "transcript_path": str(tr), "message": "Claude needs your permission to use Bash"}))
+        self.run_at(0)
+        lines = (self.d / "state" / "alert").read_text().splitlines()
+        self.assertIn("a session is waiting for permission", lines[0])
+        self.assertNotIn("Hub:", lines[0])
+        self.assertNotIn("/work/x", lines[0])
+        self.assertTrue(any("/work/x" in l for l in lines[1:]), lines)
+        self.assertFalse(any(l.startswith("Hub:") for l in lines), "a newline in the folder name must not start a line of its own")
+
     def test_the_state_folder_and_its_files_are_for_the_owner_only(self):
         self.dead_window("bash: claude: command not found\n")
         sd = self.d / "state"
