@@ -1310,30 +1310,53 @@ guard_external_engine() {
 masked_engine() { [ "$engine" = claude ]; }          # cc-local is engine=claude here
 guard_unmasked_engine() {   # <folder>...
   masked_engine && return 0
-  local lists="$HOME/repos/hub/client-senders.tsv" repos="$HOME/repos/hub/client-repos.txt" clients folder real common client root
+  local lists="$HOME/repos/hub/client-senders.tsv" repos="$HOME/repos/hub/client-repos.txt" clients folder real common client root dotgit list copy roots=() copies=() inside=()
   local say="refusing engine $engine: its output cannot be masked, so a password in a client's settings would reach its model and its log. Use a Claude lane."
   if ! { [ -f "$lists" ] && [ -f "$repos" ] && clients="$(printf '%s\n' '~/repos/CD'; awk -F '\t' '$1 !~ /^#/ && $2 != "" && !($1 == "id" && $2 == "repo_dir") {print $2}' "$lists" && grep -vE '^[[:space:]]*(#|$)' "$repos" || [ $? = 1 ])"; }; then
     echo "$say (the client lists cannot be read)" >&2; return 1
   fi
+  # Every client folder, and every checkout of it and of the repos inside it (~/repos/CD holds several) that stands somewhere else.
+  while IFS= read -r client; do
+    root="$(canonical_dir "$(expand_home_path "$client")" 2>/dev/null || true)"
+    [ -n "$root" ] || continue
+    roots+=("$root")
+    while IFS= read -r -d '' dotgit; do
+      if [ ! -e "$dotgit" ]; then               # the client's folder is no repo, or a part of a larger one
+        list="$(git -C "$root" worktree list --porcelain 2>/dev/null)" || continue
+      elif ! list="$(git --git-dir="$dotgit" worktree list --porcelain 2>/dev/null)"; then       # -C would go on to the repo above a broken one
+        echo "$say (cannot list the checkouts of $dotgit)" >&2; return 1
+      fi
+      while IFS= read -r copy; do
+        copy="$(realpath -m -- "${copy#worktree }" 2>/dev/null)" && [ -n "$copy" ] && copies+=("$copy")
+      done < <(grep '^worktree ' <<<"$list")
+    done < <(printf '%s\0' "$root/.git"; find "$root" -mindepth 2 -maxdepth 7 -name node_modules -prune -o -name .git -print0 2>/dev/null)
+  done <<<"$clients"
   for folder in "$@"; do
     [ -n "$folder" ] && [ "$folder" != - ] || continue
     real="$(realpath -m -- "$folder" 2>/dev/null)" && [ -n "$real" ] || { echo "$say (cannot check $folder)" >&2; return 1; }
+    inside=()
+    # A checkout that was moved by hand is not in any list, but its .git file still says whose it is.
+    while IFS= read -r -d '' dotgit; do
+      list="$(sed -n 's/^gitdir: //p' "$dotgit" 2>/dev/null)"
+      case "$list" in /*) ;; *) list="${dotgit%/.git}/$list" ;; esac
+      inside+=("$(realpath -m -- "$list")")
+    done < <(find "$real" -maxdepth 7 -name node_modules -prune -o -name .git -type f -print0 2>/dev/null)
     common="$(git -C "$real" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
     common="${common%/.git}"
-    while IFS= read -r client; do
-      root="$(canonical_dir "$(expand_home_path "$client")" 2>/dev/null || true)"
-      [ -n "$root" ] || continue
-      # A checkout of the client's repo that stands somewhere else, and a folder that holds one (~/repos/.worktrees itself).
-      while IFS= read -r copy; do
-        [ -n "$copy" ] && copy="$(realpath -m -- "$copy" 2>/dev/null)" && [ -n "$copy" ] || continue
-        if path_within "$copy" "$real"; then
-          echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
-        fi
-      done < <(git -C "$root" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+    for copy in ${copies[@]+"${copies[@]}"}; do
+      if path_within "$copy" "$real"; then
+        echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
+      fi
+    done
+    for root in ${roots[@]+"${roots[@]}"}; do
       if path_within "$real" "$root" || path_within "$root" "$real" || { [ -n "$common" ] && path_within "$common" "$root"; }; then
         echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
       fi
-    done <<<"$clients"
+      for list in ${inside[@]+"${inside[@]}"}; do
+        path_within "$list" "$root" || continue
+        echo "$say ($folder is, or holds, a client's folder)" >&2; return 1
+      done
+    done
   done
   return 0
 }

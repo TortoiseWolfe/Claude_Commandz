@@ -97,6 +97,32 @@ for target in "$SENDER_REPO" "$LISTED_REPO" "$CD_REPO" "$PROTECTED_WT"; do
   assert_not_contains "$LAST_OUT" 'its output cannot be masked' "claude is not refused by this check on $target"
 done
 
+# 1b. The checkouts of a repo inside a client's folder, one moved by hand, and a client's repo whose checkouts cannot be listed.
+NESTED="$CD_REPO/inner/app"; mkdir -p "$NESTED" "$TMP/nested" "$TMP/moved" "$TMP/plain"
+git -C "$NESTED" init -q
+git -C "$NESTED" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m start
+git -C "$NESTED" worktree add -q -b nested-topic "$TMP/nested/app-topic"
+git -C "$NESTED" worktree add -q -b moved-topic "$TMP/moved-before"
+mv "$TMP/moved-before" "$TMP/moved/app-moved"
+git -C "$NESTED" worktree prune --expire now
+git -C "$OWN" init -q
+git -C "$OWN" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m start
+git -C "$OWN" worktree add -q -b own-topic "$TMP/plain/own-topic"
+for eng in codex local; do
+  for target in "$TMP/nested" "$TMP/nested/app-topic" "$TMP/moved" "$TMP/moved/app-moved"; do
+    lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "nest-$eng" "$target" sonnet "$PROMPT"
+    assert_exit 1 "$LAST_RC" "$eng is refused on $target, which is or holds a checkout of a repo inside a client's folder"
+    assert_contains "$LAST_OUT" "refusing engine $eng" "$eng: the refusal of $target names the engine"      # an older check may speak first
+  done
+  lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "plain-$eng" "$TMP/plain" sonnet "$PROMPT"
+  assert_exit 0 "$LAST_RC" "$eng starts on a folder that holds a checkout of our own repo"
+done
+mv "$NESTED/.git/HEAD" "$TMP/HEAD.aside"
+lane "$NO_AI_EMPTY" --dry-run --engine codex unlisted "$OWN" sonnet "$PROMPT"
+assert_exit 1 "$LAST_RC" 'codex is refused when the checkouts of a client repo cannot be listed'
+assert_contains "$LAST_OUT" 'cannot list the checkouts' 'the refusal says what could not be listed'
+mv "$TMP/HEAD.aside" "$NESTED/.git/HEAD"
+
 # 2. A folder kept from the previous start is checked again: the row of an earlier start holds a client folder.
 PREV="$HOME_T/.claude/state/lanes/$(date +%F)-kept"; mkdir -p "$PREV"
 for col in 15 16; do
