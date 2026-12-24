@@ -150,6 +150,53 @@ def _pr_green(repo, number, gh):
     return r.returncode == 0 and re.match(r"GREEN \d+/\d+ skips 0", first) is not None
 
 
+OPEN_PRS_QUERY = (
+    "query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 100, after: $after) { pageInfo { hasNextPage endCursor } "
+    "nodes { ... on PullRequest { number title createdAt updatedAt isDraft mergeable headRefOid repository { nameWithOwner } "
+    "commits(last: 1) { nodes { commit { statusCheckRollup { state contexts { totalCount } } } } } } } } }")
+# a gate verdict is reused while nothing about the pull request changed; "not green" is asked again sooner, as a gate that timed out says the same
+GREEN_VERDICT_KEEP = 6 * 3600
+NOT_GREEN_VERDICT_KEEP = 2 * 3600
+
+
+def _open_prs(repos, gh):
+    """Open pull requests of these repos' owners from one search (not one list call per repo), or None when GitHub does not answer."""
+    owners = sorted({r.split("/")[0] for r in repos}, key=str.lower)
+    if not owners:
+        return []
+    query = "is:pr is:open draft:false " + " ".join("user:" + o for o in owners)
+    found, after = [], None
+    for _ in range(10):      # GitHub's search stops at 1,000 results
+        args = ["api", "graphql", "-f", "query=" + OPEN_PRS_QUERY, "-f", "q=" + query] + (["-f", "after=" + after] if after else [])
+        try:
+            page = _gh_json(args, gh)["data"]["search"]
+            found += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"]:
+                return found
+            after = page["pageInfo"]["endCursor"]
+        except (KeyError, TypeError):
+            return None
+    return found
+
+
+def _checks_state(pr):
+    """The last commit's combined check state (SUCCESS, FAILURE, PENDING...), or None when it has no checks."""
+    try:
+        return pr["commits"]["nodes"][-1]["commit"]["statusCheckRollup"]["state"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _pr_stamp(pr):
+    """Everything that can change the gate's answer (head, edits, conflicts, checks), or None when GitHub gave no head."""
+    try:
+        total = pr["commits"]["nodes"][-1]["commit"]["statusCheckRollup"]["contexts"]["totalCount"]
+    except (KeyError, IndexError, TypeError):
+        total = None
+    head = pr.get("headRefOid")
+    return "|".join(str(x) for x in (head, pr.get("updatedAt"), pr.get("mergeable"), _checks_state(pr), total)) if head else None
+
+
 def green_pr_rows(now_ts, min_hours=GREEN_PR_MIN_HOURS_OPEN, gh=None, cache=None, ttl=GREEN_PR_CACHE_TTL):
     """Open, non-draft pull requests in the repos we merge in that merge_gate.py calls GREEN and that have been open more than min_hours.
     Returns [(repo, number, title, hours_open)] oldest first. The sweep (gh calls and gate runs) is kept in a cache file for ttl seconds."""
@@ -162,28 +209,51 @@ def green_pr_rows(now_ts, min_hours=GREEN_PR_MIN_HOURS_OPEN, gh=None, cache=None
             rows = c["rows"]
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    if rows is None and not gh_room.check(need=200, gh=gh)[0]:
+    def last():
+        """The last sweep, however old: what a skipped or failed turn shows."""
         try:
-            rows = json.loads(cache.read_text())["rows"]      # skipped turn: the last sweep stands, however old
+            return json.loads(cache.read_text())["rows"]
         except (OSError, ValueError, KeyError, TypeError):
-            rows = []
+            return []
+
+    if rows is None and not gh_room.check(need=200, gh=gh)[0]:
+        rows = last()
+    if rows is None:
+        repos = {r.lower(): r for r in merge_repos(gh)}
+        found = _open_prs(list(repos.values()), gh)
+        if found is None:
+            rows = last()
     if rows is None:
         cands = []
-        for repo in merge_repos(gh):
-            for pr in _gh_json(["pr", "list", "-R", repo, "--state", "open", "--limit", "100", "--json", "number,title,createdAt,isDraft"], gh) or []:
-                try:
-                    created = datetime.fromisoformat(pr["createdAt"].replace("Z", "+00:00")).timestamp()
-                    if not pr.get("isDraft") and (now_ts - created) / 3600 > GREEN_PR_MIN_HOURS_OPEN:
-                        cands.append([repo, pr["number"], pr.get("title", ""), created])
-                except (KeyError, ValueError, AttributeError):
-                    continue
+        for pr in found:
+            try:
+                repo = repos.get(pr["repository"]["nameWithOwner"].lower())
+                created = datetime.fromisoformat(pr["createdAt"].replace("Z", "+00:00")).timestamp()
+                # checks that failed or are still running cannot be GREEN, so the gate (several calls each) is not asked about them
+                if repo and not pr.get("isDraft") and (now_ts - created) / 3600 > GREEN_PR_MIN_HOURS_OPEN and _checks_state(pr) in (None, "SUCCESS"):
+                    cands.append([repo, pr["number"], pr.get("title", ""), created, _pr_stamp(pr)])
+            except (KeyError, ValueError, AttributeError, TypeError):
+                continue
         # one gate run takes several seconds (it reads every check); run them side by side so a rebuild stays short
+        try:
+            before = dict(json.loads(cache.read_text())["gated"])
+        except (OSError, ValueError, KeyError, TypeError):
+            before = {}
+
+        def verdict(c):
+            """-> [stamp, green?, when the gate was asked]"""
+            old = before.get("%s#%s" % (c[0], c[1]))
+            if c[4] and old and old[0] == c[4] and 0 <= now_ts - old[2] < (GREEN_VERDICT_KEEP if old[1] else NOT_GREEN_VERDICT_KEEP):
+                return old
+            return [c[4], _pr_green(c[0], c[1], gh), now_ts]
+
         with ThreadPoolExecutor(max_workers=6) as pool:
-            verdicts = list(pool.map(lambda c: _pr_green(c[0], c[1], gh), cands))
-        rows = [c for c, green in zip(cands, verdicts) if green]
+            verdicts = list(pool.map(verdict, cands))
+        rows = [c[:4] for c, v in zip(cands, verdicts) if v[1]]
+        gated = {"%s#%s" % (c[0], c[1]): v for c, v in zip(cands, verdicts)}
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text(json.dumps({"at": now_ts, "rows": rows}))
+            cache.write_text(json.dumps({"at": now_ts, "rows": rows, "gated": gated}))
         except OSError:
             pass
     out = [(r[0], r[1], r[2], (now_ts - r[3]) / 3600) for r in rows if (now_ts - r[3]) / 3600 > min_hours]

@@ -29,6 +29,8 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import gh_room  # noqa: E402
 TASK = "\\AFA\\LaneBoard"
 CONTAINER = "lane-board"
 IMAGE = "lane-board:latest"
@@ -239,8 +241,12 @@ def run():
     first = up()
     second = refresh()
     if first == 0 and second == 0:
-        # After successful refresh, run the lane filler to start new lanes
-        _run_filler()
+        # After successful refresh, run the lane filler to start new lanes; on a skipped turn the board's GitHub lists are old, so none start
+        ok, why = gh_room.check(need=50)
+        if ok:
+            _run_filler()
+        else:
+            print("lane_board_task: filler %s" % why)
     return first or second
 
 

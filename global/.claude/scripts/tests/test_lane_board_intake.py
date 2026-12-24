@@ -1433,5 +1433,34 @@ class JonathansList(unittest.TestCase):
         self.assertEqual(got, {("tortoisewolfe/claude_commandz", 2), ("tortoisewolfe/harmonic-egg", 4), ("tortoisewolfe/claude_commandz", 5)})
 
 
+class SkippedTurn(unittest.TestCase):
+    """A turn gh_room skips must not let an old list expire into "unknown": held work would then read as free."""
+
+    def setUp(self):
+        def skipped(cmd, **kw):
+            raise AssertionError("a skipped turn asked GitHub: %s" % cmd)
+        skipped.skipped = True
+        self.runner = skipped
+        self.cache = {"intake_prs": {"o/r": {"prs": [{"number": 1}], "as_of": 0, "checked_at": 0}},
+                      "intake_jlist": {"items": [["o/r", 7]], "as_of": 0, "checked_at": 0}}
+        self.later = li.PR_KEEP * 4
+
+    def test_pull_requests_stand_and_the_next_turn_still_asks(self):
+        for full in (False, True):
+            self.assertEqual(li.prs_for("o/r", self.later, self.cache, full=full, runner=self.runner), [{"number": 1}])
+        self.assertEqual(self.cache["intake_prs"]["o/r"]["checked_at"], 0)
+
+    def test_jonathans_list_stands_and_the_next_turn_still_asks(self):
+        self.assertEqual(li.jonathan_list_for(self.later, self.cache, runner=self.runner), {("o/r", 7)})
+        self.assertEqual(self.cache["intake_jlist"]["checked_at"], 0)
+
+    def test_nothing_saved_stays_unknown(self):
+        def refused(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 75, stdout="", stderr="")
+        refused.skipped = True
+        self.assertIsNone(li.prs_for("o/r", self.later, {}, runner=refused))
+        self.assertIsNone(li.jonathan_list_for(self.later, {}, runner=refused))
+
+
 if __name__ == "__main__":
     unittest.main()

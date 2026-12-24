@@ -197,14 +197,19 @@ def run_pr_list(repo, runner=None):
     return [p for p in data if isinstance(p, dict) and isinstance(p.get("number"), int)]
 
 
+def _skipped(runner):
+    """True when this turn's reads are skipped on purpose (gh_room): the last good list then stands however old, so held work never reads as free."""
+    return getattr(runner, "skipped", False)
+
+
 def prs_for(repo, now_ts, cache, full=False, runner=None):
-    """-> the repo's open pull requests or None (unknown). Cached PR_INTERVAL; a failed read keeps the last good list for PR_KEEP."""
+    """-> the repo's open pull requests or None (unknown). Cached PR_INTERVAL; a failed read keeps the last good list for PR_KEEP, a skipped one for as long as the skip."""
     store = cache.setdefault("intake_prs", {}) if isinstance(cache, dict) else {}
     entry = store.get(repo)
     cached = entry if isinstance(entry, dict) else {}
     good = isinstance(cached.get("prs"), list) and _number(cached.get("as_of")) is not None
     checked = _number(cached.get("checked_at"))
-    if not full and good and checked is not None and 0 <= now_ts - checked < PR_INTERVAL:
+    if good and (_skipped(runner) or (not full and checked is not None and 0 <= now_ts - checked < PR_INTERVAL)):
         return cached["prs"]
     prs = run_pr_list(repo, runner)
     if prs is not None:
@@ -244,11 +249,11 @@ def run_jonathan_list(runner=None):
 
 
 def jonathan_list_for(now_ts, cache, full=False, runner=None):
-    """-> the set of issues on Jonathan's list, or None (unknown). Cached LIST_INTERVAL; a failed read keeps the last good set for an hour."""
+    """-> the set of issues on Jonathan's list, or None (unknown). Cached LIST_INTERVAL; a failed read keeps the last good set for an hour, a skipped one for as long as the skip."""
     store = cache.setdefault("intake_jlist", {}) if isinstance(cache, dict) else {}
     checked, saved = _number(store.get("checked_at")), store.get("items")
     good = isinstance(saved, list)
-    if not full and good and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL:
+    if good and (_skipped(runner) or (not full and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL)):
         return {(str(a), int(b)) for a, b in saved}
     got = run_jonathan_list(runner)
     if got is not None:

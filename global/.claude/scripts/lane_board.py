@@ -1447,6 +1447,9 @@ def _no_room(cmd, **kw):
     return subprocess.CompletedProcess(cmd, gh_room.SKIP, stdout="", stderr="skipped by gh_room")
 
 
+_no_room.skipped = True
+
+
 def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote=False, remote_runner=None, keep_github=False):
     """read_remote is on only for the real command line (main) or a test that hands in remote_runner: a bare tick() never asks GitHub.
     keep_github (the 5-minute refresh): read everything on this machine again but ask GitHub only as often as each reader's own
