@@ -2691,7 +2691,7 @@ if [ "$mode" = recycle ]; then
   build_reprime() {  # the re-prime message; words the hub held back for a lane past its line (hub-pending.md) are named in it
     local pend="$hand/hub-pending.md" reads="Read $p, then $handoff, and nothing else"
     [ -s "$pend" ] && reads="Read $p, then $handoff, then $pend (words the hub typed for you while you were past your line, held back so they could not queue into the recycle: act on them, then delete that file), and nothing else"
-    printf '%s' "Hub: your context was cleared (recycle $rid, not a restart). $reads before carrying on from the next step it names and re-arming what it lists; it is meant to be self-contained, so read a handoff-prev file or an old log only when handoff.md names the exact thing you need. ${rules_note}Your hand-off folder is unchanged: $hand. report.md line 1 changes only when the hub must act; routine status goes to status.md there. A hub request to write handoff.md marked (recycle $rid) that reaches you now is the one you already answered before the clear: ignore it. A request with a different number is a new one. ${hand_note:-}The finished rounds of report.md and status.md were moved to report-archive.md and status-archive.md in that folder at this recycle: do not read an archive unless handoff.md names the entry you need. Keep your own notes short, and send a long tool output (a test run, a log, a diff) to a file and read back only the lines you need, so the conversation does not fill up again.${agents_note:-}${jobs_note:-} $LANE_STANDING_RULE"
+    printf '%s' "Hub: your context was cleared (recycle $rid, not a restart). $reads before carrying on from the next step it names and re-arming what it lists; it is meant to be self-contained, so read a handoff-prev file or an old log only when handoff.md names the exact thing you need. ${rules_note}Your hand-off folder is unchanged: $hand. report.md line 1 changes only when the hub must act; routine status goes to status.md there. A hub request to write handoff.md marked (recycle $rid) that reaches you now is the one you already answered before the clear: ignore it. A request with a different number is a new one. ${hand_note:-}The finished rounds of report.md and status.md were moved to report-archive.md and status-archive.md in that folder at this recycle: do not read an archive unless handoff.md names the entry you need. Keep your own notes short, and send a long tool output (a test run, a log, a diff) to a file and read back only the lines you need, so the conversation does not fill up again.${agents_note:-}${jobs_note:-}${late_note:-} $LANE_STANDING_RULE"
   }
   msg_reprime="$(build_reprime)"
   if [ "$dry" = 1 ]; then
@@ -2731,12 +2731,19 @@ if [ "$mode" = recycle ]; then
   if [ -d "$lockd" ] && [ -n "$(find "$lockd" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then rmdir "$lockd" 2>/dev/null || true; fi
   mkdir "$lockd" 2>/dev/null || { echo "$name is already being recycled ($lockd)" >&2; exit 1; }
   rlog="$HOME/.claude/state/lanes/recycle.log"
-  trap 'rmdir "$lockd" 2>/dev/null || true' EXIT
+  # Every end writes a row (23 Dec, value-stop: only "Terminated" in recycle.out, no row, and the lane sat 21 minutes): rfail for a refusal,
+  # the signal traps for a kill, and recycle_end for a command that fails under set -e. The watcher reports every FAILED row. SIGKILL cannot
+  # be caught: the watcher names the lock that leaves behind as slow. "/clear" is never left sitting in the input line (typed=1).
+  ended=0; typed=0; step="before /clear; the lane was NOT cleared"
+  recycle_end() {
+    local rc=$?
+    [ "$typed" != 1 ] || tmux send-keys -t "$SESSION:$name" C-u 2>/dev/null || true
+    [ "$ended" = 1 ] || printf '%s\t%s\tFAILED\t%s\n' "$(date -Is)" "$name" "the recycle ended on its own (status $rc) $step" >>"$rlog" || true
+    rmdir "$lockd" 2>/dev/null || true
+  }
+  trap recycle_end EXIT
   [ "$recycle_at_set" != 1 ] || clear_recycle_stop "$name"   # --recycle-at <K> --recycle is how the stop is lifted
-  rfail() { printf '%s\t%s\tFAILED\t%s\n' "$(date -Is)" "$name" "$*" >>"$rlog"; echo "recycle $name FAILED: $*" >&2; exit 1; }
-  # A recycle that is killed says so (23 Dec, value-stop: only "Terminated" in recycle.out, no row, and the lane sat 21 minutes). The watcher
-  # reports every FAILED row. SIGKILL cannot be caught: the watcher names the lock that leaves behind as slow.
-  step="before /clear; the lane was NOT cleared"
+  rfail() { ended=1; printf '%s\t%s\tFAILED\t%s\n' "$(date -Is)" "$name" "$*" >>"$rlog"; echo "recycle $name FAILED: $*" >&2; exit 1; }
   for sig in TERM INT HUP; do trap "rfail \"stopped by SIG$sig \$step\"" "$sig"; done
   lane_idle() {  # no spinner and no dialog in the lane's pane
     local pane; pane="$(tmux capture-pane -p -t "$SESSION:$name" 2>/dev/null)" || return 1
@@ -3022,7 +3029,8 @@ PY
           echo "recycle $name: could not write the warning into $handoff; the re-prime still carries it" >&2
         fi
         hand_note+="In handoff.md, do not follow line(s) $r_nums. $r_why "
-        retry_row="handoff.md tells the next session to get another way past a refusal, marked do not follow: $(printf '%s' "$r_lines" | head -n 1 | head -c 160)"
+        r_first="${r_lines%%$'\n'*}"   # no pipe: head leaving early fails it under pipefail
+        retry_row="handoff.md tells the next session to get another way past a refusal, marked do not follow: ${r_first:0:160}"
       fi
     fi
     checked="$(stamp)"
@@ -3035,14 +3043,22 @@ PY
     if [ -z "$cpane" ] || ! pane_input_empty "$cpane"; then why="typed text sits in the lane's input line, so /clear was not typed on top of it; the lane was NOT cleared"; in_time; continue; fi
     [ -z "$oldf" ] || old_lines="$(wc -l <"$oldf")"
     clear_at="$(date +%s)"
+    typed=1
     tmux send-keys -t "$SESSION:$name" -l -- "/clear"; sleep 0.5
-    wait_no_dialog 0 || { tmux send-keys -t "$SESSION:$name" C-u; rfail "a dialog came up while /clear was typed; no Enter was sent"; }
-    if ! lane_idle; then tmux send-keys -t "$SESSION:$name" C-u; note_late_turn; in_time; continue; fi
-    if [ "$(stamp)" != "$checked" ]; then tmux send-keys -t "$SESSION:$name" C-u; why="the hand-off kept changing; the lane was NOT cleared"; in_time; continue; fi
-    step="after /clear was submitted, before the re-prime was confirmed; check the lane and send the re-prime by hand"
+    wait_no_dialog 0 || rfail "a dialog came up while /clear was typed; no Enter was sent"
+    if ! lane_idle; then tmux send-keys -t "$SESSION:$name" C-u; typed=0; note_late_turn; in_time; continue; fi
+    if [ "$(stamp)" != "$checked" ]; then tmux send-keys -t "$SESSION:$name" C-u; typed=0; why="the hand-off kept changing; the lane was NOT cleared"; in_time; continue; fi
+    step="while /clear was being submitted; check whether the lane was cleared"
     tmux send-keys -t "$SESSION:$name" C-m
+    typed=0
+    step="after /clear was submitted, before the re-prime was confirmed; check the lane and send the re-prime by hand"
     break
   done
+  late_note=""
+  if [ "$late" = 1 ]; then
+    printf '%s\t%s\tLATE-TURN\ta turn ran after handoff.md was written and before /clear\n' "$(date -Is)" "$name" >>"$rlog"
+    late_note=" A turn ran in your earlier session after handoff.md was written: if that file does not have its result, read the end of the old transcript${oldf:+, $oldf}."
+  fi
   if [ -n "$over_row" ]; then
     echo "recycle $name: handoff.md is over the $h_max-byte limit; it is taken as it is" >&2
     printf '%s\t%s\tHANDOFF-OVER\t%s\n' "$(date -Is)" "$name" "$over_row" >>"$rlog"
@@ -3144,6 +3160,7 @@ PY
   start_note=""; [[ "$startk" =~ ^[0-9]+$ ]] && start_note=", start load ${startk}K"
   [ -z "$startk_old" ] || start_note="$start_note (the cleared session held ${startk_old}K at its first message with $(( instr_old / 1000 )) KB of instruction files; they are $(( instr_now / 1000 )) KB now)"
   printf '%s\t%s\trecycled\tfrom %s (session %s) to session %s, line %sK%s\n' "$(date -Is)" "$name" "$ctxk" "${id:--}" "$newid" "$rk_next" "$start_note" >>"$rlog"
+  ended=1; trap - TERM INT HUP
   stopped_now=0
   if [ "$recycle_at_set" != 1 ]; then
     rcount="$(recent_recycles "$name")"

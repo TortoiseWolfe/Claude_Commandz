@@ -388,7 +388,7 @@ slow_lock_check() {
   [ $(( age / 60 )) -le "$lock_max_min" ] || return 0   # dead: stale_lock_check names it
   [ "$(cat "$mark" 2>/dev/null)" = "$t" ] && return 0
   printf '%s' "$t" > "$mark" 2>/dev/null
-  echo "slow recycle lock: $l (its recycle or update lock has been held $age s, over the $slow_secs s limit; the lane waits until it ends; $recycle_log says why)"
+  echo "slow recycle lock: $l (its recycle or update lock has been held $age s, over the $slow_secs s limit; the lane waits until it ends; $recycle_log may say why)"
   hit=1; other=1
 }
 # Seconds since the watcher (this one or an earlier one the hub re-armed) last started a recycle for the lane; big if never. Kept in a

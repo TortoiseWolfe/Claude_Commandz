@@ -49,6 +49,11 @@ if [ "$1" = capture-pane ]; then
     printf '%s\n' '✻ Working… (12s · esc to interrupt)' '❯ '; exit 0
   fi
 fi
+# After /clear: FAKE_CAPTURE_DIES makes a look at the pane fail; FAKE_CAPTURE_HANGS holds it (so the recycle can be killed there).
+if [ "$1" = capture-pane ] && [ -f "$FAKE_ST/prev" ]; then   # prev: a /clear was submitted in this case
+  [ -z "${FAKE_CAPTURE_DIES:-}" ] || exit 1
+  [ -z "${FAKE_CAPTURE_HANGS:-}" ] || { : >"$FAKE_ST/hung"; /bin/sleep 20; }
+fi
 case "$1" in
   has-session) exit 0 ;;
   # The lane is listed FIRST and the rest arrive after a pause, so a reader that leaves at the first match (grep -q in a pipe under pipefail)
@@ -70,7 +75,10 @@ case "$1" in
     if [ "${4:-}" = Escape ] && [ -f "$FAKE_ST/queued" ] && [ "${FAKE_QUEUE:-}" != stubborn ]; then
       printf '{"type":"queue-operation","operation":"popAll","content":"queued text"}\n' >>"$FAKE_PROJ/$(cat "$FAKE_ST/cur").jsonl"; rm -f "$FAKE_ST/queued"
       if [ -f "$FAKE_ST/typed-pane" ]; then rm -f "$FAKE_ST/typed-pane"; printf '%s\n' '⏺ handoff written' '❯ ' >"$FAKE_ST/pane"; fi
-    elif [ "${4:-}" = -l ]; then printf '%s' "${6:-}" >"$FAKE_ST/pending"
+    elif [ "${4:-}" = -l ]; then
+      printf '%s' "${6:-}" >"$FAKE_ST/pending"
+      # FAKE_CLEAR_HANGS holds the typing of /clear, so the recycle can be killed while it sits in the input line.
+      if [ -n "${FAKE_CLEAR_HANGS:-}" ] && [ "${6:-}" = /clear ]; then : >"$FAKE_ST/hung"; /bin/sleep 20; fi
     elif [ "${4:-}" = C-u ]; then : >"$FAKE_ST/pending"
     elif [ "${4:-}" = C-m ] && [ -s "$FAKE_ST/pending" ]; then
       python3 -I - "$FAKE_ST" "$FAKE_PROJ" "$(cat "$FAKE_ST/pending")" <<'PY'
@@ -456,6 +464,8 @@ reset_fake; cur_for rl-lane; rows_before="$(wc -l <"$INDEX")"
 FAKE_BUSY_FROM="$CLEAR_LOOK" FAKE_BUSY_TO="$CLEAR_LOOK" LANE_RECYCLE_QUEUE_SECS=20 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
 assert_exit 0 "$LAST_RC" 'a lane busy at the second look is waited for and then cleared'
 assert_contains "$LAST_OUT" 'a turn started after the hand-off was written; waiting' 'the second idle look ran and the recycle waited'
+assert_contains "$(reprime_of)" 'A turn ran in your earlier session after handoff.md was written' 'the fresh session is told a late turn ran'
+assert_contains "$(cat "$HOME_T/.claude/state/lanes/recycle.log")" $'rl-lane\tLATE-TURN\t' 'and the log has a LATE-TURN row'
 assert_contains "$LAST_OUT" 'recycled rl-lane' 'the recycle goes on once the turn ended'
 [ "$(grep -c '^/clear$' "$ST/sent.log")" = 1 ] || fail "one /clear typed after the wait: $(cat "$ST/sent.log")"; ok
 sed -i '$d' "$INDEX"
@@ -505,6 +515,15 @@ assert_exit 1 "$LAST_RC" 'typed words in the input line: not cleared'
 assert_contains "$LAST_OUT" 'typed text' 'and it says why'
 assert_not_contains "$(cat "$ST/sent.log")" '/clear' 'no /clear is typed on top of them'
 printf '%s\n' '⏺ Merged.' '✻ Worked for 4m 2s · done 1:05 PM' '❯ ' >"$ST/pane"
+# A hand-off rewritten with no turn on screen, at the last look and with /clear typed: the round starts over and checks the new text.
+for look in "$FINAL_LOOK" "$SUBMIT_LOOK"; do
+  reset_fake; cur_for rl-lane
+  FAKE_BUSY_REWRITE=1 FAKE_BUSY_FROM="$look" FAKE_BUSY_TO="$(( look - 1 ))" LANE_RECYCLE_QUEUE_SECS=20 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+  assert_exit 0 "$LAST_RC" "a hand-off changed at look $look: the recycle succeeds"
+  assert_contains "$(head -1 "$HAND/handoff.md")" 'do not follow line(s) 5' 'and the changed text is the one that was checked'
+  assert_eq "$(grep -c '^/clear$' "$ST/sent.log")" 1 'and /clear is submitted once'
+  sed -i '$d' "$INDEX"
+done
 # An old warning with no blank line after it is taken out too; and when the marked copy cannot be written the numbers are not shifted.
 reset_fake; cur_for rl-lane
 FAKE_HANDOFF_RETRY=marked-tight FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
@@ -527,6 +546,33 @@ kill -TERM -- "-$kpid" 2>/dev/null || fail 'the recycle to kill was not running 
 krc=0; wait "$kpid" || krc=$?
 [ "$krc" != 0 ] || fail 'a killed recycle does not exit 0'; ok
 assert_contains "$(cat "$HOME_T/.claude/state/lanes/recycle.log" 2>/dev/null)" $'rl-lane\tFAILED\tstopped by SIGTERM' 'recycle.log says it was stopped'
+[ ! -d "$HOME_T/.claude/state/lanes/.recycle-rl-lane.lock" ] || fail 'and its lock is gone'; ok
+
+# Killed while "/clear" sits typed: the text is taken back out of the input line. Killed after Enter: the row says the lane was cleared.
+kill_at_hang() {  # <env assignment>: run a recycle, wait until the fake holds it, send SIGTERM to its group
+  reset_fake; cur_for rl-lane; rm -f "$ST/hung" "$ST/keys.log"
+  env "$1" HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_ST="$ST" FAKE_PROJ="$PROJ" FAKE_HANDOFF="$HAND/handoff.md" FAKE_WRITE_HANDOFF=1 \
+    setsid bash "$SCRIPT" --recycle rl-lane >"$TMP/killed.out" 2>&1 &
+  kpid=$!
+  for _ in $(seq 1 400); do [ -f "$ST/hung" ] && break; /bin/sleep 0.05; done
+  [ -f "$ST/hung" ] || fail "the recycle never reached the hang ($1): $(cat "$TMP/killed.out")"
+  kill -TERM -- "-$kpid" 2>/dev/null || fail 'the recycle to kill was not running in its own group'
+  krc=0; wait "$kpid" || krc=$?
+  [ "$krc" != 0 ] || fail "a killed recycle does not exit 0 ($1)"; ok
+}
+kill_at_hang FAKE_CLEAR_HANGS=1
+assert_eq "$(tail -n 1 "$ST/keys.log")" C-u 'the typed /clear is taken back out when the recycle is killed'
+assert_not_contains "$(cat "$ST/sent.log")" '/clear' 'and it was never submitted'
+assert_contains "$(tail -n 1 "$HOME_T/.claude/state/lanes/recycle.log")" 'the lane was NOT cleared' 'and the row says so'
+kill_at_hang FAKE_CAPTURE_HANGS=1
+assert_contains "$(tail -n 1 "$HOME_T/.claude/state/lanes/recycle.log")" 'stopped by SIGTERM after /clear was submitted' 'killed after Enter: the row says what happened'
+assert_not_contains "$(cat "$ST/keys.log")" C-u 'and nothing is erased'
+# A command that fails on its own, not a signal and not a refusal, still writes the row.
+reset_fake; cur_for rl-lane; rows_before="$(wc -l <"$INDEX")"
+FAKE_CAPTURE_DIES=1 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+[ "$LAST_RC" != 0 ] || fail 'a recycle whose command failed does not exit 0'; ok
+assert_contains "$(tail -n 1 "$HOME_T/.claude/state/lanes/recycle.log")" 'the recycle ended on its own' 'a failed command leaves a FAILED row'
+assert_contains "$(tail -n 1 "$HOME_T/.claude/state/lanes/recycle.log")" 'after /clear was submitted' 'that says where it stopped'
 [ ! -d "$HOME_T/.claude/state/lanes/.recycle-rl-lane.lock" ] || fail 'and its lock is gone'; ok
 
 # Issue 89, steps 2 and 3: the lane has a SessionStart record (FAKE_HOOK). Normal path: no extra rows, the re-prime is typed once.
