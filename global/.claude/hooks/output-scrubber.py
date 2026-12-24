@@ -6,8 +6,8 @@ Use when: registering the one PostToolUse output rewriter (secret masking first,
 stdin:  {"tool_name": ..., "tool_response": ..., "cwd": ...}
 stdout: {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": <same shape, strings scrubbed>}}
         printed only when something was masked; otherwise nothing at all (exit 0), so ordinary output passes untouched.
-Tier 1 (known values, token shapes, key blocks, URL passwords, auth headers) runs for every tool. Tier 2 (secret-named
-fields) runs for Bash, Grep, WebFetch, WebSearch and mcp__* tools, not for Read/Edit/Write/NotebookEdit.
+Both tiers run for every tool, Read, Edit, Write and NotebookEdit included (Jonathan, 23 Dec 2026: a password never reaches a
+lane's screen): known values, token shapes, key blocks, URL passwords, auth headers, and the value of any secret-named field.
 Then coop-scrubber.py's own main() runs on the result (it decides by its own test whether the folder is a co-op folder).
 Two PostToolUse rewriters in parallel would race, so register this hook and leave coop-scrubber.py out of settings.
 Fails closed: any exception or an 8 second alarm replaces every string of the result with a withheld notice.
@@ -36,7 +36,6 @@ SCRIPTS = [os.path.join(HERE, "..", "scripts"), os.path.join(os.path.expanduser(
 for _p in reversed(SCRIPTS):
     sys.path.insert(0, _p)
 
-TIER1_ONLY = {"Read", "Edit", "Write", "NotebookEdit"}
 ALARM_SECONDS = 8
 
 
@@ -144,7 +143,7 @@ def failed_call(payload, tool):
     try:
         import secret_scrubber as ss
         rest = {k: v for k, v in payload.items() if k != "tool_input"}
-        _, count = ss.scrub_obj(rest, 1 if tool in TIER1_ONLY else 2)
+        _, count = ss.scrub_obj(rest, 2)
     except (Exception, Timeout):
         return 0
     if not count:
@@ -206,8 +205,7 @@ def main():
     signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
-        tier = 1 if tool in TIER1_ONLY else 2
-        new, count = ss.scrub_obj(response, tier)
+        new, count = ss.scrub_obj(response, 2)
         after_coop = coop_step(payload, new)
         signal.alarm(0)
         final = after_coop if after_coop is not None else new

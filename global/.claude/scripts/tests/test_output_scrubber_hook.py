@@ -119,16 +119,17 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["file"]["content"], "1\tnote: <redacted:known-secret>")
         self.assertEqual(new["file"]["numLines"], 1)
 
-    def test_read_gets_tier_one_only(self):
-        resp = {"type": "text", "file": {"filePath": "/x", "numLines": 2,
-                                         "content": '1\tpassword = "%s"\n2\tDB_SECRET=%s' % (PLAIN_B, PLAIN_C)}}
-        self.silent(self.run_hook(resp, tool="Read"))
-        for tool in ("Edit", "Write", "NotebookEdit"):
-            self.silent(self.run_hook(resp, tool=tool))
-        resp["file"]["content"] += "\n3\ttoken " + FAKE_JWT
-        new = self.updated(self.run_hook(resp, tool="Read"))
-        self.assertIn("3\ttoken <redacted:jwt>", new["file"]["content"])
-        self.assertIn('password = "hunter2hunter2"', new["file"]["content"])
+    def test_file_tools_mask_named_fields_too(self):
+        # Until 23 Dec 2026 these four tools got tier 1 only, so a Read of a settings file showed its values.
+        for tool in ("Read", "Edit", "Write", "NotebookEdit"):
+            resp = {"type": "text", "file": {"filePath": "/x", "numLines": 3,
+                                             "content": '1\tpassword = "%s"\n2\tDB_SECRET=%s\n3\ttoken %s'
+                                                        % (PLAIN_B, PLAIN_C, FAKE_JWT)}}
+            new = self.updated(self.run_hook(resp, tool=tool))["file"]["content"]
+            for value in (PLAIN_B, PLAIN_C, FAKE_JWT):
+                self.assertNotIn(value, new, tool)
+            self.assertIn("DB_SECRET=", new)
+            self.assertEqual(new.count("\n"), 2)
 
     # ---- ordinary output passes
     def test_ordinary_output_prints_nothing(self):

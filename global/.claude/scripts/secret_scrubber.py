@@ -19,7 +19,7 @@ Tier 1 (every tool): known secret values, token shapes (GitHub, Slack, AWS, Stri
     the spaced groups of 4 under a QR code or in a recovery list, a recovery: [...] list) and the value attribute of an HTML
     input, meta or data attribute whose name or id says key, licence, secret, token, password or otp (also type=password).
     Space-free values only, so a button label stays.
-Tier 2 (Bash, Grep, MCP, WebFetch, WebSearch; not Read/Edit/Write/NotebookEdit): the value of a field whose name says
+Tier 2 (every tool since 23 Dec 2026): the value of a field whose name says
     password / secret / token / api key, in JSON, KEY=value, key: value text and --flag=value. The name stays, the
     value goes. Code is left alone: token = get_token(), token = await getToken(), token = cfg.token or env_token,
     and type annotations (secret: str | None = None; api_key: str = "x" masks only the "x").
@@ -27,6 +27,10 @@ Tier 2 (Bash, Grep, MCP, WebFetch, WebSearch; not Read/Edit/Write/NotebookEdit):
     password: string): colorToken: 'primary'. Still masked: --password=hunter, PGPASSWORD=hunter, a line-start
     password: hunter (no ; or , after it), and "password": "hunter" (a password-named field masks a quoted word).
     Also left alone: a value of only brackets or quotes (), {}, JSX onToken={onToken}, data?.session?.access_token.
+    Settings-file shapes (23 Dec 2026): PHP 'name' => 'value', define('NAME', 'value'), $name = 'value', $a['b']['name'] = 'value',
+    XML <name>value</name> and key="name" value="value", rows (name|value, name,value, tab), SQL PASSWORD 'value',
+    a value typed on a command line (mysql -pVALUE, sshpass -p, curl -u user:value, --password value), .pgpass and .netrc lines.
+    A value cut off before its closing quote (head -c, cut) is masked too.
 Never prints, logs or returns a secret value except inside the text it was asked to scrub (which it masks).
 
 Environment (tests): KNOWN_SECRETS_REPOS, KNOWN_SECRETS_DIR, KNOWN_SECRETS_IGNORE, KNOWN_SECRETS_CACHE (same names
@@ -364,13 +368,17 @@ def _tier1_otp_html(text):
 SECRET_NAME_PARTS = ("password", "passwd", "pwd", "passphrase", "secret", "token", "apikey", "api_key", "api-key",
                      "private_key", "privatekey", "service_role_key", "servicerolekey", "user_pass", "userpass")
 SECRET_KEY_COMPOUND = re.compile(r"(?:^|[_.-])(?:api|private|service[_-]?role|signing|access|encryption|master|stream|"
-                                 r"auth|licen[cs]e|client|jwt|session|anon|secret)[_-]?key$")
+                                 r"auth|licen[cs]e|client|jwt|session|anon|secret|logged[_-]?in|nonce|app|hash|hmac|"
+                                 r"webhook|consumer|shared|account|smtp|deploy|crypt)[_-]?key$|[a-z0-9][_.-]salt$")
+# Whole words that name a password on their own: SMTP_PASS, DB_PW, dbpass.
+PASS_NAMES = {"pass", "dbpass", "smtppass", "mailpass", "ftppass", "sqlpass", "pw", "dbpw", "rootpw", "psk", "requirepass", "masterauth"}
+PASS_ENDINGS = ("password", "passwd", "pwd", "passphrase")
 # ... unless one of these WHOLE words is also in the name (next_page_token, token_type, secret_name, password_path).
 NAME_SKIP_WORDS = {"page", "next", "prev", "previous", "cursor", "type", "count", "counts", "id", "ids", "url", "uri",
                    "name", "names", "path", "paths", "expires", "expire", "expiry", "expiration", "max", "min",
                    "limit", "ttl", "length", "len", "size", "file", "dir", "env", "ref", "label", "header",
                    "endpoint", "host", "enabled", "required", "usage", "used", "tokens", "tokenizer", "hint",
-                   "policy", "strength", "format", "kind", "scope", "scopes", "version"}
+                   "policy", "strength", "format", "kind", "scope", "scopes", "version", "stdin"}
 # A value that contains one of these AND looks like an identifier ("token": "access_token", an upper-case environment
 # name like SUPABASE_JWT_SECRET) is a label or reference, not a value. "super-fake-jwt-token-with-..." or "mytokenpass1"
 # are not identifier-like (hyphens, digits), so they are masked.
@@ -388,7 +396,14 @@ def _is_word(v):
 
 
 def _password_family(name):
-    return bool(_words(name)[1] & PASSWORD_WORDS)
+    words = _words(name)[1]
+    return bool(words & (PASSWORD_WORDS | PASS_NAMES)) or any(w.endswith(PASS_ENDINGS) for w in words)
+
+
+def _ends_in_password(name):
+    """The last word of the name is a password word: DB_HOST_PASSWORD, mail_smtppassword, SMTP_PASS."""
+    last = re.split(r"[^a-z0-9]+", _words(name)[0].rstrip("_.-"))[-1]
+    return last in PASS_NAMES or last.endswith(PASS_ENDINGS)
 
 
 def _label_like(v):
@@ -401,11 +416,11 @@ DOTTED = re.compile(r"^[A-Za-z_]\w*(?:\??\.[A-Za-z_]\w*)+!?$")     # also data?.
 FILLER = re.compile(r"^[*xX•.\-_#]+$")
 # Anywhere in a line. A bare value runs to the next whitespace or quote (so ; & | ( ) [ ] do not end it).
 # A command-line flag (--password=VALUE, -x=VALUE) may start the name after line start, whitespace or a quote.
-FIELD = re.compile(r"""(?:(?<![\w.$-])|(?P<dash>(?<![^\s"'])-{1,2}(?=[A-Za-z_])))
+FIELD = re.compile(r"""(?:(?<![\w.$-])|(?<=\d-)(?=\\?["'])|(?P<dash>(?<![^\s"'])-{1,2}(?=[A-Za-z_])))
                        (?P<q>\\?["']?)(?P<name>[A-Za-z_][\w.-]{0,80})(?P=q)(?P<sep>[ \t]*[:=][ \t]*)
-                       (?![=~>])(?P<val>\\"(?:(?!\\").)*\\"|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|(?:[^\s"'\\]|\\(?!["']))+)""", re.X)
+                       (?![=~>])(?P<val>\\"(?:(?!\\").)*(?:\\"|$)|"(?:[^"\\\n]|\\.)*(?:"|$)|'[^'\n]*(?:'|$)|(?:[^\s"'\\]|\\(?!["']))+)""", re.X | re.M)
 # A pair that starts the line (after spaces, export / declare -x / set / a YAML "- "): a bare value runs to end of line.
-LINE_FIELD = re.compile(r"""^(?P<lead>[ \t]*(?:(?:-|export|declare[ \t]+-x|set)[ \t]+)*)(?P<q>\\?["']?)
+LINE_FIELD = re.compile(r"""^(?P<lead>(?:[ \t]*(?:[\w./@-]{1,200}[:-])?\d{1,7}[:\t-])?[ \t]*(?:(?:-|export|declare[ \t]+-x|set)[ \t]+)*)(?P<q>\\?["']?)
                             (?P<name>[A-Za-z_][\w.-]{0,80})(?P=q)(?P<sep>[ \t]*[:=][ \t]*)
                             (?![=~>])(?P<val>[^\s"'\\][^\n\r]*)""", re.X | re.M)
 JSX_EXPR = re.compile(r"^\{[A-Za-z_]+(?:\??\.[A-Za-z_]+)*\}[,;]?$")     # onToken={onToken}  colorToken={s.colorToken}: no digit
@@ -436,6 +451,8 @@ def secret_name(name):
     snake, words = _words(name)
     if snake == "key":
         return True, True
+    if _ends_in_password(name):          # DB_HOST_PASSWORD: "host" does not make it a host
+        return True, False
     if words & NAME_SKIP_WORDS:
         return False, False
     if any(p in snake for p in SECRET_NAME_PARTS) or SECRET_KEY_COMPOUND.search(snake):
@@ -443,8 +460,14 @@ def secret_name(name):
     return False, False
 
 
+def _jumbled(v):
+    """Letters only, both cases, changing case every two or three letters: EkvLlsdImuwUsMgGq. No camelCase name does that."""
+    return (len(v) >= 12 and v.isascii() and v.isalpha() and not (v.islower() or v.isupper())
+            and len(v) / len(re.findall(r"[A-Z]?[a-z]+|[A-Z]", v)) < 3.5)
+
+
 def _random_looking(v):
-    return len(v) >= 20 and not re.search(r"\s", v) and bool(HAS_DIGIT.search(v)) and bool(re.search(r"[A-Za-z]", v))
+    return _jumbled(v) or len(v) >= 20 and not re.search(r"\s", v) and bool(HAS_DIGIT.search(v)) and bool(re.search(r"[A-Za-z]", v))
 
 
 def literal_secret(value, bare_key=False):
@@ -465,7 +488,18 @@ def literal_secret(value, bare_key=False):
 
 CODE_KEYWORD = re.compile(r"^(?:await|new|async|function|lambda|yield|typeof|not|return)\s")   # token = await getToken()
 CODE_OPERATOR = re.compile(r"^[A-Za-z_][\w.]*\s+(?:or|and|if|as|in|is|\|\||&&|\?\?|\?|\+)(?:\s|$)")   # a or b
-LEAD_ONLY = re.compile(r"^[ \t]*(?:(?:-|export|declare[ \t]+-x|set)[ \t]+)*$")     # what may precede a line-start pair
+LEAD_ONLY = re.compile(r"^(?:[ \t]*(?:[\w./@-]{1,200}[:-])?\d{1,7}[:\t-])?[ \t]*(?:(?:-|export|declare[ \t]+-x|set)[ \t]+)*$")     # what may precede a line-start pair
+# "PASS: test_one"  "pass: 12 of 12": a test runner's word, not a field. Only a value that looks random is masked after it.
+VERDICT_NAME = re.compile(r"^(?:PASS|Pass|pass)$")
+
+
+def _verdict_line(name, sep, value):
+    v = value.strip()
+    return bool(VERDICT_NAME.match(name) and ":" in sep and v[:1] not in "\"'\\"
+                and not (len(v) >= 6 and re.fullmatch(r"\S+", v) and HAS_DIGIT.search(v) and re.search(r"[A-Za-z]", v)
+                         and not re.search(r"[/_]|::|\.\w+$", v)))
+
+
 REST_OF_LINE = re.compile(r"[^\n\r]*")
 # Type annotations:  name: str | None = None    name: Optional[str]    name: str = "value"
 TYPE_ATOM = r"[A-Za-z_][\w.]*(?:\[[^\]\n]*\])?"
@@ -509,8 +543,146 @@ def _annotation(val, bare_key, label):
     return None
 
 
-def _tier2(text):
+# ---- settings-file shapes (23 Dec 2026)
+NAME_HINT = re.compile(r"pass|pwd|pw\b|secret|token|key|salt|psk|masterauth|identified|curl|login|mysql|mariadb|redis-cli|:(?:5432|5433|6432|3306|\*):", re.I)
+_HINTED = r"(?=[\w.:$-]{0,80}?(?i:pass|pwd|pw|secret|token|key|salt|psk|masterauth))"
+_NAME = _HINTED + r"(?P<name>[A-Za-z_][\w.:-]{0,80})"
+_Q = r"\\?[\"']"
+# A quoted value: to its closing quote, or to the end of the line when the text was cut before the quote.
+_QVAL = r"(?P<vq>" + _Q + r")(?P<val>(?:(?!(?P=vq))(?:\\.|[^\\\n]))*)"
+_QNAME = r"(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)"
+QUOTED_SHAPES = [
+    re.compile(r"(?:" + _QNAME + r"|(?<![\w$.-]):?" + _NAME.replace("?P<name>", "?P<name2>") + r")\s*=>\s*" + _QVAL),   # 'name' => 'v'
+    re.compile(r"\b(?i:define|putenv|setenv|set|add|config|ini_set)\w*\(\s*" + _QNAME + r"\s*,\s*" + _QVAL),             # define('N', 'v')
+    re.compile(r"\[\s*(?P<nq>(?:" + _Q + r")?)" + _NAME + r"(?P=nq)\s*\]\s*=(?![=>])\s*" + _QVAL),                        # $a['name'] = 'v'
+    re.compile(r"\$(?:[A-Za-z_]\w*->)?" + _NAME + r"\s*=(?![=>])\s*" + _QVAL),                                             # $name = 'v'
+    re.compile(r"\b(?:key|name|id|property)=(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)[^<>\n]{0,200}?\bvalue=" + _QVAL),     # key="N" value="v"
+]
+VALUE_THEN_KEY = re.compile(r"\bvalue=" + _QVAL + r"(?P=vq)[^<>\n]{0,200}?\b(?:key|name|id|property)=(?P<nq>" + _Q + r")" + _NAME + r"(?P=nq)")
+QUOTED_PAIR = re.compile(r"(?P<nq>" + _Q + r")(?P<dash>-{0,2})" + _NAME + r"(?P=nq)[ \t]*,\s*" + _QVAL)      # "name", "v"   ["--password", "v"]
+XML_FIELD = re.compile(r"(?P<lead>^[^\S\n]*(?:(?:[\w./@-]{1,200}[:-])?\d{1,7}[:\t-])?[^\S\n]*)?<" + _NAME + r"(?:\s[^<>]{0,400})?>"
+                       r"(?:<!\[CDATA\[)?(?P<val>[^<>\n]{3,4000})(?P<end>\]\]>|</|$)", re.M)
+XML_NAMED = re.compile(r"<\w[^<>\n]{0,200}?\b(?:name|key)=(?P<nq>[\"'])" + _NAME + r"(?P=nq)[^<>\n]{0,200}>(?P<val>[^<>\n\s]{3,4000})(?=<|$)", re.M)
+XML_SIBLING = re.compile(r"<(?:name|key)>\s*" + _NAME + r"\s*</(?:name|key)>\s*<(?:value|string)>(?P<val>[^<>\n]{3,4000})(?=<|$)", re.M)
+_ROW_LEAD = r"(?:^(?:(?:[\w./@-]{1,200}[:-])?\d{1,7}[:\t-])?|[|,\t])[ ]*(?P<nq>[\"'`]?)" + _NAME + r"(?P=nq)"
+ROWS = [
+    re.compile(_ROW_LEAD + r"[ ]*\|[ ]*(?P<vq>[\"']?)(?P<val>[^|\s]+)(?P=vq)(?=[ ]*(?:\||\r?$))", re.M),
+    re.compile(_ROW_LEAD + r",(?P<vq>[\"']?)(?P<val>[^,\s\"']+)(?P=vq)(?=,|\r?$)", re.M),
+    re.compile(_ROW_LEAD + r"\t+[ ]*(?P<vq>[\"']?)(?P<val>[^\s\"']+)(?P=vq)(?=\s|$)", re.M),
+    re.compile(r"^[ ]*(?:[\w-]+[ ]+)?(?P<nq>)" + _NAME + r"[ ]+(?P<vq>[\"']?)(?P<val>[^\s\"']{8,})(?P=vq);?[ ]*\r?$", re.M),   # requirepass v
+]
+_ARG = r"(?P<val>'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+)"
+CLI_VALUES = [
+    re.compile(r"\b(?:mysql|mariadb)[\w-]*\b[^\n|;]{0,400}?[\s\"']-p" + _ARG),
+    re.compile(r"\bsshpass[\s\"',]+-p[\s\"',]*" + _ARG),
+    re.compile(r"\bredis-cli\b[^\n|;]{0,400}?\s-a[ \t]+" + _ARG),
+    re.compile(r"\blogin\b[^\n|;]{0,400}?\s-p[ \t]+" + _ARG),
+    re.compile(r"\bcurl\b[^\n|;]{0,600}?\s(?:-u|--user)[ \t=]*[\"']?[^\s:\"']{1,200}:(?P<val>[^\s\"']+)"),
+    re.compile(r"\blogin[ \t]+\S+[ \t]+password[ \t]+" + _ARG),                                   # .netrc
+    re.compile(r"^[^:\s/]{1,200}:(?:5432|5433|6432|3306|\*):[^:\s]{1,100}:[^:\s]{1,100}:(?P<val>\S+)$", re.M),   # .pgpass
+    re.compile(r"\b(?i:identified(?:\s+with\s+\S+)?\s+(?:by|as)(?:\s+password)?|password)\s+(?P<val>'(?:[^'\n]|'')*'?)"),   # SQL
+]
+FLAG_SPACE = re.compile(r"(?<![^\s\"'(])--?" + _NAME + r"[ \t]+(?P<val>'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"-][^\s'\"]*)")
+REFERENCE = re.compile(r"^(?:\$\{[^}]*\}|\$\(.*|\$[A-Za-z_]\w*|\$[\d@*#?!$]|%[sdr]|%\(\w+\)s|%\w+%|<[^<>]*>|\{\{.*|\{\w*\}|@[\w./-]+)$")
+
+
+def _shape_value(name, val, words_too):
+    """The value of one of the shapes above, judged: True when it must go. The shape itself says this is data, so a value that starts
+    with $ or % or holds a dot is judged by what it is, not by its first character. words_too: a plain word counts as well."""
+    ok, bare = secret_name(name)
+    v = val.strip()
+    if not ok or len(v) < 3 or "redacted" in v.lower() or v.lower() in STOPWORDS or FILLER.match(v) or EMPTY_BRACKETS.match(v):
+        return False
+    if REFERENCE.match(v) or (VALUE_SECRET_WORDS.search(v) and _label_like(v)):
+        return False
+    if NUMBER.match(v):
+        return _ends_in_password(name) and len(v) >= 6
+    if bare and not _random_looking(v):
+        return False
+    if DOTTED.match(v) and not HAS_DIGIT.search(v):
+        return False
+    return not WORD_VALUE.match(v) or _jumbled(v) or (words_too and _password_family(name))
+
+
+def _dataish(v):
+    """In a row or a list a neighbour is often just another word: ask for six characters with a digit or a sign in them."""
+    return len(v) >= 6 and not re.search(r"\s", v) and bool(HAS_DIGIT.search(v) or re.search(r"[^\w.\-/:`]", v))
+
+
+def _settings_shapes(text):
+    """The shapes of settings files, database rows and command lines. (new text, count)"""
+    if not NAME_HINT.search(text):
+        return text, 0
     n = 0
+
+    def cut(m, label):
+        nonlocal n
+        n += 1
+        s, a, b = m.group(0), m.start("val") - m.start(), m.end("val") - m.start()
+        raw = m.group("val")
+        if raw[:1] in "\"'" and len(raw) >= 2 and "vq" not in m.re.groupindex:
+            return s[:a] + raw[0] + _mask(label) + (raw[0] if raw[-1] == raw[0] else "") + s[b:]
+        return s[:a] + _mask(label) + s[b:]
+
+    def name_of(m):
+        g = m.groupdict()
+        return (g.get("name") or g.get("name2") or "").rsplit(":", 1)[-1]
+
+    def quoted(m):
+        nm = name_of(m)
+        return cut(m, "field " + nm) if _shape_value(nm, m.group("val"), True) else m.group(0)
+
+    def listed(m):
+        nm, v = name_of(m), m.group("val")
+        hit = _shape_value(nm, v, bool(m.group("dash"))) and (m.group("dash") or _dataish(v))
+        return cut(m, "field " + nm) if hit else m.group(0)
+
+    def element(m):
+        nm = name_of(m)
+        if not m.group("end") and m.group("lead") is None:
+            return m.group(0)           # usage text: login <token> --verbose
+        return cut(m, "field " + nm) if _shape_value(nm, m.group("val"), True) else m.group(0)
+
+    def row(m):
+        nm, v = name_of(m), m.group("val")
+        return cut(m, "field " + nm) if _dataish(v) and _shape_value(nm, v, False) else m.group(0)
+
+    def cli(m):
+        v = m.group("val").strip("\"'")
+        if len(v) < 3 or REFERENCE.match(v) or "redacted" in v.lower() or v.lower() in STOPWORDS or FILLER.match(v):
+            return m.group(0)
+        if VALUE_SECRET_WORDS.search(v) and _label_like(v):
+            return m.group(0)
+        return cut(m, "typed password")
+
+    def flag(m):
+        nm, raw = name_of(m), m.group("val")
+        v = raw.strip("\"'")
+        return cut(m, "field " + nm) if _shape_value(nm, v, raw != v) else m.group(0)
+
+    for rx in QUOTED_SHAPES:
+        text = rx.sub(quoted, text)
+    text = VALUE_THEN_KEY.sub(quoted, text)
+    text = QUOTED_PAIR.sub(listed, text)
+    if "<" in text:
+        text = XML_FIELD.sub(element, text)
+        text = XML_NAMED.sub(quoted, text)
+        text = XML_SIBLING.sub(quoted, text)
+    for rx in ROWS:
+        text = rx.sub(row, text)
+    for rx in CLI_VALUES:
+        text = rx.sub(cli, text)
+    text = FLAG_SPACE.sub(flag, text)
+    return text, n
+
+
+BLOB = re.compile(r"[A-Za-z0-9+/=]*")          # a picture or a PDF the Read tool returns: base64, no line and no field in it
+
+
+def _tier2(text):
+    if len(text) > 20000 and BLOB.fullmatch(text):
+        return text, 0
+    text, n = _settings_shapes(text)
 
     def pair(m):
         nonlocal n
@@ -527,6 +699,8 @@ def _tier2(text):
         if not ok:
             return m.group(0)
         val = m.group("val")
+        if _verdict_line(m.group("name"), m.group("sep"), val):
+            return m.group(0)
         stripped = val.rstrip()
         if ":" in m.group("sep"):
             new = _annotation(stripped, bare, "field " + m.group("name"))
@@ -555,6 +729,8 @@ def _tier2(text):
         prefix = s[s.rfind("\n", 0, m.start()) + 1:m.start()]
         at_line_start = not m.group("dash") and bool(LEAD_ONLY.match(prefix))
         rest = REST_OF_LINE.match(s, m.start("val")).group(0).rstrip()
+        if _verdict_line(m.group("name"), m.group("sep"), rest):
+            return m.group(0)
         if at_line_start and ":" in m.group("sep") and _annotation(rest, bare, "x") is not None:
             return m.group(0)       # name: TYPE  (line_field already judged it)
         if (val[:1] not in "\"'\\" and HDR_FIELD_NAME.match(m.group("name"))
@@ -563,15 +739,17 @@ def _tier2(text):
         if val[:1] not in "\"'\\" and (CODE_KEYWORD.match(rest) or (at_line_start and CODE_OPERATOR.match(rest))):
             return m.group(0)       # token = await getToken()   token = cfg.token or env_token
         if val.startswith('\\"'):
-            lq, inner, rq = '\\"', val[2:-2], '\\"'
+            closed = len(val) >= 4 and val.endswith('\\"')       # not closed: cut off by head -c or cut
+            lq, inner, rq = '\\"', val[2:-2] if closed else val[2:], '\\"' if closed else ""
         elif val[:1] in "\"'" and len(val) >= 2:
-            lq, inner, rq = val[0], val[1:-1], val[-1]
+            closed = val[-1] == val[0]
+            lq, inner, rq = val[0], val[1:-1] if closed else val[1:], val[-1] if closed else ""
         else:
             lq, inner, rq = "", val, ""
         if lq:
             if not literal_secret(inner, bare):
                 return m.group(0)
-            if WORD_VALUE.match(inner) and not _password_family(m.group("name")):
+            if WORD_VALUE.match(inner) and not _jumbled(inner) and not _password_family(m.group("name")):
                 return m.group(0)   # colorToken: 'primary'   (a password-named field still masks "hunter")
         elif not _bare_is_secret(inner, bare):
             return m.group(0)
