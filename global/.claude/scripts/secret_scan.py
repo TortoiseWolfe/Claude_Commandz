@@ -251,7 +251,10 @@ def remote_tips(address):
         heads = [ln.split("\t") for ln in r.stdout.splitlines() if "\t" in ln]
         unknown = [name for sha, name in heads if not name.endswith("^{}") and not have_commit(sha)]
         if unknown:
-            subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", address] + unknown,
+            # the objects only: nothing in the checkout's settings gets to run something on the way (submodules, upkeep)
+            subprocess.run(["git", "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false",
+                            "-c", "core.fsmonitor=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                            "--no-recurse-submodules", "--no-auto-maintenance", "--", address] + unknown,
                            capture_output=True, timeout=600, env=env)
     except subprocess.TimeoutExpired:
         return []

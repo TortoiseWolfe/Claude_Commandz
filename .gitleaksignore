@@ -10,3 +10,5 @@ global/.claude/scripts/tests/test_secret_scrubber.py:private-key:596
 global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:eee4fc5d72ae7a01
 global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:a2bb4dabbd865b5f
 global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:babc674bfbd4ae06
+# the matcher test that a commented-out made-up password passes
+global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:ba480163784f3236

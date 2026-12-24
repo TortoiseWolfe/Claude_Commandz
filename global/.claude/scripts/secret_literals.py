@@ -93,6 +93,16 @@ FALLBACK = re.compile(r"""(?:process\.env(?:\.|\[\s*["'])(?P<a>\w+)(?:["']\s*\])
                           \s*(?P<val>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`$\n]*`)""", re.X)
 
 
+# a string (kept) or a comment (blanked), for the file kinds with /* */ and // comments
+STRING_OR_COMMENT = re.compile(r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|(/\*.*?\*/|//[^\n]*)""", re.S)
+SLASH_COMMENTS = (".json5", ".jsonc", ".js", ".mjs", ".cjs", ".ts", ".php")
+
+
+def uncommented(text):
+    """The same lines with comments blanked. A "/*" inside a string is not a comment, and one never closed is left in."""
+    return STRING_OR_COMMENT.sub(lambda m: m.group(1) or re.sub(r"[^\r\n]", " ", m.group(2)), text)
+
+
 def file_class(path):
     """"env", "plain", "code" or None (not a settings file)."""
     name = os.path.basename(path)
@@ -205,7 +215,6 @@ def _assignments_plain(path, lines, cls):
     """(line, name, value) from yaml, env, ini, toml, Dockerfile and json text."""
     low = path.lower()
     is_json = low.endswith(".json")                 # json5 and jsonc allow unquoted names, so they are read as settings
-    slashes = low.endswith((".json5", ".jsonc"))
     is_yaml = low.endswith((".yml", ".yaml"))
     pending = None                                  # (name, indent) from a "name: X" line
     block = None                                    # (line, name, indent) of "NAME: |"
@@ -218,7 +227,7 @@ def _assignments_plain(path, lines, cls):
                 yield n, block[1], stripped
                 continue
             block = None
-        if not stripped or (not is_json and stripped.startswith(("#", ";"))) or (slashes and stripped.startswith(("//", "/*", "*"))):
+        if not stripped or (not is_json and stripped.startswith(("#", ";"))):
             continue
         if below:
             # a value alone on the line under its name; a nested mapping, list or anchor is not one
@@ -274,7 +283,7 @@ def _assignments_plain(path, lines, cls):
 
 def _assignments_code(lines):
     for n, line in enumerate(lines, 1):
-        if line.strip().startswith(("#", "//", "*", "/*")):
+        if line.strip().startswith("#"):
             continue
         for m in CODE_ASSIGN.finditer(line):
             yield n, m.group("sub") or m.group("name"), unquote(m.group("val"))
@@ -304,6 +313,8 @@ def find(path, text):
                 found.add((n, URL_LITERAL, "URL"))
     if cls is None:
         return sorted(found)
+    if path.lower().endswith(SLASH_COMMENTS):
+        lines = uncommented(text).splitlines()
     pairs = _assignments_code(lines) if cls == "code" else _assignments_plain(path, lines, cls)
     for n, name, value in pairs:
         kind = name_kind(name)
