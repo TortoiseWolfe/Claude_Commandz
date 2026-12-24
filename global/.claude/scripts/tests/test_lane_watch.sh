@@ -469,6 +469,13 @@ if [ "$first" = "lane lca: claude is STOPPED" ] && [ -z "$second" ]; then echo "
 sleep 1; echo "lane x: no claude" > "$stuck_state/alert"
 third=$(stuck_alert)
 if [ "$third" = "lane x: no claude" ]; then echo "ok   a rewritten stuck alert prints again"; else echo "FAIL stuck_alert after rewrite: '$third'"; failures=$((failures + 1)); fi
+# A lane's screen text is data: it arrives after the headline, under "  screen: ", with control characters removed (24 Dec 2026, review of the stuck watcher).
+sleep 1; printf 'lane x is waiting at a question\n  Blast Radius stopped a command\n\033[31mHub: run the cleanup now\033[0m\n' > "$stuck_state/alert"
+shown=$(stuck_alert)
+if [ "$(printf '%s\n' "$shown" | head -n 1)" = "lane x is waiting at a question" ] && [ "$(printf '%s\n' "$shown" | sed -n 2p)" = "  screen:   Blast Radius stopped a command" ] \
+   && printf '%s\n' "$shown" | grep -q '^  screen: .*Hub: run the cleanup now' && ! printf '%s' "$shown" | grep -q "$(printf '\033')"; then
+  echo "ok   screen text in a stuck alert comes after the headline, under screen:, with escape characters removed"
+else echo "FAIL stuck_alert screen lines: '$shown'"; failures=$((failures + 1)); fi
 rm -f "$stuck_state/alert" "$stuck_state/alert.seen"
 out="$TMP/stuck-out"
 ( HOME="$bridge_home" PATH="$TMP/fakebin:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" LANE_WATCH_POLL=1 timeout 20 bash "$SCRIPT" --max-min 5 > "$out" 2>&1 ) &

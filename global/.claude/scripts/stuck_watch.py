@@ -56,6 +56,31 @@ WAIT_TOOLS = {"Bash", "Edit", "Write", "NotebookEdit", "MultiEdit"}  # the tools
 LANE_DIALOG_RE = r"Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again"
 START_PROMPT_RE = r"trust the files in this folder|Do you trust|Yes, I trust|Select login method|Please run /login|Press Enter to continue|Paste code here|Invalid API key|Choose the text style"
 DIALOG_RE = re.compile(LANE_DIALOG_RE + "|" + START_PROMPT_RE)
+SECRET_PROMPT_RE = re.compile(r"Select login method|Please run /login|Paste code here|Invalid API key")  # a screen that may show a key or a login code: never recorded
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+SCREEN_LINES = 4
+SCREEN_CHARS = 200
+
+
+def scrub(text):
+    """The repo's own secret scrubber, so a key or token the pane happened to show is masked before it reaches the log, the toast or the hub. If the scrubber cannot
+    be loaded, every long token-like word is masked instead (never the raw text)."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import secret_scrubber
+        return secret_scrubber.scrub_text(text)[0]
+    except Exception:
+        return re.sub(r"[A-Za-z0-9_\-+/=.]{24,}", "<masked>", text)
+
+
+def clean_screen(screen, n=SCREEN_LINES):
+    """The last n lines of a pane as untrusted data: nothing for a login or key question, else secrets masked, control characters removed, each line capped."""
+    if SECRET_PROMPT_RE.search(screen):
+        return ["(a login or key question: its text is not recorded)"]
+    lines = [l.strip() for l in CONTROL_RE.sub("", screen).splitlines() if l.strip()][-n:]
+    return [l[:SCREEN_CHARS] for l in scrub("\n".join(lines)).splitlines() if l.strip()]
 
 
 def now():
@@ -272,13 +297,11 @@ def check_lanes(procs, t):
                 continue
             if not lane_expects_claude(name):
                 continue
-            tail = " | ".join(l.strip() for l in screen.splitlines() if l.strip())[-300:]
-            found["dead:%s" % name] = {"min": DEAD_MIN, "text": "lane %s: no claude in its window (the window runs %s). Last screen: %s" % (name, cmd or "nothing", tail or "empty")}
+            found["dead:%s" % name] = {"min": DEAD_MIN, "screen": lambda s=screen: clean_screen(s), "text": "lane %s: no claude in its window (the window runs %s)" % (name, cmd or "nothing")}
         elif cl is not None and cmd and not (cmd in ("claude", "node") or re.fullmatch(r"\d+\.\d+\.\d+", cmd)):
             found["dead:%s" % name] = {"min": DEAD_MIN, "text": "lane %s: claude (process %d) runs in the background of its window (window shows %s), so it will stop at the terminal. Fix: lane_pause.sh continue %s" % (name, cl.pid, cmd, name)}
         if cl is not None and DIALOG_RE.search(screen):
-            lines = [l.strip() for l in screen.splitlines() if l.strip()]
-            found["dialog:%s" % name] = {"min": DIALOG_MIN, "text": "lane %s is waiting at a question: %s" % (name, " | ".join(lines[-4:])[:300])}
+            found["dialog:%s" % name] = {"min": DIALOG_MIN, "screen": lambda s=screen: clean_screen(s), "text": "lane %s is waiting at a question" % name}
         if cl is not None and cl.state not in ("T", "t") and row:
             line1 = report_line1(row["report"])
             if re.match(r"(WORKING|HOURLY|STATUS)\b", line1) or (not line1 and mtime(row["report"]) == 0):
@@ -395,22 +418,38 @@ def toast(title, text):
         return False
 
 
-def tell(text, t, dry):
+def private_dir(path):
+    """The state folder and the prompts folder hold screen text and paths: owner only."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def private_open(path, mode="w"):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else os.O_TRUNC), 0o600)
+    return os.fdopen(fd, mode)
+
+
+def tell(text, screen, t, dry):
+    """text is the headline (our own words: a lane name, a process number); screen is the pane's last lines, already scrubbed, and is only ever data. The alert
+    file holds the headline on line 1 and each screen line after it, so lane_watch.sh can show the screen lines the way it shows a dialog wake's."""
     line = "%s %s" % (clock12(t), text)
     if dry:
-        print("WOULD ALERT: " + line)
+        print("WOULD ALERT: " + line + "".join("\n    screen: " + l for l in screen))
         return
     sd = state_dir()
-    os.makedirs(sd, exist_ok=True)
-    with open(os.path.join(sd, "alerts.log"), "a") as f:
-        f.write(line + "\n")
+    private_dir(sd)
+    with private_open(os.path.join(sd, "alerts.log"), "a") as f:
+        f.write(line + "".join(" | screen: " + l for l in screen) + "\n")
     path = os.path.join(sd, "alert")
-    with open(path, "w") as f:
-        f.write(line + "\n")
+    with private_open(path) as f:
+        f.write(line + "\n" + "".join(l + "\n" for l in screen))
     os.utime(path, (t, t))
-    ok = toast("Tower: something is stuck", text)
+    ok = toast("Tower: something is stuck", text + (". Screen: " + " | ".join(screen) if screen else ""))
     if not ok:
-        with open(os.path.join(sd, "alerts.log"), "a") as f:
+        with private_open(os.path.join(sd, "alerts.log"), "a") as f:
             f.write("%s (the Windows toast did not show: powershell.exe failed)\n" % clock12(t))
 
 
@@ -440,16 +479,17 @@ def run(dry=False):
         if dry:
             print("found %s: waited %.1f of %g minutes: %s" % (key, waited, f["min"], f["text"][:160]))
         if waited >= f["min"] and (t - rec.get("alerted", 0)) / 60.0 >= REPEAT_MIN:
-            tell(f["text"], t, dry)
+            scr = f.get("screen")  # cleaned (scrubbed) only when a finding is told, not on every pass
+            tell(f["text"], scr() if callable(scr) else (scr or []), t, dry)
             rec["alerted"] = t
             told += 1
         new[key] = rec
     if dry:
         print("%d finding(s), %d would be told" % (len(found), told))
         return 0
-    os.makedirs(sd, exist_ok=True)
+    private_dir(sd)
     tmp = sp + ".tmp"
-    with open(tmp, "w") as f:
+    with private_open(tmp) as f:
         json.dump(new, f)
     os.replace(tmp, sp)
     return 0
@@ -462,8 +502,9 @@ def notify_hook():
             return 0
         sid = re.sub(r"[^A-Za-z0-9-]", "", d.get("session_id", "") or "unknown")
         pd = os.path.join(state_dir(), "prompts")
-        os.makedirs(pd, exist_ok=True)
-        with open(os.path.join(pd, sid + ".json"), "w") as f:
+        private_dir(os.path.dirname(pd))
+        private_dir(pd)
+        with private_open(os.path.join(pd, sid + ".json")) as f:
             json.dump({"time": now(), "cwd": d.get("cwd", ""), "transcript_path": d.get("transcript_path", ""), "message": d.get("message", "")}, f)
     except Exception:  # a hook must never stall or break a session
         pass

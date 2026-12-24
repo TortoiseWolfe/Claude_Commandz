@@ -1590,7 +1590,10 @@ stuck_alert() {
   m=$(stat -c %Y "$stuck_state/alert" 2>/dev/null) || return 0
   [ "$m" = "$(cat "$stuck_state/alert.seen" 2>/dev/null)" ] && return 0
   printf '%s' "$m" > "$stuck_state/alert.seen" 2>/dev/null || true
-  cat "$stuck_state/alert"
+  # Line 1 is stuck_watch.py's own headline; every later line is a lane's screen text (scrubbed there, and data only): shown under the same "  screen: "
+  # prefix as a dialog wake, with control characters removed and the line count and width capped by wake_screen.
+  head -n 1 "$stuck_state/alert" | tr -d '\000-\010\013-\037\177' | cut -c1-300
+  tail -n +2 "$stuck_state/alert" | wake_screen | sed 's/^/  screen: /'
 }
 
 # The stamp the hub was last shown for a lane's report (see the header). seen_stamp_read <lane> prints it when the file is fresh, else nothing.

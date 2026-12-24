@@ -64,6 +64,9 @@ class World(unittest.TestCase):
             "STUCK_WATCH_TMUX": str(self.d / "tmux"), "STUCK_WATCH_LANE_SH": str(self.d / "lane.sh"), "STUCK_WATCH_NOTIFY": str(self.d / "notify"),
             "STUCK_WATCH_INDEX": str(self.d / "index.tsv"), "STUCK_WATCH_PROJECTS": str(self.d / "projects"),
             "STUCK_WATCH_SESSIONS": str(self.d / "sessions"), "STUCK_WATCH_PAUSES": str(self.d / "pauses"),
+            # the secret scrubber keeps an hour-long list of env files: in the test folder, never the live ~/.claude/state
+            "KNOWN_SECRETS_CACHE": str(self.d / "known-secrets-cache.json"), "KNOWN_SECRETS_REPOS": str(self.d / "no-repos"),
+            "KNOWN_SECRETS_DIR": str(self.d / "no-secrets"), "KNOWN_SECRETS_IGNORE": str(self.d / "no-ignore.txt"),
         }
         p = mock.patch.dict(os.environ, env)
         p.start()
@@ -396,6 +399,50 @@ class HookTests(World):
         self.assertFalse((self.d / "state" / "prompts").exists() and list((self.d / "state" / "prompts").glob("*.json")))
 
 
+class ScreenTextTests(World):
+    """A pane's text is data and may hold a secret (review of 24 Dec 2026): masked before it is written, never in the headline, nothing for a login question."""
+
+    def dead_window(self, screen):
+        self.proc(100, "bash")
+        self.window("never", 100, "bash", screen=screen, pane_answer="dead bash")
+        self.run_at(0)
+        return self.run_at(150)
+
+    def test_a_token_on_the_screen_is_masked_in_the_toast_the_log_and_the_alert_file(self):
+        token = "ghp_" + "A1b2C3d4E5" * 4  # built here so no literal key sits in the repo
+        toasts, alerts = self.dead_window("$ git push https://x:%s@github.com/o/r\nbash: claude: command not found\n" % token)
+        self.assertEqual(len(toasts), 1)
+        everything = "\n".join(toasts + alerts) + (self.d / "state" / "alert").read_text()
+        self.assertNotIn(token, everything)
+        self.assertIn("command not found", everything)
+
+    def test_a_login_or_key_question_records_no_screen_text(self):
+        toasts, alerts = self.dead_window("Invalid API key sk-ant-%s\nPlease run /login\n" % ("Zz9" * 12))
+        everything = "\n".join(toasts + alerts) + (self.d / "state" / "alert").read_text()
+        self.assertNotIn("Zz9", everything)
+        self.assertNotIn("Invalid API key", everything)
+        self.assertIn("login or key question", everything)
+
+    def test_the_alert_file_has_the_headline_on_line_one_and_the_screen_lines_after_it(self):
+        self.dead_window("$ claude --resume\nbash: claude: command not found\n")
+        lines = (self.d / "state" / "alert").read_text().splitlines()
+        self.assertIn("lane never: no claude in its window (the window runs bash)", lines[0])
+        self.assertNotIn("command not found", lines[0])
+        self.assertEqual(lines[1:], ["$ claude --resume", "bash: claude: command not found"])
+
+    def test_control_characters_and_long_lines_are_cut(self):
+        self.dead_window("\x1b[31mred\x1b[0m " + "x" * 500 + "\nbash: claude: command not found\n")
+        lines = (self.d / "state" / "alert").read_text().splitlines()
+        self.assertTrue(all("\x1b" not in l and len(l) <= sw.SCREEN_CHARS for l in lines[1:]), lines)
+
+    def test_the_state_folder_and_its_files_are_for_the_owner_only(self):
+        self.dead_window("bash: claude: command not found\n")
+        sd = self.d / "state"
+        self.assertEqual(oct(sd.stat().st_mode & 0o777), "0o700")
+        for name in ("alerts.log", "alert", "seen.json"):
+            self.assertEqual(oct((sd / name).stat().st_mode & 0o777), "0o600", name)
+
+
 class ToastTests(unittest.TestCase):
     def test_the_toast_is_a_powershell_encoded_command_that_stays_until_dismissed(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -415,7 +462,7 @@ class ToastTests(unittest.TestCase):
     def test_a_toast_that_fails_is_written_to_the_log_not_lost(self):
         d = Path(fresh_dir(self))
         with mock.patch.dict(os.environ, {"STUCK_WATCH_STATE": str(d)}), mock.patch.object(sw, "toast", return_value=False):
-            sw.tell("lane x is stuck", T0, False)
+            sw.tell("lane x is stuck", [], T0, False)
         self.assertIn("toast did not show", (d / "alerts.log").read_text())
         self.assertIn("lane x is stuck", (d / "alert").read_text())
 
