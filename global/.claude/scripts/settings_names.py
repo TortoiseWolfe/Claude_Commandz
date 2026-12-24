@@ -314,10 +314,24 @@ def _is_value_tool(seg):
     return os.path.isabs(folder) and os.path.normpath(folder) in (live, HERE)
 
 
+# The only commands that may hand a settings file to settings_value.py. Each prints the text to its output and nothing of it to its errors.
+# No sed, awk, interpreter or sh -c: those can write to the screen past the pipe.
+_WORD = r"[\w./:@+,~-]+"
+FEEDERS = re.compile(r"(?:cat(?: (?!-)" + _WORD + r")+|docker (?:container )?inspect(?: (?!-)" + _WORD + r")+"
+                     r"|(?:docker exec (?:(?:-i|-u (?!-)" + _WORD + r"|--user (?!-)" + _WORD + r") )*(?!-)" + _WORD + r" )?(?:php )?(?:(?!-)[\w./-]*/)?occ config:list(?: (?!-)" + _WORD + r")*)")
+# files where a value has no name beside it, or a login name in its place
+NAMELESS = re.compile(r"\.?(?:pgpass|netrc|htpasswd)(?:[.~-][\w.~-]*)?", re.I)
+REDEFINES = re.compile(r"\(\s*\)|\b(?:function|alias|enable|hash|source|eval|trap)\b|(?:^|[\s;&|(])\.\s|\b(?:PATH|BASH_ENV|LD_PRELOAD|PYTHON\w*)=")
+
+
 def _feeds_only(seg):
-    """Everything this command prints goes into the pipe behind it."""
-    text = re.sub(r"2>(?:&1|/dev/null)", " ", seg.text)
-    return not re.search(r">|/dev/(?!null)|/proc/self|(?<![\w./-])tee(?![\w-])", text)
+    """This command is on the short list above, so all it prints of the file goes into the pipe behind it."""
+    text = re.sub(r"\s2>(?:&1|/dev/null)(?=\s|$)", " ", seg.text)
+    if seg.body or re.search(r"[\\'\"$`<>*?\[\]{}()#=\n]", text):
+        return False
+    words = text.split()
+    return bool(FEEDERS.fullmatch(" ".join(words))) and not any(
+        NAMELESS.fullmatch(os.path.basename(w)) or re.match(r"/(?:dev|proc)(?:/|$)", os.path.normpath(w)) for w in words[1:])
 
 
 # A script that prints every setting it was started with: print(os.environ), console.log(process.env), node -p process.env
@@ -403,10 +417,11 @@ def command_mode(command, cwd=None):
         modes, piped = [], [s.sep in ("|", "|&") for s in segs] + [False]
         # cat $(ls -a | grep .env), f=`ls .env`: what a quiet command prints becomes a name to open
         names_run = bool(RUNS_NAMES.search(command) or re.search(r"\$\((?!\()|`", command))
+        plain = not REDEFINES.search(command)          # cat() { ... >&2; } makes another command of cat
         for k, seg in enumerate(segs):
-            if _is_value_tool(seg):
+            if plain and _is_value_tool(seg):
                 continue
-            if piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg):
+            if plain and piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg):
                 continue
             j = k + 1
             while piped[j] and not _opens_names(segs[j]):
@@ -597,7 +612,8 @@ class Renderer:
             if self.signature and self.mode != "full" and SIGNATURE.search(body[:2000]):
                 self.mode = "full"
             lead, by_path, rest = _split_lead(body, self.known)
-            mode = {"full": "full", "env": "env", "other": None}.get(by_path, self.mode) if by_path else self.mode
+            # The path in front of a line can only make the mode stricter: a value may look like a path as well.
+            mode = "full" if "full" in (by_path, self.mode) else "env" if "env" in (by_path, self.mode) else None
             new = lead + _full_line(rest) if mode == "full" else lead + _env_line(rest) if mode == "env" else body
         if new != body:
             self.changed += 1

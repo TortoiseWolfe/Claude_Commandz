@@ -7,10 +7,13 @@ Usage: settings_value.py FILE NAME            FILE is a local settings file
 
 It refuses, and prints no part of the value, when the name says password, secret, token, key, salt or login; when the value is a known
 secret, has the shape of one, looks random, holds a login in a web address, or is also the value of a secret-looking name in the same text;
+when the name only says "value" (value, val, data, content, default), or when a setting around it has a secret-looking name (the key it
+stands under, or the name: or key: beside it); when the file is a .pgpass, .netrc or .htpasswd;
 and when the name is not there or stands there more than once with different values. A command that prints only the value, without a
 name beside it (occ config:system:get loglevel), is shown only when it is a number, a version, yes or no, or a common level word.
 Exit code: 0 printed, 1 refused or not found, 2 wrong use.
 """
+import json
 import os
 import re
 import sys
@@ -25,6 +28,8 @@ PLAIN = re.compile(r"[\w ./:,+@~*\\-]{1,200}")
 BARE = re.compile(r"[+-]?\d{1,6}|v?\d{1,4}(?:\.\d{1,6}){1,4}(?:[-+.](?:rc|beta|alpha|dev)\.?\d*)?|true|false|yes|no|on|off|null|none|"
                   r"debug|info|notice|warn(?:ing)?|error|critical|fatal|trace|production|development|staging|test", re.I)
 _Q = r"\\?[\"']?"
+NO_NAME = {"value", "val", "values", "data", "content", "contents", "default"}      # the setting's real name stands somewhere else
+NAMELESS_FILE = re.compile(r"\.?(?:pgpass|netrc|htpasswd)(?:[.~-][\w.~-]*)?", re.I)
 
 
 def secret_name(name):
@@ -55,6 +60,62 @@ def clean(value):
         return m.group(2)
     v = re.split(r"\s+(?:#|//|;)", v)[0]
     return re.sub(r"[\s,;)\]}\"']+$", "", v)
+
+
+def _names_beside(obj):
+    """What the name: or key: fields of one object hold."""
+    return [v for k, v in obj.items() if ss.NAME_KEY.search(str(k)) and isinstance(v, str)]
+
+
+def _under_secret_json(obj, name, above):
+    if isinstance(obj, dict):
+        around = above + _names_beside(obj)
+        return any((str(k) == name and any(map(secret_name, around))) or _under_secret_json(v, name, around + [str(k)]) for k, v in obj.items())
+    if isinstance(obj, list):
+        return any(_under_secret_json(v, name, above) for v in obj)
+    return isinstance(obj, str) and re.match(re.escape(name) + r"\s*[=:]", obj) is not None and any(map(secret_name, above))
+
+
+def _names_on(line):
+    return [n for n, _ in pairs(line)] + re.findall(r"<([A-Za-z_][\w.-]{0,80})", line)
+
+
+def _indent(line):
+    return len(re.match(r"[\s-]*", line.expandtabs(8)).group(0))
+
+
+def under_secret(text, name):
+    """True when a setting around this one has a secret-looking name: the key or section it stands under, another name on its line, or the
+    name: or key: field beside it. password: { current: v }, - name: DB_PASSWORD / setting: v."""
+    try:
+        return _under_secret_json(json.loads(text), name, [])
+    except (ValueError, RecursionError):
+        pass
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if name not in line or name not in _names_on(line):
+            continue
+        if any(secret_name(n) for n in _names_on(line) if n != name):
+            return True
+        for near in lines[max(0, i - 4):i + 5]:
+            if any(ss.NAME_KEY.search(n) and secret_name(v) for n, v in pairs(near)):
+                return True
+        depth, section = _indent(line), False
+        for up in reversed(lines[:i]):
+            if not up.strip():
+                continue
+            head = re.fullmatch(r"\s*\[+([^\[\]]+)\]+\s*", up)
+            if head and not section:                     # [password] in an ini or toml file
+                section = True
+                if secret_name(head.group(1).strip("\"' ")):
+                    return True
+            if _indent(up) < depth:
+                depth = _indent(up)
+                if any(map(secret_name, _names_on(up))):
+                    return True
+            if not depth and section:
+                break
+    return False
 
 
 def looks_random(value):
@@ -92,6 +153,12 @@ def main(argv):
     if not re.fullmatch(r"[A-Za-z_][\w.-]{0,80}", name):
         sys.stderr.write("settings_value: NAME must be one exact setting name\n")
         return 2
+    if NAMELESS_FILE.fullmatch(os.path.basename(source)) or NAMELESS_FILE.fullmatch(os.path.basename(os.path.realpath(source))):
+        sys.stderr.write("settings_value: refused, this kind of file holds logins and nothing else\n")
+        return 1
+    if name.lower() in NO_NAME:
+        sys.stderr.write("settings_value: refused, %s does not say which setting it is. Ask for the setting by its own name.\n" % name)
+        return 1
     if secret_name(name):
         sys.stderr.write("settings_value: refused, the name %s says password, key, token or login. Its value is never shown to a lane.\n" % name)
         return 1
@@ -114,6 +181,9 @@ def main(argv):
         return 1
     if len(values) > 1:
         sys.stderr.write("settings_value: %s stands there %d times with different values; none is shown\n" % (name, len(values)))
+        return 1
+    if under_secret(text, name):
+        sys.stderr.write("settings_value: refused, a setting around %s has a name that says password, key, token or login\n" % name)
         return 1
     why = refusal(name, values[0], found, ss.known_needles())
     if why:

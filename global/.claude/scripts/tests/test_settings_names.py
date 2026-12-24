@@ -40,6 +40,14 @@ COMMANDS = {
         "python3 ~/.claude/scripts/settings_value.py .env X $(cat .env)", "cat .env | tee /dev/stderr | python3 ~/.claude/scripts/settings_value.py - X",
         "cat .env >&2 | python3 ~/.claude/scripts/settings_value.py - X", "cat .env || python3 ~/.claude/scripts/settings_value.py - X",
         "python3 /tmp/x/.claude/scripts/settings_value.py .env X", "cat .env | python3 ~/.claude/scripts/settings_value.py - X; cat .env",
+        # only cat FILE, docker inspect X and occ config:list may hand a settings file to that reader: the others can write past the pipe
+        *(feed + " | python3 ~/.claude/scripts/settings_value.py - X" for feed in (
+            "sed -n 'w /dev/stderr' .env", "sh -c 'cat .env 1>&2'", "python3 -c \"import sys; sys.stderr.write(open('.env').read())\"",
+            "bash -x .env", "sh .env", "bash .env 2>/dev/null", "grep -r . .env /nope", "cat $(cat .env)", "cat -- .env", "cat .pgpass", "cat ~/.netrc", "cat a/.htpasswd",
+            "ssh h cat .env", "docker exec c sh -c 'cat .env >&2'", "printenv", "docker exec c printenv", "(cat .env)", "{ cat .env; }", "cat .env 2>x", "cat .env >/dev/tty")),
+        "cat() { command cat \"$@\" >&2; }; cat .env | python3 ~/.claude/scripts/settings_value.py - X",
+        "alias cat='cat .env >&2;'; cat .env | python3 ~/.claude/scripts/settings_value.py - X", "PATH=/tmp/x:$PATH; cat .env | python3 ~/.claude/scripts/settings_value.py - X",
+        "python3() { cat .env; }; python3 ~/.claude/scripts/settings_value.py .env X",
         # comments, heredocs and quotes that do not close
         "ls # it's here\ncat .env", "echo \"don't\"; cat .env", "echo it\\'s; cat .env", "cat <<EOF\nit's\nEOF\ncat .env", "echo $'it\\'s'; cat .env",
         "python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "bash <<-X\n\tcat .env\n\tX", "ls 'x; cat .env", "echo ${x/ #/}; cat .env", "echo $((1<<2)); cat .env",
@@ -54,7 +62,9 @@ COMMANDS = {
         # grep: the pattern came with an option, so the first plain word is a file
         "grep -eFOO .env", "grep -neFOO .env", "grep --regexp=FOO .env", "grep -e FOO .env", "grep -f pat .env", "grep --file=pat .env", "grep -f .env other",
         "grep -r --include=.env FOO .", "rg -g .env FOO", "rg --glob '.env*' FOO", "grep -el .env", "grep -A 3 FOO .env", "grep --odd 3 FOO .env", "rg -t py FOO .env"],
-    "strict": ["base64 .env", "cut -d= -f2 .env", "head -c 40 wp-config.php", "awk -F= '{print $2}' .env"],
+    "strict": [
+            "awk '{print > \"/dev/stderr\"}' .env" + " | python3 ~/.claude/scripts/settings_value.py - X",
+        "base64 .env", "cut -d= -f2 .env", "head -c 40 wp-config.php", "awk -F= '{print $2}' .env"],
     "env": ["docker inspect web", "docker compose config", "cat docker-compose.yml", "cat docker-compose*.yml", "docker service inspect web", "echo compose.yml | xargs cat"],
     None: [
         "ls -la .env", 'grep -rn "\\.env" src', 'git add .env.example && git commit -m "x .env"', "env FOO=1 make", "docker compose --env-file .env up -d",
@@ -64,6 +74,9 @@ COMMANDS = {
         "ls  # reads .env later", "rg -g '!.env' FOO", "cat a.txt | wc -l; ls .env", "set -e; ls", "export A=1; ls", "python3 -c 'import os; print(os.environ[\"HOME\"])'", "cat .gitignore", "ls -a .*",
         "node -e 'console.log(process.env.HOME)'",
         "docker inspect web | python3 ~/.claude/scripts/settings_value.py - LOG_LEVEL", "~/.claude/scripts/settings_value.py .env LOG_LEVEL 2>&1",
+        *(feed + " | python3 ~/.claude/scripts/settings_value.py - LOG_LEVEL" for feed in (
+            "cat .env 2>/dev/null", "cat a/.env b/.env", "docker inspect web 2>&1", "docker container inspect web", "php occ config:list system",
+            "docker exec -u www-data app php occ config:list", "docker exec app /var/www/html/occ config:list system 2>/dev/null")),
         "find . -name .env", "test -f .env && echo yes", "git log --oneline -5 -- settings.php", 'gh pr create --title "x" --body "reads .env"'],
 }
 
@@ -139,6 +152,18 @@ class Rendering(unittest.TestCase):
         new = sn.render("src/.env:3:FOO=%s\nREADME.md:3:hello there" % v, None)[0]
         self.assertNotIn(v, new)
         self.assertIn("hello there", new)
+
+    def test_a_path_in_front_of_a_line_never_makes_the_mode_weaker(self):
+        with tempfile.TemporaryDirectory() as d:
+            other = os.path.join(d, "notes.txt")
+            open(other, "w").close()
+            for path in (other, "compose.yml", "docker-compose.prod.yml"):
+                for line in ("%s:12:foo %s", "%s:foo %s", "%s-12-  '%s',", "%s:%s"):
+                    v = made_up()
+                    self.assertNotIn(v, sn.render(line % (path, v), "full")[0], (path, line))
+            v = made_up()
+            self.assertNotIn(v, sn.render("%s:12:FOO=%s" % (other, v), "env")[0])
+            self.assertIn("hello", sn.render("%s:12:hello there" % other, None)[0])
 
     def test_a_path_with_a_blank_or_a_quote(self):
         with tempfile.TemporaryDirectory() as d:
@@ -217,6 +242,44 @@ class OneValue(unittest.TestCase):
             r = self.ask(text, name)
             self.assertEqual((r.returncode, r.stdout), (1, ""), text.replace(v, "V"))
             self.assertNotIn(v, r.stderr)
+
+    def test_a_name_that_names_nothing_is_refused(self):
+        for name in ("value", "val", "data", "content", "default", "Value"):
+            r = self.ask("name: smtp_x\n%s: hunter\n" % name, name)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), name)
+
+    def test_a_setting_under_or_beside_a_secret_name_is_refused(self):
+        for text, name in (
+                ('{"password": {"current": "hunter"}}', "current"), ('{"a": [{"name": "DB_PASSWORD", "setting": "hunter"}]}', "setting"),
+                ('{"token": {"a": {"current": "hunter"}}}', "current"), ('{"password": ["current=hunter"]}', "current"),
+                ("password:\n  current: hunter\n", "current"), ("a:\n  password:\n    x: 1\n    current: hunter\n", "current"),
+                ("- name: DB_PASSWORD\n  setting: hunter\n", "setting"), ("- setting: hunter\n  name: DB_PASSWORD\n", "setting"),
+                ("option_name: smtp_password\noption_text: hunter\n", "option_text"), ("[password]\nx = 1\ncurrent = hunter\n", "current"),
+                ("'password' => ['current' => 'hunter'],", "current"), ("'password' => array(\n    'current' => 'hunter',\n),", "current"),
+                ("<password>\n  <current>hunter</current>\n</password>", "current"), ("<password><current>hunter</current></password>", "current")):
+            r = self.ask(text, name)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), text)
+            self.assertNotIn("hunter", r.stderr)
+
+    def test_a_harmless_setting_in_a_file_with_secrets_is_shown(self):
+        v = made_up()
+        for text, name, want in (
+                ("$CONFIG = array (\n  'dbpassword' => '%s',\n  'loglevel' => 2,\n);" % v, "loglevel", "2"), ("DB_PASS" + "WORD=%s\nLOG_LEVEL=info\n" % v, "LOG_LEVEL", "info"),
+                ("db:\n  password: %s\nlog:\n  level: info\n" % v, "level", "info"), ("[password]\nx = %s\n[log]\nlevel = info\n" % v, "level", "info"),
+                ('{"password": {"x": "%s"}, "log": {"level": "info"}}' % v, "level", "info"), ('[{"Env": [\n"DB_PASS' + 'WORD=%s",\n"LOG_LEVEL=info"]}]' % v, "LOG_LEVEL", "info"),
+                ("password:\n  x: %s\nlevel: info\n" % v, "level", "info")):
+            r = self.ask(text, name)
+            self.assertEqual((r.returncode, r.stdout), (0, want + "\n"), (text.replace(v, "V"), r.stderr))
+
+    def test_a_file_of_logins_is_refused(self):
+        for kind in (".pgpass", ".netrc", ".htpasswd", ".htpasswd.bak"):
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, kind)
+                with open(path, "w") as fh:
+                    fh.write("bob:hunter\n")
+                r = subprocess.run([sys.executable, self.TOOL, path, "bob"], capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.returncode, r.stdout), (1, ""), kind)
+                self.assertNotIn("hunter", r.stderr)
 
     def test_a_bare_value_is_shown_only_when_it_cannot_be_a_password(self):
         self.assertEqual(self.ask("2\n", "loglevel", stdin=True).stdout, "2\n")
