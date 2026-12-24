@@ -634,16 +634,16 @@ def _colon(sep):
 TESTS_PASS = re.compile(r"(?i)\b(?:tests?|suites?|checks?|specs?|builds?)[ ]+$")      # All tests pass: `pnpm test`
 
 
-# FR-011/012, SC-001/SC-002, LCP-1.2s, WCAG2.1AA, v2-beta: what stands beside a verdict in a table of checks
-CHECK_ID = re.compile(r"[A-Z]{1,8}-?\d{1,6}(?:\.\d{1,3})*[A-Za-z]{0,2}(?:[/,+](?:[A-Z]{1,8}-?)?\d{1,6})*|v\d{1,3}(?:\.\d{1,3})*-[a-z]{2,8}")
-PRODUCT = re.compile(r"(?<![A-Za-z])(?:Node(?:JS)?|OAuth|Postgre(?:s|SQL)|Python|PHP|Java|Vue|React|Next|MySQL|MariaDB|Debian|Ubuntu|Drupal)-?\d{1,3}(?:\.\d{1,3})*(?![0-9a-z])")
+# FR-011/012, SC-001/SC-002, LCP-1.2s, WCAG2.1AA, v2-beta, Node18: what stands beside a verdict in a table of checks. Only the whole of a value counts.
+CHECK_ID = re.compile(r"(?P<id>[A-Z]{1,8})-\d{1,4}(?:[/,](?:(?P=id)-)?\d{1,4}){0,4}|(?:LCP|FCP|CLS|INP|TBT|TTFB)-\d{1,3}(?:\.\d{1,3})?(?:ms|s)?"
+                      r"|WCAG-?\d\.\d(?:A{1,3})?|v\d{1,3}(?:\.\d{1,3}){0,2}-(?:alpha|beta|rc|dev|pre|preview|next|canary|nightly|stable|latest)")
+PRODUCT = re.compile(r"(?:Node(?:JS)?|OAuth|Postgre(?:s|SQL)|Python|PHP|Java|Vue|React|Next|MySQL|MariaDB|Debian|Ubuntu|Drupal)-?\d{1,2}(?:\.\d{1,2}){0,2}(?:Client|Server)?")
 
 
 def _random_token(v):
     """One word that is no verdict, ticket (FR-011), version or short commit: beside PASS it is a password after all."""
     v = v.strip("`\"',;} ")
-    v = PRODUCT.sub("", v)
-    if CHECK_ID.fullmatch(v) or re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+(?:-[a-z]{1,6}\.?\d{0,3})?|[0-9a-f]{7,12}", v):
+    if CHECK_ID.fullmatch(v) or PRODUCT.fullmatch(v) or re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+(?:-[a-z]{1,6}\.?\d{0,3})?|[0-9a-f]{7,12}", v):
         return False
     return len(v) >= 6 and (_mixed(v) or _jumbled(v) or _mixed_up(v))
 
@@ -932,10 +932,15 @@ def _object_ends(named, text, last):
     return bool(again and again.group("key") == named.group("key") and not re.search(r"[\[{(]", last[:again.start()]) and indent(last) <= indent(text))
 
 
+def _side_open(text, last):
+    """text holds "Name": "DB_PASSWORD", with its value still to come after last."""
+    named = SIDE.search(text)
+    return bool(named and named.group("named") and named.group("vq") and secret_name(named.group("val"))[0] and not _object_ends(named, text, last))
+
+
 def _still_open(text, last):
     """last, a whole line, comes after the lines in text: can the line after it still hold the value of a NAME: in text?"""
-    named = SIDE.search(text)
-    if named and named.group("named") and named.group("vq") and secret_name(named.group("val"))[0] and not _object_ends(named, text, last):
+    if _side_open(text, last):
         return True                     # "Name": "DB_PASSWORD",   then "Type": "String",   the value may be on the next line
     row = ROW_NAME.search(text)
     if row and secret_name(row.group("name").rsplit(":", 1)[-1])[0] and not ROW_END.match(last):
@@ -976,9 +981,12 @@ def _in_regex(m):
     """The name stands inside a group of a pattern that is still open: (?:password|secret|api[_-]?key)"""
     s, at = m.string, m.start("name")
     near = re.sub(r"\\.", "  ", s[max(s.rfind("\n", 0, at) + 1, at - 400):at])
-    return any(near.count("(", g.start()) > near.count(")", g.start()) for g in REGEX_GROUP.finditer(near))
+    if any(near.count("(", g.start()) > near.count(")", g.start()) for g in REGEX_GROUP.finditer(near)):
+        return True
+    return bool(RAW_OPEN.search(near) and REGEX_GROUP.search(s, at, m.end()))       # r"|session|cookie|(?:^|_)key": a pattern that began on the line above
 
 
+RAW_OPEN = re.compile(r"(?:^|[\s(,+=])[bf]?r(?P<rq>[\"'])(?:(?!(?P=rq)).)*$")
 REGEX_GROUP = re.compile(r"\(\?(?:[:=!]|<[=!]|P<|[aimsux]+[:)])")
 UNION_PART = re.compile(r"(?P<q>[\"'`])(?P<v>[\w.:-]*)(?P=q)[;,)}\]>\s]*$")
 _GAP = r"(?:[^\n|;]|(?<=\\)\n|(?<=\\\r)\n)"          # inside one command: a line that ends in a backslash goes on
@@ -1666,9 +1674,10 @@ class LineFilter:
                         final[w] = i
                 keep = sorted({*keep, *first.values(), *final.values()})
             keep = [above[i] for i in keep]
+            if (re.search(r"[\[\](){}]", last) and not NAME_HINT.search(last)
+                    and any(_side_open(x, last) for x in keep)):
+                last = end = ""         # a bracket of an inner object would end the search for the value too early: the line is left out, with its line end
             above = keep
-            if keep and not NAME_HINT.search(last) and re.search(r"[\[\](){}]", last):
-                last = ""               # a bracket of an inner object would end the search for the value too early
         head = "".join(x + "\n" for x in above)
         if len(head) + len(last) > self.CONTEXT:
             if end:

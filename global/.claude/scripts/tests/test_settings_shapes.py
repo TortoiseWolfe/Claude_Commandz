@@ -6,6 +6,7 @@ Every value is made up at test time, so nothing here is in a known-secrets list 
 import os
 import re
 import secrets
+from pathlib import Path
 import string
 import sys
 import time
@@ -985,6 +986,54 @@ class SeventhReview(Hidden):
         for end in ("},\n{\n", '"Name": "color",\n'):
             text = self.fill('"Name": "{K}",\n', "") + end + '"Name": "color",\n"Value": "dark blue"\n'
             self.assertIn("dark blue", self.stream([x + "\n" for x in text.split("\n")]), end)
+
+    def test_a_bracket_in_the_middle_of_a_command(self):
+        """Line by line, a line with a bracket does not cut a command that a backslash carries on."""
+        for start, final in (("curl https://x.example/ ", "-u admin:{V}"), ("mysql -h db ", "-p{V}"), ("docker login r.example -u bot ", "-p {V}"), ("redis-cli -h db ", "-a {V}")):
+            for middle in ("-h ${{H}}", "--x '[a]'", "--y (b)", "--z {{}}", "$(hostname)"):
+                for lines in ((middle,), (middle, middle), ("--q", middle), (middle, "--q")):
+                    v = self.value()
+                    text = start + "\\\n" + "".join("  %s \\\n" % x.format() for x in lines) + "  " + final.replace("{V}", v) + "\n"
+                    self.hidden(v, ss.scrub_text(text, 2, [])[0], "whole " + text.replace(v, "V"))
+                    self.hidden(v, self.stream([x + "\n" for x in text.split("\n")]), "by line " + text.replace(v, "V"))
+
+    def test_a_command_below_a_name_that_still_waits(self):
+        for cmd in ("curl https://x.example/ \\\n  -h ${{H}} \\\n  -u admin:{V}\n", "mysql \\\n  --x '[a]' \\\n  -p{V}\n"):
+            v = self.value()
+            text = self.fill('"Name": "{K}",\n', v) + cmd.replace("{V}", v).replace("{{H}}", "{H}")
+            self.hidden(v, self.stream([x + "\n" for x in text.split("\n")]), cmd)
+
+    def test_a_bracket_in_a_yaml_item(self):
+        for middle in ("description: (x)", "type: [a]", "note: '{{y}}'"):
+            v = self.value()
+            text = self.fill("- name: {K}\n  ", v) + middle + self.fill("\n  value: {V}\n", v)
+            self.hidden(v, ss.scrub_text(text, 2, [])[0], "whole " + middle)
+            self.hidden(v, self.stream([x + "\n" for x in text.split("\n")]), "by line " + middle)
+
+    def test_a_password_that_looks_like_a_check(self):
+        """Beside PASS only the whole of a known check or product name is shown."""
+        caps = lambda n: "".join(secrets.choice("BCDFGHJKLMNPQRSTVWXZ") for _ in range(n))
+        low = lambda n: "".join(secrets.choice("bcdfghjkmnpqrstvwxz") for _ in range(n))
+        num = lambda n: "".join(secrets.choice("23456789") for _ in range(n))
+        for make in (lambda: "Node18!" + low(2), lambda: "Java17#" + low(3) + "!", lambda: "React19$" + low(3), lambda: self.value() + "Node18",
+                     lambda: caps(4) + num(6) + low(2), lambda: "%s%s+%s%s+%s%s" % (caps(2), num(2), caps(2), num(4), caps(2), num(3)),
+                     lambda: "v2.7-" + low(8), lambda: "SC-001" + self.value(), lambda: "v2-beta" + low(3) + num(3) + "!",
+                     lambda: caps(6) + num(4)):
+            for _ in range(20):
+                v = make()
+                text = "| db | PASS | %s |" % v
+                self.hidden(v, ss.scrub_text(text, 2, [])[0], "whole")
+                self.hidden(v, self.stream([text + "\n"]), "by line")
+
+    def test_a_pattern_that_goes_on_in_the_next_string(self):
+        code = (Path(ss.__file__).resolve().parent / "known_secrets_scan.py").read_text()
+        rule = next(x for x in code.split("\n") if x.startswith("STRONG_SECRET_KEY = "))
+        self.assertIn(rule, ss.scrub_text(code, 2, [])[0].split("\n"))
+        for line in ('    r"|session|cookie|bearer|webhook|dsn|signing|salt|(?:^|_)(?:key|pat)"', '    r"|anon[_-]?key|site[_-]?key|client[_-]?id|(?:x|y)", re.I)'):
+            self.assertEqual(ss.scrub_text(line, 2, [])[1], 0, line)
+        for line in ('r"(?:a|b)" | API Key | {V} |', "| (?:a|b) | API Key | {V} |"):
+            v = self.value()
+            self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], line)
 
     def test_a_salt_that_goes_on(self):
         for v in ("".join(secrets.choice(string.ascii_lowercase) for _ in range(16)), self.value()):
