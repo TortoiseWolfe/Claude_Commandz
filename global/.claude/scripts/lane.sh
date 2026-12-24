@@ -109,7 +109,8 @@
 #                                       lane passes its own recycle line. The third recycle inside LANE_THRASH_SECS (30 minutes) is the last: it
 #                                       succeeds, writes one FAILED row (the hub is told once, with the start load and the line) and sets the stop
 #                                       marker ~/.claude/state/lanes/.recycle-stop-<name>; a plain --recycle, a --send hold and the watcher then start
-#                                       nothing. A recycle held three times (LANE_RECYCLE_HELPER_TRIES) by running subagents stops the same way.
+#                                       nothing. Subagents and background jobs the lane started are not waited for: they outlive /clear and report to the
+#                                       fresh session, which the re-prime tells.
 #                                       lane.sh --recycle-at <K> --recycle <name> clears the marker and recycles; a restart clears it too.
 #                                       Issue 89: just before /clear the lane is looked at once more; a turn that started in the gap is waited for
 #                                       (LANE_RECYCLE_QUEUE_SECS, default 120) and the queue drained again, else the lane is NOT cleared. After /clear
@@ -2354,15 +2355,14 @@ PY
 # Recycle count and stop marker (issue 34). recent_recycles <name> is the one count of `recycled` rows for the lane (field 2, exact match) inside
 # LANE_THRASH_SECS (1800); 0 when the log is missing. The third one in the window is the last: --recycle then writes the marker
 # ~/.claude/state/lanes/.recycle-stop-<name> (a line for a person: the time, then why) and no plain --recycle, --send hold or watcher pass starts
-# another until `lane.sh --recycle-at <K> --recycle <name>` (or a restart, or a fresh start) clears it. A recycle held LANE_RECYCLE_HELPER_TRIES
-# times by running subagents sets it too; .recycle-helper-fails-<name> counts those tries.
+# another until `lane.sh --recycle-at <K> --recycle <name>` (or a restart, or a fresh start) clears it.
 recent_recycles() {
   local rlog="$HOME/.claude/state/lanes/recycle.log"
   [ -f "$rlog" ] || { echo 0; return 0; }
   command grep -a $'\trecycled\t' "$rlog" | awk -F'\t' -v n="$1" -v now="$(date +%s)" -v w="${LANE_THRASH_SECS:-1800}" '$2 == n { cmd = "date -d \"" $1 "\" +%s"; cmd | getline t; close(cmd); if (now - t <= w) c++ } END { print c + 0 }'
 }
 recycle_stop_file() { printf '%s\n' "$HOME/.claude/state/lanes/.recycle-stop-$1"; }
-clear_recycle_stop() { rm -f "$HOME/.claude/state/lanes/.recycle-stop-$1" "$HOME/.claude/state/lanes/.recycle-helper-fails-$1"; }
+clear_recycle_stop() { rm -f "$HOME/.claude/state/lanes/.recycle-stop-$1"; }
 # send_held <name> <text...>: a lane past its recycle line, or with a recycle already under way, is not typed into. Text typed mid-turn queues
 # in Claude Code, and queued input is what --recycle must not carry into the fresh session (26 Oct: a hub message typed into scout-run-2 at
 # 163K, past its 128K line, queued and blocked the watcher's recycle, which failed safe). So the words go to hub-pending.md in the lane's
@@ -2607,13 +2607,15 @@ fi
 # (50). A recycle within LANE_RECYCLE_THRASH_SECS (1200) of the lane's previous start or recycle means its working set is bigger than its
 # line: the line goes up at least 20K. Both stop at raise_ceiling_k, and a recycle never lowers a line.
 #   LANE_RECYCLE_IDLE_SECS (300)  how long a dialog may hold the request back
-#   LANE_RECYCLE_WAIT_SECS (600)  how long to wait for handoff.md after asking, and for the subagents the lane started (issue 35)
-#   LANE_HANDOFF_MAX_BYTES (4096)  a handoff.md over this is sent back once to be shortened (waits up to LANE_RECYCLE_WAIT_SECS again);
-#                                 the clear goes on either way, and a hand-off still over leaves one HANDOFF-OVER row in recycle.log. 0 = no check
-#   LANE_HANDOFF_RETRY_CHECK (1)  a handoff.md line that tells the next session to retry a refused action another way is sent back once to be
-#                                 taken out (issue 326); the clear goes on either way, and a line still there leaves one HANDOFF-RETRY row. 0 = no check
-#   LANE_RECYCLE_JOB_SECS (180)   how long to wait for the lane's background shell jobs once handoff.md is written
-#   LANE_RECYCLE_HELPER_QUIET_SECS (1200)  a subagent with no end logged and nothing written for this long is not waited for
+#   LANE_RECYCLE_WAIT_SECS (600)  how long to wait for handoff.md after asking
+#   LANE_HANDOFF_MAX_BYTES (4096)  the request states this limit; a handoff.md over it is taken as it is (the re-prime says to read all of it)
+#                                 and leaves one HANDOFF-OVER row in recycle.log. 0 = no limit
+#   LANE_HANDOFF_RETRY_CHECK (1)  a handoff.md line that tells the next session to retry a refused action another way is marked "do not follow"
+#                                 at the top of the file and in the re-prime (issue 326), with one HANDOFF-RETRY row. 0 = no check
+#   LANE_RECYCLE_HELPER_QUIET_SECS (1200)  a subagent with no end logged and nothing written for this long is not counted as running
+# Nothing is waited for but the hand-off and the lane's own turn, and the lane is asked once (23 Dec 2026, 472 recycles: waiting for helpers
+# cost up to 10 minutes, and three recycles in four asked a second time for a shorter hand-off). Helpers outlive /clear and report to the
+# fresh session, which the re-prime tells about them.
 if [ "$mode" = recycle ]; then
   [ $# -eq 1 ] || { echo "usage: lane.sh [--dry-run] --recycle <name>" >&2; exit 1; }
   name="$1"
@@ -2675,10 +2677,12 @@ if [ "$mode" = recycle ]; then
   if [ "$tier_reset" = 1 ] && [ -n "${ent:-}" ] && [ "${ent:-}" != - ] && ! site_prompt "${p:-}"; then tier_closed="$ent"; tier_closed_model="${m:-?}"; ent=-; fi
   target_model="$(policy_model "${m:-}" "$name" "${p:-}" "${ent:--}")"
   rid="$(date +%s)"   # marks this recycle's request and re-prime, so a leftover copy of the request in a fresh session is recognisable
+  h_max="${LANE_HANDOFF_MAX_BYTES:-4096}"; [[ "$h_max" =~ ^[0-9]+$ ]] || h_max=4096
+  if [ "$h_max" -gt 0 ]; then h_limit="under $h_max bytes"; else h_limit="under 120 lines"; fi
   # A reading that is "?" is never shown as a size: the lane is told the reading is unavailable and that the recycle was started by hand.
   if [ "$ctxk" = "?" ]; then ctx_phrase="your context reading is unavailable and I started this recycle by hand (it may not be past your recycle line of ${rk_now}K), but Claude Code compacts on its own at a high size"
   else ctx_phrase="your context is at $ctxk, past your recycle line (${rk_now}K), and Claude Code compacts on its own not far above it"; fi
-  msg_handoff="Hub: $ctx_phrase. Finish only the step in hand (the tool call you are in), start no new step, and make your very next action writing $handoff, so that a fresh session can carry on from $p and that file alone, never from this conversation, an older hand-off or a log: (1) what is done; (2) what is in flight: each file, branch, worktree, pull request and background job with its path and state; (3) the next concrete step: the exact command, or the file and line to start at; (4) what to re-arm (timers, background jobs, watchers); (5) every fact the next step needs, copied in rather than pointed at. Keep it under 120 lines: it is read in full and costs the new session context. I keep your previous handoff.md as handoff-prevN.md, so do not copy it yourself and do not send the next session to read it. Then stop, even mid-task, and say \"ready to recycle\". Once it is written I clear your context and send you back to prompt.md and handoff.md. (recycle $rid)"
+  msg_handoff="Hub: $ctx_phrase. Finish only the step in hand (the tool call you are in), start no new step, and make your very next action writing $handoff, so that a fresh session can carry on from $p and that file alone, never from this conversation, an older hand-off or a log: (1) what is done; (2) what is in flight: each file, branch, worktree, pull request and background job with its path and state; (3) the next concrete step: the exact command, or the file and line to start at; (4) what to re-arm (timers, background jobs, watchers); (5) every fact the next step needs, copied in rather than pointed at. Keep it $h_limit: it is read in full and costs the new session context, so move detail to status.md. I keep your previous handoff.md as handoff-prevN.md, so do not copy it yourself and do not send the next session to read it. Then stop, even mid-task, and say \"ready to recycle\". Once it is written I clear your context and send you back to prompt.md and handoff.md. (recycle $rid)"
   # 25 Nov, issue 39: a lane keeps the rules it started with (they sit in its system prompt, which /clear does not reload), so a rule part
   # the hub edited since then never reached it: the mail lane that "broke" a rule at 2:20 PM was obeying its 1:39 PM copy across 6 recycles.
   # The re-prime now names every part this lane loaded whose file is newer than the lane's rules file, and the file is stamped afterwards.
@@ -2687,7 +2691,7 @@ if [ "$mode" = recycle ]; then
   build_reprime() {  # the re-prime message; words the hub held back for a lane past its line (hub-pending.md) are named in it
     local pend="$hand/hub-pending.md" reads="Read $p, then $handoff, and nothing else"
     [ -s "$pend" ] && reads="Read $p, then $handoff, then $pend (words the hub typed for you while you were past your line, held back so they could not queue into the recycle: act on them, then delete that file), and nothing else"
-    printf '%s' "Hub: your context was cleared (recycle $rid, not a restart). $reads before carrying on from the next step it names and re-arming what it lists; it is meant to be self-contained, so read a handoff-prev file or an old log only when handoff.md names the exact thing you need. ${rules_note}Your hand-off folder is unchanged: $hand. report.md line 1 changes only when the hub must act; routine status goes to status.md there. A hub request to write handoff.md marked (recycle $rid) that reaches you now is the one you already answered before the clear: ignore it. A request with a different number is a new one. The finished rounds of report.md and status.md were moved to report-archive.md and status-archive.md in that folder at this recycle: do not read an archive unless handoff.md names the entry you need. Keep your own notes short, and send a long tool output (a test run, a log, a diff) to a file and read back only the lines you need, so the conversation does not fill up again.${jobs_note:-} $LANE_STANDING_RULE"
+    printf '%s' "Hub: your context was cleared (recycle $rid, not a restart). $reads before carrying on from the next step it names and re-arming what it lists; it is meant to be self-contained, so read a handoff-prev file or an old log only when handoff.md names the exact thing you need. ${rules_note}Your hand-off folder is unchanged: $hand. report.md line 1 changes only when the hub must act; routine status goes to status.md there. A hub request to write handoff.md marked (recycle $rid) that reaches you now is the one you already answered before the clear: ignore it. A request with a different number is a new one. ${hand_note:-}The finished rounds of report.md and status.md were moved to report-archive.md and status-archive.md in that folder at this recycle: do not read an archive unless handoff.md names the entry you need. Keep your own notes short, and send a long tool output (a test run, a log, a diff) to a file and read back only the lines you need, so the conversation does not fill up again.${agents_note:-}${jobs_note:-} $LANE_STANDING_RULE"
   }
   msg_reprime="$(build_reprime)"
   if [ "$dry" = 1 ]; then
@@ -2696,9 +2700,9 @@ if [ "$mode" = recycle ]; then
     echo "  1b. keep the current handoff.md as handoff-prev<N>.md and delete all but the newest ${LANE_HANDOFF_PREV_KEEP:-5} handoff-prev files"
     echo "  2. send: $msg_handoff"
     echo "  3. wait for $handoff to change and the lane to go idle (up to ${LANE_RECYCLE_WAIT_SECS:-600}s); without it the lane is not cleared"
-    echo "  3-size. if $handoff is over ${LANE_HANDOFF_MAX_BYTES:-4096} bytes (LANE_HANDOFF_MAX_BYTES, 0 = off): ask once for a shorter one and wait again (up to ${LANE_RECYCLE_WAIT_SECS:-600}s); the clear goes on either way, a hand-off still over leaves a HANDOFF-OVER row"
-    echo "  3-retry. if $handoff has a line telling the next session to retry a refused action another way (handoff_retry_check.py, LANE_HANDOFF_RETRY_CHECK=0 = off): ask once for it to be taken out and wait again (up to ${LANE_RECYCLE_WAIT_SECS:-600}s); the clear goes on either way, a line still there leaves a HANDOFF-RETRY row"
-    echo "  3a. wait for the helpers the lane started: subagents for the rest of that time (still running at the end: the lane is not cleared), background jobs up to ${LANE_RECYCLE_JOB_SECS:-180}s (then cleared anyway, with a row in recycle.log)"
+    echo "  3-size. the request states the limit (LANE_HANDOFF_MAX_BYTES, ${LANE_HANDOFF_MAX_BYTES:-4096} bytes, 0 = none); a longer $handoff is taken as it is, with a HANDOFF-OVER row and a note in the re-prime"
+    echo "  3-retry. a line in $handoff that tells the next session to retry a refused action another way (handoff_retry_check.py, LANE_HANDOFF_RETRY_CHECK=0 = off) is marked \"do not follow\" at the top of the file and in the re-prime, with a HANDOFF-RETRY row"
+    echo "  3a. helpers the lane started (subagents, background jobs) are not waited for: they outlive /clear and report to the fresh session, which the re-prime tells (rows AGENTS-RUNNING, JOBS-RUNNING)"
     echo "  3b. make sure no input is queued in the lane (a queued message would reach the fresh session): wait up to ${LANE_RECYCLE_QUEUE_SECS:-120}s for it to run, then pop it with Escape; without that the lane is not cleared"
     echo "  3c. look once more just before /clear: a turn that started after the hand-off is waited for (up to ${LANE_RECYCLE_QUEUE_SECS:-120}s) and the queue drained again; if the lane is still busy the lane is not cleared"
     echo "  3d. move the finished rounds of $hand/report.md and $hand/status.md (each over 4096 bytes, line 1 and the open round stay) to report-archive.md and status-archive.md beside them (lane_archive_rounds.py, issue 128)"
@@ -2839,12 +2843,11 @@ PY
     [ "$(queue_pending)" = 0 ]
   }
   # Helpers the lane started and has not heard back from: subagents it launched in the background and background shell jobs. A lane that
-  # waits for them shows no spinner, so it looked idle and was cleared, and the helpers' results then reached a fresh session that had never
-  # asked for them (11 Nov, issue 35: one lane cleared twice in nine minutes with three subagents running, about 339K tokens of work). Both
-  # kinds outlive /clear and report to whatever session is there next. Prints "<subagents> <jobs> <quiet>", read from the transcript: a start
+  # waits for them shows no spinner, so it looks idle. Both kinds outlive /clear and report to whatever session is there next, so the fresh
+  # session is told what is out and not to start it again (11 Nov, issue 35: a fresh session that knew nothing of three running subagents). Prints "<subagents> <jobs> <quiet>", read from the transcript: a start
   # is a tool result that carries isAsync with an agentId, or a backgroundTaskId; an end is a queued task notification for that id that has a
   # status (a Monitor event has none), or a TaskStop result. A subagent whose own transcript has not changed for LANE_RECYCLE_HELPER_QUIET_SECS
-  # (default 1200), and which started longer ago than that, is counted as quiet and not waited for: a session that died and was resumed never
+  # (default 1200), and which started longer ago than that, is counted as quiet, not running: a session that died and was resumed never
   # logs an end for the helpers it had. Only ids and times are read, never a helper's text.
   helpers_running() {
     [ -n "${id:-}" ] && [ "$id" != - ] || { echo "0 0 0"; return; }
@@ -2924,7 +2927,7 @@ for tid, (kind, started) in running.items():
 print(agents, jobs, quiet)
 PY
   }
-  helper_counts() {  # sets h_agents, h_jobs and h_quiet; anything unreadable counts as none, so a broken read never holds a lane
+  helper_counts() {  # sets h_agents, h_jobs and h_quiet; anything unreadable counts as none
     local a b c
     read -r a b c <<<"$(helpers_running 2>/dev/null)" || true
     [[ "${a:-}" =~ ^[0-9]+$ ]] && [[ "${b:-}" =~ ^[0-9]+$ ]] && [[ "${c:-}" =~ ^[0-9]+$ ]] || { a=0; b=0; c=0; }
@@ -2933,97 +2936,48 @@ PY
 
   wait_no_dialog "${LANE_RECYCLE_IDLE_SECS:-300}" || rfail "a dialog stayed on the lane's screen for ${LANE_RECYCLE_IDLE_SECS:-300}s, so the hand-off request was not typed"
   rotate_handoff_prev || rfail "could not keep the old handoff.md as a handoff-prev file in $hand"
-  # A lane with helpers out is told that the clear waits for them, so their results get written into the hand-off instead of lost with the
-  # conversation. A lane with none gets the request word for word as before.
+  # A lane with helpers out is told to name them in the hand-off. A lane with none gets the request word for word as before.
   h_agents=0; h_jobs=0; h_quiet=0; helper_counts
   if [ $(( h_agents + h_jobs )) -gt 0 ]; then
-    msg_handoff="$msg_handoff You have $h_agents subagent(s) and $h_jobs background job(s) still running: name each in that file, and when one reports back before I clear you, add its result to the file and stop again. I wait for subagents up to $(( ${LANE_RECYCLE_WAIT_SECS:-600} / 60 )) minutes and for background jobs up to $(( ${LANE_RECYCLE_JOB_SECS:-180} / 60 ))."
+    msg_handoff="$msg_handoff You have $h_agents subagent(s) and $h_jobs background job(s) still running: name each in that file with what it is for. I do not wait for them: they outlive the clear and report to the fresh session. If one reports back before I clear you, add its result to the file and stop again."
   fi
   before="$(stamp)"; t0="$(date +%s)"
   send_to "$name" "$msg_handoff" >/dev/null || rfail "the hand-off request did not reach the lane"
   handoff_new() { local s; s="$(stamp)"; [ "$s" != none ] && [ "$s" != "$before" ] && [ -s "$handoff" ] && [ "$(stat -c %Y "$handoff")" -ge "$t0" ]; }
-  end=$(( t0 + ${LANE_RECYCLE_WAIT_SECS:-600} )); written=0; job_end=0; h_agents=0; h_jobs=0; h_quiet=0
+  end=$(( t0 + ${LANE_RECYCLE_WAIT_SECS:-600} )); written=0
   while [ "$(date +%s)" -lt "$end" ]; do
     if handoff_new && lane_idle; then
-      # Written and idle is no longer enough: a lane waiting on its helpers is idle too (issue 35). Subagents are waited for until the time
-      # runs out. Background jobs get LANE_RECYCLE_JOB_SECS (default 180) from the first idle look, because a job can be a server that never
-      # ends and its finish notice reaches the fresh session anyway.
-      helper_counts
-      if [ "$h_agents" = 0 ] && [ "$h_jobs" != 0 ] && [ "$job_end" = 0 ]; then job_end=$(( $(date +%s) + ${LANE_RECYCLE_JOB_SECS:-180} )); fi
-      if [ "$h_agents" = 0 ] && { [ "$h_jobs" = 0 ] || [ "$(date +%s)" -ge "$job_end" ]; }; then
-        sleep 2; lane_idle && { written=1; break; }
-      fi
+      sleep 2; lane_idle && { written=1; break; }
     fi
     sleep 2
   done
-  if [ "$written" != 1 ] && handoff_new && lane_idle; then
-    # The time ran out with the hand-off written and the lane idle, so it was held only by its helpers.
-    helper_counts
-    if [ "$h_agents" != 0 ]; then
-      # Held again and again by the same running subagents: after LANE_RECYCLE_HELPER_TRIES (3) tries the stop marker is set (one FAILED row).
-      hf="$HOME/.claude/state/lanes/.recycle-helper-fails-$name"; hfn="$(cat "$hf" 2>/dev/null || true)"; [[ "$hfn" =~ ^[0-9]+$ ]] || hfn=0
-      hfn=$(( hfn + 1 )); printf '%s\n' "$hfn" >"$hf"
-      hmsg="$h_agents subagent(s) the lane started were still running after ${LANE_RECYCLE_WAIT_SECS:-600}s. They outlive a clear and would hand their results to a fresh session that never asked for them, so the lane was NOT cleared; its handoff.md is written and the next try waits again"
-      if [ "$hfn" -ge "${LANE_RECYCLE_HELPER_TRIES:-3}" ]; then
-        printf '%s %s\n' "$(date '+%-I:%M %p')" "held by running subagents $hfn times in a row" >"$(recycle_stop_file "$name")"
-        hmsg+=" Stopped after $hfn tries: no further recycle will start. When its subagents have ended: lane.sh --recycle-at <K> --recycle $name"
-      fi
-      rfail "$hmsg"
-    fi
-    sleep 2; lane_idle && written=1   # only background jobs are left, and the time for them is up
-  fi
   [ "$written" = 1 ] || rfail "no new $handoff in ${LANE_RECYCLE_WAIT_SECS:-600}s; the lane was NOT cleared"
-  # A hand-off over LANE_HANDOFF_MAX_BYTES (4096; 0 turns this off) is sent back once to be shortened. Whatever the second size is, the
-  # recycle goes on: a long hand-off never blocks the clear, it only leaves one HANDOFF-OVER row.
-  h_max="${LANE_HANDOFF_MAX_BYTES:-4096}"; [[ "$h_max" =~ ^[0-9]+$ ]] || h_max=4096
+  # A long hand-off never blocks the clear and is not sent back: the lane was told the limit in the request. The fresh session reads all of it.
+  hand_note=""
   if [ "$h_max" -gt 0 ]; then
     h_size="$(stat -c %s "$handoff" 2>/dev/null || echo 0)"
     if [ "$h_size" -gt "$h_max" ]; then
-      before="$(stamp)"; t0="$(date +%s)"
-      if send_to "$name" "Hub: your handoff.md is $h_size bytes and the limit is $h_max. Rewrite $handoff under $(( h_max / 1024 )) KB (one job: what is done, what is in flight, the next step, what to re-arm; move detail to status.md) and stop again." >/dev/null; then
-        end=$(( t0 + ${LANE_RECYCLE_WAIT_SECS:-600} ))
-        while [ "$(date +%s)" -lt "$end" ]; do
-          handoff_new && lane_idle && { sleep 2; lane_idle && break; }
-          sleep 2
-        done
-        h_size="$(stat -c %s "$handoff" 2>/dev/null || echo 0)"
-      fi
-      if [ "$h_size" -gt "$h_max" ]; then
-        echo "recycle $name: handoff.md is $h_size bytes after one request to shorten it (limit $h_max); clearing anyway" >&2
-        printf '%s\t%s\tHANDOFF-OVER\thandoff.md is %s bytes after one request to shorten it (limit %s)\n' "$(date -Is)" "$name" "$h_size" "$h_max" >>"$rlog"
-      fi
+      echo "recycle $name: handoff.md is $h_size bytes, over the $h_max-byte limit; it is taken as it is" >&2
+      printf '%s\t%s\tHANDOFF-OVER\thandoff.md is %s bytes (limit %s), taken as it is\n' "$(date -Is)" "$name" "$h_size" "$h_max" >>"$rlog"
+      hand_note="handoff.md is $h_size bytes, over the $h_max-byte limit: it is taken as it is, so read all of it. "
     fi
   fi
   # Issue 326: a hand-off line that tells the next session to get past a refusal another way (a reshaped command, separate commands, a
-  # different shell) is sent back once. A refusal is BLOCKED with its exact words; the next session reads handoff.md first and obeys it.
-  # Whatever the second look finds, the recycle goes on, with one HANDOFF-RETRY row. LANE_HANDOFF_RETRY_CHECK=0 turns this off.
+  # different shell). A refusal is BLOCKED with its exact words; the next session reads handoff.md first and obeys it, so the lines are named
+  # "do not follow" at the top of that file and in the re-prime. LANE_HANDOFF_RETRY_CHECK=0 turns this off.
   if [ "${LANE_HANDOFF_RETRY_CHECK:-1}" != 0 ]; then
     r_lines="$(python3 -I "$SCRIPT_DIR/handoff_retry_check.py" "$handoff" 2>/dev/null || true)"
     if [ -n "$r_lines" ]; then
-      before="$(stamp)"; t0="$(date +%s)"
-      r_one="$(printf '%s' "$r_lines" | head -c 400 | tr '\n' ' ')"
-      if send_to "$name" "Hub: your handoff.md has a line that tells the next session to retry a refused action another way ($r_one). A refusal from a guard, hook or wall is a stop: take that line out, and write that a refused command is BLOCKED with its exact words on report.md line 1, never done another way. Then stop again." >/dev/null; then
-        end=$(( t0 + ${LANE_RECYCLE_WAIT_SECS:-600} ))
-        while [ "$(date +%s)" -lt "$end" ]; do
-          handoff_new && lane_idle && { sleep 2; lane_idle && break; }
-          sleep 2
-        done
-      fi
-      r_lines="$(python3 -I "$SCRIPT_DIR/handoff_retry_check.py" "$handoff" 2>/dev/null || true)"
-      if [ -n "$r_lines" ]; then
-        echo "recycle $name: handoff.md still tells the next session to get another way past a refusal after one request to take it out; clearing anyway" >&2
-        printf '%s\t%s\tHANDOFF-RETRY\thandoff.md still tells the next session to get another way past a refusal after one request: %s\n' "$(date -Is)" "$name" "$(printf '%s' "$r_lines" | head -n 1 | head -c 160)" >>"$rlog"
-      fi
+      # the two lines put in front move every line down by 2
+      r_nums="$(printf '%s\n' "$r_lines" | awk -F: '{ printf "%s%d", (NR > 1 ? "," : ""), $1 + 2 }')"
+      r_warn="do not follow line(s) $r_nums"
+      r_why="A refusal from a guard, hook or wall is a stop: BLOCKED with its exact words on report.md line 1."
+      { printf 'WARNING from lane.sh: %s below. %s\n\n' "$r_warn" "$r_why"; cat "$handoff"; } >"$handoff.marked" && mv "$handoff.marked" "$handoff" \
+        || echo "recycle $name: could not write the warning into $handoff; the re-prime still carries it" >&2
+      hand_note+="In handoff.md, $r_warn. $r_why "
+      echo "recycle $name: handoff.md tells the next session to get another way past a refusal; marked line(s) $r_nums \"do not follow\"" >&2
+      printf '%s\t%s\tHANDOFF-RETRY\thandoff.md tells the next session to get another way past a refusal, marked do not follow: %s\n' "$(date -Is)" "$name" "$(printf '%s' "$r_lines" | head -n 1 | head -c 160)" >>"$rlog"
     fi
-  fi
-  jobs_note=""
-  if [ "$h_jobs" != 0 ]; then
-    echo "recycle $name: $h_jobs background job(s) the lane started were still running after ${LANE_RECYCLE_JOB_SECS:-180}s; clearing anyway, their finish notices reach the fresh session" >&2
-    printf '%s\t%s\tJOBS-RUNNING\t%s background job(s) still running at the clear\n' "$(date -Is)" "$name" "$h_jobs" >>"$rlog"
-    jobs_note=" $h_jobs background job(s) your earlier session started were still running when it was cleared: a finish notice for one of them is meant for you, and handoff.md says what each is for."
-  fi
-  if [ "$h_quiet" != 0 ]; then
-    printf '%s\t%s\tHELPERS-QUIET\t%s subagent(s) with no end logged and nothing written for %ss were not waited for\n' "$(date -Is)" "$name" "$h_quiet" "${LANE_RECYCLE_HELPER_QUIET_SECS:-1200}" >>"$rlog"
   fi
   drain_queue || rfail "input was still queued in the lane after ${LANE_RECYCLE_QUEUE_SECS:-120}s and Escape did not clear it, so /clear would have carried it into the fresh session; the lane was NOT cleared"
 
@@ -3042,6 +2996,22 @@ PY
     done
     lane_idle && { drain_queue || rfail "input was queued in the lane after a turn started past the hand-off, and Escape did not clear it; the lane was NOT cleared"; }
     lane_idle || rfail "a turn started after the hand-off; the lane was NOT cleared"
+  fi
+  # Helpers still out are counted here, as late as possible: one that reported back meanwhile reached the old session and is not announced.
+  agents_note=""; jobs_note=""; h_agents=0; h_jobs=0; h_quiet=0; helper_counts
+  if [ "$h_agents" != 0 ]; then
+    tdir=""; [ -z "${id:-}" ] || [ "$id" = - ] || { tdir="$(transcript_of "$dir" "$id")"; tdir="${tdir%.jsonl}/subagents/"; }
+    echo "recycle $name: $h_agents subagent(s) the lane started were still running; clearing without waiting, they report to the fresh session" >&2
+    printf '%s\t%s\tAGENTS-RUNNING\t%s subagent(s) still running at the clear\n' "$(date -Is)" "$name" "$h_agents" >>"$rlog"
+    agents_note=" $h_agents subagent(s) your earlier session started were still running when it was cleared. Do not start them again: each reports to you when it finishes, handoff.md says what each is for, and their transcripts are in $tdir"
+  fi
+  if [ "$h_jobs" != 0 ]; then
+    echo "recycle $name: $h_jobs background job(s) the lane started were still running; clearing without waiting, their finish notices reach the fresh session" >&2
+    printf '%s\t%s\tJOBS-RUNNING\t%s background job(s) still running at the clear\n' "$(date -Is)" "$name" "$h_jobs" >>"$rlog"
+    jobs_note=" $h_jobs background job(s) your earlier session started were still running when it was cleared: a finish notice for one of them is meant for you, and handoff.md says what each is for."
+  fi
+  if [ "$h_quiet" != 0 ]; then
+    printf '%s\t%s\tHELPERS-QUIET\t%s subagent(s) with no end logged and nothing written for %ss are not counted as running\n' "$(date -Is)" "$name" "$h_quiet" "${LANE_RECYCLE_HELPER_QUIET_SECS:-1200}" >>"$rlog"
   fi
   # Issue 128: the lane's notes grow by a section a round; move every finished round of report.md and status.md to report-archive.md and
   # status-archive.md now (line 1 and the open round stay), so the fresh session does not re-read them and fill up before it starts work.
@@ -3134,7 +3104,6 @@ PY
   start_note=""; [[ "$startk" =~ ^[0-9]+$ ]] && start_note=", start load ${startk}K"
   [ -z "$startk_old" ] || start_note="$start_note (the cleared session held ${startk_old}K at its first message with $(( instr_old / 1000 )) KB of instruction files; they are $(( instr_now / 1000 )) KB now)"
   printf '%s\t%s\trecycled\tfrom %s (session %s) to session %s, line %sK%s\n' "$(date -Is)" "$name" "$ctxk" "${id:--}" "$newid" "$rk_next" "$start_note" >>"$rlog"
-  rm -f "$HOME/.claude/state/lanes/.recycle-helper-fails-$name"
   stopped_now=0
   if [ "$recycle_at_set" != 1 ]; then
     rcount="$(recent_recycles "$name")"
