@@ -186,6 +186,11 @@ class OtherMachineTests(unittest.TestCase):
         remote = {"lanes": [dict(self.ROW)]}
         self.assertEqual(lbm.merge_lanes([], remote, "here")[0]["group"], "blocked")
 
+    def test_the_machine_chip_counts_the_regrouped_rows(self):
+        remote = lbm.read_remote(NOW, {}, [], runner=self.refused, local_reader=lambda p: self.listing(NOW - 60))
+        chip = lbm.machine_rows("here", [], remote)[1]
+        self.assertEqual((chip["blocked"], chip["failed"]), (1, 0))
+
 
 class GroupTests(unittest.TestCase):
     def test_blocked_is_not_failed(self):
@@ -242,6 +247,20 @@ class TickTests(unittest.TestCase):
         for key, trend in model["trend"].items():
             self.assertEqual(trend["unknown"], ["NCC-74656"], key)
             self.assertNotIn("delta", trend)
+        self.assertFalse((self.out / "history.tsv").exists())
+
+    def test_no_trend_and_no_history_row_while_a_machine_list_is_old(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        listing = json.dumps({"schema": "lanes-1", "machine": "tower", "built_at": self.fx["now"] - 86400, "lanes": [OtherMachineTests.ROW]})
+        cache = {"machines": {"NCC-74656": {"read_at": 0, "list": lbm.validate_lane_file(listing)}}}
+        (self.out / "cache.json").write_text(json.dumps(cache))
+        with mock.patch.object(lane_board.intake, "run_issue_list", return_value=None):
+            lane_board.tick(self.out, now=self.fx["now"], remote_runner=self.refused)
+        model = json.loads((self.out / "model.json").read_text())
+        for key, trend in model["trend"].items():
+            self.assertEqual(trend["old"], ["NCC-74656"], key)
+            self.assertNotIn("delta", trend)
+            self.assertNotIn("yesterday", trend)
         self.assertFalse((self.out / "history.tsv").exists())
 
     def test_the_p0_command_and_the_tick(self):

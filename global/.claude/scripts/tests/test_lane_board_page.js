@@ -1426,6 +1426,14 @@ test("50. a source with no reading says unknown with its last reading and time, 
   assert.strictEqual(tile("harmonic-egg").querySelector(".n").textContent, "?");
 });
 
+test("50b. a machine list that is old: the count stands, with no yesterday and no down", async () => {
+  const old = {now: 1, old: ["made-up-tower"]};
+  const p = await openPage([blocked("alpha", 3600)], {}, {trend: {blocked: old}});
+  const tile = p.doc.getElementById("counts").textContent;
+  assert(/Blocked 1, change not worked out: made-up-tower old/.test(tile), tile);
+  assert(!/yesterday|down \d/.test(tile), tile);
+});
+
 test("51. a total with sources unknown is a floor: at least N, no down, no invented change", async () => {
   const p = await openPage([working("real-1")], {}, unreadModel());
   const box = p.doc.getElementById("total");

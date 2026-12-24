@@ -1097,6 +1097,7 @@ function trendFor(model, key, label, shown, older) {
   if (!t) return null;
   // a machine the board could not read: this count is a floor and there is nothing to compare it with
   if (t.unknown && t.unknown.length) return {text: label + " at least " + shown + ", change not worked out: " + t.unknown.join(", ") + " unknown", delta: 0, line: null};
+  if (t.old && t.old.length) return {text: label + " " + shown + ", change not worked out: " + t.old.join(", ") + " old", delta: 0, line: null};
   return {text: trendWords(label, shown, t, older), delta: shown - t.yesterday, line: t.line};
 }
 function sparkline(values) {

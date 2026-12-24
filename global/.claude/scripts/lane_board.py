@@ -655,13 +655,15 @@ def record_history(path, counts, now_ts):
     return kept
 
 
-def trend_block(rows, counts, now_ts, unknown=()):
+def trend_block(rows, counts, now_ts, unknown=(), old=()):
     """The model's "trend": per count, now, yesterday (the last reading at least a day old; the first reading when the history is younger, with
     "exact": false), the change, and HISTORY_LINE_DAYS end-of-day values for the line. Days with no row repeat the last reading."""
     out = {}
     day = 86400
     if unknown:      # a count with a whole machine missing is a floor: no change and no line may be drawn from it
         return {key: {"now": counts[key], "unknown": list(unknown)} for key in HISTORY_FIELDS}
+    if old:          # a count holding a machine's old list is not today's: no change and no line may be drawn from it
+        return {key: {"now": counts[key], "old": list(old)} for key in HISTORY_FIELDS}
     for key in HISTORY_FIELDS:
         base, exact = None, True
         for t, c in rows:
@@ -1491,10 +1493,11 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         # the other machine asked for and never read: its lanes are missing from every count, so no row is kept and no trend is drawn
         unread = [remote["name"]] if read_remote and remote["state"] in ("none", "heartbeat") else []
-        history = _history_rows(target / "history.tsv") if unread else record_history(target / "history.tsv", counts, now_ts)
+        old = [remote["name"]] if read_remote and remote["state"] == "stale" else []
+        history = _history_rows(target / "history.tsv") if unread or old else record_history(target / "history.tsv", counts, now_ts)
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
-                 "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts, unread), "problems": problems}
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts, unread, old), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
             model["built_at"] = old_model.get("built_at", now_ts)

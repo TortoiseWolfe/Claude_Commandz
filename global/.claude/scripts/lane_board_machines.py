@@ -248,7 +248,7 @@ def machine_rows(local_name, local_lanes, remote):
                 "waiting": sum(1 for r in rows if r.get("group") == "waiting"), "failed": sum(1 for r in rows if r.get("group") == "failed")}
     rows = [dict(name=local_name, this=True, state="fresh", **counts(local_lanes))]
     tower = dict(name=REMOTE["name"], this=False, state=remote["state"], list_age=remote["list_age"], list_at=remote.get("list_at"),
-                 heartbeat_age=remote["heartbeat_age"], **counts(remote["lanes"]))
+                 heartbeat_age=remote["heartbeat_age"], **counts(merge_lanes([], remote, local_name)))
     if remote["heartbeat"]:
         tower["heartbeat_lanes"] = remote["heartbeat"]["lanes"]
         tower["idle_min"] = remote["heartbeat"]["idle_min"]
