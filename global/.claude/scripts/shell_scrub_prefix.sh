@@ -2,7 +2,7 @@
 # CLAUDE_CODE_SHELL_PREFIX entry point: runs a Bash tool call through the output filter, and every other shell command untouched.
 # Use when: CLAUDE_CODE_SHELL_PREFIX points here (Claude Code then calls this as: prefix '<whole command line>', one argument).
 #
-# Order: 1. the off switch file exists            -> exec bash -c "$1" (anyone can create the file with the Write tool);
+# Order: 1. the off switch file exists            -> exec bash -c "$1" (a person creates the file in a terminal; value-stop-guard.py refuses it to a lane);
 #           a Bash tool call first gets one line on stderr saying its output is NOT masked, hooks and the status line get none
 #        2. $1 holds "pwd -P >| " (a Bash tool call) -> exec python3 shell_scrub_wrapper.py "$1" (secret masking)
 #        3. wrapper file or python3 missing       -> the command is not run (exit 126) and one line on stderr says why
