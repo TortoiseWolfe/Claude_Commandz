@@ -966,8 +966,9 @@ NO_BRACKETS = str.maketrans("[]{}()", "      ")
 OPENER_OF = {"]": "[", "}": "{", ")": "("}
 
 
-def _calm(text):
-    """text with the brackets in its comments blanked, every other character where it was: [  # the old ] list"""
+def _calm(text, over_lines=True):
+    """text with the brackets in its comments blanked, every other character where it was: [  # the old ] list
+    over_lines: a /* goes on past the end of its line."""
     if "/*" not in text and "#" not in text and "//" not in text:
         return text
     out, done, at, last = [], 0, 0, text.rfind("*/")
@@ -978,7 +979,7 @@ def _calm(text):
         at = max(m.end(), at + 1)
         if not m.group("note"):
             continue
-        if m.group("note").startswith("/*") and not m.group("note").endswith("*/") and (not m.start() or text[m.start() - 1] in " \t\n,[{("):
+        if over_lines and m.group("note").startswith("/*") and not m.group("note").endswith("*/") and (not m.start() or text[m.start() - 1] in " \t\n,[{("):
             end = text.find("*/", m.end()) if last >= m.end() else -1       # a comment over several lines; one that has not ended yet goes on, but not for ever
             at = end + 2 if 0 <= end < m.end() + 4000 else min(len(text), m.end() + 4000)
         out += [text[done:m.start()], text[m.start():at].translate(NO_BRACKETS)]
@@ -994,7 +995,11 @@ def _comment_open(calm_of, text):
 def _readable(text, at, calm=None):
     """The text to walk the list in that opens right before at: a list that stands in a comment itself is read with the brackets of the comments."""
     calm = _calm(text) if calm is None else calm
-    return calm if calm[at - 1] == text[at - 1] else text
+    if calm[at - 1] == text[at - 1]:
+        return calm
+    if _calm(text[text.rfind("\n", 0, at) + 1:at])[-1:] != " ":        # not a comment on its own line, so a /* above it
+        return text[:at] + _calm(text[at:], False)                      # which may be no comment at all: ls -d /*
+    return text
 
 
 def _unmatched(text):
@@ -1085,8 +1090,13 @@ def _lists(text, judge, split=False):
     if calm == text:
         return _lists_in(text, text, judge, split)
     noted, n = _lists_in(text, text, judge, split, calm)       # the lists that open in a comment; then all others
-    rest, k = _lists_in(noted, _calm(noted), judge, split)
-    return rest, n + k
+    lined, j = _calm(noted, False), 0
+    calm = _calm(noted)
+    if lined != calm:                                           # the /* above a list may be no comment at all: ls -d /*
+        noted, j = _lists_in(noted, lined, judge, split, calm)
+        calm = _calm(noted) if j else calm
+    rest, k = _lists_in(noted, calm, judge, split)
+    return rest, n + j + k
 
 
 def _lists_in(whole, text, judge, split, calm=None):
@@ -2012,6 +2022,8 @@ class LineFilter:
                     if left:                        # 1) step done: a closing bracket of a kind that never opened ends nothing
                         so_far = "".join(lines)
                         left = "".join(c for n, c in enumerate(left) if c not in OPENER_OF or OPENER_OF[c] in so_far or OPENER_OF[c] in left[:n])
+                    if run and _comment_open(_calm, "\n".join(lines)) and not _comment_open(_calm, "\n".join(above[:i])):
+                        left = "*/" + ("\n" if left else "") + left          # the comment of a line above ended in the lines left out
                     still = run and calm[run[-1]] != above[run[-1]] or any("/*" in above[n] for n in run)
                     if still and _comment_open(_calm, "\n".join(above[:i])) and not _comment_open(_calm, "\n".join(lines)):
                         left += ("\n" if left else "") + "/*"           # what comes next still stands in that comment
