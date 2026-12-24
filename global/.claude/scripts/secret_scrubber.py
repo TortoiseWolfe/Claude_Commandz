@@ -690,7 +690,8 @@ def _code_operator(rest, field_name="", sep="", quoted_name=False):
 
 
 SALT_TYPE = re.compile(r"^(?:string|bytes|str|Buffer|BufferSource|ArrayBuffer|(?:Big)?(?:Uint|Int)(?:8|16|32|64)Array)$")
-SALT_BESIDE = re.compile(r"(?:[A-Za-z_]+[ \t]*:[ \t]*(?:\d{1,7}|[A-Za-z_]+(?:\.[A-Za-z_]+)+|(?:Big)?(?:Uint|Int)(?:8|16|32|64)Array|Buffer|bytes|string|number)[ \t]*[,;)}]*[ \t]*)+")     # iterations: 100000, iv: keyPair.iv
+_PAIR = r"[A-Za-z_]+[ \t]*:[ \t]*(?:\d{1,7}|[A-Za-z_]+(?:\.[A-Za-z_]+)+|(?:Big)?(?:Uint|Int)(?:8|16|32|64)Array|Buffer|bytes|string|number|[\"'](?:SHA-?\d{1,3}|PBKDF2|HKDF|AES-(?:GCM|CBC))[\"'])"
+SALT_BESIDE = re.compile(_PAIR + r"(?:[ \t]*[,;)}][ \t,;)}]*" + _PAIR + r")*[ \t,;)}]*")     # iterations: 100000, iv: keyPair.iv
 SALT_CODE = re.compile(r"(?P<core>[A-Za-z_][\w.]*)[ \t]*(?:[,;)}]|//|$)")
 
 
@@ -812,6 +813,7 @@ LINE_LEAD = re.compile(r"^" + _LEAD)
 NOT_A_VALUE = re.compile(r"[\w.\"'-]{1,80}:(?:\s|$)")                    # a "key: x" of its own
 VALUE_LINE = re.compile(r"(?P<q>[\"']?)(?i:value|plaintext|plain|default|data|content|current)(?P=q)[ \t]*(?:=>|[:=])[ \t]*(?P<v>\S.*|$)")     # db_password:  then  value: v
 OPENS_BLOCK = re.compile(r"(?:[|>][+-]?\d?[+-]?|<<[-~]?[\"']?(?P<stop>\w+)[\"']?|(?P<quotes>\"\"\"|''\')|)(?:[ \t]+#.*)?$")      # value: |   value: <<EOF
+COMMENTED_OPEN = re.compile(r"[:=][ \t]{0,40}(?:[|>](?:[+-]?\d[+-]?)?[+-]?(?:[ \t]{1,40}#[^\n]*)?|(?<=[ \t])#[^\n]*)$", re.M)     # password: | # note   |2-   # note
 COMMENT_AFTER = re.compile(r"(?P<q>[\"'])(?:(?!(?P=q)).)*(?P=q)(?=[ \t]*[,;]?[ \t]*(?:#|//))|[^\s\"'#]\S*(?=[ \t]+(?:#|//))")
 LIST_ITEM = re.compile(r"-[ \t]+")                                      # passwords:  then  - v  on each line
 
@@ -905,7 +907,7 @@ def _below_names(text, judge):
 
 def _row_blocks(text, judge):
     """name: DB_PASSWORD   then value: |   then the value on the deeper lines below it."""
-    out, done = [], 0
+    masks = {}
     for m in ROW_BY_ROW.finditer(text):
         if not OPENS_BLOCK.fullmatch(m.group("val").rstrip()) or not secret_name(m.group("name").rsplit(":", 1)[-1])[0]:
             continue
@@ -921,48 +923,79 @@ def _row_blocks(text, judge):
             v = text[at + start:stop].rstrip()
             if v and deep <= depth:
                 break
-            new = judge(m.group("name").rsplit(":", 1)[-1], v) if v else None
+            new = judge(m.group("name").rsplit(":", 1)[-1], v) if v and at + start not in masks else None
             if new is not None:
-                out += [text[done:at + start], new]
-                done = at + start + len(v)
+                masks[at + start] = (at + start + len(v), new)
             at = stop + 1
-    return "".join(out) + text[done:] if out else text
+    for m in ROW_NAME.finditer(text):           # key: DB_PASSWORD   then values:   then  - v  on each line
+        name, at, listed = m.group("name").rsplit(":", 1)[-1], m.end() + 1, None
+        for _ in range(200 if secret_name(name)[0] else 0):
+            stop = text.find("\n", at)
+            stop = len(text) if stop < 0 else stop
+            line = text[at:stop]
+            deep = len(line) - len(line.lstrip())
+            if at >= len(text) or listed is None and ROW_END.match(line) and not VALUES_ALONE.match(line):
+                break
+            if listed is None:
+                listed = deep if VALUES_ALONE.match(line) else None
+            elif line.strip():
+                item = LIST_ITEM.match(line, deep)
+                if not item or deep < listed:
+                    break
+                new = judge(name, _without_comment(line[item.end():].rstrip())) if at + item.end() not in masks else None
+                if new is not None:
+                    masks[at + item.end()] = (at + item.end() + len(_without_comment(line[item.end():].rstrip())), new)
+            at = stop + 1
+    return _spliced(text, masks)
+
+
+VALUES_ALONE = re.compile(r"[ \t]*[\"']?(?:\w{0,20}_)?values?[\"']?[ \t]*:[ \t]*(?:#[^\n]*)?\r?$", re.I)
 
 
 # "db_passwords": ["v", "w"]    password => ['v']    "name": "DB_PASSWORD", "value": ["v"]
-LIST_OPENS = re.compile(r"(?<![\w.$-])(?P<nq>\\?[\"'`]?)" + _NAME + r"(?P=nq)\s{0,40}(?:=>|[:=])\s{0,40}(?:\[|array\()")
+LIST_OPENS = re.compile(r"(?:(?P<typed>\[\][ ]{1,4})|(?<![\w.$-]))\$?(?P<nq>\\?[\"'`]?)" + _NAME + r"(?P=nq)(?P<sized>\[\d{0,4}\])?(?:[ ]?\])?\s{0,40}(?:=>|[:=])\s{0,40}(?:\[|@?\((?<=@\()|array\(|(?P<brace>\{))")
 LIST_STEP = re.compile(r"(?P<q>\\?[\"'`])(?P<v>(?:(?!(?P=q))(?:\\.|[^\\\n])){0,4000})(?:(?P=q)|$)(?P<key>\s{0,40}(?:=>|:))?|(?P<open>[\[{(])|(?P<close>[\]})])|(?P<bare>[^\s\"'`,\[\]{}()]{3,4000})", re.M)
 
 
-def _list_values(text, at, name, judge, masks):
-    """The values that stand in the list open at at are judged under name: into masks, where each starts: (its end, the mask)."""
-    depth, key, yaml = 0, False, re.search(r":\s*\[$", text[max(0, at - 50):at])     # tokens: [v, w]   not PATTERNS = [a, b]
-    for m in LIST_STEP.finditer(text, at, min(len(text), at + 4000)):
-        if m.group("open"):
-            depth += 1
-        elif m.group("close"):
-            depth -= 1
-            if depth < 0:
-                return
-        elif not depth:
-            group = "bare" if m.group("bare") else "v"
-            if not key and not m.group("key") and m.start(group) not in masks and (group == "v" or yaml and not m.group("bare").startswith("/")):
-                new = judge(name, m.group(group))
-                if new is not None:
-                    masks[m.start(group)] = (m.end(group), new)
-        key = bool(m.group("key"))
+def _in_lists(text, opens, judge):
+    """opens: where each list that belongs to a secret name starts, and that name. The values that stand in them are judged: where each starts: (its end, the mask).
+    One walk serves a list and the lists inside it, so many of them do not cost more than their length."""
+    masks, seen, spent, far = {}, set(), 0, 0
+    for at in sorted(opens):
+        if at in seen:
+            continue
+        first = text.rfind("\n", 0, at) + 1
+        depth = len(text[first:at]) - len(text[first:at].lstrip())
+        stack, key, end, reach = [at], False, at, 500 if at < far else 4000      # a list that an earlier walk passed over is read again, but not as far
+        for m in LIST_STEP.finditer(text, at):
+            if m.start() > at + reach:                   # a bracket that nothing closes: past this, only deeper lines still belong to it
+                line = text.rfind("\n", 0, m.start()) + 1
+                if line > at and m.start() - line <= depth and not m.group("close"):
+                    seen.difference_update(stack)       # the ones not closed yet get a walk of their own
+                    break
+            end = m.end()
+            if m.group("open"):
+                stack.append(end if end in opens else None)
+                seen.add(end)
+            elif m.group("close"):
+                stack.pop()
+                if not stack:
+                    break
+            elif stack[-1]:
+                group, under = "bare" if m.group("bare") else "v", stack[-1]
+                yaml = re.search(r":\s*\[$", text[max(0, under - 50):under])            # tokens: [v, w]   not PATTERNS = [a, b]
+                if not key and not m.group("key") and m.start(group) not in masks and (group == "v" or yaml and not m.group("bare").startswith("/")):
+                    new = judge(opens[under], m.group(group))
+                    if new is not None:
+                        masks[m.start(group)] = (m.end(group), new)
+            key = bool(m.group("key"))
+        spent, far = spent + end - at, max(far, end)
+        if spent > 20 * len(text) + 30_000_000:
+            raise ValueError("lists nested in a way that cannot be read")
+    return masks
 
 
-def _lists(text, judge):
-    masks = {}
-    for m in LIST_OPENS.finditer(text):
-        name = m.group("name").rsplit(":", 1)[-1]
-        if secret_name(name)[0]:
-            _list_values(text, m.end(), name, judge, masks)
-    for m in VALUE_LIST.finditer(text) if VALUE_WORD.search(text) else ():
-        name = _name_beside(text, m)
-        if name:
-            _list_values(text, m.end(), name, judge, masks)
+def _spliced(text, masks):
     out, done = [], 0
     for start in sorted(masks):
         if start >= done:
@@ -971,11 +1004,41 @@ def _lists(text, judge):
     return "".join(out) + text[done:] if out else text
 
 
+def _lists(text, judge, split=False):
+    """split: only the lists whose first values stand on the line that opens them, with more on the next lines."""
+    def wanted(m):
+        stop = text.find("\n", m.end())
+        return not split or stop > 0 and bool(text[m.end():stop].strip()) and _list_goes_on(text, m.end(), stop)
+
+    opens = {}
+    for m in LIST_OPENS.finditer(text):
+        name = m.group("name").rsplit(":", 1)[-1]
+        if secret_name(name)[0] and not (m.group("brace") and not m.group("typed") and not m.group("sized")) and wanted(m):       # String[] passwords = {
+            opens[m.end()] = name
+    for m in VALUE_LIST.finditer(text) if VALUE_WORD.search(text) else ():
+        name = _name_beside(text, m) if m.end() not in opens and wanted(m) else None
+        if name:
+            opens[m.end()] = name
+    masks = _in_lists(text, opens, judge) if opens else {}
+    return _spliced(text, masks), len(masks)
+
+
+def _list_goes_on(text, at, stop=None):
+    """Is the list that opens at at still open at the end of text?"""
+    depth = 0
+    for m in LIST_STEP.finditer(text, at, len(text) if stop is None else stop):
+        depth += bool(m.group("open")) - bool(m.group("close"))
+        if depth < 0:
+            return False
+    return True
+
+
 def _name_beside(text, m):
     """The secret name in the same object as the "value": [ that m found: before it or after its list. None: there is none."""
     near = max(0, m.start() - 2000)
-    for first in SIDE.finditer(text, near, m.start()):
-        if first.group("named") and first.group("vq") and secret_name(first.group("val"))[0]:
+    names = [x for x in SIDE.finditer(text, near, m.start()) if x.group("named") and x.group("vq")]
+    for first in names[:-9:-1]:                     # the nearest names first, and no more than eight: many of them on a few lines would take minutes
+        if secret_name(first.group("val"))[0]:
             depth = 0
             for step in SIDE_STEP.finditer(text, first.end(), m.start()):
                 depth += bool(step.group("open")) - bool(step.group("close"))
@@ -984,6 +1047,13 @@ def _name_beside(text, m):
             else:
                 if not depth:
                     return first.group("val")
+    if not m.group("kq"):
+        row = None
+        for row in ROW_NAME.finditer(text, near, m.start()):
+            pass
+        between = text[row.end() + 1:m.start()].split("\n") if row else []
+        if row and secret_name(row.group("name").rsplit(":", 1)[-1])[0] and len(between) < 7 and not any(ROW_END.match(x) for x in between[:-1]):
+            return row.group("name").rsplit(":", 1)[-1]
     depth = 1
     for step in SIDE_STEP.finditer(text, m.end(), min(len(text), m.end() + 2000)):
         depth += bool(step.group("open")) - bool(step.group("close"))
@@ -1000,6 +1070,8 @@ OPEN_TAG = re.compile(r"<\w[^<>\n]{0,400}$")
 
 def _open_block(text, last):
     """text is value: | (or value: <<EOF, or value: alone) and last, a line after it, does not end that block."""
+    if VALUES_ALONE.match(text) and re.match(r"[ \t]*-[ \t]", last):
+        return len(last) - len(last.lstrip()) >= len(text) - len(text.lstrip())
     lead = VALUE_LEAD.match(text)
     if not lead:
         return False
@@ -1037,13 +1109,16 @@ def _still_open(text, last):
     if _side_open(text, last):
         return True                     # "Name": "DB_PASSWORD",   then "Type": "String",   the value may be on the next line
     row = ROW_NAME.search(text)
-    if row and secret_name(row.group("name").rsplit(":", 1)[-1])[0] and not ROW_END.match(last):
+    if row and secret_name(row.group("name").rsplit(":", 1)[-1])[0] and (not ROW_END.match(last) or VALUES_ALONE.match(last)):
         return True                     # name: DB_PASSWORD   then type: x   then its value
     if OPEN_TAG.search(text) and ">" not in last:
         return True                     # <add key="NAME"  then other attributes, each on a line of its own
     listed = LIST_OPENS.search(text)
-    if listed and not text[listed.end():].strip() and secret_name(listed.group("name").rsplit(":", 1)[-1])[0] and not re.match(r"\s*[\])]", last):
+    if listed and not (listed.group("brace") and not listed.group("typed") and not listed.group("sized")) and secret_name(listed.group("name").rsplit(":", 1)[-1])[0] and _list_goes_on(text + "\n" + last, listed.end()):
         return True                     # "db_passwords": [   then a value on each line
+    listed = VALUE_LIST.search(text)
+    if listed and _list_goes_on(text + "\n" + last, listed.end()):
+        return True                     # "name": "DB_PASSWORD",   "value": [   then a value on each line
     m = NAME_ALONE.search(text)
     if not m or not secret_name(m.group("name").rsplit(":", 1)[-1])[0]:
         return False
@@ -1190,6 +1265,17 @@ def _next_name(raw, after):
     return len(raw) - m.start() + (raw[m.start() - 1] in ",;)&|+/?")
 
 
+NUMBERED_NAME = re.compile(r"[a-z]{2,20}(?:[_-][a-z]{2,20}){1,5}[_-]\d{1,2}|[A-Z]{2,20}(?:_[A-Z]{2,20}){1,5}_\d{1,2}")
+
+
+def _under_name(nm, line):
+    """The mask for a value that stands on its own, on a line or in a list, under the name nm. None: it is not a value."""
+    v = line.strip().rstrip(",;").strip("\"'")
+    if v.startswith("arn:aws") or NUMBERED_NAME.fullmatch(v) and VALUE_SECRET_WORDS.search(v) and not _password_family(nm):
+        return None                     # where a secret is kept, or what it is called (api_key_2)
+    return _mask("field " + nm) if _dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm)) else None
+
+
 def _settings_shapes(text):
     """The shapes of settings files, database rows and command lines. (new text, count)"""
     if not NAME_HINT.search(text):
@@ -1274,11 +1360,9 @@ def _settings_shapes(text):
 
     def below(nm, line):
         nonlocal n
-        v = line.strip().rstrip(",;").strip("\"'")
-        if not (_dataish(v, nm) and _shape_value(nm, v, False, _ends_in_password(nm))):
-            return None
-        n += 1
-        return _mask("field " + nm)
+        new = _under_name(nm, line)
+        n += new is not None
+        return new
 
     def cli(m):
         raw = m.group("val")
@@ -1337,8 +1421,8 @@ def _settings_shapes(text):
     if VALUE_WORD.search(text):
         text = _row_blocks(ROW_BY_ROW.sub(valued, text), below)
     text = _below_names(text, below)
-    if "[" in text or "array(" in text:
-        text = _lists(text, below)
+    if "[" in text or "array(" in text or "@(" in text:
+        text = _lists(text, below)[0]
     if "\\" in text:
         text = ESCAPED_ROW.sub(row, text)
     for rx in ROWS:
@@ -1429,10 +1513,18 @@ def _tier2(text):
             return _runs_back(single, once, runs), n
     if len(text) > 20000 and BLOB.fullmatch(text):
         return text, 0
+    text, first = _lists(text, _under_name, split=True)      # the rules for one line would take the first line of such a list as a whole, and the list would be gone
+    if COMMENTED_OPEN.search(text):     # password: | # note   the same rules would mask the note and lose the lines below
+        def under(nm, line):
+            nonlocal first
+            new = _under_name(nm, line)
+            first += new is not None
+            return new
+        text = _row_blocks(_below_names(text, under), under)
     text, n = _fields(text)
     text, more = _settings_shapes(text)
     text, again = _fields(text) if more else (text, 0)
-    return text, n + more + again
+    return text, first + n + more + again
 
 
 VALUE_WORD = re.compile(r"value", re.I)
@@ -1776,7 +1868,8 @@ class LineFilter:
                         final[w] = i
                 keep = sorted({*keep, *first.values(), *final.values()})
             keep = [above[i] for i in keep]
-            if (re.search(r"[\[\](){}]", last) and not NAME_HINT.search(last)
+            opener = VALUE_LIST.search(last)
+            if (re.search(r"[\[\](){}]", last) and not NAME_HINT.search(last) and not (opener and _list_goes_on(last, opener.end()))
                     and any(_side_open(x, last) for x in keep)):
                 last = end = ""         # a bracket of an inner object would end the search for the value too early: the line is left out, with its line end
             above = keep

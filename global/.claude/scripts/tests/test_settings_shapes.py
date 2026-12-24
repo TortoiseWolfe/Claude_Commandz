@@ -586,6 +586,7 @@ class FifthReview(ThirdReview):
 
     def value(self, sign=""):
         v = [secrets.choice(ALNUM) for _ in range(14)] + ["7"]
+        v[2] = secrets.choice(string.ascii_lowercase)       # without one it can read as a constant, once in some thousands: MAX_RETRIES9(
         if sign:
             v[4] = v[9] = sign
         return "".join(v)
@@ -1111,6 +1112,38 @@ class SeventhReview(Hidden):
             text = self.fill(shape, v)
             self.assertEqual(ss.scrub_text(text, 2, [])[0], text, shape)
 
+    def test_a_long_list_and_lists_inside_blocks(self):
+        filler = ", ".join('"abc"' for _ in range(1200))
+        lines = "".join('    "abc",\n' for _ in range(600))
+        for shape in ('{"{K}": [' + filler + ', "{V}"]}', '{\n  "{K}": [\n' + lines + '    "{V}"\n  ]\n}\n', '{"{K}": ["' + "ab " * 1330 + '", "{V}"]}',
+                      '{\n  "name": "{K}",\n  "value": [\n    "abc",\n    "abd",\n    "{V}"\n  ]\n}\n', '{\n  "{K}": ["abc",\n    "abd",\n    "{V}"]\n}\n',
+                      '{\n  "name": "{K}",\n  "value": ["abc",\n    "{V}"]\n}\n'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.hidden(v, out, how + " " + shape[:60])
+        one, two = self.value(), self.value()       # a name and a block inside the block of another name: both values, and nothing is said twice
+        text = self.fill("- name: {K}\n  value: |\n    - name: {K}\n      value: |\n        ", "") + one + "\n    " + two + "\nlast: line\n"
+        for how, out in self.both_ways(text):
+            self.hidden(one, out, how)
+            self.hidden(two, out, how)
+            self.assertEqual(out.count("last: line"), 1, how)
+            self.assertEqual(out.count("\n"), text.count("\n"), how)
+        text = self.fill('{K} = [\n  "abc",\n', "") + "".join('x%d = "%s"\n' % (i, self.value()) for i in range(400))        # nothing closes it: what stands far below is not its value
+        self.assertEqual(ss.scrub_text(text, 2, [])[0].splitlines()[-1], text.splitlines()[-1])
+
+    def test_a_note_on_the_opening_line_and_lists_in_other_languages(self):
+        for shape in ('{K} = [  # note\n  "{V}",\n]\n', '"{K}": [ // note\n  "{V}"\n]\n', '{K}: # note\n  # more\n  {V}\n', '{K}: | # note\n  {V}\n', '{K}: |2-\n  {V}\n',
+                      '- name: {K}\n  value: | # note\n    {V}\n', '- name: {K}\n  value: |- # x\n    {V}\n', '- name: {K}\n  value: |2-\n    {V}\n',
+                      '- key: {K}\n  values: ["{V}"]\n', '- key: {K}\n  values:\n    - {V}\n', '- name: {K}\n  values:\n  - abc\n  - {V}\n',
+                      "${K} = ['{V}'];\n", "${K} = array('{V}');\n", 'String[] {K} = {"{V}"};\n', '${K} = @("{V}")\n', "$c['{K}'] = ['{V}'];\n"):
+            for _ in range(5):
+                v = self.value()
+                for how, out in self.both_ways(self.fill(shape, v)):
+                    self.hidden(v, out, how + " " + shape[:60])
+        for text in ("sec" + "rets:\n  - db_" + "password\n  - api_" + "key_2\n", "salt: saltBytes, iterations: 100000, hash: 'SHA-256'\n", "key: value\nvalues: [a1b2c3d4e5f6]\n"):
+            for how, out in self.both_ways(text):
+                self.assertEqual(out, text, how)
+
     def test_code_beside_a_salt_and_a_raw_pattern(self):
         for text in ("salt: saltValue, iterations: 100000\n", "encryption_salt: keyPair.salt, iv: keyPair.iv\n", "  salt: Uint8Array, iv: Uint8Array\n",
                      'KEYS = r"(?:^|_)key|' + 'password|secret_value"\n'):
@@ -1123,7 +1156,7 @@ class SeventhReview(Hidden):
     def test_many_fields_stay_fast(self):
         k = self.fill("{K}", "")
         for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
-                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
+                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "7z a " * 13000, "option_name | %s\n" % k * 8000, '"%s": [' % k * 8000, '"name":"%s","value":["x' % k * 3000, "' \"%s\": [\n" % k * 4000, "salt: saltValue, " + "a:bytes" * 40 + "!", '"name":"%s",\n"value": [ a,\n' % k * 3000, "salt: saltBytes, " + "g:org.springframework" * 40 + " !", "- key: %s\nvalues: [\n" % k * 2000, "- key: %s\n  values:\n  - a\n" % k * 3000, "%s: | # c\n" % k * 4000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
             start = time.monotonic()
             ss.scrub_text(text, 2, [])
             self.assertLess(time.monotonic() - start, 5, text[:20])
