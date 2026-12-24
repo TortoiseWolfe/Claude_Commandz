@@ -1090,13 +1090,36 @@ def _lists(text, judge, split=False):
     if calm == text:
         return _lists_in(text, text, judge, split)
     noted, n = _lists_in(text, text, judge, split, calm)       # the lists that open in a comment; then all others
-    lined, j = _calm(noted, False), 0
     calm = _calm(noted)
-    if lined != calm:                                           # the /* above a list may be no comment at all: ls -d /*
-        noted, j = _lists_in(noted, lined, judge, split, calm)
-        calm = _calm(noted) if j else calm
+    for read in (lambda: _calm(noted, False), lambda: _calm(_no_comment_above(noted, calm))):
+        other = read()
+        if other != calm:                                       # the /* above a list may be no comment at all: ls -d /*
+            noted, j = _lists_in(noted, other, judge, split, calm)
+            calm, n = _calm(noted) if j else calm, n + j
     rest, k = _lists_in(noted, calm, judge, split)
-    return rest, n + j + k
+    return rest, n + k
+
+
+COMMENT_MARK = re.compile(r"/\*|\*/")
+
+
+def _no_comment_above(text, calm):
+    """text, as long as before, without each /* that hides a list which opens further down: the comments inside that list are still comments."""
+    hidden = sorted(m.end() - 1 for by in (LIST_OPENS, VALUE_LIST) for m in by.finditer(text) if calm[m.end() - 1] != text[m.end() - 1])
+    out, last, marks = [], 0, []
+    steps = iter(COMMENT_MARK.finditer(text))
+    m = next(steps, None)
+    for at in hidden:
+        while m and m.start() < at:
+            marks = marks if m.group() == "/*" else []
+            if m.group() == "/*":
+                marks.append(m.start())
+            m = next(steps, None)
+        for k in marks:
+            out += [text[last:k], "  "]
+            last = k + 2
+        marks = []
+    return "".join(out) + text[last:]
 
 
 def _lists_in(whole, text, judge, split, calm=None):
@@ -2022,10 +2045,10 @@ class LineFilter:
                     if left:                        # 1) step done: a closing bracket of a kind that never opened ends nothing
                         so_far = "".join(lines)
                         left = "".join(c for n, c in enumerate(left) if c not in OPENER_OF or OPENER_OF[c] in so_far or OPENER_OF[c] in left[:n])
-                    if run and _comment_open(_calm, "\n".join(lines)) and not _comment_open(_calm, "\n".join(above[:i])):
+                    if any("*/" in above[n] for n in run) and _comment_open(_calm, "\n".join(lines)):
                         left = "*/" + ("\n" if left else "") + left          # the comment of a line above ended in the lines left out
                     still = run and calm[run[-1]] != above[run[-1]] or any("/*" in above[n] for n in run)
-                    if still and _comment_open(_calm, "\n".join(above[:i])) and not _comment_open(_calm, "\n".join(lines)):
+                    if still and _comment_open(_calm, "\n".join(above[:i])) and not _comment_open(_calm, "\n".join(lines + [left])):
                         left += ("\n" if left else "") + "/*"           # what comes next still stands in that comment
                     lines += ([left] if left else []) + ([x] if x is not None else [])
                     run = []
