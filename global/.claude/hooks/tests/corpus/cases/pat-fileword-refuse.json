@@ -1,0 +1,1 @@
+{"id": "pat-fileword-refuse", "source": "lane guard-328 item 4 (must-still-refuse)", "tool": "Bash", "tool_input": {"command": "grep -n 'model' __HOME__/.claude/settings.json"}, "cwd": "__HOME__/repos", "guard": "secret-guard", "expect": "refuse", "why": "The settings file is a FILE word of the grep: it prints matching lines of it. Unchanged.", "issue": null}
