@@ -57,7 +57,7 @@ fi
 # One machine switch (28 Oct 2026, fleet review finding 3): NX-01 owns the OpenClaw gateway, the Gmail sweeps, the CI runners and the hours
 # jobs, so it runs everything below. Any other machine (the tower, NCC-74656) is a keeper only: the steps above, plus its own hub digest, and
 # stops here. The name comes from ~/.config/afa/machine; a missing file counts as another machine, because doing less is the safe mistake.
-# Saturday 26 Dec, 2 to 5 AM: the Harmonic Egg release has GitHub to itself. The two page builds below read it, so they sit that out.
+# Saturday 26 Dec, 2 to 5 AM: the Harmonic Egg release has GitHub to itself. Every step below that reads it sits that out.
 release_hold() { python3 "$here/gh_room.py" hold >/dev/null 2>&1; [ $? -eq 75 ]; }
 build_digest() { release_hold && return 0; timeout 60 python3 "$here/hub_digest.py" "$@" --out "$state/hub-digest.md" || echo "openclaw_status_refresh: hub-digest build failed" >&2; }
 build_lane_board() { release_hold && return 0; timeout 20 python3 "$here/lane_board.py" tick --full --keep-github >/dev/null 2>&1 || echo "openclaw_status_refresh: lane-board build failed" >&2; }
@@ -93,7 +93,7 @@ timeout 60 "$here/docker_network_prune.sh" >/dev/null 2>&1 || echo "openclaw_sta
 # Handled fleet-note drafts leave the owner's Drafts folder (26 Oct: the real drafts were buried under Hatch and tower notes). notes_check.py --sweep
 # --apply deletes only drafts with a fleet tag in the subject once they are handled (rules at the top of its sweep section), saving each one's raw
 # text to ~/.claude/state/draft-sweep/ first. No model. Gmail errors leave the folder as it was.
-timeout 150 python3 "$here/notes_check.py" --sweep --apply >/dev/null 2>&1 || echo "openclaw_status_refresh: draft sweep failed (see ~/.claude/state/notes-check.log)" >&2
+release_hold || timeout 150 python3 "$here/notes_check.py" --sweep --apply >/dev/null 2>&1 || echo "openclaw_status_refresh: draft sweep failed (see ~/.claude/state/notes-check.log)" >&2
 
 # Every run: pull the calendar events that belong to a client into hours/calendar-events.tsv (hours.py calendar; read-only, its own
 # calendar-token.json, so the Gmail token is untouched). Until 26 Oct that file was a one-time copy and never refreshed. A failure
@@ -119,7 +119,7 @@ build_lane_board
 
 # Every lane's new or changed report.md goes into his chat here, so a result reaches him with no hub session open (this task is
 # the safety net; lane_watch.sh does the same the moment a report lands). One post per report version; the first run only records.
-timeout 120 python3 "$here/openclaw_dispatch.py" post-reports 2>/dev/null || echo "openclaw_status_refresh: post-reports failed" >&2
+release_hold || timeout 120 python3 "$here/openclaw_dispatch.py" post-reports 2>/dev/null || echo "openclaw_status_refresh: post-reports failed" >&2
 
 # Every message of Jonathan's must have reached a lane or the hub's list (19 Oct: six replies bounced and nobody noticed). Any that
 # did not are put on the hub's list now, which wakes the hub. lane_watch.sh runs the same check on every poll.
@@ -141,6 +141,11 @@ print(",".join(chain))
 ' 2>/dev/null | tr -d '\r\0' | head -c 4000 | head -1)
 [ "${#model}" -le 1000 ] || model=""  # never cut a chain short: a dropped fallback would read as all-Claude
 
+# The status digest reads GitHub too: through the release it is not rebuilt or delivered, and the last one stays.
+if release_hold; then
+  [ "${1:-}" = "--build" ] && [ -f "$out" ] && echo "$out"
+  exit 0
+fi
 python3 "$here/openclaw_status_digest.py" --receptionist-model "$model" --out "$out.new" || { rm -f "$out.new"; exit 1; }
 first=$(head -1 "$out.new"); last=$(tail -1 "$out.new"); size=$(wc -c < "$out.new")
 if [ "$first" != "<!-- openclaw-status:begin -->" ] || [ "$last" != "<!-- openclaw-status:end -->" ] || [ "$size" -gt 12000 ]; then

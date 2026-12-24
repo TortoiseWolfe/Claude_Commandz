@@ -71,6 +71,16 @@ for want in fleet-up.sh he_runner_watch.sh notes_check.py openclaw_dispatch.py o
 done
 grep -qx 'lane_board.py tick --full --keep-github' "$CALLS" || fail "NX-01 runs the full lane-board tick"; ok
 
+# 2b. Inside the release hold (gh_room.py hold exits 75) no step that reads GitHub runs; the lane watcher still does.
+setup NX-01
+printf 'import sys\nsys.exit(75)\n' >"$S/gh_room.py"
+run_refresh
+grep -qx lane_watch.sh "$CALLS" || fail "held: the lane watcher still runs (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
+for no in notes_check.py openclaw_dispatch.py openclaw_status_digest.py hub_digest.py; do
+  ! grep -qx "$no" "$CALLS" || fail "held: $no must sit the release window out (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
+done
+rm "$S/gh_room.py"   # the next NX-01 setup reuses this home
+
 # 3. A missing machine file counts as another machine (doing less is the safe mistake).
 setup NCC-TEST
 rm "$H/.config/afa/machine"
