@@ -38,13 +38,13 @@ exec 9>"${PEER_POLL_LOCK:-/tmp/peer-poll.lock}"
 flock -n 9 || exit 0
 # Publish this tower's heartbeat and lane list for NX-01's lane board and hub page. No model is called, so this runs at EVERY hour,
 # before the after-hours exit below (23 Dec 2026: lanes worked on past 10 PM and the board lost them, because publishing sat behind
-# that exit). One round every 10 minutes (PEER_PUBLISH_EVERY seconds). The heartbeat line is rewritten once it is an hour old, so an
+# that exit). One round every 30 minutes (PEER_PUBLISH_EVERY seconds; the board calls a list old after 45). The heartbeat line is rewritten once it is an hour old, so an
 # old line means this tower or its poller is down. A failure is logged and never stops the poller. The lane list (names, states,
 # line 1 of each report) is skipped when lane_board.py is not installed; notes_check.py publishes only what changed.
 publish_board() {
   local state=${PEER_STATE:-$HOME/.claude/state} stamp log
   stamp=$state/peer-publish.stamp; log=$state/peer-poll.log
-  [[ -e "$stamp" ]] && (($(date +%s) - $(stat -c %Y "$stamp") < ${PEER_PUBLISH_EVERY:-600} - 15)) && return 0
+  [[ -e "$stamp" ]] && (($(date +%s) - $(stat -c %Y "$stamp") < ${PEER_PUBLISH_EVERY:-1800} - 15)) && return 0
   mkdir -p "$state/heartbeats" && touch "$stamp"
   timeout 20 python3 -I "$S/machine_heartbeat.py" write "$state/heartbeats/tower.txt" --machine tower --refresh-minutes 60 >>"$log" 2>&1
   echo "$(date '+%F %T') heartbeat write (exit $?)" >>"$log"
