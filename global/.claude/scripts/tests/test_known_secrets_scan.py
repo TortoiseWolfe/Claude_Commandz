@@ -412,6 +412,26 @@ class TalkRoomCodes(unittest.TestCase):
         self.assertFalse(ks.is_fake_room("room"))    # 4 chars, not 8
         self.assertFalse(ks.is_fake_room("fake"))   # 4 chars, not 8
 
+    def test_made_up_fixture_id_is_the_only_extra_one(self):
+        """#670: one test fixture's made-up id is allow-listed; its neighbors are not."""
+        self.assertTrue(ks.is_fake_room("room1234"))
+        self.assertFalse(ks.is_fake_room("room1235"))
+        self.assertFalse(ks.is_fake_room("room12345"))
+
+    def test_this_repo_has_no_room_code_the_push_check_would_refuse(self):
+        """#670: a fixture with a real-shaped room code would refuse every later push of this public repo."""
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+        if not os.path.isfile(os.path.join(root, "git-hooks", "pre-push")):
+            self.skipTest("not running from a checkout of the repo")
+        bad = []
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ks.WALK_SKIP]
+            for name in files:
+                path = os.path.join(folder, name)
+                if os.path.isfile(path) and not os.path.islink(path) and ks.scan_talk_rooms(path):
+                    bad.append(os.path.relpath(path, root))   # the path only: this log is public
+        self.assertEqual(bad, [])
+
     def test_talk_rooms_flag_off_by_default_allows_real_room_codes(self):
         """Without --talk-rooms flag, real room codes should pass (check is off)."""
         real_room = "x" * 7 + "y"  # 8 chars, not all same - not a fake
