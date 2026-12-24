@@ -26,6 +26,7 @@ import json
 import os
 import re
 import signal
+import time
 import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -548,7 +549,15 @@ class Sent(Exception):
     """A command somewhere inside sends this secret setting to other people. Where its own output goes does not matter then."""
 
 
-WHERE = [None]                                      # the folder that the call being judged starts in
+WHERE = [None]                                      # the folder that the call being judged starts in, or all the folders a command inside it may run in
+
+
+def _all_folders(segs, start):
+    """sn._folders for a start that may itself be several folders."""
+    import settings_names as sn
+    starts = start if isinstance(start, tuple) else (start,)
+    each = [sn._folders(segs, one) for one in starts]
+    return [tuple(dict.fromkeys(f for way in each for f in way[k])) for k in range(len(segs))]
 
 
 def fetched(command, cwd=None):
@@ -562,10 +571,14 @@ def fetched(command, cwd=None):
 
 def _fetched(command, depth=0, tainted=None, held=None, own=None):
     """A value fetched by its name, or else a piece of a value cut out of a file."""
-    name = _fetched_by_name(command, depth, tainted, held, own)
+    where = WHERE[0]
+    try:
+        name = _fetched_by_name(command, depth, tainted, held, own)
+    finally:
+        WHERE[0] = where
     if name:
         return name
-    cut = nameless(command, WHERE[0])
+    cut = nameless(command, where)
     return "%s, in a file that %s cuts up" % (cut[1], cut[0]) if cut else None
 
 
@@ -587,7 +600,9 @@ def _fetched_by_name(command, depth, tainted, held, own):
     def back(text):                     # a command inside this one is read on its own, so what was taken out goes back in
         return re.sub("\x01(\\d+)\x01", lambda m: "$(" + subs[int(m.group(1))] + ")", text)
 
+    ways = _all_folders(segs, WHERE[0])
     for k, seg in enumerate(segs):
+        WHERE[0] = ways[k]                  # what stands inside this command runs where this command runs
         marks = [int(n) for n in re.findall("\x01(\\d+)\x01", seg.whole)]
         _set_here(seg, given_here, back(seg.text))
         for n in marks:
@@ -891,18 +906,21 @@ def _drops_the_names(words):
     that a piece is a password."""
     head, line = os.path.basename(words[0]), " ".join(words[1:])
     if head in ENCODES:
-        return not re.search(r"(?:^|\s)(?:-\w*[dD]\w*|--decode|-r)(?:\s|$)", line) or head in ("od", "hexdump", "rev")
+        back = {"base64": r"-\w*[dD]\w*|--decode", "base32": r"-\w*[dD]\w*|--decode", "xxd": r"-\w*r\w*|-revert"}.get(head)
+        return not (back and re.search(r"(?:^|\s)(?:%s)(?:\s|$)" % back, line))
     if head == "cut":
-        m = re.search(r"(?:^|\s)(?:-[bcf]|--(?:bytes|characters|fields)[ =])\s*(\d+)", line)
-        return bool(m and int(m.group(1)) > 1)
+        ranges = _cut(words[1:], None)
+        return not ranges or ranges[0][0] != 1 or any(b[0] > a[1] + 1 for a, b in zip(ranges, ranges[1:]))      # cut -c1-200 and -f1 keep the front of each line, and the name with it
     if head in ("awk", "gawk", "mawk"):
-        return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}]*\$[01]\b(?!\s*,\s*\d)", line))
+        if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
+            return True
+        return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
     if head in ("sed", "perl"):
-        return any(SED.search(w) for w in _sed_scripts(words))
+        return bool(_sed_scripts(words))
     if head == "xargs":
         return bool(re.search(r"(?:^|\s)-(?:n|L)?\s*[12]\b", line))
     if head == "tr":
-        return bool(re.search(r"(?:\\n|\\0?12)\W*$", line) and not re.search(r"(?:^|\s)-\w*d", line))
+        return len(words) > 2 and bool(re.search(r"\n|\\n|\\0?12", words[-1])) and not re.search(r"(?:^|\s)-\w*d", line)
     if head == "tail":
         return bool(re.search(r"(?:^|\s)(?:-c|--bytes)", line))
     if head == "fold":
@@ -929,7 +947,13 @@ def _ranges(text):
 def _sed_scripts(words):
     """The words of a sed or perl that are its script and hold an s command."""
     given = [words[i + 1] for i, w in enumerate(words[:-1]) if re.fullmatch(r"-[A-Za-z]*e|--expression", w)] + [w.split("=", 1)[1] for w in words if w.startswith("--expression=")]
-    return [w for w in given or [w for w in words[1:] if not w.startswith("-")][:1] if SED.search(w)]
+    return [w for w in given or [w for w in words[1:] if not w.startswith("-")][:1] if SED.search(w) or re.match(r"(?:[\d,$]*|/[^/]*/)\s*[{]?\s*s[^\w\s\\]", w)]
+
+
+def _extended(pattern):
+    """A basic pattern (grep, sed) as an extended one: \\( is a group there and ( a bracket."""
+    return re.sub(r"\\.|\[\^?\]?[^\]]*\]|[(){}|+?]", lambda x: x.group(0) if x.group(0)[0] == "[" else x.group(0)[1:] if re.fullmatch(r"\\[(){}|+?]", x.group(0)) else x.group(0)
+                  if x.group(0)[0] == "\\" else "\\" + x.group(0), pattern)
 
 
 def _sed(words, lines):
@@ -945,8 +969,7 @@ def _sed(words, lines):
     out = lines
     for m in one.finditer(scripts[0]):
         old, new, how = m.group("old"), m.group("new"), m.group("how")
-        if not extended:
-            old = re.sub(r"\\?[(){}|+?]", lambda x: x.group(0)[1:] if len(x.group(0)) > 1 else "\\" + x.group(0), old)
+        old = old if extended else _extended(old)
         if "[[:" in old or "[^[:" in old or set(how) - set("gpI"):
             return None
         try:
@@ -958,19 +981,53 @@ def _sed(words, lines):
     return "\n".join(out)
 
 
+def _cut(words, lines):
+    """What cut leaves of the lines; without lines, which columns it keeps. None: an option that is not known here."""
+    kind = ranges = None
+    apart, between, only, rest = "\t", None, False, list(words)
+    while rest:
+        w = rest.pop(0)
+        long = re.fullmatch(r"--(bytes|characters|fields|delimiter|output-delimiter)(?:=(.*))?", w, re.S)
+        if long:
+            what, value = long.group(1), long.group(2) if long.group(2) is not None else rest.pop(0) if rest else ""
+        elif w == "--only-delimited":
+            only = True
+            continue
+        elif w.startswith("--") and w != "--":
+            return None
+        elif w.startswith("-") and len(w) > 1 and w != "--":
+            m = re.match(r"-([sn]*)([bcfd]?)(.*)", w, re.S)
+            only = only or "s" in m.group(1)
+            if not m.group(2):
+                if m.group(3):
+                    return None
+                continue
+            what, value = {"b": "bytes", "c": "characters", "f": "fields", "d": "delimiter"}[m.group(2)], m.group(3) or (rest.pop(0) if rest else "")
+        else:
+            continue
+        if what == "delimiter":
+            apart = value.lstrip("$") if value.startswith("$") else value
+            apart = "\t" if apart == "\\t" else apart
+        elif what == "output-delimiter":
+            between = value
+        else:
+            kind, ranges = what, _ranges(value)
+    if not ranges or not apart:
+        return None
+    if lines is None:
+        return sorted(ranges)
+    if kind != "fields":
+        return "\n".join("".join(x[n] for n in range(min(len(x), 100000)) if any(a <= n + 1 <= b for a, b in ranges)) for x in lines)
+    between = apart if between is None else between
+    return "\n".join(between.join(y for n, y in enumerate(x.split(apart), 1) if any(a <= n <= b for a, b in ranges)) if apart in x else "" if only else x for x in lines)
+
+
 def _what_is_left(words, text):
     """What this command of a pipe prints of text, for the few that are easy to tell. None: cannot tell."""
     head, line = os.path.basename(words[0]), " ".join(words[1:])
     lines = text.split("\n")
     if head == "cut":
-        which = re.search(r"(?:^|\s)(?:-[A-Za-z]*(?P<k>[bcf])|--(?P<l>bytes|characters|fields)[ =])\s*(?P<r>[\d,-]+)", line)
-        ranges = _ranges(which.group("r")) if which else None
-        if not ranges:
-            return None
-        if (which.group("k") or which.group("l")[0]) != "f":
-            return "\n".join("".join(x[a - 1:b] for a, b in ranges) for x in lines)
-        d = next((w[2:] or (words + [""])[i + 1] for i, w in enumerate(words) if re.match(r"-d", w)), None) or next((w[12:] for w in words if w.startswith("--delimiter=")), "\t")
-        return "\n".join(d.join(y for n, y in enumerate(x.split(d), 1) if any(a <= n <= b for a, b in ranges)) if d in x else x for x in lines)
+        return _cut(words[1:], lines)
     if head == "tail":
         m = re.search(r"(?:^|\s)(?:-c|--bytes)[ =]?\s*(\+?)(\d+)(?=\s|$)", line)
         if m:
@@ -978,19 +1035,22 @@ def _what_is_left(words, text):
         m = re.search(r"(?:^|\s)-(?:n\s*)?(\d+)(?=\s|$)", line)
         return "\n".join(lines[-int(m.group(1)) - 1:]) if m else None
     if head in ("awk", "gawk", "mawk"):
-        m = re.fullmatch(r"(?:-F\s*(?P<d>\S+)\s+)?\{\s*print\s+\$(?P<n>\d+|NF)\s*;?\s*\}(?:\s+[^{}]*)?", line)
-        if m:
-            d = (m.group("d") or "").replace("\\t", "\t") or None
-            out = []
-            for x in lines:
-                try:
-                    f = x.split() if d is None else re.split(d, x) if len(d) > 1 else x.split(d)
-                except re.error:
-                    return None
-                n = len(f) if m.group("n") == "NF" else int(m.group("n"))
+        # one print, whatever its condition: the fields it names, of every line. A condition that changes a field or a print of all of the line: no.
+        m = re.fullmatch(r"(?:-F\s*(?P<d>\S+)\s+)?(?P<if>[^{}]*)\{\s*print(?P<what>\s[^{};]*);?\s*\}(?:\s+[^{}]*)?", line, re.S)
+        fields = re.findall(r"\$(\w+|\W)", m.group("what")) if m else []
+        if not fields or any(not re.fullmatch(r"[1-9]\d*|NF", f) for f in fields) or re.search(r"(?<![=!<>])=(?!=)|sub\s*\(|getline|-v|^-", m.group("if")):
+            return None
+        d = (m.group("d") or "").replace("\\t", "\t") or None
+        out = []
+        for x in lines:
+            try:
+                f = x.split() if d is None else re.split(d, x) if len(d) > 1 else x.split(d)
+            except re.error:
+                return None
+            for field in fields:
+                n = len(f) if field == "NF" else int(field)
                 out.append(f[n - 1] if 0 < n <= len(f) else "")
-            return "\n".join(out)
-        return None
+        return "\n".join(out)
     if head == "cat":
         return text
     if head == "head":
@@ -1001,7 +1061,7 @@ def _what_is_left(words, text):
         return "\n".join(lines[:int(m.group(1))]) if m else None
     if head == "sed":
         left = _sed(words, lines)
-        strips = any(not re.sub(r"\\\d|&", "", m.group("new")) for w in _sed_scripts(words) for m in SED.finditer(w))
+        strips = any(not SED.search(w) or any(not re.sub(r"\\\d|&", "", m.group("new")) for m in SED.finditer(w)) for w in _sed_scripts(words))
         return text if left is None and not strips else left
     if head in ("grep", "egrep"):
         import settings_names as sn
@@ -1009,10 +1069,10 @@ def _what_is_left(words, text):
         kept = list(sn._grep_words(words)[0])
         pattern = next((w for w in words[1:] if w not in kept and not re.fullmatch(r"-[A-Za-z]+|--\S*", w)), "")
         extended = head == "egrep" or "E" in flags or "P" in flags
-        if set(flags) - set("oiEPnhHasFr") or not pattern or "F" not in flags and not extended and re.search(r"\\[(){}|+?]|[(){}|+?]", pattern) or re.search(r"\\K|\[\[:", pattern) or any(re.match(r"--(?!color|text)|-[ABCmef]", w) for w in words[1:]):
+        if set(flags) - set("oiEPnhHasFr") or not pattern or re.search(r"\\K|\[\[:", pattern) or any(re.match(r"--(?!color|text)|-[ABCmef]", w) for w in words[1:]):
             return None
         try:
-            found_by = re.compile(re.escape(pattern) if "F" in flags else pattern, re.I if "i" in flags else 0)
+            found_by = re.compile(re.escape(pattern) if "F" in flags else pattern if extended else _extended(pattern), re.I if "i" in flags else 0)
         except re.error:
             return None
         if "o" in flags:
@@ -1026,18 +1086,79 @@ def _values_in(text):
     import secret_scrubber as ss
     out = ss.scrub_text(text, 2)[0]
     was, now = text.split("\n"), out.split("\n")
-    if out == text or len(was) != len(now):
+    if out == text:
         return {}
+    if len(was) != len(now):                            # a private key: a text over several lines became one mark
+        left = set(now)
+        return {x.strip(): "a text over several lines" for x in was if x not in left and len(x.strip()) >= 6}
     return {v.strip("\"'`,; "): name for a, b in zip(was, now) if a != b for name, v in _masked(a, b) if v and len(v.strip("\"'`,; ")) >= 6 and _worth_refusing(name, v)}
+
+
+def _files_named(segs, n, places):
+    """(the files that command n reads, True when one of its names cannot be told)."""
+    given = _given_by(segs[:n])
+    lists = {}
+    for seg in segs[:n]:
+        m = re.match(r"\s*(?:do\s+)?for\s+(\w+)\s+in\s+(.*)", seg.text, re.S)
+        if m:
+            lists[m.group(1)] = _words(_filled(m.group(2), given))
+    words = _words(segs[n].text)
+    head = os.path.basename(words[0]) if words else ""
+    names = [w[3:] for w in words if w.startswith("if=")] if head == "dd" else _operands(words) if words else []
+    if not (head in PRINTS_FILES or _drops_the_names(words)) or head in ("grep", "egrep", "rg", "ugrep") and any(re.fullmatch(r"-[A-Za-z]*[lLcq][A-Za-z]*|--(?:files-with\S*|count|quiet)", w) for w in words[1:]):
+        names = []                                      # ls -l *.log | awk '{print $5}': it prints about the files, not what is in them
+    names += [m.group("f").strip("\"'") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", segs[n].text)]
+    tree = head in ("rg", "ugrep") or head in ("grep", "egrep") and any(re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*|--recursive", w) for w in words[1:])
+    out, lost = [], False
+    for name in names:
+        if "\n" in name or len(name) > 1000:
+            continue
+        name = _filled(name, given)
+        loop = next((v for v in VAR.finditer(name) if (v.group("a") or v.group("b")) in lists), None)
+        for one in [name.replace(loop.group(0), x) for x in lists[loop.group("a") or loop.group("b")][:200]] if loop else [name]:
+            one = os.path.expanduser(os.path.expandvars(one))
+            if "$" in one or "\x01" in one or "`" in one:
+                lost = True
+                continue
+            for place in places:
+                path = os.path.join(place, one)
+                if place == _unknown() and not os.path.isabs(one):
+                    lost = True
+                elif re.search(r"[*?\[]", path):
+                    out += sorted(glob.glob(path))
+                else:
+                    out.append(path)
+    if tree:
+        out = [f for one in out or places for f in (_below(one) if os.path.isdir(one) else [one])]
+    return [f for f in dict.fromkeys(out) if os.path.isfile(f)], lost
+
+
+def _below(folder):
+    """The first 400 files in a folder and the folders in it, not those of git or installed packages, none over a million characters."""
+    out = []
+    for where, folders, files in os.walk(folder):
+        folders[:] = sorted(f for f in folders if f not in (".git", "node_modules", "__pycache__"))
+        for f in sorted(files):
+            path = os.path.join(where, f)
+            if os.path.isfile(path) and os.path.getsize(path) < 1_000_000:
+                out.append(path)
+            if len(out) >= 400:
+                return out
+    return out
+
+
+def _unknown():
+    import settings_names as sn
+    return sn.UNKNOWN
 
 
 def nameless(command, cwd):
     """(the program, the kind of value) when this command line cuts a file on this machine that holds a value in such a way that a piece of the value is
-    left without its name."""
+    left without its name, or when the file is one this hook cannot look into."""
     import secret_scrubber as ss
     import settings_names as sn
     segs = sn._parse(_substitutions(_literal_bodies(command, []))[0])[0]
-    ways, read = None, 0
+    ways, read, known, end = None, 0, {}, time.monotonic() + SECONDS / 2
     for k, seg in enumerate(segs):
         words = _words(seg.text)
         if not words or not _drops_the_names(words) or not _shown_to_the_screen(segs, k):
@@ -1047,52 +1168,96 @@ def nameless(command, cwd):
             first -= 1
         while last + 1 < len(segs) and segs[last + 1].sep in ("|", "|&"):
             last += 1
-        ways = ways or sn._folders(segs, cwd)
+        ways = ways or _all_folders(segs, cwd)
         for n in range(first, k + 1):
-            given = _words(segs[n].text)
-            files = [w[3:] for w in given if w.startswith("if=")] if given and os.path.basename(given[0]) == "dd" else _operands(given) if given else []
-            files += [m.group("f").strip("\"'") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", segs[n].text)]
-            for path in {os.path.join(place, os.path.expanduser(os.path.expandvars(f))) for f in files if "\n" not in f and len(f) < 1000 for place in ways[n] or (cwd or ".",)}:
-                for one in sorted(glob.glob(path))[:20] if re.search(r"[*?\[]", path) else [path]:
-                    if not os.path.isfile(one) or read > 4 * AT_MOST:
-                        continue
-                    text = _both_ends(one)
-                    read += len(text)
-                    encoded, bare = None, False
-                    for x in segs[n:last + 1]:
-                        stage = _words(x.text)
-                        if stage and os.path.basename(stage[0]) in ENCODES:
-                            encoded = os.path.basename(stage[0])
-                            break
-                        left = _what_is_left(stage, text) if stage else text
-                        if left is None:
-                            bare = bare or _drops_the_names(stage)
-                        else:
-                            text = left
-                    if encoded:
-                        values = _values_in(text)
-                        if values:
-                            return encoded, next(iter(values.values()))
-                        continue
-                    whole = _both_ends(one)
-                    shown = None
-                    for v, kind in _values_in(whole).items():
-                        size = min(8, len(v))
-                        shown = shown if shown is not None else text if bare else ss.scrub_text(text, 2)[0]
-                        if any(v[i:i + size] in shown for i in range(len(v) - size + 1)):
-                            return os.path.basename(words[0]), kind
+            files, lost = _files_named(segs, n, ways[n])
+            if lost and LOST is not None:
+                LOST.append(command)
+            for one in files:
+                stages = [_words(x.text) for x in segs[n:last + 1]]
+                try:
+                    whole = _worth_reading(one, stages[0])
+                except (PermissionError, FileNotFoundError):
+                    continue                            # the command cannot read it either
+                encoded, bare, text = None, False, whole
+                for stage in stages:
+                    if stage and os.path.basename(stage[0]) in ENCODES:
+                        encoded = os.path.basename(stage[0])
+                        break
+                    left = _what_is_left(stage, text) if stage else text
+                    if left is None:
+                        bare = bare or _drops_the_names(stage)
+                    else:
+                        text = left
+                if not encoded:
+                    whole = _lines_with(whole, text)            # only what is left can show: the rest of the file needs no look
+                look = text if encoded else whole if text.strip() else ""
+                if read > 2 * AT_MOST:
+                    look = _named_lines(look)
+                if look not in known:
+                    read += len(look)
+                if read > 8 * AT_MOST or time.monotonic() > end:
+                    return os.path.basename(words[0]), "more text than can be looked through; name fewer files"
+                if look not in known:
+                    known[look] = _values_in(look)
+                values = known[look]
+                if encoded:
+                    if values:
+                        return encoded, next(iter(values.values()))
+                    continue
+                shown = None
+                for v, kind in values.items():
+                    size = min(8, len(v))
+                    shown = shown if shown is not None else text if bare else ss.scrub_text(text, 2)[0]
+                    if any(v[i:i + size] in shown for i in range(len(v) - size + 1)):
+                        return os.path.basename(words[0]), kind
     return None
 
 
-def _both_ends(path):
-    """The first and the last lines of a file."""
+LOST = None
+NAMEISH = re.compile(r"(?i)pass|pwd|secret|token|key|credential|auth|salt|login|bearer|://[^/\s]*:")
+
+
+def _lines_with(whole, left):
+    """The lines of whole that share eight characters of a word with left, where that word could be a value, and the lines around them that could name it."""
+    if len(whole) <= AT_MOST // 3:
+        return whole
+    word = re.compile(r"[^\s\"'`,;=:<>()|]{6,}")
+    pieces = {w[i:i + 8] for w in word.findall(left) for i in range(max(1, len(w) - 7))}
+    lines, keep, last = whole.split("\n"), [], -1
+    for n, line in enumerate(lines):
+        if any(any(w[i:i + 8] in pieces for i in range(max(1, len(w) - 7))) and _worth_refusing("field password", w) for w in word.findall(line)):
+            keep += lines[max(last + 1, n - 6):n + 3]
+            last = max(last, n + 2)
+    return "\n".join(keep)
+
+
+def _named_lines(text):
+    """The lines with a word for a secret in them and the line on each side."""
+    lines = text.split("\n")
+    return "\n".join(lines[m] for m in sorted({m for n, x in enumerate(lines) if NAMEISH.search(x) for m in (n - 1, n, n + 1) if 0 <= m < len(lines)}))
+
+
+def _worth_reading(path, stage):
+    """A file's text; of a long one its first and last lines and, from the middle, every line that has a word for a secret in it and the two beside it."""
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
-        raw = fh.read(2 * AT_MOST)
-        if size > 2 * AT_MOST:
-            raw = raw[:AT_MOST]
+        if size <= 2 * AT_MOST:
+            raw = fh.read()
+        else:
+            head = fh.read(AT_MOST)
             fh.seek(-AT_MOST, 2)
-            raw += b"\n" + fh.read()
+            tail, raw = fh.read(), b""
+            program, line = os.path.basename(stage[0]) if stage else "", " ".join(stage[1:])
+            if program == "tail" and not re.search(r"(?:^|\s)-(?:c|n)?\s*\+|=\+", line):
+                raw = tail
+            elif program == "head" and not re.search(r"(?:^|\s)-(?:c|n)?\s*-\d", line):
+                raw = head
+            elif size > 60 * 1_000_000:
+                raise CannotRead(os.path.basename(path)[:80])
+            else:
+                fh.seek(AT_MOST)
+                raw = head + b"\n" + _named_lines(fh.read(size - 2 * AT_MOST).decode("utf-8", "replace")).encode() + b"\n" + tail
     return raw.decode("utf-8", "replace")
 
 

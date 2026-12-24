@@ -636,6 +636,31 @@ class ValueWithoutItsName(unittest.TestCase):
     def test_a_folder_with_s_in_its_path_is_no_sed_script(self):
         self.assertEqual(g._sed_scripts(["sed", "s/=.*//", "/tmp/s/97/x/env"]), ["s/=.*//"])
 
+    def test_a_value_in_the_middle_of_a_long_file(self):
+        log = "a plain line of a log, number 12345\n" * 9000
+        with open(os.path.join(self.dir.name, "long"), "w") as fh:
+            fh.write(log + "DB_%s=%s\n" % (P.upper(), self.values[0]) + log)
+        for c in ("cut -d= -f2 long", "cut -c18- long", "cat long | sed 's/.*=//'"):
+            with self.subTest(c):
+                self.assertTrue(self.verdict(c))
+        for c in ("ls -l long env | awk '{print $5}'", "grep -l a long env | sed 's/.*=//'", "grep -c a env | cut -d: -f2", "awk -F= 'NR>0{print $1,substr($1,2)}' env", "awk -F= 'NR>0{print $1,$2}' env", "cut -c1-300 long"):
+            self.assertIsNone(self.verdict(c), c)
+        self.assertIsNone(self.verdict("tail -n 5 long | cut -c20-"))
+
+    def test_names_that_the_line_fills_in(self):
+        os.mkdir(os.path.join(self.dir.name, "sub"))
+        Path(self.dir.name, "sub", "inner").write_text("DB_%s=%s\n" % (P.upper(), self.values[0]))
+        for c in ("F=env; cut -d= -f2 $F", "for f in plain env; do cut -d= -f2 $f; done", "for f in e*; do cut -d= -f2 \"$f\"; done", "cut -sd= -f2 env", "cut --fields=2 --delimiter== env", "sed 's!.*=!!' env", "awk -F= 'NR>0{print $2,$1}' env", "awk -F= '$1==\"x\"||1{print toupper(\"a\"),$NF}' env", "awk -F= '($1=\"\")||1{print $0}' env",
+                  "grep -rho '=.*' sub", "grep -o '=[^ ]\\{8,\\}' env",
+                  "od -d env", "cut -d= -f1 --complement env", "cd sub && echo $(cut -d= -f2 inner)", "cd sub && bash -c 'cut -d= -f2 inner'", "awk -F= '{$1=\"\"; print}' env"):
+            with self.subTest(c):
+                self.assertIn("rule C", says(c, self.dir.name))
+
+    def test_a_private_key_counts_as_a_value(self):
+        body = "".join("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(64)) + "\n" for _ in range(6))
+        Path(self.dir.name, "key").write_text("-----BEGIN RSA PRIV" + "ATE KEY-----\n" + body + "-----END RSA PRIV" + "ATE KEY-----\n")
+        self.assertTrue(self.verdict("cut -c3- key"))
+
     def test_the_end_of_a_long_file_is_read_too(self):
         with open(os.path.join(self.dir.name, "long"), "w") as fh:
             fh.write("a plain line of a log\n" * 40000 + "DB_%s=%s\n" % (P.upper(), self.values[0]))

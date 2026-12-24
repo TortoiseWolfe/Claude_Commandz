@@ -128,7 +128,11 @@ def saved_files(payload):
     if not session or not (tool.startswith("mcp__") or tool == "WebFetch"):
         return []
     found = set()
-    for path in SAVED.findall(json.dumps(payload.get("tool_response"), ensure_ascii=False)):
+    text = json.dumps(payload.get("tool_response"), ensure_ascii=False)
+    folder = re.sub(r"\.jsonl$", "", str(payload.get("transcript_path") or "")) + "/tool-results"
+    if folder.endswith("/%s/tool-results" % session) and os.path.isdir(folder):        # a folder with a blank or a quote in its name
+        found.update(f for f in (os.path.join(folder, n) for n in os.listdir(folder) if n in text) if os.path.isfile(f) and not os.path.islink(f))
+    for path in SAVED.findall(text):
         for path in (path, path.rstrip(".,;:)")):
             if "/%s/tool-results/" % session in path and "/../" not in path and os.path.isfile(path) and not os.path.islink(path):
                 found.add(path)

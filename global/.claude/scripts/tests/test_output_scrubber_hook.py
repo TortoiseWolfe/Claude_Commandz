@@ -94,6 +94,17 @@ class Hook(unittest.TestCase):
             self.assertNotIn(value, left)
             self.assertIn("plain caf\u00e9 line", left)
 
+    def test_a_saved_file_in_a_folder_with_a_blank_in_its_name(self):
+        value = "Zq7" + os.urandom(6).hex()
+        folder = os.path.join(self.home, "my projects", "s1", "tool-results")
+        os.makedirs(folder)
+        path = os.path.join(folder, "webfetch-1.txt")
+        with open(path, "w") as fh:
+            fh.write("DB_PASSWORD=%s\n" % value)
+        self.run_hook(None, raw=json.dumps({"tool_name": "WebFetch", "session_id": "s1", "cwd": self.other, "transcript_path": os.path.join(self.home, "my projects", "s1.jsonl"),
+                                            "tool_response": "Saved to %s" % path}))
+        self.assertNotIn(value, self.body(path).decode())
+
     def test_saved_files_that_stay_as_they_are(self):
         secret = b"DB_PASSWORD=Zq7" + os.urandom(6).hex().encode() + b"\n"
         path, raw = self.saved(b"a plain list\nof things \xff\n")          # nothing to mask
