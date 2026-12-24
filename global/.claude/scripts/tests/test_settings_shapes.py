@@ -835,6 +835,9 @@ SEVENTH_REVIEW = {
     "drawn table, a quoted name": "\u2502 '{K}' \u2502 {V} \u2502",
     "xml, property and value": 'property="{K}" value="{V}"',
     "xml, one attribute a line": '<add id="{K}"\n  a="x"\n  b="1"\n  value="{V}" />',
+    "a password after tests": "tests {P}: {V}",
+    "a password beside a verdict": '{"user": "bob", "pass": "{V}", "fail": 3}',
+    "a password in a table": "| bob | Pass | {V} |",
     "salt": "salt: {V},",
     "salt, quoted": '"encryption_salt": "{V}"',
 }
@@ -848,6 +851,10 @@ f({ salt: salt1 });
 { pass: 'text-success', fail: 'text-danger' }
 { pass: 'PASS', warn: 'WARN' }
 | Token expiry | PASS | FR-011 (from 005): 1 hour |
+| Token expiry | PASS | FR-011 |
+| build | PASS | 1a2b3c4d |
+| node | PASS | v22.11.0-rc1 |
+| All tests pass: 14/14 |
 **Token Savings**: ~40,000/day
 **API key**: ask the hub
 - All tests pass: `docker compose exec x7`
@@ -906,6 +913,11 @@ class SeventhReview(Hidden):
         self.assertTrue(ss._still_open(name, "  type: x\n"))
         for after in ("- name: LOG\n", "- item\n", "\n", "name: LOG\n"):
             self.assertFalse(ss._still_open(name, after), after)
+
+    def test_a_password_of_letters_beside_a_verdict(self):
+        for line in ('{"pass": "{V}", "fail": "x"}', "tests pass: {V}", "| bob | Pass | {V} |"):
+            v = "EkvLl" + "sdImuw" + "UsMgGq"
+            self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], line)
 
     def test_two_fields_with_digits_only(self):
         d = "".join(secrets.choice("123456789") for _ in range(12))

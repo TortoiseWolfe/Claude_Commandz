@@ -630,6 +630,14 @@ def _colon(sep):
 TESTS_PASS = re.compile(r"(?i)\b(?:tests?|suites?|checks?|specs?|builds?)[ ]+$")      # All tests pass: `pnpm test`
 
 
+def _random_token(v):
+    """One word that is no verdict, ticket (FR-011), version or short commit: beside PASS it is a password after all."""
+    v = v.strip("`\"',;} ")
+    if re.search(r"\s", v) or re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}|v?\d+(?:\.\d+)+\S*|[0-9a-f]{7,12}", v):
+        return False
+    return len(v) >= 6 and (_mixed(v) or _jumbled(v) or _mixed_up(v))
+
+
 def _verdict_line(name, sep, value):
     v = value.strip()
     if not VERDICT_NAME.match(name):
@@ -689,7 +697,8 @@ OUTCOME = re.compile(r"(?<![\w-])[\"']?(?i:fail|failed|warn|warning|skip|skipped
 
 
 def _outcome(name, value, line):
-    return bool(VERDICT_NAME.match(name) and re.fullmatch(r"[A-Za-z]+(?:[ _:/-][A-Za-z]+)*", value) and OUTCOME.search(line))
+    return bool(VERDICT_NAME.match(name) and re.fullmatch(r"[A-Za-z]+(?:[ _:/-][A-Za-z]+)*", value) and OUTCOME.search(line)
+                and not any(_jumbled(w) for w in re.split(r"[ _:/-]", value)))
 
 
 def _bare_is_secret(value, bare_key, field_name="", sep="", quoted_name=False):
@@ -1091,7 +1100,7 @@ def _settings_shapes(text):
         union = m.groupdict().get("nq") and UNION_PART.match(v)       # 'email' | 'password' | 'confirm';
         if union and not _dataish(union.group("v")):
             return m.group(0)
-        if nm in ("PASS", "Pass") and m.group(0)[:1] == "|" and re.search(r"[|][^|\n]*[^|\s][^|\n]*$", m.string[max(0, m.start() - 400):m.start()]):
+        if nm in ("PASS", "Pass") and m.group(0)[:1] == "|" and not _random_token(v) and re.search(r"[|][^|\n]*[^|\s][^|\n]*$", m.string[max(0, m.start() - 400):m.start()]):
             return m.group(0)           # | Token expiry | PASS | FR-011 |   a column of verdicts
         if "|" in m.group(0) and REGEX_GROUP.search(m.string, max(m.string.rfind("\n", 0, m.start()) + 1, m.start() - 400), m.end()):
             return m.group(0)           # (?:password|secret|api[_-]?key)   a pattern
@@ -1374,7 +1383,7 @@ def _fields(text):
         rest = REST_OF_LINE.match(s, m.start("val")).group(0).rstrip()
         if _verdict_line(m.group("name"), m.group("sep"), rest):
             return m.group(0)
-        if _salt_variable(m.group("name"), rest) or VERDICT_NAME.match(m.group("name")) and TESTS_PASS.search(prefix[-40:]) or len(prefix) < 2000 and _outcome(m.group("name"), val.strip("\"',;} "), prefix + rest):
+        if _salt_variable(m.group("name"), rest) or VERDICT_NAME.match(m.group("name")) and TESTS_PASS.search(prefix[-40:]) and not _random_token(rest) or len(prefix) < 2000 and _outcome(m.group("name"), val.strip("\"',;} "), prefix + rest):
             return m.group(0)
         if at_line_start and _colon(m.group("sep")) and _annotation(rest, bare, "x", _ends_in_password(m.group("name"))) is not None:
             return m.group(0)       # name: TYPE  (line_field already judged it)
