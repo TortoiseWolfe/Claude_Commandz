@@ -721,6 +721,19 @@ class SixthReview(Hidden):
             text = self.fill(text, "")
             self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
 
+    def test_digits_only_in_structured_replies(self):
+        name, d = "DB_" + "PASSWORD", "".join(secrets.choice("123456789") for _ in range(12))
+        for obj in ({name: d}, {"name": name, "value": d}, {"key": name, "value": int(d)}, [{"option_name": "smtp_pass", "option_value": d}]):
+            self.assertNotIn(d, str(ss.scrub_obj(obj, 2, [])[0]))
+        for obj in ({"name": "LOG_LEVEL", "value": d}, {"name": name, "value": True}, {"name": name, "value": 8}):
+            self.assertEqual(ss.scrub_obj(obj, 2, [])[0], obj)
+
+    def test_the_padding_of_a_base64_value_is_no_name(self):
+        for tail in ("+my" + "Token=", "/x" + "Password="):
+            text = self.fill("{K}=", "") + self.value() + tail
+            for after in ("", "\n"):
+                self.assertNotIn(tail[1:-1], ss.scrub_text(text + after, 2, [])[0])
+
     def test_structured_replies(self):
         """Rows as lists, numbers, and a value one level below its name."""
         name, number = self.fill("{P}", ""), secrets.randbelow(9 * 10 ** 11) + 10 ** 11
@@ -765,13 +778,153 @@ class SixthReview(Hidden):
     def test_long_runs_stay_fast(self):
         p = self.fill("{P}", "")
         for text in ("otpauth://x?" * 20000, p + "=" + "a(" * 40000, p + "=$" + "aB" * 40000, ("<add key=" * 20000), (p + ":\n  value: |\n    a\n") * 3000,
-                     "gh secret set " + "--a b " * 15000, "\\\\\\\"" * 20000):
+                     "gh secret set " + "--a b " * 15000, "\\\\\\\"" * 20000,
+                     '\\"value\\": \\"' + "\\" * 90, '\\"name\\": \\"DB_' + 'PASSWORD\\", \\"value\\": \\"' + "\\" * 20000 + "x"):
             start = time.monotonic()
             ss.scrub_text(text, 2, [])
             self.assertLess(time.monotonic() - start, 5, text[:20])
         start = time.monotonic()
         self.stream([(p + ":\n") * 10000])
         self.assertLess(time.monotonic() - start, 5)
+
+
+# What the review of 24 Dec 2026 found. {S}: secret, {A}: API
+SEVENTH_REVIEW = {
+    "two fields, capitals": '{"Name":"{K}","Value":"{V}"}',
+    "two fields, capitals, two lines": '{"Name":"{K}",\n "Value":"{V}"}',
+    "key and value, capitals": '{"Key":"api_{T}","Value":"{V}"}',
+    "parameter store": '{"Parameter":{"Name":"/prod/db_{P}","Type":"SecureString","Value":"{V}"}}',
+    "a field between": '{"name":"{K}","type":"plain","value":"{V}"}',
+    "a field between, value first": '{"value":"{V}","type":"plain","name":"{K}"}',
+    "a nested field between": '{"name":"{K}","tags":["a",{"b":1}],"value":"{V}"}',
+    "a comma after the last field": '{\n  "name": "{K}",\n  "type": "plain",\n  "value": "{V}",\n}',
+    "ParameterKey": '{"ParameterKey":"{K}","ParameterValue":"{V}"}',
+    "python": "{'name': '{K}', 'value': '{V}'}",
+    "javascript": "{ name: '{K}', type: 'x', value: '{V}' }",
+    "hcl": 'name  = "{K}"\nvalue = "{V}"',
+    "yaml, a line between": "- name: {K}\n  type: x\n  value: {V}",
+    "yaml, comma": "  name: {K},\n  value: {V},",
+    "escaped json": '"{\\"Name\\":\\"{K}\\",\\"Type\\":\\"x\\",\\"Value\\":\\"{V}\\"}"',
+    "cut before the end": '{"name":"{K}","type":"x","value":"{V}',
+    "another key first": '{"key":"foo","name":"{K}","type":"x","value":"{V}"}',
+    "another key between": '{"name":"{K}","key":"k1","value":"{V}"}',
+    "drawn table": "\u2502 {P} \u2502 {V} \u2502",
+    "drawn table, heavy": "\u2503 smtp_{P} \u2503 {V} \u2503",
+    "drawn table, double": "\u2551 {P} \u2551 {V} \u2551",
+    "drawn table, two words": "\u2502 {S} Key \u2502 {V} \u2502",
+    "table, two words": "| API Key | {V} |",
+    "table, client": "| Client {S} | {V} |",
+    "bold name": "**API key**: {V}",
+    "bold name, colon inside": "- **{P}:** {V}",
+    "process.env": 'process.env.API_KEY = "{V}"',
+    "import.meta.env": 'import.meta.env.VITE_API_KEY = "{V}"',
+    "config.env": 'config.env.SECRET_KEY = "{V}"',
+    "env. in yaml": "env.API_KEY: {V}",
+    "psql -x": "option_name  | smtp_{P}\noption_value | {V}",
+    "psql -x, a row between": "option_name  | smtp_{P}\nautoload     | yes\noption_value | {V}",
+    "mysqladmin": "mysqladmin -u root {P} {V}",
+    "useradd": "useradd -p {V} bob",
+    "7z": "7z a -p{V} x.7z y",
+    "zip": "zip -P {V} x.zip y",
+    "ldapsearch": "ldapsearch -x -w {V} -b dc=x",
+    "smbclient": "smbclient -U bob%{V} //h/s",
+    "httpie": "http -a bob:{V} https://h.example",
+    "xml, Name": '<Setting Name="Password">{V}</Setting>',
+    "xml, Key and Value": '<add Key="DbPassword" Value="{V}" />',
+    "drawn table, a value of words": "\u2502 {K} \u2502 ab {V} cd \u2502",
+    "drawn table, a quoted name": "\u2502 '{K}' \u2502 {V} \u2502",
+    "xml, property and value": 'property="{K}" value="{V}"',
+    "xml, one attribute a line": '<add id="{K}"\n  a="x"\n  b="1"\n  value="{V}" />',
+    "salt": "salt: {V},",
+    "salt, quoted": '"encryption_salt": "{V}"',
+}
+SEVENTH_LEFT_ALONE = """\
+field: 'email' | 'password' | 'confirm';
+field: 'password' | 'confirmPassword';
+salt: saltBase64,
+encryption_salt: keyPair.salt, // Base64-encoded
+salt: Uint8Array; // 16 bytes
+f({ salt: salt1 });
+{ pass: 'text-success', fail: 'text-danger' }
+{ pass: 'PASS', warn: 'WARN' }
+| Token expiry | PASS | FR-011 (from 005): 1 hour |
+**Token Savings**: ~40,000/day
+**API key**: ask the hub
+- All tests pass: `docker compose exec x7`
+(?:password|token|api[_-]?key)\\s*[:=]\\s*\\S{6,}
+{"name": "LOG_LEVEL", "type": "x", "value": "debug7-abc"}
+{"items": [{"name": "token"}, {"name": "color", "value": "blue-500x"}]}
+{"value": "blue-500x", "name": "color"}, {"name": "token"}
+name: "{K}", required: true }, { value: "blue-500x"
+| API Key | string | the key |
+\u2502 password \u2502 string \u2502
+process.env.API_KEY = getKey();
+process.env.NODE_ENV = 'test-7x9';
+zip -r x.zip y
+7z a x.7z y
+useradd -p "$HASH" bob
+mysqladmin -u root password
+http -a "$U:$P" https://h.example"""
+
+
+class SeventhReview(Hidden):
+    """Two fields of one object, drawn tables, process.env, and code that must stay as it is."""
+    stream, value = ThirdReview.stream, FourthReview.value
+
+    def fill(self, line, v):
+        for mark, text in (("{K}", "DB_" + "PASSWORD"), ("{P}", "pass" + "word"), ("{T}", "to" + "ken"), ("{S}", "Sec" + "ret"), ("{V}", v)):
+            line = line.replace(mark, text)
+        return line
+
+    def test_every_shape_in_whole_text(self):
+        for name, line in SEVENTH_REVIEW.items():
+            for _ in range(20):
+                v = self.value()
+                self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
+
+    def test_every_shape_as_it_comes_in(self):
+        """Line by line. A value that stands before its name in the same object is out by then, so that one shape is left out."""
+        for name, line in SEVENTH_REVIEW.items():
+            v = self.value()
+            self.hidden(v, self.stream([x + "\n" for x in self.fill(line, v).split("\n")]), name)
+
+    def test_what_is_left_alone(self):
+        for line in self.fill(SEVENTH_LEFT_ALONE, "").split("\n"):
+            self.assertEqual(ss.scrub_text(line, 2, [])[0], line)
+
+    def test_only_the_value_beside_a_secret_name(self):
+        v = self.value()
+        text = self.fill('[{"name":"COLOR","type":"x","value":"blue-500x"},{"name":"{K}","type":"x","value":"{V}"},{"value":"red-900x","name":"C2"}]', v)
+        out = ss.scrub_text(text, 2, [])[0]
+        self.assertEqual(out, text.replace(v, ss._mask("field DB_" + "PASSWORD")))
+        items = self.fill('- name: "LOG"\n  value: "blue-500x"\n- name: "{K}"\n  value: "{V}"\n- name: "C2"\n  value: "red-900x"\n', v)
+        self.assertEqual(ss.scrub_text(items, 2, [])[0], items.replace(v, ss._mask("field DB_" + "PASSWORD")))
+
+    def test_the_next_item_is_not_held_back(self):
+        """Line by line, a name waits for its value no longer than its own item."""
+        name = self.fill("- name: {K}\n", "")
+        self.assertTrue(ss._still_open(name, "  type: x\n"))
+        for after in ("- name: LOG\n", "- item\n", "\n", "name: LOG\n"):
+            self.assertFalse(ss._still_open(name, after), after)
+
+    def test_two_fields_with_digits_only(self):
+        d = "".join(secrets.choice("123456789") for _ in range(12))
+        for line in ('{"Name":"{K}","Type":"x","Value":"{V}"}', '{"Name":"{K}","Type":"x","Value":{V}}', '{"Value":{V},"Name":"{K}"}'):
+            self.hidden(d, ss.scrub_text(self.fill(line, d), 2, [])[0], line)
+
+    def test_structured_two_fields(self):
+        v, name = self.value(), "DB_" + "PASSWORD"
+        for a, b in (("ParameterKey", "ParameterValue"), ("Name", "Value"), ("OptionName", "OptionValue")):
+            self.hidden(v, str(ss.scrub_obj({a: name, "Type": "x", b: v}, 2, [])[0]), a)
+        self.assertEqual(ss.scrub_obj({"username": "token", "value": "blue-500x"}, 2, [])[0], {"username": "token", "value": "blue-500x"})
+
+    def test_many_fields_stay_fast(self):
+        k = self.fill("{K}", "")
+        for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
+                     "| API Key " * 10000, "**API " * 15000, "zip -r a " * 10000, "option_name | %s\n" % k * 8000, "(?:" + "a|token|b7-xyz" * 8000, "env." * 30000 + "KEY=1"):
+            start = time.monotonic()
+            ss.scrub_text(text, 2, [])
+            self.assertLess(time.monotonic() - start, 5, text[:20])
 
 
 if __name__ == "__main__":
