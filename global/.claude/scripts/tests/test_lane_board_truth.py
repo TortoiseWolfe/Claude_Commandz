@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,6 +14,7 @@ SCRIPTS = HERE.parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
 from lane_board_common import board_env, fixture_home  # noqa: E402
+from tmpdirs import fresh_dir  # noqa: E402
 import hub_digest as hd  # noqa: E402
 import lane_board  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
@@ -110,7 +110,7 @@ class DeckReadTests(unittest.TestCase):
 
 class P0Tests(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(fresh_dir(self))
         self.path = self.dir / "p0.json"
 
     def test_an_added_item_shows_as_p0_until_closed_with_proof(self):
