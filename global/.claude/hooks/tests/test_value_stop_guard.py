@@ -598,5 +598,57 @@ class TenthReview(unittest.TestCase):
                     self.assertEqual("", says(c, d))
 
 
+class ValueWithoutItsName(unittest.TestCase):
+    """A file on this machine that holds a value, cut so that a piece of the value comes out with no name beside it."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        v = ["".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(22)) for _ in range(2)]
+        self.values = v
+        texts = {"env": "APP_NAME=shop\nDB_HOST=db\nDB_%s=%s\nAPI_TOKEN=%s\nPORT=80\n" % (P.upper(), *v),
+                 "yaml": "db:\n  host: db\n  %s: %s\nmail:\n  smtp_%s: %s\n  port: 25\n" % (P, v[0], P, v[1]),
+                 "plain": "the %s rules are in the manual\nkey=value pairs, one per line\nport=80\n" % P * 5}
+        for name, text in texts.items():
+            Path(self.dir.name, name).write_text(text)
+
+    def verdict(self, command, folder=None):
+        return g.nameless(command, folder or self.dir.name)
+
+    def test_what_leaves_a_bare_piece_is_refused(self):
+        for c in ("cut -c14- env", "cut -d= -f2 env", "cut -d= -f2- env | sort", "cat env | cut -c14-", "cut -c14- < env", "tail -c 30 env", "tail -c +40 env", "head -c 60 env | tail -c 20",
+                  "dd if=env bs=1 skip=50 count=60", "awk -F= '{print $2}' env", "awk '{print $NF}' yaml", "awk '{print $2}' yaml", "sed 's/.*=//' env", "sed 's/^.\\{16\\}//' env",
+                  "sed -E 's/^[^:=]*[:=]//' yaml", "sed -n 's/.*%s=//p' env" % P.upper(), "sed 's/%s/x/' yaml" % P, "grep -oP '(?<==).*' env", "grep -o '=.*' env", "grep -oE '[A-Za-z0-9]{20,}' env",
+                  "grep -i pass env | cut -d= -f2", "tail -n 3 env | cut -c9-", "rev env", "base64 env", "xxd env", "od -c env", "fold -w 12 env", "perl -pe 's/.*=//' env", "xargs -n1 < yaml",
+                  "cut -d= -f2 e*", "cd / && cut -d= -f2 " + self.dir.name + "/env"):
+            with self.subTest(c):
+                hit = self.verdict(c)
+                self.assertTrue(hit, c)
+                self.assertFalse(any(v[i:i + 6] in " ".join(hit) for v in self.values for i in range(17)))
+
+    def test_what_keeps_the_names_or_shows_no_value_passes(self):
+        for c in ("cat env", "grep -i pass env", "sed -n 2,4p env", "sed 's/=.*//' env", "cut -d= -f1 env", "cut -c1-8 env", "awk -F= '{print $1}' env", "grep -o '^[A-Z_]*=' env", "tail -n 3 env",
+                  "cut -d= -f2 env | wc -c", "cut -d= -f2 env | sha256sum", "cut -d= -f2 env > out.txt", "cut -d= -f2 plain", "awk '{print $2}' plain", "base64 plain", "rev plain", "sed 's/.*=//' plain",
+                  "base64 -d env", "cut -d= -f2 not-there", "cut -c5- e?v-none"):
+            with self.subTest(c):
+                self.assertIsNone(self.verdict(c), c)
+
+    def test_a_folder_with_s_in_its_path_is_no_sed_script(self):
+        self.assertEqual(g._sed_scripts(["sed", "s/=.*//", "/tmp/s/97/x/env"]), ["s/=.*//"])
+
+    def test_the_end_of_a_long_file_is_read_too(self):
+        with open(os.path.join(self.dir.name, "long"), "w") as fh:
+            fh.write("a plain line of a log\n" * 40000 + "DB_%s=%s\n" % (P.upper(), self.values[0]))
+        self.assertTrue(self.verdict("cut -d= -f2 long"))
+
+    def test_the_hook_refuses_the_call(self):
+        for c in ("cut -d= -f2 env", "echo $(cut -d= -f2 env)", "X=$(grep DB_ env | cut -d= -f2); echo $X", "bash -c 'cut -d= -f2 env'"):
+            with self.subTest(c):
+                self.assertIn("rule C", says(c, self.dir.name))
+        for c in ("cut -d= -f1 env", "X=$(tail -n 2 env | cut -d= -f2); test -n \"$X\"", "cat > run.sh <<'EOF'\ncut -d= -f2 env\nEOF"):
+            with self.subTest(c):
+                self.assertEqual("", says(c, self.dir.name))
+
+
 if __name__ == "__main__":
     unittest.main()

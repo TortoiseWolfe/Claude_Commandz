@@ -71,6 +71,59 @@ class Hook(unittest.TestCase):
     def silent(self, r):
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
+    # ---- a connector's large result, saved in a file by Claude Code
+    def saved(self, body, name="mcp-x-show-1.txt", session="s1"):
+        folder = os.path.join(self.home, ".claude", "projects", "p", "s1", "tool-results")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        with open(path, "wb") as fh:
+            fh.write(body)
+        reply = "Error: result (300,000 characters) exceeds the limit. Output has been saved to %s.\nRead %s in parts." % (path, path)
+        return path, json.dumps({"tool_name": "mcp__x__show", "session_id": session, "cwd": self.other, "tool_response": reply})
+
+    def body(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def test_a_saved_connector_result_is_masked_in_its_file(self):
+        value = "Zq7" + os.urandom(6).hex()
+        for body in ("DB_PASSWORD=%s\nplain caf\u00e9 line\n" % value, json.dumps([{"type": "text", "text": '"smtp_password": "%s"\nplain caf\u00e9 line\n' % value}], ensure_ascii=False)):
+            path, raw = self.saved(body.encode())
+            self.assertEqual(self.run_hook(None, raw=raw).returncode, 0)
+            left = self.body(path).decode()
+            self.assertNotIn(value, left)
+            self.assertIn("plain caf\u00e9 line", left)
+
+    def test_saved_files_that_stay_as_they_are(self):
+        secret = b"DB_PASSWORD=Zq7" + os.urandom(6).hex().encode() + b"\n"
+        path, raw = self.saved(b"a plain list\nof things \xff\n")          # nothing to mask
+        self.silent(self.run_hook(None, raw=raw))
+        self.assertEqual(self.body(path), b"a plain list\nof things \xff\n")
+        for body, session in ((b"\x89PNG\0\0" + secret, "s1"), (secret, "another-session")):
+            path, raw = self.saved(body, session=session)
+            self.run_hook(None, raw=raw)
+            self.assertEqual(self.body(path), body)
+        path, raw = self.saved(secret)          # a link to a file elsewhere is not followed
+        target = os.path.join(self.tmp, "elsewhere")
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.run_hook(None, raw=raw)
+        self.assertEqual(self.body(target), secret)
+
+    def test_a_saved_result_is_emptied_when_the_scrubber_fails(self):
+        broken = os.path.join(self.tmp, "broken")
+        os.makedirs(os.path.join(broken, "hooks"))
+        os.makedirs(os.path.join(broken, "scripts"))
+        hook = shutil.copy(HOOK, os.path.join(broken, "hooks"))
+        with open(os.path.join(broken, "scripts", "secret_scrubber.py"), "w") as fh:
+            fh.write("raise RuntimeError('broken')\n")
+        value = "Zq7" + os.urandom(6).hex()
+        path, raw = self.saved(("DB_PASSWORD=%s\n" % value).encode())
+        r = subprocess.run([sys.executable, hook], input=raw, env=self.base_env, capture_output=True, text=True, timeout=60)
+        self.assertIn("withheld", r.stdout)
+        self.assertNotIn(value, self.body(path).decode())
+        self.assertIn("withheld", self.body(path).decode())
+
     # ---- masking
     def test_postgrest_config_reply(self):
         reply = json.dumps({"db_schemas": "public", "db_anon_role": "anon", "jwt_secret": FAKE_SECRET,

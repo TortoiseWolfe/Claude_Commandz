@@ -10,6 +10,7 @@ block: reason on stderr, exit 2.  allow: exit 0.  The reason names the setting o
 Rule C, before it runs: a command whose whole output is the value of ONE setting with a secret-looking name (occ config:system:get
   dbpassword, wp option get x_secret, printenv DB_PASSWORD, echo $API_KEY, kubectl get secret -o yaml, SELECT ... WHERE name='x_token').
   Such a value comes out bare, with no name beside it, so nothing could mask it afterwards. Also inside sh -c, ssh and docker exec.
+  Also a file on this machine that holds a value, cut up so that a piece comes out without its name (cut -d= -f2 .env, tail -c 40, base64).
   Not refused: the same command inside X=$(...) or as an argument of a program, when X is not printed; a pipe into a program that
   shows nothing of it (wc, sha256sum, docker login --password-stdin).
 Rule D: text on its way out that secret_scrubber.py would mask: Write, Edit, NotebookEdit, SendMessage, Agent, connector (mcp__)
@@ -20,6 +21,7 @@ Rule F: the file that switches the Bash filter off (shell-scrub-off) is made by 
   A missing output-scrubber.py (the hook that masks what a tool printed) refuses every call: its output would come back as it is.
 Fails closed: a crash, a missing library or 8 seconds without an answer refuses the call and says why.
 """
+import glob
 import json
 import os
 import re
@@ -546,8 +548,12 @@ class Sent(Exception):
     """A command somewhere inside sends this secret setting to other people. Where its own output goes does not matter then."""
 
 
-def fetched(command):
+WHERE = [None]                                      # the folder that the call being judged starts in
+
+
+def fetched(command, cwd=None):
     """The name of the one secret setting this command would print bare or send, or None."""
+    WHERE[0] = cwd
     try:
         return _fetched(command)
     except Sent as e:
@@ -555,6 +561,15 @@ def fetched(command):
 
 
 def _fetched(command, depth=0, tainted=None, held=None, own=None):
+    """A value fetched by its name, or else a piece of a value cut out of a file."""
+    name = _fetched_by_name(command, depth, tainted, held, own)
+    if name:
+        return name
+    cut = nameless(command, WHERE[0])
+    return "%s, in a file that %s cuts up" % (cut[1], cut[0]) if cut else None
+
+
+def _fetched_by_name(command, depth, tainted, held, own):
     import settings_names as sn
     if depth > 6:
         raise ValueError("commands inside commands, more than six deep")
@@ -865,6 +880,220 @@ def _files_shown(command, folders, before=()):
             for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", _arrows(QUOTED.sub(lambda q: q.group(0).replace("<", " "), seg.text))):
                 if not m.group("f").strip("\"'").startswith("/dev/"):
                     yield _sent_file(m.group("f").strip("\"'"), places, earlier)
+
+
+ENCODES = {"base64", "base32", "xxd", "od", "hexdump", "hd", "rev", "uuencode"}
+AT_MOST = 150_000                                   # of the start and of the end of each file that a command cuts up, this much is read
+
+
+def _drops_the_names(words):
+    """This command prints pieces of its lines without what stands in front of them, or prints them in another writing: nothing could tell afterwards
+    that a piece is a password."""
+    head, line = os.path.basename(words[0]), " ".join(words[1:])
+    if head in ENCODES:
+        return not re.search(r"(?:^|\s)(?:-\w*[dD]\w*|--decode|-r)(?:\s|$)", line) or head in ("od", "hexdump", "rev")
+    if head == "cut":
+        m = re.search(r"(?:^|\s)(?:-[bcf]|--(?:bytes|characters|fields)[ =])\s*(\d+)", line)
+        return bool(m and int(m.group(1)) > 1)
+    if head in ("awk", "gawk", "mawk"):
+        return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}]*\$[01]\b(?!\s*,\s*\d)", line))
+    if head in ("sed", "perl"):
+        return any(SED.search(w) for w in _sed_scripts(words))
+    if head == "xargs":
+        return bool(re.search(r"(?:^|\s)-(?:n|L)?\s*[12]\b", line))
+    if head == "tr":
+        return bool(re.search(r"(?:\\n|\\0?12)\W*$", line) and not re.search(r"(?:^|\s)-\w*d", line))
+    if head == "tail":
+        return bool(re.search(r"(?:^|\s)(?:-c|--bytes)", line))
+    if head == "fold":
+        return bool(re.search(r"-(?:\w*w|-width[ =])?\s*\d{1,2}(?:\s|$)", line))
+    if head == "dd":
+        return bool(re.search(r"\b(?:skip|iseek)=", line))
+    if head in ("grep", "egrep", "rg", "ugrep"):
+        return any(re.fullmatch(r"-[A-Za-z]*o[A-Za-z]*|--only-matching", w) for w in words[1:])
+    return False
+
+
+def _ranges(text):
+    """2- or 1,3-5 of cut: [(first, last)], counted from 1."""
+    out = []
+    for part in text.split(","):
+        m = re.fullmatch(r"(\d*)(-?)(\d*)", part)
+        if not m or not part.strip("-"):
+            return None
+        first = int(m.group(1) or 1)
+        out.append((first, int(m.group(3)) if m.group(3) else 10 ** 9 if m.group(2) else first))
+    return out
+
+
+def _sed_scripts(words):
+    """The words of a sed or perl that are its script and hold an s command."""
+    given = [words[i + 1] for i, w in enumerate(words[:-1]) if re.fullmatch(r"-[A-Za-z]*e|--expression", w)] + [w.split("=", 1)[1] for w in words if w.startswith("--expression=")]
+    return [w for w in given or [w for w in words[1:] if not w.startswith("-")][:1] if SED.search(w)]
+
+
+def _sed(words, lines):
+    """What is left of the lines after a sed that holds only s commands. None: cannot tell."""
+    one = re.compile(SED.pattern + r"(?P<how>\w*)", re.S)
+    flags = [w for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w)]
+    scripts = _sed_scripts(words)
+    if len(scripts) != 1 or any(set(w[1:]) - set("nErse") for w in flags) or re.sub(r"[;\s]", "", one.sub("", scripts[0])):
+        return None
+    quiet, extended = any("n" in w for w in flags), any(set("Er") & set(w[1:]) for w in flags)
+    if quiet and len(one.findall(scripts[0])) > 1:
+        return None
+    out = lines
+    for m in one.finditer(scripts[0]):
+        old, new, how = m.group("old"), m.group("new"), m.group("how")
+        if not extended:
+            old = re.sub(r"\\?[(){}|+?]", lambda x: x.group(0)[1:] if len(x.group(0)) > 1 else "\\" + x.group(0), old)
+        if "[[:" in old or "[^[:" in old or set(how) - set("gpI"):
+            return None
+        try:
+            by = re.compile(old, re.I if "I" in how else 0)
+            done = [by.subn(lambda x: re.sub(r"\\(\d)|&", lambda y: x.group(int(y.group(1) or 0)) or "", new), x, count=0 if "g" in how else 1) for x in out]
+        except (re.error, IndexError):
+            return None
+        out = [x for x, n in done if n] if quiet and "p" in how else [] if quiet else [x for x, _ in done]
+    return "\n".join(out)
+
+
+def _what_is_left(words, text):
+    """What this command of a pipe prints of text, for the few that are easy to tell. None: cannot tell."""
+    head, line = os.path.basename(words[0]), " ".join(words[1:])
+    lines = text.split("\n")
+    if head == "cut":
+        which = re.search(r"(?:^|\s)(?:-[A-Za-z]*(?P<k>[bcf])|--(?P<l>bytes|characters|fields)[ =])\s*(?P<r>[\d,-]+)", line)
+        ranges = _ranges(which.group("r")) if which else None
+        if not ranges:
+            return None
+        if (which.group("k") or which.group("l")[0]) != "f":
+            return "\n".join("".join(x[a - 1:b] for a, b in ranges) for x in lines)
+        d = next((w[2:] or (words + [""])[i + 1] for i, w in enumerate(words) if re.match(r"-d", w)), None) or next((w[12:] for w in words if w.startswith("--delimiter=")), "\t")
+        return "\n".join(d.join(y for n, y in enumerate(x.split(d), 1) if any(a <= n <= b for a, b in ranges)) if d in x else x for x in lines)
+    if head == "tail":
+        m = re.search(r"(?:^|\s)(?:-c|--bytes)[ =]?\s*(\+?)(\d+)(?=\s|$)", line)
+        if m:
+            return text[max(0, int(m.group(2)) - 1):] if m.group(1) else text[-int(m.group(2)):]
+        m = re.search(r"(?:^|\s)-(?:n\s*)?(\d+)(?=\s|$)", line)
+        return "\n".join(lines[-int(m.group(1)) - 1:]) if m else None
+    if head in ("awk", "gawk", "mawk"):
+        m = re.fullmatch(r"(?:-F\s*(?P<d>\S+)\s+)?\{\s*print\s+\$(?P<n>\d+|NF)\s*;?\s*\}(?:\s+[^{}]*)?", line)
+        if m:
+            d = (m.group("d") or "").replace("\\t", "\t") or None
+            out = []
+            for x in lines:
+                try:
+                    f = x.split() if d is None else re.split(d, x) if len(d) > 1 else x.split(d)
+                except re.error:
+                    return None
+                n = len(f) if m.group("n") == "NF" else int(m.group("n"))
+                out.append(f[n - 1] if 0 < n <= len(f) else "")
+            return "\n".join(out)
+        return None
+    if head == "cat":
+        return text
+    if head == "head":
+        m = re.search(r"(?:^|\s)(?:-c|--bytes)[ =]?\s*(\d+)(?=\s|$)", line)
+        if m:
+            return text[:int(m.group(1))]
+        m = re.search(r"(?:^|\s)-(?:n\s*)?(\d+)(?=\s|$)", line)
+        return "\n".join(lines[:int(m.group(1))]) if m else None
+    if head == "sed":
+        left = _sed(words, lines)
+        strips = any(not re.sub(r"\\\d|&", "", m.group("new")) for w in _sed_scripts(words) for m in SED.finditer(w))
+        return text if left is None and not strips else left
+    if head in ("grep", "egrep"):
+        import settings_names as sn
+        flags = "".join(w[1:] for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w))
+        kept = list(sn._grep_words(words)[0])
+        pattern = next((w for w in words[1:] if w not in kept and not re.fullmatch(r"-[A-Za-z]+|--\S*", w)), "")
+        extended = head == "egrep" or "E" in flags or "P" in flags
+        if set(flags) - set("oiEPnhHasFr") or not pattern or "F" not in flags and not extended and re.search(r"\\[(){}|+?]|[(){}|+?]", pattern) or re.search(r"\\K|\[\[:", pattern) or any(re.match(r"--(?!color|text)|-[ABCmef]", w) for w in words[1:]):
+            return None
+        try:
+            found_by = re.compile(re.escape(pattern) if "F" in flags else pattern, re.I if "i" in flags else 0)
+        except re.error:
+            return None
+        if "o" in flags:
+            return "\n".join(m.group(0) for x in lines for m in found_by.finditer(x))
+        return "\n".join(x for x in lines if found_by.search(x))
+    return None
+
+
+def _values_in(text):
+    """{a value that is masked in text and worth it: its kind}"""
+    import secret_scrubber as ss
+    out = ss.scrub_text(text, 2)[0]
+    was, now = text.split("\n"), out.split("\n")
+    if out == text or len(was) != len(now):
+        return {}
+    return {v.strip("\"'`,; "): name for a, b in zip(was, now) if a != b for name, v in _masked(a, b) if v and len(v.strip("\"'`,; ")) >= 6 and _worth_refusing(name, v)}
+
+
+def nameless(command, cwd):
+    """(the program, the kind of value) when this command line cuts a file on this machine that holds a value in such a way that a piece of the value is
+    left without its name."""
+    import secret_scrubber as ss
+    import settings_names as sn
+    segs = sn._parse(_substitutions(_literal_bodies(command, []))[0])[0]
+    ways, read = None, 0
+    for k, seg in enumerate(segs):
+        words = _words(seg.text)
+        if not words or not _drops_the_names(words) or not _shown_to_the_screen(segs, k):
+            continue
+        first, last = k, k
+        while first and segs[first].sep in ("|", "|&"):
+            first -= 1
+        while last + 1 < len(segs) and segs[last + 1].sep in ("|", "|&"):
+            last += 1
+        ways = ways or sn._folders(segs, cwd)
+        for n in range(first, k + 1):
+            given = _words(segs[n].text)
+            files = [w[3:] for w in given if w.startswith("if=")] if given and os.path.basename(given[0]) == "dd" else _operands(given) if given else []
+            files += [m.group("f").strip("\"'") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", segs[n].text)]
+            for path in {os.path.join(place, os.path.expanduser(os.path.expandvars(f))) for f in files if "\n" not in f and len(f) < 1000 for place in ways[n] or (cwd or ".",)}:
+                for one in sorted(glob.glob(path))[:20] if re.search(r"[*?\[]", path) else [path]:
+                    if not os.path.isfile(one) or read > 4 * AT_MOST:
+                        continue
+                    text = _both_ends(one)
+                    read += len(text)
+                    encoded, bare = None, False
+                    for x in segs[n:last + 1]:
+                        stage = _words(x.text)
+                        if stage and os.path.basename(stage[0]) in ENCODES:
+                            encoded = os.path.basename(stage[0])
+                            break
+                        left = _what_is_left(stage, text) if stage else text
+                        if left is None:
+                            bare = bare or _drops_the_names(stage)
+                        else:
+                            text = left
+                    if encoded:
+                        values = _values_in(text)
+                        if values:
+                            return encoded, next(iter(values.values()))
+                        continue
+                    whole = _both_ends(one)
+                    shown = None
+                    for v, kind in _values_in(whole).items():
+                        size = min(8, len(v))
+                        shown = shown if shown is not None else text if bare else ss.scrub_text(text, 2)[0]
+                        if any(v[i:i + size] in shown for i in range(len(v) - size + 1)):
+                            return os.path.basename(words[0]), kind
+    return None
+
+
+def _both_ends(path):
+    """The first and the last lines of a file."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        raw = fh.read(2 * AT_MOST)
+        if size > 2 * AT_MOST:
+            raw = raw[:AT_MOST]
+            fh.seek(-AT_MOST, 2)
+            raw += b"\n" + fh.read()
+    return raw.decode("utf-8", "replace")
 
 
 def _read(path, cwd):
@@ -1185,10 +1414,11 @@ def judge(payload):
         return ("value-stop-guard: rule F, this would switch off the filter that keeps passwords out of a lane's output (%s). Only a person does that, in a "
                 "terminal. If the filter stands in the way, write BLOCKED with what it broke." % OFF_FILE)
     if tool in COMMANDS and isinstance(ti.get("command"), str):
-        name = fetched(ti["command"])
+        name = fetched(ti["command"], cwd)
         if name:
             return ("value-stop-guard: rule C, this command would print or send the bare value of a secret setting (%s), and nothing could mask it. Names are fine, "
-                    "values are not. To use it, hand it to the program that needs it: X=$(...) and no echo of X. To see that it is set: test -n \"$X\"." % name)
+                    "values are not. To use it, hand it to the program that needs it: X=$(...) and no echo of X. To see that it is set: test -n \"$X\". "
+                    "To look at a settings file, print whole lines (cat, grep, sed -n): those are masked." % name)
     for what, text, before in outgoing(tool, ti, cwd):
         hits = found(text, before)
         if hits:

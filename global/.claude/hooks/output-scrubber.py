@@ -12,6 +12,7 @@ Then coop-scrubber.py's own main() runs on the result (it decides by its own tes
 Two PostToolUse rewriters in parallel would race, so register this hook and leave coop-scrubber.py out of settings.
 Fails closed: any exception or an 8 second alarm replaces every string of the result with a withheld notice.
 Libraries: scripts/secret_scrubber.py and coop-scrubber.py, found beside this file and in ~/.claude.
+A connector's large result that Claude Code saved in the session's tool-results folder is masked in that file too.
 PostToolUseFailure (updatedToolOutput is ignored there): every string except tool_input is scanned; a hit writes a count-only
 line "failed-call" to ~/.claude/state/secret-scrub-alerts.log (SECRET_SCRUB_ALERTS overrides) and returns additionalContext.
 PostToolUse for Bash with CLAUDE_CODE_SHELL_PREFIX set and no shell-scrub-off file: a hook-side mask logs "wrapper-missed"; a
@@ -39,6 +40,9 @@ for _p in reversed(SCRIPTS):
 
 ALARM_SECONDS = 8
 SOURCE_CODE = re.compile(r"\.(?:py|js|mjs|cjs|jsx|ts|tsx|sh|md|html|css|java|go|rs|c|h|rb)$", re.I)     # code may quote a settings file's first line
+
+
+SAVED = re.compile(r"/[^\s\"'<>|\\]*/tool-results/[^\s\"'<>|/\\]+")
 
 
 class Timeout(BaseException):   # not an Exception: coop-scrubber's own handlers must not swallow it
@@ -115,6 +119,37 @@ def alert(payload, tool, count, word):
                                                     tool, count, word))
     except OSError:
         pass
+
+
+def saved_files(payload):
+    """The files Claude Code itself saved this result in: a connector's (MCP) large result goes to <session>/tool-results/ as it came,
+    and the lane gets the path. Only files of this session, and no links."""
+    tool, session = str(payload.get("tool_name") or ""), str(payload.get("session_id") or "")
+    if not session or not (tool.startswith("mcp__") or tool == "WebFetch"):
+        return []
+    found = set()
+    for path in SAVED.findall(json.dumps(payload.get("tool_response"), ensure_ascii=False)):
+        for path in (path, path.rstrip(".,;:)")):
+            if "/%s/tool-results/" % session in path and "/../" not in path and os.path.isfile(path) and not os.path.islink(path):
+                found.add(path)
+    return sorted(found)
+
+
+def mask_saved(path, clean):
+    """Masks a saved result where it stands. clean(text) -> (text, count). A picture or another binary file stays as it is."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if b"\0" in raw[:8192]:
+        return 0
+    new, count = clean(raw.decode("utf-8", "surrogateescape"))
+    if count:
+        write_saved(path, new)
+    return count
+
+
+def write_saved(path, text):
+    with open(path, "wb") as fh:
+        fh.write(text.encode("utf-8", "surrogateescape"))
 
 
 def once_per_30_min(name=""):
@@ -223,6 +258,14 @@ def main():
         named, hidden = sn.render_obj(response, sn.tool_mode(tool, tool_input, cwd), signature=not SOURCE_CODE.search(path))
         new, count = ss.scrub_obj(named, 2)
         after_coop = coop_step(payload, new)
+        def clean(text):
+            text, names = sn.render_obj(text, None, signature=True)
+            text, secrets = ss.scrub_obj(text, 2)
+            return text, names + secrets
+        for saved in saved_files(payload):
+            in_file = mask_saved(saved, clean)
+            if in_file:
+                log(tool, in_file, "saved-file")
         signal.alarm(0)
         final = after_coop if after_coop is not None else new
         context = prefix_checks(payload, tool, count)
@@ -236,6 +279,11 @@ def main():
         signal.alarm(0)
         sys.stderr.write("output scrubber: failed (%s), so this result is withheld\n" % type(exc).__name__)
         log(tool, 0, "failed " + type(exc).__name__)
+        try:
+            for saved in saved_files(payload):      # not masked, so not kept either
+                write_saved(saved, "[withheld: the output scrubber failed on this saved result]\n")
+        except Exception as again:
+            sys.stderr.write("output scrubber: a saved result may still hold it all (%s)\n" % type(again).__name__)
         try:
             emit(withhold(response))
         except Exception:         # nested too deep to walk: the whole result goes
