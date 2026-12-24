@@ -85,7 +85,14 @@ def reset_password(user, password):
 """
 
 
-class SettingsShapes(unittest.TestCase):
+class Hidden(unittest.TestCase):
+    def hidden(self, value, out, msg=None):
+        """No five characters of the value in a row may be left: a value that is only half masked is still shown."""
+        left = [value[i:i + 5] for i in range(max(1, len(value) - 4)) if value[i:i + 5] in out]
+        self.assertEqual(len(left), 0, msg)
+
+
+class SettingsShapes(Hidden):
     def scrub(self, text):
         return ss.scrub_text(text, 2, [])[0]
 
@@ -103,7 +110,7 @@ class SettingsShapes(unittest.TestCase):
             value = made_up()
             text = "first line\nloglevel = 2\n" + shape % value + "\nlast line\n"
             new = self.scrub(text)
-            self.assertNotIn(value, new, name)
+            self.hidden(value, new, name)
             self.assertIn("loglevel = 2", new, name)
             self.assertTrue(new.startswith("first line\n") and new.endswith("\nlast line\n"), name)
 
@@ -126,7 +133,7 @@ class SettingsShapes(unittest.TestCase):
     def test_a_value_of_letters_only(self):
         for name in ("php arrow, passwordsalt", "php arrow, secret", "json", "php variable"):
             value = "".join(secrets.choice(string.ascii_uppercase) + secrets.choice(string.ascii_lowercase) for _ in range(12))
-            self.assertNotIn(value, self.scrub(SHAPES[name] % value), name)
+            self.hidden(value, self.scrub(SHAPES[name] % value), name)
 
     def test_ordinary_code_is_left_alone(self):
         self.assertEqual(self.scrub(ORDINARY), ORDINARY)
@@ -259,25 +266,25 @@ class SettingsShapes(unittest.TestCase):
         for line in self.LETTERS_ONLY:
             for size in (8, 16):
                 v = "".join(secrets.choice(string.ascii_lowercase) + secrets.choice(string.ascii_uppercase) for _ in range(size // 2))
-                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+                self.hidden(v, self.scrub(self.fill(line, v)), line)
         self.assertNotIn("hunter", self.scrub("requirepass hunter"))
 
     def test_random_letters_that_hold_a_label_word(self):
         v = "aB" * 4 + "pwd" + "Cd" * 4
-        self.assertNotIn(v, self.scrub(self.fill("{K}='{V}'", v)))
+        self.hidden(v, self.scrub(self.fill("{K}='{V}'", v)))
         for v in ("tG" + "pWd" + "HpK", "x" + "PwD" + "kRmN"):          # eight letters, as in a row of a table
             for line in self.LETTERS_ONLY:
-                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+                self.hidden(v, self.scrub(self.fill(line, v)), line)
         for v in ("X" + "PWD" + "4K9", "K4X" + "PWD" + "9", "PWD" + "4KX9", "K7X9" + "PWD"):         # capitals and digits, not a setting's name
             for line in ("+{P}: {V}", "{P}: {V}", "'{P}' => '{V}'", "{K}={V}"):
-                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+                self.hidden(v, self.scrub(self.fill(line, v)), line)
         for v in ("userPassword", "smtp_password", "newPwd", "accessToken", "apiKey", "DB1_PWD", "DB_PASSWORD"):       # a label stays
             line = "{K}='{V}'".replace("{K}", "db_" + "password").replace("{V}", v)
             self.assertEqual(self.scrub(line), line)
 
     def test_a_long_value_with_no_line_end(self):
         v = "".join(secrets.choice(ALNUM) for _ in range(200)) * 120
-        self.assertNotIn(v[:200], self.scrub("token=" + v))
+        self.hidden(v[:200], self.scrub("token=" + v))
 
     def test_a_sign_at_one_end_is_no_placeholder(self):
         word = "Pass" + "word"
@@ -332,7 +339,7 @@ THIRD_REVIEW = {
 }
 
 
-class ThirdReview(unittest.TestCase):
+class ThirdReview(Hidden):
     """Whole text (Read, Grep, MCP) and the line filter that Bash output goes through."""
 
     def fill(self, line, v):
@@ -353,37 +360,37 @@ class ThirdReview(unittest.TestCase):
         for name, line in THIRD_REVIEW.items():
             for _ in range(5):
                 v = "".join(secrets.choice(ALNUM) for _ in range(13)) + "7"
-                self.assertNotIn(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
+                self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
 
     def test_every_shape_line_by_line(self):
         for name, line in THIRD_REVIEW.items():
             for _ in range(5):
                 v = "".join(secrets.choice(ALNUM) for _ in range(13)) + "7"
                 out = self.stream([self.fill(line, v) + "\n"])
-                self.assertNotIn(v, out, name)
+                self.hidden(v, out, name)
                 self.assertEqual(out.count("\n"), line.count("\n") + 1, name)
 
     def test_a_command_over_three_lines_and_a_tag_on_its_own_line(self):
         for text in ("{C} -s \\\n  -H x \\\n  -u bob:{V}\n", "<{P}>\n  {V}\n</{P}>\n"):
             v = made_up()
-            self.assertNotIn(v, self.stream([self.fill(text, v)]), text)
+            self.hidden(v, self.stream([self.fill(text, v)]), text)
 
     def test_a_line_that_comes_in_two_pieces(self):
         for parts in (["{P}=", "{V}\n"], ["DB_PASS", "WORD={V}\n"], ["'{P}' => '", "{V}',\n"], ["{P}:", "\n", "  {V}\n"],
                       ["{P}:\n", "  ", "{V}\n"], ["option_name: {M}\n", "option_", "value: ", "{V}\n"], ["{C} -s \\\n", "  -u ", "bob:", "{V}\n"]):
             v = made_up()
-            self.assertNotIn(v, self.stream([self.fill(p, v) for p in parts], flush=True), parts)
+            self.hidden(v, self.stream([self.fill(p, v) for p in parts], flush=True), parts)
 
     def test_the_context_never_masks_less_than_the_piece_alone(self):
         v, w = made_up(), made_up()
         out = self.stream([self.fill("some words ", v), self.fill("{P}={V} " + w + "\n", v)], flush=True)
-        self.assertNotIn(v, out)
-        self.assertNotIn(w, out)
+        self.hidden(v, out)
+        self.hidden(w, out)
 
     def test_a_key_marker_that_comes_in_two_pieces(self):
         v, kind = made_up(), "RSA PRIV" + "ATE KEY-----"
         out = self.stream(["-----BEG", "IN " + kind + "\n" + v + "\n", "-----END " + kind + "\nafter\n"], flush=True)
-        self.assertNotIn(v, out)
+        self.hidden(v, out)
         self.assertIn("after", out)
 
     def test_a_second_key_on_the_line_of_a_whole_one(self):
@@ -392,7 +399,7 @@ class ThirdReview(unittest.TestCase):
         for parts in ([whole + " ", "-----BEGIN " + kind + "\n", v + "\n"], [whole + " -----BEGIN " + kind + "\n" + v + "\n"],
                       ["-----BEGIN " + kind + "\nabc\n-----END " + kind + " -----BEGIN " + kind + "\n" + v + "\n"]):
             for flush in (False, True):
-                self.assertNotIn(v, self.stream(parts, flush), parts)
+                self.hidden(v, self.stream(parts, flush), parts)
 
     def test_ordinary_text_is_the_same_however_it_is_cut(self):
         text = ORDINARY + "password:\n  type: string\ntoken count: 5\n\n  key words here\\\n more\r\nend"
@@ -471,14 +478,14 @@ class FourthReview(ThirdReview):
         for name, line in FOURTH_REVIEW.items():
             for _ in range(20):
                 v = self.value()
-                self.assertNotIn(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
+                self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
 
     def test_every_shape_line_by_line(self):
         for name, line in FOURTH_REVIEW.items():
             for _ in range(5):
                 v = self.value()
                 out = self.stream([self.fill(line, v) + "\n"])
-                self.assertNotIn(v, out, name)
+                self.hidden(v, out, name)
                 self.assertEqual(out.count("\n"), line.count("\n") + 1, name)
 
     def test_a_masked_value_does_not_hide_the_name_of_the_next_one(self):
@@ -487,8 +494,8 @@ class FourthReview(ThirdReview):
                 v, w = self.value(), self.value()
                 text = self.fill(line, v).replace("{T}", "tok" + "en").replace("{W}", w)
                 for out in (ss.scrub_text(text, 2, [])[0], self.stream([text + "\n"])):
-                    self.assertNotIn(v, out, line)
-                    self.assertNotIn(w, out, line)
+                    self.hidden(v, out, line)
+                    self.hidden(w, out, line)
 
     def test_a_second_setting_after_every_shape(self):
         for name, shape in list(SHAPES.items()) + list(THIRD_REVIEW.items()) + list(FOURTH_REVIEW.items()):
@@ -496,7 +503,7 @@ class FourthReview(ThirdReview):
                 v, w = self.value(), self.value()
                 first = self.fill(shape.replace("%%", "%").replace("%s", "{V}"), v)
                 out = ss.scrub_text(first + sep + self.fill('smtp_{P}="{V}"', w), 2, [])[0]
-                self.assertNotIn(w, out, (name, sep))
+                self.hidden(w, out, (name, sep))
 
     def test_text_that_stays(self):
         for text in ('<input name="{P}" />\n\'{P}\' => env(\'X1\'),', '<input name="{P}">\nword1two', "{P}s:\n  - name: x1\n", "{P}:\n\nfile2go is next",
@@ -511,8 +518,8 @@ class FourthReview(ThirdReview):
                      "monkey: |\n  {P}: |\n    one\n\n    {V}", "{P}:\n  #{V}", "{P}:\n  # {V}\n  x", "{P}:\n  #{V}\n  {V}"):
             for _ in range(10):
                 v = self.value()
-                self.assertNotIn(v, ss.scrub_text(self.fill(text, v), 2, [])[0], text)
-                self.assertNotIn(v, self.stream([self.fill(text, v) + "\n"]), text)
+                self.hidden(v, ss.scrub_text(self.fill(text, v), 2, [])[0], text)
+                self.hidden(v, self.stream([self.fill(text, v) + "\n"]), text)
 
     def test_a_value_that_ends_in_a_name_goes_whole(self):
         for tail in ("@Pass" + "word2024", "/Pass" + "word1", "!to" + "ken9"):
@@ -524,8 +531,8 @@ class FourthReview(ThirdReview):
     def test_a_web_address_between_the_command_and_its_login(self):
         v = self.value()
         text = self.fill("{C} -s \\\n  https://x.example/login \\\n  -H a \\\n  -u bob:{V}\n", v)
-        self.assertNotIn(v, self.stream([text]))
-        self.assertNotIn(v, ss.scrub_text(text, 2, [])[0])
+        self.hidden(v, self.stream([text]))
+        self.hidden(v, ss.scrub_text(text, 2, [])[0])
 
     def test_a_quiet_moment_inside_a_letter(self):
         raw = "caf\u00e9 ol\u00e9 \u20ac5 \U0001f600 done\n".encode()
@@ -547,6 +554,72 @@ class FourthReview(ThirdReview):
             start = time.monotonic()
             ss.scrub_text(text, 2, [])
             self.assertLess(time.monotonic() - start, 5, text[:20])
+
+
+# The fifth reading (7c06b0f0): a secret name stands where the value goes, or the value holds the sign that ends a field.
+NAME_FOR_A_VALUE = ['--{P} {S}="{V}"', "--{T} {A}='{V}'", '--{S} client_{S}="{V}"', 'vault write x --{S} {P}="{V}"', 'sshpass -p {P}="{V}"', '{C} --pass {P}="{V}"',
+                    'docker login --{P} {T}="{V}"', 'use --{T} {T}="{V}"', 'mysql -p{P}="{V}" db', 'redis-cli -a {T}="{V}"', 'name="{P}": {T}="{V}"', 'e="{T}":{P}="{V}"',
+                    '"{P}": {T}="{V}"', '"{P}": x1,{T}="{V}"', "{P},{S}={V}", "{P}|{P}={V}", "{P},{A}={V}", "| {P} | {T}={V} |", '{P}|{S}="{V}"', "{P}\t{S}={V}", '{P},"{S}={V}"',
+                    "'{P}' => '{S}={V}'", '"{P}": "{S}={V}"', "{P}:\n  {S}={V}", "<{P}>{S}={V}</{P}>", "<{P}>\n{S}={V}\n</{P}>", '--{P} "{S}={V}"', "['{P}', '{S}={V}']"]
+FIFTH_REVIEW = {
+    "wp config": "wp config set {K} {V}", "wp config, quoted": 'wp config set {K} "{V}"', "wp option": "wp option update smtp_{P} {V}",
+    "gh, --body": "gh {S} set {A} --body {V}", "gh, -b": 'gh {S} set {A} -b"{V}"', "gh, -b and a blank": "gh {S} set {A} -b {V}", "gh, --org first": "gh {S} set {A} --org x --body {V}",
+    "occ system": "occ config:system:set mail_smtp{P} --value={V}", "occ app": "occ config:app:set mail {P} --value '{V}'",
+    "git config": "git config --global credential.{P} {V}", "npm config": "npm config set //reg.example/:_auth{T} {V}", "aws configure": "aws configure set aws_{S}_access_key {V}",
+    ":=": "client_{S} := {V}", ":= quoted": 'x.{P} := "{V}"', "?=": "client_{S} ?= {V}", "+=": "{P} += {V}", "||=": "{P} ||= '{V}'", "??=": "{P} ??= '{V}'",
+    "value below": "{S}s:\n  db_{P}:\n    value: {V}", "value below, after others": "db_{P}:\n  type: x\n  # c\n  value: '{V}'",
+    "terraform json": '"db_{P}": {\n  "sensitive": true,\n  "type": "string",\n  "value": "{V}"\n}', "terraform json, one line": '"db_{P}": {"type": "string", "value": "{V}"}',
+    "terraform json, inside a line": '{"a": 1, "db_{P}": {"sensitive": true, "value": "{V}"}, "b": 2}',
+    "terraform output": 'output "db_{P}" {\n  value = "{V}"\n}', "printf": 'printf "{P}=%s" {V}', "printf, second": "printf 'user=%s {P}=%s\\n' bob '{V}'",
+    "prompt": "{P} for bob: {V}", "prompt, web address": "{P} for 'https://bob@x.example': {V}",
+    "same word in an address": "{C} -s \\\n  https://x.example/{C} \\\n  -u bob:{V}",
+}
+
+
+class FifthReview(ThirdReview):
+    def fill(self, line, v):
+        for mark, text in (("{S}", "secret"), ("{T}", "token"), ("{A}", "API" + "_KEY")):
+            line = line.replace(mark, text)
+        return super().fill(line, v)
+
+    def value(self, sign=""):
+        v = [secrets.choice(ALNUM) for _ in range(14)] + ["7"]
+        if sign:
+            v[4] = v[9] = sign
+        return "".join(v)
+
+    def check(self, line, signs):
+        for sign in signs:
+            for _ in range(10):
+                v = self.value(sign)
+                text = self.fill(line, v)
+                self.hidden(v, ss.scrub_text(text, 2, [])[0], (line, sign))
+                self.hidden(v, self.stream([text + "\n"]), (line, sign))
+
+    def test_a_secret_name_where_the_value_goes(self):
+        for line in NAME_FOR_A_VALUE:
+            self.check(line, ("", ",", ";", "|", "&"))
+
+    def test_every_shape(self):
+        for line in FIFTH_REVIEW.values():
+            self.check(line, ("", ",", "|"))
+
+    def test_what_the_older_rules_mask_stays_masked(self):
+        """The rules for NAME=value read the text first, so no shape can take a name away from them."""
+        for shape in list(SHAPES.values()) + list(FIFTH_REVIEW.values()):
+            v, w = self.value(), self.value()
+            first = self.fill(shape.replace("%%", "%").replace("%s", "{V}") if "{V}" not in shape else shape, v)
+            for sep in (" ", ",", ";", "|", "\n"):
+                self.hidden(w, ss.scrub_text(first + sep + self.fill('smtp_{P}="{V}"', w), 2, [])[0], (shape, sep))
+
+    def test_text_that_stays(self):
+        for text in ("{T} := getToken()", "{P} := cfg.Password", 'printf "%s" file1name', "git config user.name bob7x", "wp config set WP_DEBUG true", "{P} for bob: ",
+                     "{P}: {\n  required: true,\n  min: 8\n}", "gh {S} set {A} < file", "gh {S} set {A}", "db_{P}:\n  type: string\n  description: file2go here",
+                     "variable \"{P}\" {\n  type = string\n}", "git config --list", "npm config get registry",
+                     "printf 'PASS: %s\\n' \"$1\" || { printf 'FAIL: %s\\n' \"$1\"; exit 1; }"):
+            text = self.fill(text, "")
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+            self.assertEqual(self.stream([text]), text)
 
 
 if __name__ == "__main__":
