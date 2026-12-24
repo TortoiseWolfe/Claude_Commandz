@@ -2,6 +2,7 @@
 runner_restart.sh is tried against fake runner folders and a fake pgrep/gh: nothing real starts or stops."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,7 @@ class TaskXml(unittest.TestCase):
 class Script(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.run_dir = self.tmp / "runner"
         self.run_dir.mkdir()
         self.bin = self.tmp / "bin"
