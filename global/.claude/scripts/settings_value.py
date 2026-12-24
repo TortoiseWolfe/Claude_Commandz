@@ -31,7 +31,7 @@ BARE = re.compile(r"[+-]?\d{1,6}|v?\d{1,4}(?:\.\d{1,6}){1,4}(?:[-+.](?:rc|beta|a
 _Q = r"\\?[\"']?"
 NO_NAME = {"value", "val", "values", "data", "content", "contents", "default"}      # the setting's real name stands somewhere else
 # The same three kinds of file by what is in them: a copy under another name, or the text on standard input.
-LOGIN_LINES = re.compile(r"^[^:\s/#]{1,200}:(?:\d{1,5}|\*):[^:\n]{1,100}:[^:\n]{1,100}:\S|^\s*(?:machine\s+\S+|default)(?:\s+(?:login|account|password)\b|\s*$)"
+LOGIN_LINES = re.compile(r"^[^:\s#]{1,200}:(?:\d{1,5}|\*):[^:\n]{1,100}:[^:\n]{1,100}:\S|^\s*(?:machine\s+\S+|default)(?:\s+(?:login|account|password)\b|\s*$)"
                          r"|^\s*(?:login|password|account)[ \t]+\S+[ \t]*$|^[^:\s]{1,200}:(?:\$\w{1,6}\$|\{\w{3,8}\})", re.M)
 NAMELESS_FILE = re.compile(r"\.?(?:pgpass|netrc|htpasswd)(?:[.~-][\w.~-]*)?", re.I)
 
@@ -71,6 +71,15 @@ def _names_beside(obj):
     return [v for k, v in obj.items() if ss.NAME_KEY.search(str(k)) and isinstance(v, str)]
 
 
+def _load(text):
+    """json.loads, but a key that stands twice in one object is an error: the first one would be dropped unseen."""
+    def once(items):
+        if len({k for k, _ in items}) < len(items):
+            raise ValueError("a key stands twice")
+        return dict(items)
+    return json.loads(text, object_pairs_hook=once)
+
+
 def _walk_json(obj, name, above, seen):
     """Every place where name stands as a setting: seen gets True when something around it has a secret-looking name, else False. JSON kept
     as text inside a value ("{\\"password\\": ...}" or NAME={...}) is opened as well."""
@@ -87,14 +96,19 @@ def _walk_json(obj, name, above, seen):
         lead = re.match(r"\s*([A-Za-z_][\w.-]{0,80})\s*[=:]\s*", obj)
         if lead and lead.group(1) == name:
             seen.append(any(map(secret_name, above)))
+        opened = False
         for text, names in ((obj, above), (obj[lead.end():], above + [lead.group(1)]) if lead else ("", above)):
             if text.lstrip()[:1] in ("{", "["):
                 try:
-                    inner = json.loads(text)
+                    inner = _load(text)
                 except ValueError:
                     continue
                 _walk_json(inner, name, names, seen)
+                opened = True
                 break
+        # the name stands in this text in a way the walk cannot follow: what is around it there is not known
+        if not opened and any(n == name for n, _ in pairs(obj[lead.end():] if lead and lead.group(1) == name else obj)):
+            seen.append(True)
 
 
 def _names_on(line):
@@ -109,7 +123,7 @@ def under_secret(text, name):
     """True when a setting around this one has a secret-looking name: the key or section it stands under, another name on its line, or the
     name: or key: field beside it. password: { current: v }, - name: DB_PASSWORD / setting: v."""
     try:
-        obj = json.loads(text)
+        obj = _load(text)
     except (ValueError, RecursionError):
         obj = None
     if obj is not None:

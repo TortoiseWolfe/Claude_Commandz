@@ -83,24 +83,76 @@ def _ledger():
         return set()
 
 
+ANYWHERE = "anywhere:"      # a ledger line "anywhere:NAME": a copy made in a folder that could not be worked out
+UNKNOWN = "?"               # a folder that could not be worked out: cd "$X", cd inside sh -c "..."
+CD_INSIDE = re.compile(r"(?<![\w./-])(?:cd|pushd|chdir)(?=[\s'\"(])|\s(?:-C|--chdir|--cwd|-w|--workdir)(?=[\s=])")
+
+
+def _folders(segs, cwd):
+    """For every command, the folders it may run in: the one the line starts in and every cd before it. All are kept, for
+    (cd x); cat y and cd x || cat y run in the first one still."""
+    now, out = [cwd or os.getcwd()], []
+    for seg in segs:
+        words, sure = _split(seg.text.lstrip(" \t({"))         # (cd x; cat y)   { cd x; cat y; }
+        if words and words[0] in ("cd", "pushd"):
+            to = [w.rstrip(")") for w in words[1:] if w == "-" or not w.startswith("-")]
+            to = os.path.expanduser(os.path.expandvars(to[0])) if to else os.path.expanduser("~")
+            if not sure or len(now) > 32 or re.search(r"[$`*?\[{]", to):
+                now = now + [UNKNOWN]
+            elif to != "-":
+                now = now + [os.path.normpath(os.path.join(f, to)) for f in now if f != UNKNOWN or os.path.isabs(to)]
+            now = list(dict.fromkeys(now))
+            out.append(tuple(now))
+        else:
+            out.append(tuple(now + [UNKNOWN]) if CD_INSIDE.search(seg.whole) else tuple(now))
+    return out
+
+
+def _places(word, cwd):
+    """(the paths this word can mean, True when it is a relative path in a folder nobody knows). cwd is a folder or what _folders gave."""
+    folders = cwd if isinstance(cwd, tuple) else (cwd or os.getcwd(),)
+    word = os.path.expanduser(os.path.expandvars(word))
+    paths = [os.path.normpath(os.path.join(f, word)) for f in folders if f != UNKNOWN or os.path.isabs(word)]
+    return paths, UNKNOWN in folders and not os.path.isabs(word)
+
+
+def _in_ledger(word, cwd, ledger, kind=""):
+    if not ledger or not word or word.startswith("-"):
+        return False
+    if word.endswith(")") and word.count(")") > word.count("("):      # (cd sub; cat copy.txt)
+        word = word.rstrip(")") or word
+    paths, lost = _places(word, cwd)
+    name = os.path.basename(os.path.normpath(word))
+    if any(kind + p in ledger or kind + os.path.realpath(p) in ledger for p in paths) or kind + ANYWHERE + name in ledger:
+        return True
+    return lost and any(p.startswith(kind) and p.endswith("/" + name) for p in ledger)
+
+
 def remember_copies(command, cwd=None):
     """Write down where a settings file is being copied to, so a later read of the copy is names only too."""
     ledger, targets = _ledger(), []            # (where to, True when the source holds logins and nothing else)
-    known = [p for p in ledger if not p.startswith(LOGINS)]
-    whole = False
-    for seg in _segments(command):
-        if not (FULL_RE.search(seg) or any(p in seg for p in known)):
+    whole, copies = False, False
+    segs = _parse(command)[0]
+    folders = _folders(segs, cwd)
+    every = tuple(dict.fromkeys(f for one in folders for f in one)) or (cwd or os.getcwd(),)
+    for part, here in zip(segs, folders):
+        seg = part.whole
+        words = _words(seg.lstrip(" \t({"))          # (cp .env x)
+        pieces = [w for w in re.split(r"[\s'\"<>=:]+", seg) + words if w]
+        copied = any(_is_copy(w, here, ledger) for w in pieces)
+        copies = copies or copied
+        if not (FULL_RE.search(seg) or copied):
             continue
-        words = _words(seg)
-        logins = any(NAMELESS.fullmatch(os.path.basename(w.rstrip("\"';)"))) or _logins(w, cwd, ledger) for w in re.split(r"[\s'\"<>=:]+", seg) + words if w)
+        logins = any(NAMELESS.fullmatch(os.path.basename(w.rstrip("\"';)"))) or _logins(w, here, ledger) for w in pieces)
         whole = whole or logins
         targets += [(t, logins) for t in re.findall(r"(?<![0-9&])[0-9]?>{1,2}\|?\s*['\"]?([^\s'\"&|;<>()]+)", seg)]
         head = os.path.basename(words[0]) if words else ""
         if head in ("cp", "mv", "scp", "rsync", "install", "ln") and len(words) > 2:
             targets.append((words[-1], logins))
+            targets += [(os.path.join(words[-1].rstrip(")"), os.path.basename(w)), logins) for w in words[1:-1] if _is_copy(w, here, ledger)]     # cp copy.txt folder/
         if head == "docker" and "cp" in words[1:3]:
             targets.append((words[-1], logins))
-    if targets or FULL_RE.search(command) or any(p in command for p in known):
+    if targets or FULL_RE.search(command) or copies:
         for m in re.finditer(r"\btee\s+(?:-a\s+)?['\"]?([^\s'\"&|;<>()-][^\s'\"&|;<>()]*)", command):
             targets.append((m.group(1), whole))
         if whole:                       # cat .netrc | sort > x: the redirect stands in a later part of the same command
@@ -108,10 +160,11 @@ def remember_copies(command, cwd=None):
     keep = set()
     for t, logins in targets:
         t = os.path.expanduser(os.path.expandvars(t))
+        t = t.rstrip(")") if t.count(")") > t.count("(") else t
         if "$" in t or t.startswith("/dev/") or t in ("-", ".") or FULL_RE.search(t) and not logins:
             continue
-        path = os.path.normpath(os.path.join(cwd or os.getcwd(), t))
-        if not os.path.isdir(path):
+        paths, lost = _places(t, every)
+        for path in [p for p in paths if not os.path.isdir(p)] + ([ANYWHERE + os.path.basename(os.path.normpath(t))] if lost else []):
             keep.add(path)
             if logins:
                 keep.add(LOGINS + path)
@@ -127,8 +180,7 @@ LOGINS = "logins:"          # a ledger line "logins:PATH": that copy was made fr
 
 def _logins(word, cwd, ledger):
     """word is a copy of a file that holds logins and nothing else."""
-    path = os.path.normpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(os.path.expandvars(word))))
-    return LOGINS + path in ledger or LOGINS + os.path.realpath(path) in ledger
+    return _in_ledger(word, cwd, ledger, LOGINS)
 
 
 def copy_of_logins(path):
@@ -136,9 +188,7 @@ def copy_of_logins(path):
 
 
 def _is_copy(word, cwd, ledger):
-    if not ledger or not word or word.startswith("-"):
-        return False
-    return os.path.normpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(os.path.expandvars(word)))) in ledger
+    return _in_ledger(word, cwd, ledger)
 
 
 def file_mode(path, cwd=None):
@@ -229,10 +279,6 @@ def _parse(command):
             carried = ""
         out.append(seg)
     return out, sure and not quote and not waiting
-
-
-def _segments(command):
-    return [seg.whole for seg in _parse(command)[0]]
 
 
 def _split(seg):
@@ -350,9 +396,17 @@ REDEFINES = re.compile(r"\(\s*\)|\b(?:function|alias|enable|hash|source|eval|tra
 
 
 def _harmless_beside(seg):
-    """This command cannot change what the word python3, ~ or $HOME means to the commands after it."""
-    words, sure = _split(seg.text)
-    return bool(sure and words) and not LEAD_WORD.match(seg.text).group(0).strip() and words[0] in BESIDE and not SETS_A_NAME.search(seg.whole)
+    """This command cannot change what the word python3, ~ or $HOME means to the commands after it, and writes no file: echo x > the tool
+    itself, sort -o, uniq IN OUT would put another program in its place."""
+    text = re.sub(r"\s(?:2>&1|[12]?>\s?/dev/null)(?=\s|$)", " ", seg.text)
+    words, sure = _split(text)
+    if ">" in text or not sure or not words:
+        return False
+    if words[0] == "sort" and not all(re.fullmatch(r"-[bdfghinMRrsuVz]+|-[kt]\S*|[^-].*", w) for w in words[1:]):
+        return False                    # -o FILE writes, --compress-program runs one
+    if words[0] == "uniq" and not all(re.fullmatch(r"-[cdiuDz]+|-[fsw]\d+", w) for w in words[1:]):
+        return False
+    return not LEAD_WORD.match(seg.text).group(0).strip() and words[0] in BESIDE and not SETS_A_NAME.search(seg.whole)
 
 
 def _feeds_only(seg, cwd=None, ledger=()):
@@ -381,12 +435,13 @@ def _glob_hits(word):
 def _reads_settings(text, words, cwd, ledger):
     text += "\n" + " ".join(words)         # and as the shell reads it: .e''nv and .\\env are .env
     dumps, text = DUMPS_ENV.search(text), NOT_A_FILE.sub("", text)
+    inside = [p for w in words if re.search(r"\s", w) for p in re.split(r"[\s'\"<>=:;|&()]+", w)] if ledger else []      # sh -c 'cd x; cat copy.txt'
     if dumps or any(_glob_hits(w) for w in words):
         return "full"
     if "*" in text:
         text += "\n" + text.replace("*", "")         # docker-compose*.yml  *.env*
     if (FULL_RE.search(text) or FULL_CMD.search(text) or ENV_ALONE.search(text) or words and os.path.basename(words[0]) == "env" and len(words) == 1
-            or any(_is_copy(w, cwd, ledger) for w in words)):
+            or any(_is_copy(w, cwd, ledger) for w in words + inside)):
         return "full"
     return "env" if ENV_RE.search(text) or ENV_CMD.search(text) else None
 
@@ -444,21 +499,22 @@ def command_mode(command, cwd=None):
     if not sure:                    # an open quote or heredoc: where one command ends is a guess, so the text is judged as one read
         modes = [_reads_settings(command, _words(command), cwd, ledger)]
     else:
+        folders = _folders(segs, cwd)
         # A heredoc body and a pipeline belong together, so one settings read anywhere decides for the whole output.
         modes, piped = [], [s.sep in ("|", "|&") for s in segs] + [False]
         # cat $(ls -a | grep .env), f=`ls .env`: what a quiet command prints becomes a name to open
         names_run = bool(RUNS_NAMES.search(command) or re.search(r"\$\((?!\()|`", command))
         # cat() { ... >&2; } makes another command of cat, and HOME=/x makes another file of ~/.claude/scripts/settings_value.py
-        plain = not REDEFINES.search(command) and all(_is_value_tool(s) or _feeds_only(s, cwd, ledger) or _harmless_beside(s) for s in segs)
-        for k, seg in enumerate(segs):
+        plain = not REDEFINES.search(command) and all(_is_value_tool(s) or _feeds_only(s, f, ledger) or _harmless_beside(s) for s, f in zip(segs, folders))
+        for k, (seg, here) in enumerate(zip(segs, folders)):
             if plain and _is_value_tool(seg):
                 continue
-            if plain and piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg, cwd, ledger):
+            if plain and piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg, here, ledger):
                 continue
             j = k + 1
             while piped[j] and not _opens_names(segs[j]):
                 j += 1
-            modes.append(_segment_mode(seg, cwd, ledger, names_run or piped[j]))
+            modes.append(_segment_mode(seg, here, ledger, names_run or piped[j]))
     if "full" in modes:
         return "strict" if SLICES.search(command) else "full"
     return "env" if "env" in modes else None

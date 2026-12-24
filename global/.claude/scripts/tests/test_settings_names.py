@@ -131,6 +131,45 @@ class Modes(unittest.TestCase):
             for join in ("; ", " && ", "\n"):
                 self.assertIsNotNone(sn.command_mode(first + join + "python3 " + tool + " .env LOG_LEVEL", "/tmp"), first)
 
+    def test_a_command_beside_the_reader_writes_no_file(self):
+        """echo x > ~/.claude/scripts/settings_value.py would put another program in the reader's place."""
+        tool = "python3 ~/.claude/scripts/settings_value.py .env LOG_LEVEL"
+        it = "~/.claude/scripts/settings_value.py"
+        for ok in ("ls -l 2>&1", "ls x 2>/dev/null", "grep -c a b.txt >/dev/null", "sort -rn a.txt", "sort -k2 -t: a.txt", "cat a.txt | uniq -c", "date"):
+            self.assertIsNone(sn.command_mode(ok + "; " + tool, self.tmp), ok)
+        for bad in ("echo x > " + it, "echo x >> " + it, "cat a.py >| " + it, "echo x &> " + it, "echo x 1> " + it, "sort -o %s a.py" % it, "sort -uo %s a.py" % it, "sort --output=%s a.py" % it,
+                    "sort a.py -o " + it, "sort --compress-program=./x a", "uniq a.py " + it, "uniq -c a.py " + it, "cat a.py | uniq - " + it, "cat a.py | tee " + it):
+            for join in ("; ", " && ", "\n"):
+                self.assertIsNotNone(sn.command_mode(bad + join + tool, self.tmp), bad)
+
+    def test_cd_before_a_relative_path(self):
+        os.mkdir(os.path.join(self.tmp, "sub"))
+        sub = os.path.join(self.tmp, "sub")
+        for n, (copy, there) in enumerate((("cd sub && cp .env c%d.txt", sub), ("cd sub; cat .env > c%d.txt", sub), ("(cd sub; cp .env c%d.txt)", sub), ("cp .env sub/c%d.txt", sub),
+                                           ("cd " + sub + "\ncp .env c%d.txt", sub), ("pushd sub && mv config.php c%d.txt", sub), ("cd sub && cat .env | tee c%d.txt", sub))):
+            name = "c%d.txt" % n
+            sn.remember_copies(copy % n, self.tmp)
+            for read, cwd in (("cat " + name, there), ("cd sub && cat " + name, self.tmp), ("cd sub; cd ..; cat sub/" + name, self.tmp), ("(cd sub; cat %s)" % name, self.tmp), ("{ cd sub; cat %s; }" % name, self.tmp),
+                              ('cd "$D" && cat ' + name, "/srv"), ("cat " + os.path.join(there, name), "/srv"), ("sh -c 'cd sub; cat %s'" % name, self.tmp)):
+                self.assertIsNotNone(sn.command_mode(read, cwd), (copy, read))
+        self.assertIsNone(sn.command_mode("cd sub && cat other.txt", self.tmp))
+        self.assertIsNone(sn.command_mode("sh -c 'cd sub; cat other.txt'", self.tmp))
+        sn.remember_copies("(cp .env first.txt)", self.tmp)
+        sn.remember_copies("cp first.txt sub/", self.tmp)
+        self.assertIsNotNone(sn.command_mode("cat first.txt", sub))
+        # a copy made in a folder nobody can work out is known by its name
+        sn.remember_copies('cd "$SOMEWHERE" && cp .env lost.txt', self.tmp)
+        self.assertEqual(sn.command_mode("cat lost.txt", "/srv"), "full")
+        self.assertEqual(sn.tool_mode("Read", {"file_path": "/srv/x/lost.txt"}, "/"), "full")
+
+    def test_cd_and_a_copy_of_a_login_file(self):
+        os.mkdir(os.path.join(self.tmp, "sub"))
+        sn.remember_copies("cd sub && cp ~/.netrc n.txt", self.tmp)
+        self.assertTrue(sn.copy_of_logins(os.path.join(self.tmp, "sub", "n.txt")))
+        tool = " | python3 ~/.claude/scripts/settings_value.py - bob"
+        self.assertIsNotNone(sn.command_mode("cd sub && cat n.txt" + tool, self.tmp))
+        self.assertIsNone(sn.command_mode("cd sub && cat other.txt" + tool, self.tmp))
+
     def test_a_copy_of_a_login_file_is_not_fed_to_the_reader(self):
         tool = " | python3 ~/.claude/scripts/settings_value.py - bob"
         for n, copy in enumerate(("cp ~/.netrc %s", "cat ~/.pgpass > %s", "cat .htpasswd | sort > %s", "cat .netrc | tee %s", "mv .htpasswd %s")):
@@ -295,6 +334,14 @@ class OneValue(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (1, ""), text)
             self.assertNotIn("hunter", r.stderr)
 
+    def test_json_that_cannot_be_followed_is_refused(self):
+        """A key that stands twice, where only the last one is kept, and JSON text that will not open."""
+        for text in ('{"password": {"current": "hunter"}, "password": 1, "log": {"current": "hunter"}}',
+                     '{"a": "{\\"password\\": {\\"current\\": \\"hunter\\"}, "}', '{"a": "x {\\"password\\": {\\"current\\": \\"hunter\\"}}"}'):
+            r = self.ask(text, "current")
+            self.assertEqual((r.returncode, r.stdout), (1, ""), text)
+            self.assertNotIn("hunter", r.stderr)
+
     def test_a_secret_parent_above_an_opener_on_its_own_line_is_seen(self):
         """PHP's var_export: 'password' =>  and then  array (  on the next line, no deeper."""
         for opener, close in (("array (", "),"), ("[", "],"), ("(", "),"), ("{", "},")):
@@ -308,6 +355,7 @@ class OneValue(unittest.TestCase):
     def test_the_text_of_a_login_file_is_refused_under_any_name(self):
         for text, name in (("db.example.org:5432:shop:bob:hunter\n", "shop"), ("machine x.example login bob password hunter\n", "machine"),
                            ("machine x.example\n  login bob\n  password hunter\n", "login"), ("bob:$apr1$abcdefgh$xyz\n", "bob"), ("bob:{SHA}abcdefgh\n", "bob"),
+                           ("/var/run/postgresql:5432:shop:bob:hunter\n", "shop"),
                            ("default login bob password hunter\n", "bob")):
             for stdin in (False, True):
                 r = self.ask(text, name, stdin)
