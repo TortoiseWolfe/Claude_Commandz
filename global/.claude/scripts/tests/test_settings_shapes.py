@@ -1083,6 +1083,43 @@ class SeventhReview(Hidden):
                         self.hidden(v, ss.scrub_text('{"%s": "%s", "%s": "abcdef9"}' % (a, pair[a], b), 2, [])[0], a + sep)
         self.assertEqual(ss._mask("field $databases[a.b].c-d"), "<redacted:" + "field $databases[a.b].c-d>")
 
+    def both_ways(self, text):
+        return (("whole", ss.scrub_text(text, 2, [])[0]), ("line by line", self.stream(text.splitlines(True))))
+
+    def test_a_comment_or_a_block_between_name_and_value(self):
+        for shape in ("- name: {K}\n  # from the vault\n  value: {V}\n", "- name: {K}  # main\n  value: {V}\n", "    - name: {K}\n      # a\n      # b\n      value: \"{V}\"\n",
+                      "- name: {K}\n  value: |\n    {V}\n", "- name: {K}\n  value: >-\n    abc\n    {V}\n", "- name: {K}\n  # c\n  value: |\n    {V}\n",
+                      "12:- name: {K}\n13:  value: |\n14:    {V}\n"):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.hidden(v, out, how + " " + shape)
+        v = self.value()
+        text = self.fill("- name: {K}\n  value: |\n    ${{K}}\n  other: {V}\n", v)
+        for how, out in self.both_ways(text):
+            self.assertEqual(out, text, how)
+
+    def test_a_value_in_a_list(self):
+        for shape in ('{"{K}": ["{V}"]}', '{"{K}": ["abc", "{V}"]}', '{\n  "{K}": [\n    "{V}"\n  ]\n}\n', '{\n  "{K}": [\n    "abc",\n    "{V}"\n  ]\n}\n', "{K}: [{V}, x]\n",
+                      "'{K}' => ['{V}'],\n", "'{K}' => array('{V}'),\n", '{"name": "{K}", "value": ["{V}"]}', '{\n  "name": "{K}",\n  "value": [\n    "{V}"\n  ]\n}\n',
+                      '{"Name": "{K}", "Type": "x", "Values": ["{V}"]}', '{"value": ["{V}"], "name": "{K}"}'):
+            v = self.value()
+            for how, out in self.both_ways(self.fill(shape, v)):
+                self.hidden(v, out, how + " " + shape)
+        v = self.value()
+        for shape in ("'{K}' => ['required', 'min:8', 'confirmed'],\n", '{"name": "{K}", "tags": ["a1b2c3d4e5f6"]}', '{"name": "{K}"}, {"name": "color", "value": ["{V}"]}',
+                      '[{"name": "color", "value": ["{V}"]}, {"name": "{K}"}]'):
+            text = self.fill(shape, v)
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text, shape)
+
+    def test_code_beside_a_salt_and_a_raw_pattern(self):
+        for text in ("salt: saltValue, iterations: 100000\n", "encryption_salt: keyPair.salt, iv: keyPair.iv\n", "  salt: Uint8Array, iv: Uint8Array\n",
+                     'KEYS = r"(?:^|_)key|' + 'password|secret_value"\n'):
+            for how, out in self.both_ways(text):
+                self.assertEqual(out, text, how)
+        v = self.value()
+        for text in ("salt: saltValue, iv: " + v, "salt: saltValue, " + v, 'KEYS = r"(?:^|_)key|' + "password|" + v + '"'):
+            self.hidden(v, ss.scrub_text(text, 2, [])[0], text[:12])
+
     def test_many_fields_stay_fast(self):
         k = self.fill("{K}", "")
         for text in ('"name":"%s",' % k * 8000, '"value":"a-7xyz1",' * 8000, '{"name":"%s","value":' % k * 4000, 'name = "%s"\n' % k * 8000, "\u2502 " * 40000,
