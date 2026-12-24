@@ -39,13 +39,13 @@ SHELLS = {"sh", "bash", "zsh", "dash", "ash", "ksh"}
 CARRIES = SHELLS | {"ssh", "docker", "podman", "docker-compose", "kubectl", "su", "sudo", "eval", "xargs", "timeout", "env", "nsenter", "chroot", "wsl", "wsl.exe"}
 # what reads a value and prints nothing of it. Every other program after a | is taken to show what it reads.
 SILENT = {"wc", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "md5sum", "b2sum", "cksum", "sum", "true", ":", "test", "[", "cmp", "mysql", "mariadb", "psql", "redis-cli",
-          "passwd", "chpasswd", "ssh-add", "clip.exe", "wl-copy", "xclip", "xsel", "pbcopy"}
-SILENT_WITH = re.compile(r"^(?:docker|podman)\b.*\slogin\b.*--password-stdin|^gh\s+(?:secret|variable)\s+set\b|^gh\s+auth\s+login\b|^(?:npx\s+)?(?:wrangler|vercel|supabase|flyctl|fly)\b.*\bsecrets?\b.*\b(?:put|set|import)\b"
+          "passwd", "chpasswd", "ssh-add", "seal-copy.sh", "clip.exe", "wl-copy", "xclip", "xsel", "pbcopy"}
+SILENT_WITH = re.compile(r"^(?:python3?\s+(?:-I\s+)?)?(?:\S*/)?otp_code\.py\s+--setup\b|^(?:docker|podman)\b.*\slogin\b.*--password-stdin|^gh\s+(?:secret|variable)\s+set\b|^gh\s+auth\s+login\b|^(?:npx\s+)?(?:wrangler|vercel|supabase|flyctl|fly)\b.*\bsecrets?\b.*\b(?:put|set|import)\b"
                          r"|^(?:pass|vault|op|secret-tool)\s+(?:insert|store|write|item\s+create)\b", re.S)
 SHOWS = {"cat", "head", "tail", "tr", "rev", "base64", "base32", "xxd", "od", "hexdump", "sed", "awk", "gawk", "cut", "tee", "sort", "uniq", "nl", "fold", "less", "more",
          "grep", "egrep", "rg", "jq", "column", "strings", "paste", "xargs", "python3", "python", "node", "perl", "ruby", "php"}
 SECRET_FILE = re.compile(r"^/(?:var/)?run/secrets/[^/]+$|^/etc/secrets/")
-PRINTS = r"(?:print\w*|echo|log|write|puts|say|dump\w*|stdout\.write|var_dump|var_export|print_r|inspect|p)"
+PRINTS = r"(?<![A-Za-z0-9_])(?:[fps]?print\w*|echo|log|write|puts|say|dump\w*|stdout\.write|var_dump|var_export|print_r|inspect|p)"
 ENV_READ = r"(?:os\.environ(?:\.get)?|os\.getenv|getenv|process\.env|\$_ENV|\$_SERVER|\bENV|Deno\.env\.get)"
 ONE_LINER = re.compile(PRINTS + r"\b[\s(]*(?P<between>[^;\n]{0,80}?)" + ENV_READ + r"\s*[\[(.{]?\s*\\?[\"']?(?P<name>[A-Za-z_]\w*)(?P<after>[^;\n]{0,60})")
 ONLY_ASKS = re.compile(r"\b(?:len|bool|count|strlen|isset|empty|hash\w*|sha\d+|md5|type|any|all|defined)\s*\(\s*$|!!\s*$|!\s*$")
@@ -55,15 +55,70 @@ SQL_STRING = re.compile(r"(?is)\bselect\b(?P<cols>.*?)\bfrom\b(?P<rest>.*)")
 SQL_NAMED = re.compile(r"(?:=|\blike|\bin\s*\()\s*\\?[\"'](?P<name>[\w.%:-]{2,80})\\?[\"']", re.I)
 
 
+# a setting about passwords that holds a yes, a number or a date: password_protected_status, enforce_links_password
+ABOUT_ONE = re.compile(r"(?:enabled|disabled|required|status|expir\w*|ttl|timeout|policy|length|_update|_count|all_pass|(?:review|check|test)_?pass)$|[\w-]\.(?:py|sh|js|jsx|ts|tsx|md|html)$|(?:^|[_.-])enforced?(?=[_.-])", re.I)
+DEPENDS = re.compile(r"dependencies\b", re.I)       # .dependencies.jsonwebtoken is a package
+
+
 def _secret(name):
     import secret_scrubber as ss
     name = name.strip("\"'\\{}[]()%,;")
     parts = [p for p in re.split(r"[./:\[\]\"']+", name) if p]
+    if parts and (ABOUT_ONE.search(parts[-1]) or ABOUT_ONE.search(name)):
+        return False
     return bool(name) and (ss.secret_name(name)[0] or bool(parts) and ss.secret_name(parts[-1])[0])
 
 
 def _plain(words):
     return [w for w in words if not w.startswith("-")]
+
+
+# print(json.load(f)["api_key"])   console.log(cfg.apiKey)
+PICKED = re.compile(PRINTS + r"\b\s*\((?P<between>[^;\n]{0,200}?)(?:\[\s*[\"'](?P<a>[\w.-]+)[\"']\s*\]|\.get\(\s*[\"'](?P<b>[\w.-]+)[\"']\s*\)|\.(?P<c>[A-Za-z_]\w*))\s*\)+\s*(?:$|[;\n])")
+ASKS = re.compile(r"\b(?:len|bool|count|strlen|isset|empty|hash\w*|sha\d+|md5|type|any|all|defined|sorted|list|keys)\s*\(")
+
+
+def _picked(code):
+    """The secret setting that a script takes out of a file it has read and prints, or None."""
+    for m in PICKED.finditer(code):
+        name = m.group("a") or m.group("b") or m.group("c")
+        if _secret(name) and not COMMON_WORDS.fullmatch(name) and not ASKS.search(m.group("between")) and not re.search(r"[!=]=\s*[\w.]+$", m.group("between")):
+            return name                 # print(e["A_PASSWORD"] != e["B_PASSWORD"]) says yes or no
+    return None
+
+
+def _name_in(pattern):
+    """The secret setting that a search pattern names, or None."""
+    pattern = re.sub(r"\b(?:secrets|vars)\)?(?:\\\.|\[\.\])", "", pattern)            # secrets\.[A-Z_]+ in a workflow file: names
+    return next((w for w in re.findall(r"[A-Za-z_][\w.-]{2,}", pattern) if not COMMON_WORDS.fullmatch(w) and _secret(w)), None)
+
+
+def _cut_to_the_value(words, plain):
+    """This cut, awk or sed leaves the value of NAME=value without its name. plain: the lines have no file name or line number in front."""
+    head, line = os.path.basename(words[0]), " ".join(words[1:])
+    if head == "cut":
+        d, f = re.search(r"(?:-d|--delimiter[ =])\s*(\S)", line), re.search(r"(?:-f|--fields[ =])\s*([\d,-]+)", line)
+        return bool(d and f and (d.group(1) == "=" or plain and d.group(1) == ":") and not re.match(r"1(?:$|[,-])", f.group(1)))
+    if head in ("awk", "gawk", "mawk"):
+        d = re.search(r"(?:-F|FS=)\s*[\"']?(?:\[[^\]]*)?([=:])", line)
+        return bool(d and (d.group(1) == "=" or plain) and re.search(r"print[^;}]*\$(?:[2-9]|NF)", line) and not re.search(r"print[^;}]*\$[01]\b", line))
+    if head == "sed":
+        return any(_strips_the_name(w) for w in words[1:])
+    return False
+
+
+SED = re.compile(r"\bs(?P<d>[/|#,~@])(?P<old>(?:\\.|(?!(?P=d)).)*)(?P=d)(?P<new>(?:\\.|(?!(?P=d)).)*)(?P=d)", re.S)
+
+
+def _strips_the_name(script):
+    """s/^NAME=//  or  s/.*NAME="\\(.*\\)"/\\1/"""
+    for m in SED.finditer(script):
+        rest = re.search(r"[=:](?P<rest>[^=:]*)$", m.group("old"))
+        if re.fullmatch(r"\^?(?:\[0-9\]|\\d)[*+]\\?\+?:", m.group("old")):
+            continue                    # the line number that grep -n puts in front
+        if rest and (not m.group("new") and re.fullmatch(r"[\s\"'\\)*?s]*", rest.group("rest")) or re.fullmatch(r"\\\d", m.group("new")) and "(" in rest.group("rest")):
+            return True
+    return False
 
 
 def _one_value(words):
@@ -77,7 +132,13 @@ def _one_value(words):
         for m in ONE_LINER.finditer(line):
             if _secret(m.group("name")) and not ONLY_ASKS.search(m.group("between")) and not ONLY_ASKED.search(m.group("after")):
                 return m.group("name")
-        return None
+        code = next((rest[i + 1] for i, w in enumerate(rest[:-1]) if re.fullmatch(r"-[A-Za-z]*[cer]|--eval|--print", w)), "")
+        return _fed([head], code.replace(";", ";\n")) if code else None
+    if head in ("awk", "gawk", "mawk", "sed"):
+        script = next((w for w in _plain(rest) if re.search(r"\W", w)), "")
+        return _name_in(script) if _cut_to_the_value(words, True) else None
+    if head in ("grep", "rg"):          # grep -oP 'password=\\K.*'
+        return next((_name_in(w) for w in rest if re.search(r"\\K|\(\?<=", w) and _name_in(w)), None)
     if head == "occ":
         k = next((i for i, w in enumerate(args) if w in ("config:system:get", "config:app:get", "user:setting")), None)
         return next((a for a in args[k + 1:] if _secret(a)), None) if k is not None else None
@@ -108,6 +169,9 @@ def _one_value(words):
             return "a Kubernetes secret"
         return None
     if head == "aws":
+        while len(rest) > 1 and rest[0].startswith("--"):       # aws --region us-east-1 --profile x ssm ...
+            rest = rest[1:] if "=" in rest[0] or rest[0] in ("--debug", "--no-verify-ssl", "--no-paginate", "--no-sign-request", "--no-cli-pager") else rest[2:]
+        args = _plain(rest)
         if "get-secret-value" in args or re.match(r"get-parameters?(?:-by-path)?$", args[1] if len(args) > 1 else "") and "--with-decryption" in rest:
             return "an AWS secret"
         return next((a for a in args[2:] if _secret(a)), None) if args[:2] == ["configure", "get"] else None
@@ -134,7 +198,7 @@ def _one_value(words):
             return None
         for a in args[:1] if head == "jq" else args:
             last = re.search(r"(?:\.|\[\\?[\"'])(?P<name>[\w-]+)(?:\\?[\"']\])?\??(?:\s*(?://[^|]*|\|\s*(?:tostring|@\w+|\.)))*\s*$", a)
-            if last and _secret(last.group("name")):
+            if last and _secret(last.group("name")) and not DEPENDS.search(a):
                 return last.group("name")
         return None
     if head in ("cat", "head", "tail", "less", "more", "base64", "xxd", "od", "strings", "nl", "tac", "rev"):
@@ -150,6 +214,8 @@ def _sql_value(m):
     cols = re.sub(r"(?is)\b[\w.]+\s+is\s+(?:not\s+)?null\b", "", cols)
     if not cols.strip(" ,;"):
         return None
+    if SQL_NAMED.search(m.group("rest")):
+        cols = re.sub(r"(?i)(?<![\w.])[`\"]?key[`\"]?(?=\s*(?:,|$))", "", cols)         # select key, value ... where key='x': a name, and the value of x
     for w in re.findall(r"\b(?!(?:create|update|set|delete|has|check|verify)_\w+\s*\()[A-Za-z_]\w*", cols):
         if _secret(w):
             return w
@@ -227,21 +293,36 @@ def _arrows(text):
 
 
 INTO_A_BOX = {"docker", "podman", "docker-compose", "podman-compose", "kubectl", "oc"}
-BOX_OPTION = re.compile(r"-[A-Za-z]*[uwencfpvl]|--(?:user|workdir|env|env-file|index|namespace|container|context|file|project-name|project-directory|profile|host|detach-keys|kubeconfig|cluster|name|network|"
-                        r"volume|mount|entrypoint|label|platform|publish|pod-running-timeout|filename)")
+BOX_TAKES = re.compile(r"--(?:user|workdir|env|env-file|index|namespace|container|context|file|project-name|project-directory|profile|host|detach-keys|kubeconfig|cluster|name|network|"
+                       r"volume|mount|entrypoint|label|platform|publish|pod-running-timeout|filename|memory|cpus|hostname|add-host|cap-add|security-opt|restart|tmpfs)")
+BOX_FLAG = re.compile(r"--(?:interactive|tty|detach|privileged|rm|init|no-TTY|no-deps|quiet|read-only|service-ports|build|stdin)|--[\w-]+=.*")
 
 
 def _in_the_box(words):
-    """The command that docker exec [options] NAME COMMAND, docker run, docker compose exec or kubectl exec NAME -- COMMAND runs; [] when it is none of these."""
+    """The command that docker exec [options] NAME COMMAND, docker run, docker compose exec or kubectl exec NAME -- COMMAND runs; [] when it is none of these, or has an option nobody here knows."""
     k = next((i for i, w in enumerate(words) if i and w in ("exec", "run")), 0)
     if not k:
         return []
-    if "--" in words[k:]:
-        return words[words.index("--", k) + 1:]
-    i = k + 1
-    while i < len(words) and words[i].startswith("-"):
-        i += 2 if BOX_OPTION.fullmatch(words[i]) else 1
-    return words[i + 1:]
+
+    def past(i):                        # the first word after the options
+        while i < len(words) and words[i].startswith("-") and words[i] != "--":
+            short = re.fullmatch(r"-[itdTPq]*(?:(?P<takes>[uwencfpvlhma])(?P<rest>.*))?", words[i])
+            if BOX_TAKES.fullmatch(words[i]) or short and short.group("takes") and not short.group("rest"):
+                i += 2
+            elif BOX_FLAG.fullmatch(words[i]) or short and words[i] != "-":
+                i += 1
+            else:
+                return len(words)
+        return i
+
+    i = past(k + 1)
+    if words[i:i + 1] == ["--"]:
+        i += 1
+    i += 1
+    if os.path.basename(words[0]) in ("kubectl", "oc"):
+        i = past(i)
+        i += words[i:i + 1] == ["--"]
+    return words[i:]
 
 
 def _silent(words, depth=0):
@@ -264,6 +345,8 @@ def _silent(words, depth=0):
             return not re.search(r"[;&|`$<>\n]", words[0]) and _silent(_words(words[0]), depth + 1)
         return _silent(words, depth + 1)
     if head in SHELLS:
+        if len(words) > 1 and os.path.basename(words[1]) == "seal-copy.sh":
+            return True                 # it seals or compares what it reads, and says match or differ
         i = next((i for i, w in enumerate(words[1:], 1) if re.fullmatch(r"-[a-z]*c", w)), 0)
         if not i or i + 1 >= len(words) or re.search(r"[;&|`$<>\n]", words[i + 1]):
             return False
@@ -284,24 +367,35 @@ TO_FILE = re.compile(r"(?<![0-9<=-])1?>{1,2}(?P<how>[|&]?)[ \t]*(?P<to>[^\s;|&<>
 SCREEN = re.compile(r"/dev/(?:std(?:out|err)|tty\w*|console|fd/.*|pts/.*)|/proc/.*")
 
 
-def _to_a_file(text):
-    """The last > of the command sends its output to a file: not to the screen under another name, not into >( another program )."""
+def _to_a_file(text, given=None):
+    """The last > of the command sends its output to a file: not to the screen under another name, not into >( another program ), not to a name nobody here can read."""
     goes = False
     for m in TO_FILE.finditer(_arrows(text)):
-        to = m.group("to").strip("\"'")
-        goes = bool(to) and m.group("how") != "&" and not to.startswith("(") and not SCREEN.fullmatch(os.path.normpath(re.sub(r"^/+", "/", to)))
+        to = re.sub(r"[\"'\\]", "", _filled(m.group("to"), given or {}))
+        last = to.rstrip("/})]").rsplit("/", 1)[-1]
+        unread = re.search(r"[$`\x01*?\[{]", to) and (re.search(r"[$`\x01*?\[{]", last) or re.fullmatch(r"std(?:out|err)|tty\w*|console|\d+", last))      # $DIR/pw.txt is a file, $OUT may be /dev/stdout
+        goes = bool(to) and m.group("how") != "&" and not to.startswith("(") and not unread and not SCREEN.fullmatch(os.path.normpath(re.sub(r"^/+", "/", to)))
     return goes
 
 
-def _shown_to_the_screen(segs, k):
+def _given_by(segs):
+    """The variables that these commands give a plain value."""
+    given = {}
+    for seg in segs:
+        _set_here(seg, given)
+    return given
+
+
+def _shown_to_the_screen(segs, k, given=None):
     """What command k prints reaches the screen: no > file, and every program after it in the pipe shows what it reads."""
+    given = _given_by(segs[:k]) if given is None else given
     while True:
-        if _to_a_file(re.sub(r"\s?2>(?:&1|[ \t]*/dev/null)", " ", segs[k].text)):
+        if _to_a_file(re.sub(r"\s?2>(?:&1|[ \t]*/dev/null)", " ", segs[k].text), given):
             return False
         if k + 1 >= len(segs) or segs[k + 1].sep not in ("|", "|&"):
             return True
         k += 1
-        if _silent(_words(segs[k].text)):
+        if _silent(_words(_filled(segs[k].text, given))):
             return False
 
 
@@ -354,6 +448,9 @@ def _fed(words, body):
         for m in re.finditer(r"(?m)^\s*(?:const |let |var |my )?\$?(?P<var>\w+)\s*=\s*" + ENV_READ + r"\s*[\[(.{]?\s*[\"']?(?P<name>[A-Za-z_]\w*)[\"']?\s*[\])}]?;?\s*$", body):
             if _secret(m.group("name")) and re.search(PRINTS + r"\b[\s(]*(?:[^;\n]*[\s,{+])?\$?" + m.group("var") + r"\s*[,)};\n]", body[m.end():] + "\n"):
                 return m.group("name")
+        hit = _picked(body)
+        if hit:
+            return hit
     if heads & {"mysql", "mariadb", "psql", "sqlite3"}:
         for m in re.finditer(r"(?is)\bselect\b(?P<cols>[^;]*?)\bfrom\b(?P<rest>[^;]*)", body):
             hit = _sql_value(m)
@@ -371,6 +468,50 @@ def _runs_its_input(words):
     return os.path.basename(words[0]) == "ssh" and len(_plain(words[1:])) <= 1
 
 
+WEB = {"curl", "wget", "http", "https", "xh"}
+SIGNS_IN = re.compile(r"(?<!\S)(?:-H|--header|-u|--user|--oauth2-bearer|--token|--password|--cert|--key|--cookie|--with-token)[ =]?(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\S+)")
+# text=...  "body": "...   up to here with no other field in between
+MESSAGE = re.compile(r"(?i)(?<![\w-])(?:text|body|message|content|comment|title|description|subject|note|caption|html|markdown|value1)\\?[\"']?\s*[=:](?:(?![\w-]+\\?[\"']?\s*[=:]|&).)*$", re.S)
+WRAPS = {"env", "sudo", "timeout", "nohup", "nice", "time", "command", "stdbuf", "setsid", "ionice", "exec"}
+
+
+def _program(words):
+    """The words from the program that sends on: past env X=y, sudo -u bob, timeout 5, and bash or python3 in front of a script of ours."""
+    known = SENDERS | {"git"}
+    if words and (os.path.basename(words[0]) in WRAPS or words[0].startswith("-")):
+        k = next((i for i, w in enumerate(words) if i and os.path.basename(w) in known), 0)
+        words = words[k:]
+    if len(words) > 1 and os.path.basename(words[0]) in SHELLS | {"python3", "python"} and os.path.basename(words[1]) in SENDERS:
+        words = words[1:]
+    return words
+
+
+def _git_call(words):
+    """(commit, tag, ..., the folder git -C names or None)"""
+    i, folder = 1, None
+    while i < len(words) and words[i].startswith("-"):
+        folder = words[i + 1] if words[i] == "-C" and i + 1 < len(words) else folder
+        i += 2 if words[i] in ("-c", "-C", "--git-dir", "--work-tree", "--namespace") else 1
+    return (words[i] if i < len(words) else ""), folder
+
+
+def _sends(words):
+    head = os.path.basename(words[0]) if words else ""
+    return head in SENDERS or head == "git" and _git_call(words)[0] in ("commit", "tag", "notes")
+
+
+def _told(seg, words):
+    """What this command tells other people, as the shell reads it: without what stands in single quotes and without the sign-in. '' when it sends nothing."""
+    words = _program(words)
+    if not _sends(words) or SILENT_WITH.search(" ".join([os.path.basename(words[0])] + words[1:])):
+        return ""
+    if os.path.basename(words[0]) == "tmux" and not any(w in ("send-keys", "send", "display-message", "display", "set-buffer") for w in words[1:4]):
+        return ""
+    text = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'", lambda m: " " if m.group(0)[0] == "'" else m.group(0),
+                  SIGNS_IN.sub(" ", re.sub(r"(?<!\S)-b(?=[ =\"'])", "--cookie", seg.text) if os.path.basename(words[0]) in WEB else seg.text), flags=re.S)
+    return re.sub(r"\\[$`]", "  ", text + ("\n" + seg.body if seg.body else ""))
+
+
 def fetched(command, depth=0, tainted=None, held=None, own=None):
     """The name of the one secret setting this command would print bare, or None."""
     import settings_names as sn
@@ -380,7 +521,7 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
     held, own = [] if held is None else held, set() if own is None else own
     command, subs = _substitutions(_literal_bodies(command, held))
     segs, _ = sn._parse(command)
-    inner = {}
+    inner, holds, given_here = {}, {}, {}               # holds: a file that this command line writes a value to
 
     def of(n):
         if n not in inner:
@@ -392,6 +533,7 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
 
     for k, seg in enumerate(segs):
         marks = [int(n) for n in re.findall("\x01(\\d+)\x01", seg.whole)]
+        _set_here(seg, given_here, back(seg.text))
         given = GIVEN.match(seg.text)
         if given and not re.search(r"\s\S", re.sub(r"\"[^\"]*\"|'[^']*'|\x01\d+\x01", "", given.group("val"))):
             secret = next((of(n) for n in marks if of(n)), None) or next((tainted[v.group("a") or v.group("b")] for v in VAR.finditer(given.group("val")) if (v.group("a") or v.group("b")) in tainted), None)
@@ -405,6 +547,24 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
         if not words:
             continue
         head = os.path.basename(words[0])
+        told = _told(seg, words)
+        web = told and os.path.basename(_program(words)[0]) in WEB
+        if told and holds:              # echo "$API_KEY" > a.md; gh issue comment 1 -F a.md
+            hit = next((holds[n] for n in holds if re.search(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])", _filled(seg.text, given_here))), None)
+            if hit:
+                return hit
+        for v in VAR.finditer(told):
+            name = v.group("a") or v.group("b")
+            if (v.group("op") or "")[:2] == ":+" or (v.group("op") or "")[:1] == "+" or web and not MESSAGE.search(told[max(0, v.start() - 400):v.start()]):
+                continue
+            if name in tainted or name not in own and name not in ("PWD", "OLDPWD") and _secret(name):
+                return tainted.get(name, name)
+        for m in re.finditer("\x01(\\d+)\x01", told):
+            if of(int(m.group(1))) and not (web and not MESSAGE.search(told[max(0, m.start() - 400):m.start()])):
+                return of(int(m.group(1)))
+        pair = re.search(r"\bread\s+(?:-\w+\s+)*(?P<key>keys?|names?)\s+\w+", seg.text)
+        if pair:                        # while read -r key value: the first of the two is the name
+            own.add(pair.group("key"))
         named = words[1:2] if head == "for" and "in" in words[2:3] else [w for w in words[1:] if re.fullmatch(r"\w+", w)] if head == "read" and "<<<" in seg.text else []
         for name in named:
             if COMMON_WORDS.fullmatch(name) and _harmless(seg.text, subs, own):
@@ -414,44 +574,73 @@ def fetched(command, depth=0, tainted=None, held=None, own=None):
             while os.path.basename(words[0]) in ("cat", "tee") and runs + 1 < len(segs) and segs[runs + 1].sep in ("|", "|&") and not re.search(r"(?<![0-9<])>", _arrows(segs[runs].text)):
                 runs += 1
                 words = _words(segs[runs].text) or words
-            if _shown_to_the_screen(segs, runs):
+            if _shown_to_the_screen(segs, runs, given_here):
                 script = back(re.sub("\x02(\\d+)\x02\n?", lambda m: held[int(m.group(1))], seg.body))
                 hit = fetched(script, depth + 1, dict(tainted), None, set(own)) if _runs_its_input(words) else _fed(words, script)
                 if hit:
                     return hit
             words = _words(seg.text)
-        if not _shown_to_the_screen(segs, k):
+        shown = _shown_to_the_screen(segs, k, given_here)
+        if not shown and not _to_a_file(seg.text, given_here):
             continue
-        if head in ("echo", "printf", "cat", "print") or re.search(r"<<<", seg.text):
-            said = re.sub(r"(?<!\\)'[^']*'", "", seg.text) if not re.search(r"\"[^\"]*'[^\"]*\"", seg.text) else seg.text
-            if head != "cat" and "<<<" not in seg.text or head in SHOWS and "<<<" in seg.text or seg.body:
-                for v in VAR.finditer(said + ("\n" + seg.body if head == "cat" else "")):
-                    name, op = v.group("a") or v.group("b"), v.group("op") or ""
-                    if op[:2] == ":+" or op[:1] == "+" or v.group(0).startswith("${#"):
-                        continue
-                    if name in tainted or name not in own and name not in ("PWD", "OLDPWD") and _secret(name):
-                        return tainted.get(name, name)
-                hit = next((of(n) for n in marks if of(n)), None)
-                if hit:
-                    return hit
-        hit = _one_value(words)
-        if hit:
-            return hit
-        for more in _inside(words):
-            hit = fetched(back(more), depth + 1, dict(tainted), held, set(own)) if isinstance(more, str) else _one_value(more)
+        if shown and head in PRINTS_FILES and holds:
+            hit = next((holds[os.path.basename(w)] for w in [_filled(x, given_here) for x in _operands(words)] + re.findall(r"<\s*([^\s<>|;&()]+)", seg.text) if os.path.basename(w) in holds), None)
             if hit:
                 return hit
+        hit = _shows(seg, words, head, segs[k + 1:], tainted, own, marks, of, back, depth, held)
+        if hit and shown:
+            return hit
+        if hit:                         # echo "$DB_PASSWORD" > pw.txt: fine until pw.txt is printed
+            for m in TO_FILE.finditer(_arrows(seg.text)):
+                holds[os.path.basename(_filled(m.group("to"), given_here).strip("\"'"))] = hit
+    return None
+
+
+def _shows(seg, words, head, after, tainted, own, marks, of, back, depth, held):
+    """The secret setting whose bare value this one command prints, or None."""
+    if head in ("grep", "egrep", "rg"):
+        told = [w for w in words[1:] if not w.startswith("-")]
+        name = _name_in(told[0]) if told else None
+        plain = not any(re.fullmatch(r"-[A-Za-z]*[nrRH][A-Za-z]*|--(?:line-number|recursive|with-filename)", w) for w in words[1:]) and len(told) < 3 and head != "rg"
+        for nxt in after if name else ():
+            if nxt.sep not in ("|", "|&"):
+                break
+            if _words(nxt.text) and _cut_to_the_value(_words(nxt.text), plain):
+                return name
+    if head in ("echo", "printf", "cat", "tee", "print") or re.search(r"<<<", seg.text):
+        said = re.sub(r"(?<!\\)'[^']*'", "", seg.text) if not re.search(r"\"[^\"]*'[^\"]*\"", seg.text) else seg.text
+        if head not in ("cat", "tee") and "<<<" not in seg.text or head in SHOWS and "<<<" in seg.text or seg.body:
+            for v in VAR.finditer(re.sub(r"\\[$`]", "  ", said + ("\n" + seg.body if head in ("cat", "tee") else ""))):
+                name, op = v.group("a") or v.group("b"), v.group("op") or ""
+                if op[:2] == ":+" or op[:1] == "+" or v.group(0).startswith("${#"):
+                    continue
+                if name in tainted or name not in own and name not in ("PWD", "OLDPWD") and _secret(name):
+                    return tainted.get(name, name)
+            hit = next((of(n) for n in marks if of(n)), None)
+            if hit:
+                return hit
+    hit = _one_value(words)
+    if hit:
+        return hit
+    for more in _inside(words):
+        hit = fetched(back(more), depth + 1, dict(tainted), held, set(own)) if isinstance(more, str) else _one_value(more)
+        if hit:
+            return hit
     return None
 
 
 # ---------------------------------------------------------------- rule D
 
-OUT_TOOLS = {"SendMessage", "SendToProject", "SendToProjectContext", "Agent", "Task", "Workflow", "RemoteTrigger", "CronCreate", "ScheduleWakeup", "PushNotification",
-             "TaskCreate", "TaskUpdate", "AskUserQuestion", "ExitPlanMode", "ReportFindings", "WebFetch", "WebSearch", "Skill"}
+# tools whose input reaches nobody: they read, or they steer this session. Every other tool, a new one included, is taken to send what it is given.
+STAYS_HERE = {"Read", "Grep", "Glob", "LS", "LSP", "ToolSearch", "TaskStop", "TaskGet", "TaskList", "TaskOutput", "BashOutput", "KillShell", "KillBash", "EnterPlanMode", "EnterWorktree",
+              "ExitWorktree", "ListAgents", "NotebookRead", "ListMcpResourcesTool", "ReadMcpResourceTool", "McpTaskCheck", "CronList", "CronDelete"}
+COMMANDS = {"Bash", "Monitor"}
+SENDS_FILES = re.compile(r"(?i)send\w*file|artifact|saveplugin|upload|attach")
+WRITES = re.compile(r"(?:^|_)(?:create|update|add|post|send|write|edit|set|put|insert|upload|comment|reply|draft|append|save|publish|submit)(?:_|$)", re.I)
 ONLY_READS = re.compile(r"(?:^|_)(?:get|list|search|read|fetch|find|query|view|show|download|authenticate|complete)(?:_|$)", re.I)
 SENDERS = {"gh", "curl", "wget", "http", "https", "xh", "lane.sh", "lane_send.sh", "lane_note.py", "deck_write.py", "deck_write.sh", "deck_board.py", "talk_post.py", "gmail_api.py",
            "alert_issues.py", "tmux", "mail", "sendmail", "ntfy"}
-BODY_FILE = re.compile(r"^(?P<opt>--(?:body-file|file|notes-file|input|data|data-binary|data-raw|data-urlencode|json|message-file|text-file|post-file|upload-file)(?![\w-])=?|-[FdT])(?P<rest>.*)$", re.S)
+BODY_FILE = re.compile(r"^(?P<opt>--(?:body-file|field|file|notes-file|input|data|data-binary|data-raw|data-urlencode|json|message-file|text-file|post-file|upload-file)(?![\w-])=?|-[FdT])(?P<rest>.*)$", re.S)
 OWN_FILE = {"gh", "git", "deck_write.py", "talk_post.py", "gmail_api.py", "lane_note.py"}          # their -F FILE names a file; curl's -F and -d take @FILE
 PRINTS_FILES = {"cat", "head", "tail", "sed", "grep", "egrep", "awk", "jq", "tac", "nl", "sort", "tr", "cut", "envsubst"}
 
@@ -483,15 +672,30 @@ def _sent_file(name, folders, segs=()):
     given, made, more, changed = _files_before(segs)
     path = _filled(name, given)
     short = os.path.basename(os.path.normpath(path))
+    paths, lost = sn._places(path, folders)
     if path in made:
-        return ""
+        k, body = made[path]
+        if lost and not path.startswith(("/", "~")) and any(os.path.basename((_words(s.text) or [""])[0]) in ("cd", "pushd", "popd") for s in segs[k + 1:]):
+            raise CannotRead(short[:80])                    # cat > a.md; cd "$X"; gh -F a.md is another a.md
+        old = [_read(p, None) for p in paths if os.path.isfile(p)]             # false && cat > a.md <<EOF leaves the old one
+        return "\n".join([x for x in old if "\0" not in x[:4096]] + list(_text_in(body, segs[:k], [folders] * (k + 1))))
     if changed(path) or "$" in os.path.expandvars(path):
         raise CannotRead(short[:80])
-    paths, lost = sn._places(path, folders)
     there = [p for p in paths if os.path.isfile(p)]
     if lost or not there and path not in more:
         raise CannotRead(short[:80])
     return "\n".join(t for t in (_read(p, None) for p in there) if "\0" not in t[:4096])          # a picture or an archive has no lines to judge
+
+
+def _text_in(text, segs, places):
+    """What the shell puts into text for its variables and its $( ... ): the values that the commands before it give, and the files that a cat in there prints."""
+    text = re.sub(r"\\[$`]", "  ", text)
+    for j, value in _given_before(text, segs):
+        yield value
+        for sub in _substitutions(value)[1]:
+            yield from _files_shown(sub, places[j], segs[:j])
+    for sub in _substitutions(text)[1]:
+        yield from _files_shown(sub, places[len(segs)], segs)
 
 
 def _heredoc_targets(seg, given):
@@ -513,15 +717,19 @@ def _heredoc_targets(seg, given):
 def _files_before(segs):
     """What the commands before a send do to files: (the variables they set, the files whose whole text stands in the command itself, the files it is added to,
     a test for any other file they may change)."""
-    given, made, more, writers = {}, set(), set(), []
-    for seg in segs:
+    given, made, more, writers = {}, {}, set(), []
+    for k, seg in enumerate(segs):
         _set_here(seg, given)
         targets = _heredoc_targets(seg, given)
-        for name in [n for n in made | more if n not in dict(targets) and _changed_before(n, [(seg, given)])]:
-            made.discard(name)
+        for name in [n for n in set(made) | more if n not in dict(targets) and _changed_before(n, [(seg, given)])]:
+            made.pop(name, None)
             more.discard(name)
         for name, adds in targets:
-            (more if adds and name not in made else made).add(name)
+            body = "" if QUOTED_HEREDOC.search(seg.text) else seg.body
+            if not adds or name in made:
+                made[name] = (k, body if not adds else made[name][1] + "\n" + body)
+            else:
+                more.add(name)
         if not targets:
             writers.append((seg, dict(given)))
     return given, made, more, lambda name: _changed_before(name, writers)
@@ -550,11 +758,13 @@ def _changed_before(name, before):
     return False
 
 
-def _set_here(seg, given):
+def _set_here(seg, given, text=None):
     """NAME=/a/plain/path in this command goes into given; a value that cannot be read takes the name out."""
-    m = GIVEN.match(seg.text)
+    m = GIVEN.match(seg.text if text is None else text)
     if m:
         v = _filled(m.group("val").strip().strip("\"'"), given)
+        if re.fullmatch(r"\$\(\s*mktemp\b[^;|&()`]*\)|`\s*mktemp\b[^;|&()`]*`", v):
+            v = "/tmp/mktemp-of-" + m.group("name")
         given[m.group("name")] = v if not re.search(r"[`\s\x01]|\$\(", v) else "$" + m.group("name")
     else:
         m = re.match(r"\s*(?:for|read)\s+(?:-\w+\s+)*(?P<names>\w+)", seg.text)
@@ -579,11 +789,13 @@ def _operands(words):
             out += words[i + 2:i + 3] if w in ("--slurpfile", "--rawfile") else []
             i += 2
         elif w.startswith("-") and len(w) > 1:
-            if w[1] != "-" and w[-1] in takes:
-                script = script or w[-1] in "ef" and head in ("sed", "awk", "jq")
-                i += 1
-            elif w[1] != "-" and w[1] in takes or w.startswith(("--expression", "--file")):
+            at = next((n for n, c in enumerate(w) if n and c in takes), 0) if w[1] != "-" else 0      # the first letter that takes a value: the rest of the word is that value
+            if at:
+                script = script or w[at] in "ef" and head in ("sed", "awk", "jq")
+                i += at == len(w) - 1
+            elif w.startswith(("--expression", "--file")):
                 script = True
+                i += "=" not in w
         elif w != "-":
             out.append(w)
         i += 1
@@ -702,19 +914,72 @@ def _random_word(w):
     return bool(plain and len(w) >= 8 and SIGNS.search(w[1:]) and re.search(r"\d", w) and re.search(r"[A-Za-z]", w) and not re.search(r"\w=\w", w))
 
 
+def _given_before(text, before, seen=()):
+    """[(k, value)] for every variable in text that one of the commands before it gave a value: BODY=$(cat notes.md)"""
+    for v in VAR.finditer(text):
+        name = v.group("a") or v.group("b")
+        if name in seen:
+            continue
+        for k in range(len(before) - 1, -1, -1):
+            m = GIVEN.match(before[k].text)
+            if m and m.group("name") == name:
+                yield k, m.group("val")
+                yield from _given_before(m.group("val"), before[:k], tuple(seen) + (name,))
+                break
+
+
+CLOSES = re.compile(r"^\s*(?:[})]|(?:done|fi|esac)\b)|\)\s*$")
+OPENS = re.compile(r"^\s*(?:[{(]|(?:for|while|until|if|case)\b)")
+
+
+def _ungrouped(text):
+    """One command of ( ...; ... ) without the bracket that opens or closes the group."""
+    text = re.sub(r"^\s*\((?!\()\s*", "", text)
+    plain = QUOTED.sub("", text)
+    return re.sub(r"\)\s*$", "", text) if plain.count(")") > plain.count("(") else text
+
+
+def _feeding(segs, k):
+    """The commands whose output goes into command k, those in { ...; } and ( ... ) and in a loop included."""
+    while k and segs[k].sep in ("|", "|&"):
+        k -= 1
+        yield k
+        if CLOSES.search(segs[k].text) and not OPENS.search(segs[k].text):
+            while k:
+                k -= 1
+                yield k
+                if OPENS.search(segs[k].text):
+                    break
+
+
+def _gh_files(words):
+    """The files that gh gist create and gh release upload send."""
+    if os.path.basename(words[0]) != "gh" or words[1:3] not in (["gist", "create"], ["gist", "add"], ["gist", "edit"], ["release", "create"], ["release", "upload"]):
+        return []
+    out, i = [], 3
+    while i < len(words):
+        if words[i].startswith("-"):
+            i += 1 if "=" in words[i] or re.fullmatch(r"-[pwd]|--(?:public|web|draft|prerelease|clobber|generate-notes|latest|verify-tag|notes-from-tag)", words[i]) and not (words[1] == "gist" and words[i] == "-d") else 2
+            continue
+        if not re.match(r"\d?[<>]", words[i]):
+            out.append(words[i].split("#")[0])
+        i += 1
+    return out if words[1:3] == ["gist", "create"] else out[1:]
+
+
 def _bash_texts(command, cwd):
     """(what it is, text) for everything this command writes to a file or sends."""
     import settings_names as sn
     segs, sure = sn._parse(command)
     places = sn._folders(segs, cwd)
     for k, seg in enumerate(segs):
-        words = _words(seg.text)
+        words = _words(_ungrouped(seg.text))
         if not words:
             continue
-        head = os.path.basename(words[0])
-        if head in SHELLS | {"python3", "python"} and len(words) > 1 and os.path.basename(words[1]) in SENDERS:
-            words, head = words[1:], os.path.basename(words[1])
-        sends = head in SENDERS or head == "git" and any(w in ("commit", "tag", "notes") for w in words[1:4])
+        words = _program(words)
+        head, sends, here = os.path.basename(words[0]), _sends(words), places[k]
+        if head == "git" and _git_call(words)[1]:
+            here = tuple(os.path.join(p, os.path.expanduser(_git_call(words)[1])) for p in here)
         if seg.body:
             yield "the text it writes", seg.body
         if not sends:
@@ -722,17 +987,31 @@ def _bash_texts(command, cwd):
                 yield "the text it writes", " ".join(words[1:])
             continue
         yield "what it sends", "\n".join(words[1:])
+        if SILENT_WITH.search(" ".join([head] + words[1:])):
+            continue                    # gh secret set X < .env hands the values over without showing them
         bare, inside = _substitutions(seg.text)
+        read_here = seg.text + ("\n" + seg.body if seg.body and not QUOTED_HEREDOC.search(seg.text) else "")
+        if read_here != seg.text:
+            inside = inside + _substitutions(seg.body)[1]
+        for j, value in _given_before(read_here, segs[:k]):
+            yield "what it sends", value
+            for sub in _substitutions(value)[1]:
+                for text in _files_shown(sub, places[j], segs[:j]):
+                    yield "a file it sends", text
+        for name in _gh_files(words):
+            yield "the file it sends (%s)" % os.path.basename(name), _sent_file(name, here, segs[:k])
         for sub in inside:
             for text in _files_shown(sub, places[k - 1] if k else (cwd or os.getcwd(),), segs[:k]):
                 yield "a file it sends", text
         for m in re.finditer(r"(?<!<)<(?![<(&])\s*(?P<f>[^\s<>|;&()]+)", _arrows(bare).replace("\x01", " ")):
             if QUOTED.sub("", bare).count("<"):
                 yield "a file it sends", _sent_file(m.group("f").strip("\"'"), places[k], segs[:k])
-        j = k
-        while segs[j].sep in ("|", "|&") and j:
-            j -= 1
-            for text in _files_shown(segs[j].text, places[j], segs[:j]):
+        for j in _feeding(segs, k):
+            made = _ungrouped(segs[j].text)
+            fed = _words(made)
+            if fed and os.path.basename(fed[0]) in ("echo", "printf"):
+                yield "what it sends", "\n".join(fed[1:])
+            for text in _files_shown(made, places[j], segs[:j]):
                 yield "a file it sends", text
         for i, w in enumerate(words[1:], 1):
             m = BODY_FILE.match(w)
@@ -745,7 +1024,7 @@ def _bash_texts(command, cwd):
             elif not (head in OWN_FILE and opt not in ("-d", "-T", "--json", "--data") and not (opt == "-F" and words[1:2] == ["api"]) or opt in ("--post-file", "--upload-file") or head == "curl" and opt == "-T"):
                 name = ""
             if name and name != "-" and "\n" not in name and len(name) < 1000 and not name.startswith("\x01") and not re.match(r"/dev/(?:stdin|fd/|null)|<\(", name):
-                yield "the file it sends (%s)" % os.path.basename(name), _sent_file(name, places[k], segs[:k])
+                yield "the file it sends (%s)" % os.path.basename(name), _sent_file(name, here, segs[:k])
     if not sure:
         yield "what it sends", command if re.search(r"\b(?:gh|curl|git\s+commit)\b", command) else ""
 
@@ -759,12 +1038,14 @@ def outgoing(tool, ti, cwd):
     elif tool in ("Edit", "MultiEdit"):
         for e in ti.get("edits") if isinstance(ti.get("edits"), list) else [ti]:
             yield "this edit", str(e.get("new_string") or ""), str(e.get("old_string") or "")
-    elif tool == "Bash":
+    elif tool in COMMANDS:
         for what, text in _bash_texts(str(ti.get("command") or ""), cwd):
             yield what, text, ""
-    elif tool in OUT_TOOLS or tool.startswith("mcp__") and not ONLY_READS.search(tool.split("__")[-1]):
+    elif tool not in STAYS_HERE and not (tool.startswith("mcp__") and ONLY_READS.search(tool.split("__")[-1]) and not WRITES.search(tool.split("__")[-1])):
         for text in _strings(ti):
             yield "this message", text, ""
+            if SENDS_FILES.search(tool) and "\n" not in text and len(text) < 1000:
+                yield "the file it sends (%s)" % os.path.basename(text), _read(text, cwd).split("\0")[0], ""
 
 
 OFF_FILE = "shell-scrub-off"
@@ -784,12 +1065,16 @@ def _only_a_text(segs, k):
     words = _words(segs[k].text)
     if _head(words) not in SENDERS | {"cat", "tee", "git"}:
         return False
-    files = [os.path.basename(f) for f, _ in _heredoc_targets(segs[k], {})]
+    targets, arrows = [f for f, _ in _heredoc_targets(segs[k], {})], _arrows(re.sub(r"\s?2>(?:&1|[ \t]*/dev/null)", " ", segs[k].text))
+    if re.search(r">\s*\(", arrows) or any(re.search(r"[$`*?\[{]", f) for f in targets) or not targets and (re.search(r">(?!&)", arrows) or _head(words) == "tee"):
+        return False                    # into another program, or to a file nobody here can name
     piped = True
     for seg in segs[k + 1:]:
         piped = piped and seg.sep in ("|", "|&")
         head = _head(_words(seg.text))
-        if piped and head not in ONLY_LOOKS | SENDERS or any(f in seg.whole for f in files) and head not in LOOKS | SENDERS:
+        if piped and head not in ONLY_LOOKS | SENDERS or targets and head not in LOOKS | SENDERS | {"cd"} and not GIVEN.match(seg.text) or re.search(r">\s*\(", _arrows(seg.text)):
+            return False
+        if head == "find" and re.search(r"-(?:exec|ok|fprint)", seg.text) or head == "git" and re.search(r"\salias\.|\score\.|\sbisect\b|--exec", seg.text):
             return False
     return True
 
@@ -800,7 +1085,7 @@ def switches_off(tool, ti, depth=0):
         path = str(ti.get("file_path") or ti.get("notebook_path") or "")
         return os.path.basename(os.path.normpath(path)) == OFF_FILE or os.path.basename(os.path.realpath(os.path.expanduser(path))) == OFF_FILE
     command = str(ti.get("command") or "")
-    if tool != "Bash" or OFF_FILE not in command:
+    if tool not in COMMANDS or OFF_FILE not in command:
         return False
     import settings_names as sn
     segs, sure = sn._parse(command)
@@ -834,10 +1119,10 @@ def judge(payload):
     if switches_off(tool, ti):
         return ("value-stop-guard: rule F, this would switch off the filter that keeps passwords out of a lane's output (%s). Only a person does that, in a "
                 "terminal. If the filter stands in the way, write BLOCKED with what it broke." % OFF_FILE)
-    if tool == "Bash" and isinstance(ti.get("command"), str):
+    if tool in COMMANDS and isinstance(ti.get("command"), str):
         name = fetched(ti["command"])
         if name:
-            return ("value-stop-guard: rule C, this command would print the bare value of a secret setting (%s), and nothing could mask it. Names are fine, "
+            return ("value-stop-guard: rule C, this command would print or send the bare value of a secret setting (%s), and nothing could mask it. Names are fine, "
                     "values are not. To use it, hand it to the program that needs it: X=$(...) and no echo of X. To see that it is set: test -n \"$X\"." % name)
     for what, text, before in outgoing(tool, ti, cwd):
         hits = found(text, before)

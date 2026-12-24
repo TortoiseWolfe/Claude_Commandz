@@ -146,6 +146,38 @@ for list in client-repos.txt client-senders.tsv; do
   mv "$TMP/$list.aside" "$HOME_T/repos/hub/$list"
 done
 
+# 3b. A client folder that cannot be looked into (here a link that points at itself) refuses each of them; one that is not on this disk does not.
+cp "$HOME_T/repos/hub/client-repos.txt" "$TMP/client-repos.aside"
+printf '%s\n' "$TMP/not-on-this-disk" >>"$HOME_T/repos/hub/client-repos.txt"
+lane "$NO_AI_EMPTY" --dry-run --engine codex gone-codex "$OWN" sonnet "$PROMPT"
+assert_exit 0 "$LAST_RC" 'codex still starts on our own folder when a client folder is not on this disk'
+ln -s "$TMP/around" "$TMP/around"
+printf '%s\n' "$TMP/around" >>"$HOME_T/repos/hub/client-repos.txt"
+for eng in codex copilot agy opencode local; do
+  lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "around-$eng" "$OWN" sonnet "$PROMPT"
+  assert_exit 1 "$LAST_RC" "$eng is refused when a client folder cannot be looked into"
+  assert_contains "$LAST_OUT" 'cannot look into the client folder' "$eng: the refusal says which folder cannot be looked into"
+done
+cp "$TMP/client-repos.aside" "$HOME_T/repos/hub/client-repos.txt"
+
+# 3c. A client folder that is a part of a larger repository is found in each checkout of it, from below as well; the rest of such a checkout is ours.
+BIG="$HOME_T/repos/big"; mkdir -p "$BIG/theirs/deep" "$BIG/ours"
+touch "$BIG/theirs/deep/f" "$BIG/ours/f"
+git -C "$BIG" init -q && git -C "$BIG" add -A && git -C "$BIG" -c user.name=t -c user.email=t@example.com commit -qm x
+git -C "$BIG" worktree add -q "$HOME_T/repos/.worktrees/big--x" -b x
+mkdir -p "$HOME_T/repos/broken/sub"; printf 'gitdir: %s\n' "$TMP/no-such-repo" >"$HOME_T/repos/broken/.git"
+printf '%s\n' "$BIG/theirs" >>"$HOME_T/repos/hub/client-repos.txt"
+n=0
+for folder in "$HOME_T/repos/.worktrees/big--x/theirs/deep" "$HOME_T/repos/.worktrees/big--x/theirs" "$HOME_T/repos/.worktrees/big--x" "$BIG/theirs/deep" "$HOME_T/repos/broken/sub"; do
+  n=$((n + 1))
+  lane "$NO_AI_EMPTY" --dry-run --allow-client --engine codex "part-$n" "$folder" sonnet "$PROMPT"
+  assert_exit 1 "$LAST_RC" "codex is refused on ${folder#"$HOME_T"/repos/}"
+  assert_contains "$LAST_OUT" 'its output cannot be masked' "the refusal on ${folder#"$HOME_T"/repos/} says why"
+done
+lane "$NO_AI_EMPTY" --dry-run --engine codex part-ours "$HOME_T/repos/.worktrees/big--x/ours" sonnet "$PROMPT"
+case "$LAST_OUT" in *'its output cannot be masked'*) assert_exit 0 1 'the part of the checkout that is ours is not taken for the client'"'"'s' ;; esac
+cp "$TMP/client-repos.aside" "$HOME_T/repos/hub/client-repos.txt"
+
 # 4. The no-AI wall still refuses local (even with --allow-client).
 lane "$NO_AI_WALL" --dry-run --engine local lo-wall "$WALL_DIR" sonnet "$PROMPT"
 assert_exit 1 "$LAST_RC" 'local is refused on a no-AI path'
