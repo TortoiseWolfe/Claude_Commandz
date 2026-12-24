@@ -450,6 +450,21 @@ class ChannelWatch(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "20", result.stderr)
         self.assertEqual(loads.read_text().splitlines(), ["load"])
 
+    def test_the_secret_list_is_read_again_after_the_pull(self):
+        folder = self.root / "copy2"
+        folder.mkdir()
+        (folder / "channel_watch.py").write_text(WATCH.read_text(encoding="utf-8"), encoding="utf-8")
+        loads = self.root / "loads2.log"
+        (folder / "secret_scrubber.py").write_text(
+            f"import os\nwith open({str(loads)!r}, 'a') as log:\n"
+            f"    log.write('after\\n' if os.path.exists({str(self.pulls)!r}) else 'before\\n')\n"
+            "def scrub_text(text, tier=2):\n    return text, 0\n", encoding="utf-8")
+        self.write_room([self.message(1, "synthetic")])
+        result = subprocess.run([sys.executable, "-B", str(folder / "channel_watch.py")],
+                                capture_output=True, text=True, timeout=30, env=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(loads.read_text().splitlines(), ["before", "after"])
+
     def test_failed_pull_names_the_source_and_error_type_only(self):
         (self.raw / ".channels-pulled-at").write_text(json.dumps({"failed": {
             "deck": "URLError: <urlopen error timed out https://private.example.test/x>"}}), encoding="utf-8")

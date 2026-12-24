@@ -45,6 +45,12 @@ def load_scrubber():
     return _scrubber
 
 
+def forget_scrubber():
+    """The next string is masked with a fresh list, so a secret saved while the pull ran is on it."""
+    global _scrubber
+    _scrubber = None
+
+
 def scrub_secrets(text):
     """Chat text quoted into an inbox line is masked by secret_scrubber.py (tier 2) before it is cut to length.
 
@@ -415,6 +421,7 @@ def main():
     except (OSError, subprocess.CalledProcessError):
         print(f"channel watch: puller failed{puller_failures(raw_dir, started)}; diffing cache", file=sys.stderr)
 
+    forget_scrubber()
     messages = load_cache(raw_dir)
     seed_only = not watched_exists and not (args.dry_run and since is not None)
 
