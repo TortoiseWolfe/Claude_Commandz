@@ -717,7 +717,12 @@ def _names_printed(words, cwd):
     words, counts = [head] + words[1:], []
     for here in cwd if isinstance(cwd, tuple) else (cwd,):
         try:
-            counts.append(len(subprocess.run(words, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS).stdout.splitlines()) if here != UNKNOWN else 1)
+            if here == UNKNOWN:
+                counts.append(1)
+            elif head == "git":
+                counts.append(len(git_names("ls-files", rest[1:], os.path.join(here or "", os.path.expanduser(words[2]) if words[1] == "-C" else "") or None).splitlines()))
+            else:                       # --no-config: a settings file of rg could name a program to run
+                counts.append(len(subprocess.run(["rg", "--no-config"] + rest, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS).stdout.splitlines()))
         except (OSError, ValueError, subprocess.SubprocessError):
             return 1
     return min(counts, default=1)
@@ -998,6 +1003,21 @@ HISTORY = re.compile(r"\bgit\b[^|;&\n]*\s(?:diff|show|log|stash)\b")
 EXAMPLE = re.compile(r"(?i)example|sample|template|dist\b")
 
 
+def git_names(sub, rest, folder):
+    """The names that git diff, show or log --name-only or git ls-files prints, as text. It runs before anyone allowed the command, so git starts no program
+    that the settings of the repository name (a filter, a diff tool, a signature check, a file monitor), takes no lock and fetches nothing."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+    def run(*args):
+        return subprocess.run(["git", *args], cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS)
+    off = ["core.fsmonitor=false", "core.hooksPath=/dev/null", "log.showSignature=false"]
+    for name in filter(None, os.fsdecode(run("config", "-z", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$").stdout).split("\0")):
+        if "=" in name:                 # -c could not switch this one off
+            raise ValueError("a filter that cannot be switched off")
+        off.append(name + ("=false" if name.endswith(".required") else "="))
+    safe = [] if sub == "ls-files" else ["--name-only", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"]
+    return os.fsdecode(run(*[x for o in off for x in ("-c", o)], sub, *safe, *rest).stdout)
+
+
 def _history(seg, cwd, ledger):
     """A git diff, show or log -p whose changes are to a settings file, though the line does not name one."""
     words, sure = _split(seg.text)
@@ -1010,11 +1030,15 @@ def _history(seg, cwd, ledger):
     keep = [w for w in rest[1:] if not w.startswith("-") or w in ("--", "--cached", "--staged", "--all") or re.match(r"-(?:\d|n)|--(?:since|until|author)=", w)]
     for here in cwd if isinstance(cwd, tuple) else (cwd or os.getcwd(),):
         try:
-            got = subprocess.run(["git", "-c", "core.fsmonitor=false"] + words[1:3] * (words[1] == "-C") + [sub] + ["--name-only", "--no-ext-diff"] + ["--format="] * (sub != "diff") + keep, cwd=None if here == UNKNOWN else here, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS)
+            folder = os.path.join("" if here == UNKNOWN else here, os.path.expanduser(words[2]) if words[1] == "-C" else "") or None
+            if sub == "stash":          # stash list -p shows them all, stash show -p one
+                one = [w for w in keep if not w.startswith("-") and w != "show"][:1] or ["stash@{0}"]
+                got = git_names("log", ["--format=", "-m", "--first-parent"] + (["-g", "refs/stash"] if "list" in keep else ["-1", one[0]]), folder)
+            else:
+                got = git_names(sub, ["--format="] * (sub != "diff") + keep, folder)
         except (OSError, ValueError, subprocess.SubprocessError):
             return True
-        if any(_is_settings(n, ledger) and not EXAMPLE.search(os.path.basename(n)) for n in os.fsdecode(got.stdout).split("\n")):
+        if any(_is_settings(n, ledger) and not EXAMPLE.search(os.path.basename(n)) for n in got.split("\n")):
             return True
     return False
 

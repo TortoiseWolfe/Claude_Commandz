@@ -394,6 +394,22 @@ class NotNamed(unittest.TestCase):
             fh.write("A=2\n")
         self.assertEqual(sn.command_mode("git diff -U0 | cut -d= -f2", self.dir), "strict")
 
+    def test_a_stash_that_holds_a_settings_file(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.dir, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        for name in ("prod.env", "x.md"):
+            with open(os.path.join(self.dir, name), "w") as fh:
+                fh.write("A=1\n")
+            git("add", "-f", name)
+        git("commit", "-q", "--no-verify", "-m", "x")
+        for name in ("prod.env", "x.md"):
+            with open(os.path.join(self.dir, name), "w") as fh:
+                fh.write("A=2\n")
+            git("stash", "push", "-q")
+        self.assertIsNone(sn.command_mode("git stash show -p | cut -d= -f2", self.dir))
+        self.assertEqual(sn.command_mode("git stash show -p stash@{1} | cut -d= -f2", self.dir), "strict")
+        self.assertEqual(sn.command_mode("git stash list -p | cut -d= -f2", self.dir), "strict")
+
     def test_a_config_file_on_a_server(self):
         self.assertEqual(sn.command_mode("docker exec web awk '{print $2}' /app/config.yml", self.dir), "strict")
         self.assertEqual(sn.command_mode("ssh host cat /srv/config.yml", self.dir), "full")

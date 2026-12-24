@@ -824,6 +824,46 @@ class EleventhReview(unittest.TestCase):
         self.check((way, "for f in $(git diff --name-only --output=x); do cut -d= -f2 $f; done"), True)
         self.assertFalse(os.path.exists(os.path.join(self.dir.name, "x")))
 
+    def test_a_list_from_git_that_an_earlier_command_changes(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.dir.name, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        self.put("a.txt", "one\n")
+        git("add", "a.txt")
+        git("commit", "-q", "--no-verify", "-m", "x")
+        self.put("a.txt", "two\n")
+        end = "for f in $(git diff --cached --name-only); do cut -d= -f2 $f; done"
+        self.check(("git add b.txt; " + end, "cp x b.txt && " + end, "echo a > b.txt; " + end), True)
+        self.check(("cd . && git status 2>/dev/null; " + end, "git fetch -q 2>&1; echo now; " + end), False)
+
+    def test_git_starts_no_program_of_the_repository(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.dir.name, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ran = os.path.join(self.dir.name, "ran")
+        git("init", "-q")
+        self.put("a.txt", "one\n")
+        git("add", "a.txt")
+        git("commit", "-q", "--no-verify", "-m", "x")
+        self.put(".gitattributes", "* filter=f diff=f\n")
+        for name in ("filter.f.clean", "filter.f.process", "diff.f.textconv", "diff.f.command", "diff.external", "core.fsmonitor"):
+            git("config", name, "touch %s; cat" % ran)
+        git("config", "filter.f.required", "true")
+        self.put("a.txt", "two\n")
+        for command in ("for f in $(git diff --name-only); do cut -d= -f2 $f; done", "for f in $(git ls-files -m); do cut -d= -f2 $f; done", "git diff | cut -d= -f2", "git ls-files -m | xargs cat", "git show | cut -c2-"):
+            run({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.dir.name})
+            import settings_names as sn
+            sn.command_mode(command, self.dir.name)
+            sn.secret_values(command, self.dir.name)
+            self.assertFalse(os.path.exists(ran), command)
+
+    def test_a_loop_over_names_says_nothing_about_other_variables(self):
+        self.put("prod.env", "DB_" + "PASSWORD=" + made_up() + "\n")
+        self.check(('cut -d= -f1 prod.env | while read API_KEY; do :; done; echo "$API_KEY"', 'cut -d= -f1 prod.env | while read -r API_KEY; do echo $API_KEY; done', 'for key in $(cut -d= -f1 prod.env); do :; done; read -r key < x; echo "$key"'), True)
+
+    def test_a_file_made_in_this_line_goes_into_a_report(self):
+        self.put("prod.env", "DB_" + "PASSWORD=" + made_up() + "\n")
+        self.put("plain.txt", "one\n")
+        self.check(("cp prod.env x.txt; cat x.txt >> report.md", "sed -n 1,9p prod.env > x.txt; cat x.txt >> report.md", "sort prod.env -o prod.env; cat prod.env >> report.md"), True)
+        self.check(("cp plain.txt x.txt; cat x.txt >> report.md", "python3 t.py > x.txt; tail -5 x.txt >> report.md"), False)
+
     def test_many_long_files_are_refused_in_time(self):
         os.makedirs(os.path.join(self.dir.name, "many"))
         with open(os.path.join(self.dir.name, "many", "0.txt"), "w") as fh:

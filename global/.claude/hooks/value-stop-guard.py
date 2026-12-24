@@ -25,6 +25,7 @@ import glob
 import itertools
 import json
 import os
+import pathlib
 import re
 import signal
 import subprocess
@@ -787,8 +788,9 @@ def _fetched_by_name(command, depth, tainted, held, own):
         if kept:
             filled = holds_one(kept[1])
             source = _pipe_before(segs, k, back) if seg.sep in ("|", "|&") else back(kept[1])
+            own.difference_update(kept[0])                          # it holds something new
             if not filled and ONLY_NAMES.search(source):            # cut -d= -f1 .env | while read key; do ...: names, no values
-                own.update(kept[0])
+                own.update(x for x in kept[0] if COMMON_WORDS.fullmatch(x))
             copy(kept[0], filled or next((holds[os.path.basename(f)] for f in re.findall(r"(?<!<)<(?![<(&])[ \t]*[\"']?([^\s<>|;&()\"']+)", kept[1]) if os.path.basename(f) in holds), None), seg.sure)
         given = _gives(seg.text)
         if given and not re.search(r"\s\S", re.sub(r"\"[^\"]*\"|'[^']*'|\x01\d+\x01", "", given.group("val"))):
@@ -1573,6 +1575,8 @@ def _may_mean(name, segs, n, subs, places, deep=0):
         for seg in _parsed(source)[0]:
             does = _words(seg.text)
             if does and os.path.basename(does[0]) == "git":
+                if not all(_changes_nothing(x) for x in segs[:n]):          # git add x.md; for f in $(git diff --name-only): the list is another one by then
+                    raise lost
                 for at in where:
                     named = _git_names(does, at)
                     if named is None:
@@ -1597,6 +1601,19 @@ def _may_mean(name, segs, n, subs, places, deep=0):
     return out
 
 
+def _changes_nothing(seg):
+    """A command that makes, changes and stages no file, as far as its name tells."""
+    words = _words(seg.text)
+    head = os.path.basename(words[0]) if words else ""
+    if re.search(r"(?<![0-9<])>(?!\s*(?:/dev/null|&))|\d>(?!\s*(?:/dev/null|&))", _arrows(seg.text)):
+        return False
+    if head == "git":
+        return next((w for w in (words[3:] if words[1:2] == ["-C"] else words[1:])), "") in ("diff", "show", "log", "status", "ls-files", "rev-parse", "fetch", "branch", "merge-base")
+    if head == "sed":
+        return not any(re.match(r"-[a-zA-Z]*i|--in-place", w) for w in words)
+    return not words or bool(_gives(seg.text)) or head in PRINTS_FILES | {"cd", "echo", "printf", "for", "while", "do", "done", "if", "then", "fi", "test", "[", "[[", "true", "set", "ls", "wc", "stat", "file", "basename", "dirname", "read", "export"}
+
+
 def _git_names(words, folder):
     """The files that git diff --name-only or git ls-files names, or None when this is not a plain list."""
     sub = words[3:] if words[1:2] == ["-C"] else words[1:]
@@ -1604,13 +1621,13 @@ def _git_names(words, folder):
     plain = r"--(?:name-only|cached|staged|others|modified|exclude-standard|relative|no-renames|diff-filter=\w+|format=|pretty=(?:format:)?)|-[como]|-\d+|--"
     if not folder or not (sub[:1] == ["ls-files"] or sub[:1] in (["diff"], ["show"], ["log"]) and "--name-only" in sub) or any(re.search(r"[$`\x01]", w) or w.startswith("-") and not re.fullmatch(plain, w) for w in sub):
         return None
-    run = lambda *a: subprocess.run(["git", "-c", "core.fsmonitor=false", *a], cwd=folder, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2)
+    import settings_names as sn
     try:
-        got = run(*sub, *(["--no-ext-diff"] if sub[0] != "ls-files" and "--" not in sub else []))
-        top = folder if sub[0] == "ls-files" or "--relative" in sub else os.fsdecode(run("rev-parse", "--show-toplevel").stdout).strip()
+        got = sn.git_names(sub[0], [w for w in sub[1:] if w != "--name-only"], folder)
+        top = folder if sub[0] == "ls-files" or "--relative" in sub else next((p for p in (folder, *map(str, pathlib.Path(folder).resolve().parents)) if os.path.exists(os.path.join(p, ".git"))), folder)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    names = [n for n in os.fsdecode(got.stdout).split("\n") if n]
+    names = [n for n in got.split("\n") if n]
     return [f for n in names for f in {os.path.join(top, n), os.path.join(folder, n)} if os.path.isfile(f)]
 
 
@@ -2055,8 +2072,9 @@ def _values_through(segs, k, places, earlier):
         for one in [f for p in places for f in sorted(glob.glob(os.path.join(p, os.path.expanduser(name))))[:50]] if re.search(r"[*?\[]", name) else [name]:
             try:
                 text = _sent_file(one, places, earlier)
-            except CannotRead:
-                continue                # it is not there: what it will hold is judged when it is written
+            except CannotRead:          # another program writes it in this line: what goes into it is looked at, and what it holds now
+                text = "\n".join(_as_lines(_read(p, None)) for at in places if at != _unknown() for p in dict.fromkeys(
+                    [q for q in [os.path.join(at, os.path.expanduser(one))] if os.path.isfile(q)] + _made_from(os.path.join(at, os.path.expanduser(one)), list(earlier) + segs[:k])))
             values, left, n = _values_in(text), text, k
             while values:
                 does = _words(_ungrouped(segs[n].text))
