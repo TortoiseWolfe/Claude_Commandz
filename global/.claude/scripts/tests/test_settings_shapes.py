@@ -4,6 +4,7 @@ Use when: you change how secret_scrubber.py finds a value in a settings file, a 
 Every value is made up at test time, so nothing here is in a known-secrets list and the shape alone must catch it.
 """
 import os
+import re
 import secrets
 import string
 import sys
@@ -620,6 +621,157 @@ class FifthReview(ThirdReview):
             text = self.fill(text, "")
             self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
             self.assertEqual(self.stream([text]), text)
+
+
+# The sixth reading (20fc4c49). {W} is a second value on the same line; {B} is a sign that made a value read as code.
+SWALLOWED_NAME = ["x: {V}{B}{P} = {W}{B}{T}: {X}", "x: {V}{B}{T} = {W}{B}{P}: {X}", "x: {V}{B}{P} = {W}{B}{T} = {X}"]
+READS_AS_CODE = ["{K}=abc{B}{V}", "{P} = abc{B}{V}", "  {P}: abc{B}{V}", "{K}={B}{V}", "  {P}: {B}{V}", "client_{S}={B}{V}", "x {P}=abc{B}{V} y", "api_{T}: {B}{V}"]
+KEY_NAMES = ("CIVICRM_SITE", "CRED", "CIVICRM_SIGN", "SITE", "STRIPE", "RESEND", "SUPABASE", "SERVICE", "SSH", "GPG")
+SIXTH_REVIEW = {
+    "a nested block before value:": "db_{P}:\n  meta:\n    a: b\n    c: d\n  value: {V}",
+    "a comment after the value": "db_{P}:\n  value: {V}  # note", "a comment after a quoted value": 'db_{P}:\n  value: "{V}" // the note of a person',
+    "a block under value:": "db_{P}:\n  value: |\n    {V}", "a folded block": "db_{P}:\n  type: x\n  value: >-\n    {V}", "value: alone": "db_{P}:\n  value:\n    {V}",
+    "a block's second line": "db_{P}:\n  value: |\n    first\n    {V}", "heredoc": 'variable "db_{P}" {\n  default = <<EOF\n{V}\nEOF\n}',
+    "gh, -bV after the name": "gh {S} set {A} -b{V} --repo o/r", "gh, --repo before the name": "gh {S} set --repo o/r {A} --body {V}", "gh, -R before the name": "gh {S} set -R o/r {A} -b {V}",
+    "add key, smtp_pass": '<add key="smtp_pass" value="{V}" />', "add key, user_pass": '<add key="user_pass" value="{V}" />', "add key, dbpw": '<add key="dbpw" value="{V}" />',
+    "add key over two lines": '<add key="{K}"\n     value="{V}" />', "add key over three lines": '<add key="{K}"\n     type="x"\n     value="{V}" />',
+    "JSON in a string, twice": '{"a": "{\\\\\\"{P}\\\\\\": \\\\\\"{V}\\\\\\"}"}', "a pair, a quote in the value": '{"name": "{K}", "value": "a\\"{V}"}',
+    "a pair, a backslash in the value": '{"name": "{K}", "value": "a\\\\{V}"}', "a pair in a string": '{\\"name\\": \\"{K}\\", \\"value\\": \\"a\\\\\\"{V}\\"}',
+}
+
+
+class SixthReview(Hidden):
+    stream = ThirdReview.stream
+
+    def fill(self, line, v):
+        for mark, text in (("{P}", "password"), ("{K}", "DB_" + "PASSWORD"), ("{S}", "secret"), ("{T}", "token"), ("{A}", "API" + "_KEY"), ("{V}", v)):
+            line = line.replace(mark, text)
+        return line
+
+    def value(self):
+        return "".join(secrets.choice(ALNUM) for _ in range(14)) + "7"
+
+    def both(self, line, n=10, values=1):
+        for _ in range(n):
+            vs = [self.value() for _ in range(values)]
+            text = self.fill(line, vs[0]).replace("{W}", vs[1] if values > 1 else "").replace("{X}", vs[2] if values > 2 else "")
+            for out in (ss.scrub_text(text, 2, [])[0], self.stream([text + "\n"])):
+                for v in vs[1:] or vs:
+                    self.hidden(v, out, line)
+
+    def test_a_value_does_not_swallow_the_name_of_the_next_setting(self):
+        for line in SWALLOWED_NAME:
+            for sign in "&,;|+/?!#(":
+                self.both(line.replace("{B}", sign), 10, 3)
+
+    def test_a_value_that_reads_as_code(self):
+        for line in READS_AS_CODE:
+            for sign in ("(", "[", "$", "%", "<", "{{"):
+                self.both(line.replace("{B}", sign))
+
+    def test_names_that_end_in_key(self):
+        for name in KEY_NAMES:
+            for last in ("_KEY", "_KEYS"):
+                self.both(name + last + "={V}", 3)
+                self.both("define('" + name + last + "', '{V}');", 3)
+
+    def test_every_shape(self):
+        for line in SIXTH_REVIEW.values():
+            self.both(line)
+
+    def test_code_and_references_stay(self):
+        for text in ("{T} = get_{T}(request, user1)", '{P} = os.environ["X"]', "{T} = base64.b64encode(raw).decode()", "{P}=$DB_NAME", "{P}=$1", "{T}=$(gh auth {T})", "{P}: {{ db_{P} }}",
+                     "{P} = $this->{P}", "{P}: <your {P}>", "{T} = %s", "{P}=%DB_NAME%", "{T} = {T}s[i+1]", "{S} = hashlib.sha256(seed).hexdigest()", "{P} = getpass.getpass()",
+                     "SSH_KEY: string", "primary_key = True", 'db_{P}:\n  type: |\n    file2go here',
+                     'gh {S} set --repo o/r {A} < file', '{"a": "{\\\\\\"b\\\\\\": \\\\\\"c1d2e3\\\\\\"}"}'):
+            text = self.fill(text, "")
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+            self.assertEqual(self.stream([text]), text)
+
+    def test_salt_and_one_word_password_names(self):
+        for name in ("SA" + "LT", "sa" + "lt", "admin" + "pass", "ADMIN" + "PASS", "ldap" + "pass", "admin" + "pw"):
+            for line in ("%s={V}", "  %s: '{V}'", "'%s' => '{V}',", "%s|{V}"):
+                self.both(line % name, 5)
+        for text in ("salt = os.urandom(16)", "by" + "pass=true", "com" + "pass: north"):
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+
+    def test_a_value_before_its_name_outside_a_tag(self):
+        self.both('param value="{V}" name="{K}"')
+        with unittest.mock.patch.object(ss, "VALUE_THEN_KEY", re.compile(r"(?!)")):
+            v = self.value()
+            self.assertIn(v, ss.scrub_text(self.fill('param value="{V}" name="{K}"', v), 2, [])[0])      # this rule alone holds it
+
+    def test_code_keeps_its_backslashes(self):
+        """Something else in the text is masked; every run of backslashes that is not in the mask is as it was written."""
+        for before, after in (('run("a \\\\\\"b\\\\\\" c")', 'x = "\\\\\\\\"'), ('p = r"[\\\\\\\"]"', "q = '\\\\\\''"), ('{"a": "{\\\\\\"b\\\\\\": 1}"}', "")):
+            v = self.value()
+            line = self.fill("{K}={V}", v)
+            want = "%s\n%s=%s\n%s" % (before, line.split("=")[0], ss._mask("field " + line.split("=")[0]), after)
+            self.assertEqual(ss.scrub_text("%s\n%s\n%s" % (before, line, after), 2, [])[0], want)
+        v = self.value()
+        twice = self.fill('{"a": "{\\\\\\"{P}\\\\\\": \\\\\\"{V}\\\\\\", \\\\\\"b\\\\\\": 1}"}', v)
+        self.assertIn('\\\\\\"b\\\\\\": 1}"}', ss.scrub_text(twice, 2, [])[0])
+        self.hidden(v, ss.scrub_text(twice, 2, [])[0], twice)
+
+    def test_a_password_of_digits_only(self):
+        for line in ("{K}={V}", "  {P}: {V}", '"{P}": "{V}"', '{"{P}": {V}}', "{K}|{V}", "'{P}' => '{V}'", '{"name": "{K}", "value": "{V}"}'):
+            v = "".join(secrets.choice("123456789") for _ in range(12))
+            self.hidden(v, ss.scrub_text(self.fill(line, v), 2, [])[0], line)
+        for text in ("max_{T}s: 200000", "{P}_updated: 1735000000", "{P}: 8"):
+            text = self.fill(text, "")
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+
+    def test_structured_replies(self):
+        """Rows as lists, numbers, and a value one level below its name."""
+        name, number = self.fill("{P}", ""), secrets.randbelow(9 * 10 ** 11) + 10 ** 11
+        for _ in range(10):
+            v = self.value()
+            for obj in ({"rows": [["smtp_pass", v]]}, [[1, "db_" + name, v, "yes"]], {name: [v]}, {name: {"value": v}}, {name: number}, {"rows": [["smtp_pass", number]]}, ["--" + name, v]):
+                out = str(ss.scrub_obj(obj, 2, [])[0])
+                self.hidden(v, out, obj)
+                self.assertNotIn(str(number), out)
+        for obj in ([["id", "name"], ["smtp_pass", "db_host"]], {name: True}, {name: 8}, {"max_" + self.fill("{T}s", ""): 200000}, {name: ["DB_" + "PASSWORD", None]}):
+            self.assertEqual(ss.scrub_obj(obj, 2, [])[0], obj)
+
+    # Rules that no test held in place before: each of these fails when its rule is taken out.
+    def test_a_piece_that_cannot_be_lined_up_is_masked_whole(self):
+        """_after: when the text so far comes out changed by what follows it, the new piece is not shown."""
+        lf = ss.LineFilter(2)
+        lf.needles = []
+        with unittest.mock.patch.object(lf, "_scrub", side_effect=lambda t: t if "+" not in t else "changed " + t):
+            self.assertEqual(lf._after("shown ", "part + rest"), "<redacted:" + "split-line>")
+
+    def test_the_named_rules_run_again_after_the_shapes(self):
+        with unittest.mock.patch.object(ss, "_fields", wraps=ss._fields) as fields:
+            ss.scrub_text(self.fill("{K}|{V}", self.value()), 2, [])
+            self.assertEqual(fields.call_count, 2)
+
+    def test_what_follows_a_mask_inside_a_value_is_judged(self):
+        v = self.value()
+        self.assertTrue(ss._shape_value("db_" + "password", "ab" + ss._mask("x") + v, True))
+        self.assertFalse(ss._shape_value("db_" + "password", ss._mask("x") + " ", True))
+
+    def test_password_from_stdin_is_no_value(self):
+        text = self.fill("docker login --{P}-stdin registry4.example.com:5000", "")
+        self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+
+    def test_the_lines_kept_are_few(self):
+        lf = ss.LineFilter(2)
+        lf.needles = []
+        lf.feed((self.fill("{P}:\n", "") * 40 + "\n" * 5).encode())
+        self.assertLess(lf.context.count("\n"), 12)
+        self.assertIn(self.fill("{P}:", ""), lf.context)
+
+    def test_long_runs_stay_fast(self):
+        p = self.fill("{P}", "")
+        for text in ("otpauth://x?" * 20000, p + "=" + "a(" * 40000, p + "=$" + "aB" * 40000, ("<add key=" * 20000), (p + ":\n  value: |\n    a\n") * 3000,
+                     "gh secret set " + "--a b " * 15000, "\\\\\\\"" * 20000):
+            start = time.monotonic()
+            ss.scrub_text(text, 2, [])
+            self.assertLess(time.monotonic() - start, 5, text[:20])
+        start = time.monotonic()
+        self.stream([(p + ":\n") * 10000])
+        self.assertLess(time.monotonic() - start, 5)
 
 
 if __name__ == "__main__":

@@ -142,9 +142,14 @@ class Hook(unittest.TestCase):
             self.silent(self.run_hook(self.bash(text)))
         self.silent(self.run_hook(self.bash(""), tool="Bash"))
 
-    def test_bad_input_never_fails(self):
-        for raw in ("", "not json", "[]", json.dumps({"cwd": self.other})):
-            self.silent(self.run_hook(None, raw=raw))
+    def test_input_it_cannot_read_is_withheld(self):
+        for raw in ("", "not json"):
+            r = self.run_hook(None, raw=raw)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+
+    def test_input_without_a_result_is_left_alone(self):
+        self.silent(self.run_hook(None, raw=json.dumps({"cwd": self.other})))
 
     def test_image_and_non_string_values_survive(self):
         resp = {"stdout": "", "stderr": "", "interrupted": False, "isImage": True, "n": 5, "x": None}
@@ -169,6 +174,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["list"][1], 4)
 
     # ---- co-op step
+    def test_a_result_nested_too_deep_is_withheld(self):
+        line = "DB_" + "PASSWORD=" + "Zq7" * 6
+        for depth in (3000, 100000):
+            r = self.run_hook(None, tool="mcp__x__y", raw='{"tool_name": "mcp__x__y", "tool_response": ' + "[" * depth + json.dumps(line) + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+            self.assertNotIn("Zq7Zq7", r.stdout + r.stderr)
+
     def test_coop_step_runs_after_secret_step_in_coop_folder(self):
         text = "%s wrote %s with %s" % (fx.ZELDA, fx.ZELDA_EMAIL, FAKE_JWT)
         r = self.run_hook(self.bash(text), cwd=self.coop)
@@ -346,6 +359,13 @@ class EveryCoopCheckThroughThisHook(coop_tests.Hook):
     """
     hook = HOOK
     drop_env = ("COOP_", "SECRET_SCRUB", "KNOWN_", "SHELL_SCRUB", "CLAUDE_CODE_SHELL_PREFIX", "OUTPUT_SCRUBBER")
+
+    def test_bad_input_never_fails(self):
+        """Not unchanged: this hook also holds back secrets, so what it cannot read it withholds instead of letting it through."""
+        for raw in ("", "not json"):
+            r = self.run_hook(self.coop, None, raw=raw)
+            self.assertEqual(r.returncode, 0, raw)
+            self.assertIn("withheld", r.stdout, raw)
 
     def more_env(self):
         # The secret step gets empty made-up stores, so it reads nothing from the machine running the tests.
