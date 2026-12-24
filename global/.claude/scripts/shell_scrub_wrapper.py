@@ -99,8 +99,8 @@ def load_filters(cmd):
         import settings_names as sn
         ss.LineFilter(2)
         typed = sn.typed_command(cmd)
+        sn.remember_copies(typed)           # first: "cp .env x; cat x" reads the copy in the same command
         mode = sn.command_mode(typed)
-        sn.remember_copies(typed)
         sn.NamesOnly(mode, ss.LineFilter(2))
         return (lambda: sn.NamesOnly(mode, ss.LineFilter(2))), None
     except BaseException as exc:    # noqa: BLE001 - anything: stay closed

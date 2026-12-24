@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
         self.heart = os.path.join(self.tmp, "heartbeat")
         self.cwdfile = os.path.join(self.tmp, "cwdfile")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SHELL_SCRUB", "SECRET_SCRUBBER", "KNOWN_"))}
+        self.env.update(SETTINGS_NAMES_LEDGER=os.path.join(self.tmp, "copies.txt"))
         self.env.update(SHELL_SCRUB_OFF_FILE=self.off, SHELL_SCRUB_HEARTBEAT=self.heart,
                         KNOWN_SECRETS_REPOS=os.path.join(self.tmp, "repos"), KNOWN_SECRETS_DIR=os.path.join(self.tmp, "sec"),
                         KNOWN_SECRETS_IGNORE=os.path.join(self.tmp, "ignore"), KNOWN_SECRETS_CACHE=os.path.join(self.tmp, "c.json"))
@@ -98,6 +99,15 @@ class Filtering(Base):
     def test_stderr_masked(self):
         rc, out, err, _ = self.run_cmd("echo 'jwt_secret=%s' >&2; echo plain" % FAKE)
         self.assertEqual((rc, out, err), (0, "plain\n", MASKED + "\n"))
+
+    def test_a_settings_file_copied_and_read_in_one_command(self):
+        with open(os.path.join(self.tmp, ".env"), "w") as fh:
+            fh.write("COLOUR=plainvalue7\n")         # no secret name and no secret shape: only the names-only rule hides it
+        for cmd in ("cat .env", "cp .env x1; cat x1", "cat .env > x2 && cat x2", "cat x1"):
+            rc, out, err, _ = self.run_cmd(cmd)
+            self.assertEqual(rc, 0, cmd)
+            self.assertIn("COLOUR", out, cmd)
+            self.assertNotIn("plainvalue7", out + err, cmd)
 
     def test_signal_death_code(self):
         rc, _, _, _ = self.run_cmd("kill -9 $$")
@@ -259,11 +269,11 @@ class Prefix(Base):
         self.run_cmd("true")
         self.assertTrue(os.path.exists(self.heart))
 
-    def test_missing_wrapper_runs_unfiltered_with_a_warning(self):
+    def test_missing_wrapper_means_the_command_is_not_run(self):
         rc, out, err, _ = self.run_cmd("echo 'jwt_secret=%s'" % FAKE, SHELL_SCRUB_WRAPPER=os.path.join(self.tmp, "nope.py"))
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "jwt_secret=%s\n" % FAKE)
-        self.assertEqual(err.count("NOT being masked"), 1)
+        self.assertEqual((rc, out), (126, ""))
+        self.assertNotIn(FAKE, err)
+        self.assertEqual(err.count("NOT run"), 1)
         self.assertEqual(len(err.splitlines()), 1)
 
     def test_files_are_executable_and_have_headers(self):

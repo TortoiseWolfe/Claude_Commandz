@@ -142,9 +142,14 @@ class Hook(unittest.TestCase):
             self.silent(self.run_hook(self.bash(text)))
         self.silent(self.run_hook(self.bash(""), tool="Bash"))
 
-    def test_bad_input_never_fails(self):
-        for raw in ("", "not json", "[]", json.dumps({"cwd": self.other})):
-            self.silent(self.run_hook(None, raw=raw))
+    def test_input_it_cannot_read_is_withheld(self):
+        for raw in ("", "not json"):
+            r = self.run_hook(None, raw=raw)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+
+    def test_input_without_a_result_is_left_alone(self):
+        self.silent(self.run_hook(None, raw=json.dumps({"cwd": self.other})))
 
     def test_image_and_non_string_values_survive(self):
         resp = {"stdout": "", "stderr": "", "interrupted": False, "isImage": True, "n": 5, "x": None}
@@ -346,6 +351,13 @@ class EveryCoopCheckThroughThisHook(coop_tests.Hook):
     """
     hook = HOOK
     drop_env = ("COOP_", "SECRET_SCRUB", "KNOWN_", "SHELL_SCRUB", "CLAUDE_CODE_SHELL_PREFIX", "OUTPUT_SCRUBBER")
+
+    def test_bad_input_never_fails(self):
+        """Not unchanged: this hook also holds back secrets, so what it cannot read it withholds instead of letting it through."""
+        for raw in ("", "not json"):
+            r = self.run_hook(self.coop, None, raw=raw)
+            self.assertEqual(r.returncode, 0, raw)
+            self.assertIn("withheld", r.stdout, raw)
 
     def more_env(self):
         # The secret step gets empty made-up stores, so it reads nothing from the machine running the tests.

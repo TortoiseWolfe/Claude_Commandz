@@ -1,0 +1,231 @@
+"""settings_names.py and settings_value.py: a settings file is shown as names only (Jonathan, 23 Dec 2026).
+
+Use when: you change which files and commands count as settings, how a line loses its value, or the one reader for a harmless value.
+Every value is made up at test time, so nothing here is in a known-secrets list.
+"""
+import os
+import secrets
+import string
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(HERE, "..")
+sys.path.insert(0, SCRIPTS)
+import secret_scrubber as ss  # noqa: E402
+import settings_names as sn  # noqa: E402
+
+ALNUM = string.ascii_letters + string.digits
+
+
+def made_up(n=12):
+    return "".join(secrets.choice(ALNUM) for _ in range(n)) + "q7!x"
+
+
+COMMANDS = {
+    "full": [
+        "cat config/config.php", "grep -A4 smtp /srv/x/config.php", "cat .env", "cat app/.env.local", "grep -n FOO .env", "printenv", "env",
+        "env | sort", "docker exec c printenv", "docker exec c env", 'ssh h "cat /srv/wp-config.php"', "php occ config:list system",
+        "python3 -c \"print(open('.env').read())\"", 'python3 pexec.py web "grep -A4 mail config/config.php"', "wp config list", "cat < .env",
+        'while read l; do echo "$l"; done < .env', 'psql -c "select * from oc_appconfig"', "git show HEAD:.env", "curl -s http://x/config.php.bak",
+        "tail -5 settings.php", "find . -name .env -exec cat {} +", 'echo "$(cat .env)"', "cat /proc/1/environ", "sudo cat LocalSettings.php",
+        "python3 ~/.claude/scripts/redact_view.py .env",
+        # the reader for one value excuses only itself
+        "cat .env; python3 ~/.claude/scripts/settings_value.py .env LOG_LEVEL", "cat .env && python3 ~/.claude/scripts/settings_value.py .env LOG_LEVEL",
+        "cat .env # ~/.claude/scripts/settings_value.py .env X", "echo ~/.claude/scripts/settings_value.py ; cat .env",
+        "python3 ~/.claude/scripts/settings_value.py .env X $(cat .env)", "cat .env | tee /dev/stderr | python3 ~/.claude/scripts/settings_value.py - X",
+        "cat .env >&2 | python3 ~/.claude/scripts/settings_value.py - X", "cat .env || python3 ~/.claude/scripts/settings_value.py - X",
+        "python3 /tmp/x/.claude/scripts/settings_value.py .env X", "cat .env | python3 ~/.claude/scripts/settings_value.py - X; cat .env",
+        # comments, heredocs and quotes that do not close
+        "ls # it's here\ncat .env", "echo \"don't\"; cat .env", "echo it\\'s; cat .env", "cat <<EOF\nit's\nEOF\ncat .env", "echo $'it\\'s'; cat .env",
+        "python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "bash <<-X\n\tcat .env\n\tX", "ls 'x; cat .env", "echo ${x/ #/}; cat .env", "echo $((1<<2)); cat .env",
+        # a quiet command that hands the name on
+        "ls .env | xargs cat", "find . -name .env | xargs -I{} cat {}", "echo .env | while read f; do cat $f; done", "ls .env | sh -c 'cat $(cat)'",
+        "echo .env | head -1 | xargs cat", "echo .env > l; xargs cat < l", "echo .env |\n xargs cat", "grep -l X .env | xargs cat", "cp .env /dev/stdout",
+        "command cat .env", "file -f .env", "git add -p .env",
+        # the name as the shell reads it, a wildcard, a name another command finds, and the whole environment printed
+        "cat .e''nv", "cat .\\env", "cat .en*", "cat app/.e?v", "cat $(ls -a | grep .env)", "f=`ls .env`; cat $f", "set", "export", "ls; set | sort", "env 2>&1",
+        "node -p 'process.env'", "node -e 'console.log(process.env)'", "python3 -c 'import os; print(os.environ)'",
+        "python3 -c 'import os,json; print(json.dumps(dict(os.environ)))'",
+        # grep: the pattern came with an option, so the first plain word is a file
+        "grep -eFOO .env", "grep -neFOO .env", "grep --regexp=FOO .env", "grep -e FOO .env", "grep -f pat .env", "grep --file=pat .env", "grep -f .env other",
+        "grep -r --include=.env FOO .", "rg -g .env FOO", "rg --glob '.env*' FOO", "grep -el .env", "grep -A 3 FOO .env", "grep --odd 3 FOO .env", "rg -t py FOO .env"],
+    "strict": ["base64 .env", "cut -d= -f2 .env", "head -c 40 wp-config.php", "awk -F= '{print $2}' .env"],
+    "env": ["docker inspect web", "docker compose config", "cat docker-compose.yml", "cat docker-compose*.yml", "docker service inspect web", "echo compose.yml | xargs cat"],
+    None: [
+        "ls -la .env", 'grep -rn "\\.env" src', 'git add .env.example && git commit -m "x .env"', "env FOO=1 make", "docker compose --env-file .env up -d",
+        'node -e "console.log(process.env.HOME)"', "python3 ~/.claude/scripts/settings_value.py .env LOG_LEVEL",
+        "cat .env | python3 ~/.claude/scripts/settings_value.py - LOG_LEVEL", "cat README.md", "git status", "echo done > x.txt", "git diff", "ls -la .env | head -3",
+        "ls -la .env | awk '{print $5}'", "grep -c FOO .env", "grep -rln FOO --include=.env .", "grep -e '\\.env' src", "grep -rn --exclude=x '\\.env' src",
+        "ls  # reads .env later", "rg -g '!.env' FOO", "cat a.txt | wc -l; ls .env", "set -e; ls", "export A=1; ls", "python3 -c 'import os; print(os.environ[\"HOME\"])'", "cat .gitignore", "ls -a .*",
+        "node -e 'console.log(process.env.HOME)'",
+        "docker inspect web | python3 ~/.claude/scripts/settings_value.py - LOG_LEVEL", "~/.claude/scripts/settings_value.py .env LOG_LEVEL 2>&1",
+        "find . -name .env", "test -f .env && echo yes", "git log --oneline -5 -- settings.php", 'gh pr create --title "x" --body "reads .env"'],
+}
+
+LINES = {
+    "php": "  'mail_from' => '%s',", "env": "FOO=%s", "export": 'export FOO="%s"', "define": "define( 'FOO', '%s' );",
+    "drupal": "$databases['default']['default']['host'] = '%s';", "variable": "$foo = '%s';", "yaml": "  foo: %s", "json": '  "foo": "%s",',
+    "json on one line": '{"a": 1, "foo": "%s", "b": {"c": "%s"}}', "json list": '{"a": ["%s"]}', "xml": "<foo>%s</foo>", "alone": "%s",
+    "alone, indented": "    %s,", "comment": "# old one %s", "comment with a pair": "// 'foo' => '%s'", "in a name's place, base64": "%s==",
+    "in a name's place, colon": "%s: x", "numbered": "12:%s", "array": "  0 => '%s',", "two on a line": "'a' => 'b', 'c' => '%s'",
+    "ini": "foo = %s", "row, pipe": "foo|%s", "row, tab": "foo\t%s", "grep -rn": "app/.env:12:FOO=%s", "cat -n": "    12\tFOO=%s",
+}
+
+
+class Modes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        p = mock.patch.object(sn, "LEDGER", os.path.join(self.tmp, "ledger"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_which_commands_read_settings(self):
+        wrong = [(c, sn.command_mode(c, self.tmp), want) for want, cs in COMMANDS.items() for c in cs if sn.command_mode(c, self.tmp) != want]
+        self.assertEqual(wrong, [])
+
+    def test_a_copy_is_remembered(self):
+        for command, path in (("cp .env /tmp/a1.txt", "/tmp/a1.txt"), ("cat .env > out.txt", "out.txt"), ("docker cp web:/x/config.php ./c.txt", "c.txt"),
+                              ("cat wp-config.php | tee /tmp/b.txt >/dev/null", "/tmp/b.txt")):
+            sn.remember_copies(command, self.tmp)
+            self.assertEqual(sn.command_mode("cat " + path, self.tmp), "full", command)
+            self.assertEqual(sn.tool_mode("Read", {"file_path": os.path.join(self.tmp, path)}, self.tmp), "full", command)
+        self.assertIsNone(sn.command_mode("cat other.txt", self.tmp))
+
+    def test_tools(self):
+        for tool, ti, want in (
+                ("Read", {"file_path": "/srv/.env"}, "full"), ("Read", {"file_path": "/srv/app.py"}, None), ("Grep", {"path": "/x/config.php"}, "full"),
+                ("Read", {"file_path": "/srv/docker-compose.yml"}, "env"), ("WebFetch", {"url": "https://x.example/.env"}, "full"),
+                ("mcp__portainer__exec", {"command": "cat config/config.php"}, "full"), ("Agent", {"prompt": "do not read .env"}, None),
+                ("Grep", {"glob": ".env*", "path": "/x"}, "full"), ("Grep", {"glob": "**/*.{env,php}", "path": "/x"}, "full"), ("Grep", {"glob": "!.env"}, None),
+                ("Grep", {"glob": "docker-compose*.yml"}, "env")):
+            self.assertEqual(sn.tool_mode(tool, ti, self.tmp), want, (tool, ti))
+
+
+class Rendering(unittest.TestCase):
+    def test_no_value_is_left_in_any_line(self):
+        for name, line in LINES.items():
+            for _ in range(20):
+                v = made_up()
+                new = sn.render(line.replace("%s", v), "full")[0]
+                self.assertFalse(v in new or v[:8] in new, name)
+                self.assertEqual(sn.render(new, "full")[0], new, "a second pass changes it: " + name)
+
+    def test_the_names_stay(self):
+        new = sn.render("FOO=1\n'mail_from' => 'x',\n", "full")[0]
+        self.assertIn("FOO", new)
+        self.assertIn("mail_from", new)
+
+    def test_strict_hides_every_line(self):
+        v = made_up()
+        self.assertNotIn(v, sn.render("FOO\n%s\n" % v, "strict")[0])
+
+    def test_env_mode_keeps_the_structure(self):
+        v = made_up()
+        text = '"Image": "nginx:1.27",\n"Env": ["FOO=%s", "BAR=%s"]\n    FOO: %s\n    ports:' % (v, v, v)
+        new = sn.render(text, "env")[0]
+        self.assertNotIn(v, new)
+        self.assertIn("BAR=", new)
+        self.assertNotIn(v, sn.render('"Env": ["A=%s","B=%s", "http_proxy=%s"], "Cmd": 1' % (v, v, v), "env")[0])
+        self.assertIn("nginx:1.27", new)
+        self.assertIn("ports:", new)
+
+    def test_a_grep_over_a_folder_hides_only_the_settings_file(self):
+        v = made_up()
+        new = sn.render("src/.env:3:FOO=%s\nREADME.md:3:hello there" % v, None)[0]
+        self.assertNotIn(v, new)
+        self.assertIn("hello there", new)
+
+    def test_a_path_with_a_blank_or_a_quote(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "my site's", ".env")
+            os.makedirs(os.path.dirname(real))
+            open(real, "w").close()
+            for path in (real, "my site/.env", "it's/config.php", 'a "b"/.env', "k=v/.env"):
+                for lead in (":3:", "-3-", ":"):
+                    v = made_up()
+                    self.assertNotIn(v, sn.render("%s%sFOO=%s" % (path, lead, v), None)[0], path)
+            self.assertIn(real + ":3:FOO=", sn.render(real + ":3:FOO=x9", None)[0])
+        self.assertNotIn("/srv/x", sn.render("DIR=/srv/x/.env:ro", "full")[0])
+
+    def test_a_header_names_the_file_of_the_next_lines(self):
+        for a, b in (("diff --git a/.env b/.env", "diff --git a/x.py b/x.py"), ("==> app/.env <==", "==> x.py <==")):
+            v = made_up()
+            new = sn.render("%s\n+FOO=%s\n%s\n+FOO=kept" % (a, v, b), None)[0]
+            self.assertNotIn(v, new)
+            self.assertIn("FOO=kept", new)
+
+    def test_a_known_first_line_turns_it_on(self):
+        v = made_up()
+        text = "before\n$CONFIG = array (\n  'theme' => '%s',\n" % v
+        self.assertNotIn(v, sn.render(text, None)[0])
+        self.assertIn(v, sn.render(text, None, signature=False)[0])
+
+    def test_a_value_split_over_two_reads(self):
+        for mode in ("full", "strict"):
+            v = made_up(40)
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, KNOWN_SECRETS_DIR=d, KNOWN_SECRETS_REPOS=d,
+                                                                     KNOWN_SECRETS_CACHE=os.path.join(d, "c")):
+                f = sn.NamesOnly(mode, ss.LineFilter(2))
+                out = f.feed(("FOO=" + v[:20]).encode()) + f.flush_partial() + f.feed((v[20:] + "\n").encode()) + f.finish()
+            self.assertFalse(any(v[k:k + 8] in out.decode() for k in range(len(v) - 8)), mode)
+
+    def test_big_input_is_fast(self):
+        for text in ("FOO=1\n" * 60000, "a " * 90000, " " * 90000, '{"a": "b", ' * 15000, "a:" * 90000):
+            start = time.monotonic()
+            sn.render(text, "full")
+            sn.render(text, "env")
+            sn.render(text, None)
+            self.assertLess(time.monotonic() - start, 5, text[:12])
+
+
+class OneValue(unittest.TestCase):
+    TOOL = os.path.join(SCRIPTS, "settings_value.py")
+
+    def ask(self, text, name, stdin=False):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, HOME=d, KNOWN_SECRETS_DIR=d, KNOWN_SECRETS_REPOS=d, KNOWN_SECRETS_CACHE=os.path.join(d, "c"))
+            path = os.path.join(d, "x.env")
+            with open(path, "w") as fh:
+                fh.write(text)
+            return subprocess.run([sys.executable, self.TOOL, "-" if stdin else path, name], input=text if stdin else None,
+                                  env=env, capture_output=True, text=True, timeout=30)
+
+    def test_harmless_values(self):
+        for text, name, want in (
+                ("LOG_LEVEL=debug\n", "LOG_LEVEL", "debug"), ("  'loglevel' => 2,\n", "loglevel", "2"), ("  'version' => '31.0.2.1',\n", "version", "31.0.2.1"),
+                ("define('WP_DEBUG', true);\n", "WP_DEBUG", "true"), ('{"a": 1, "port": 8080}', "port", "8080"), ("theme: dark # note\n", "theme", "dark"),
+                ("$databases['default']['default']['port'] = '3306';", "port", "3306"), ("<level>warn</level>", "level", "warn")):
+            r = self.ask(text, name)
+            self.assertEqual((r.returncode, r.stdout), (0, want + "\n"), (text, r.stderr))
+
+    def test_secret_names_are_refused(self):
+        for name in ("DB_PASSWORD", "SMTP_PASS", "api_key", "passwordsalt", "authToken", "secret", "APP_KEY", "DATABASE_DSN", "cookie_name"):
+            v = made_up()
+            r = self.ask("%s=%s\n" % (name, v), name)
+            self.assertEqual(r.returncode, 1, name)
+            self.assertNotIn(v, r.stdout + r.stderr, name)
+
+    def test_values_that_are_not_harmless_are_refused(self):
+        v = "".join(secrets.choice(ALNUM) for _ in range(10)) + "aB3"
+        for text, name in (("FOO=%s\n" % v, "FOO"), ("FOO=https://bob:%s@x.example/\n" % v, "FOO"), ("FOO=%s!!\n" % v[:5], "FOO"),
+                           ("DB_PASSWORD=plainword\nFOO=plainword\n", "FOO"), ("FOO=one\nFOO=two\n", "FOO")):
+            r = self.ask(text, name)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), text.replace(v, "V"))
+            self.assertNotIn(v, r.stderr)
+
+    def test_a_bare_value_is_shown_only_when_it_cannot_be_a_password(self):
+        self.assertEqual(self.ask("2\n", "loglevel", stdin=True).stdout, "2\n")
+        self.assertEqual(self.ask("31.0.2\n", "version", stdin=True).stdout, "31.0.2\n")
+        for v in (made_up(), "hunter"):
+            r = self.ask(v + "\n", "loglevel", stdin=True)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertNotIn(v, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,7 @@ None    not a settings read. Lines that start with a settings file's path (grep 
         that opens a known settings file (SIGNATURE) turns full on for the rest of the text.
 To read one harmless value (a log level, a version) by its exact name: settings_value.py.
 """
+import fnmatch
 import os
 import re
 import shlex
@@ -48,7 +49,7 @@ FULL_CMD = re.compile(r"""\bprintenv\b|\bexport\s+-p\b|\bdeclare\s+-[xp]+\b|/pro
     |\b(?:oc_)?(?:appconfig|preferences)\b|\b\w*wp_options\b|\bcivicrm_setting\b|\bpconfig\b
     |\bheroku\s+config\b|\bvercel\s+env\b|\bsupabase\s+(?:status|secrets)\b|\bkubectl\b[^|;&\n]*\b(?:secrets?|configmaps?|cm)\b
     |\bphp\d*\s+-i\b|\bphpinfo\b""", re.X)
-ENV_ALONE = re.compile(r"(?:^|[;&|(\n'\"]|\b(?:exec|ssh|sudo|run)\b[^|;&\n]*?\s)\s*env\s*(?=$|[;&|)\n'\"<>])")            # env with nothing after it prints everything
+ENV_ALONE = re.compile(r"(?:^|[;&|(\n'\"]|\b(?:exec|ssh|sudo|run)\b[^|;&\n]*?\s)\s*env\s*(?=$|[;&|)}\n'\"<>]|\d>)|(?:^|[;&|({\n])\s*(?:set|export)\s*(?=$|[;&|)}\n<>]|\d>)")            # env with nothing after it prints everything
 ENV_CMD = re.compile(r"\binspect\b|\b(?:compose|stack)\b[^|;&\n]*\sconfig\b|/containers/[^\s'\"]*json|/api/(?:stacks|endpoints)\b|\bsystemctl\s+(?:show|cat)\b")
 
 # ---- commands that name a file and print nothing out of it
@@ -60,7 +61,13 @@ QUIET_GH = re.compile(r"^(?:pr|issue)\s+(?:create|edit|comment|close|merge|check
 QUIET_COMPOSE = re.compile(r"\bdocker(?:-|\s+)compose\b[^|;&\n]*\s(?:up|down|ps|build|pull|stop|start|restart|rm|logs)\b")
 SLICES = re.compile(r"""(?<![\w./-])(?:cut|awk|gawk|mawk|tr|rev|base64|base32|xxd|od|hexdump|fold|dd|gzip|openssl|paste|split|strings|python3?\s+-m\s+base64)(?![\w-])
     |\b(?:head|tail)\s+(?:-\w+\s+)*(?:-c|--bytes)|\bsed\b[^|;&\n]*\bs[/|#,@]|\bgrep\s+(?:-\w+\s+)*-\w*o|\bcat\s+-\w*[vAe]""", re.X)
-VALUE_TOOL = re.compile(r"(?:^|\s)(?:python3?\s+(?:-\w+\s+)*)?(?:~|\$HOME|/[\w./-]+)?/?\.claude/scripts/settings_value\.py\s")
+VALUE_TOOL = "settings_value.py"
+HERE = os.path.dirname(os.path.realpath(__file__))
+# A command that takes file names from somewhere else: ls .env | xargs cat. Then naming a settings file is as good as reading it.
+RUNS_NAMES = re.compile(r"(?<![\w./-])(?:xargs|parallel|mapfile|readarray)(?![\w-])|(?<![\w./-])read(?=\s|$)|--files0?-from|/dev/(?:stdout|stderr|tty|fd/|pts/)|/proc/self/fd")
+# What may stand behind a quiet command in a pipeline without opening the names it reads.
+FILTERS = {"grep", "egrep", "fgrep", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "tee", "cat", "column", "less", "more", "nl", "sed", "awk", "jq"}
+OPENS_NAMES = re.compile(r"getline|system\s*\(|\bw?e\b|/[gip\d]*e[gip\d]*(?:['\";\s]|$)|\|\s*&?\s*\"")          # awk and sed can run or open what they read
 LEAD_WORD = re.compile(r"^\s*(?:(?:sudo|command|nohup|nice|time|then|do|else|if|while|!|\(|\{)\s+|timeout\s+(?:-\w+\s+)*\S+\s+|[A-Za-z_]\w*=(?:'[^']*'|\"[^\"]*\"|\S*)\s+)*")
 
 LEDGER = os.environ.get("SETTINGS_NAMES_LEDGER") or os.path.join(os.path.expanduser("~"), ".claude", "state", "settings-copies.txt")
@@ -121,89 +128,252 @@ def file_mode(path, cwd=None):
     return "env" if ENV_RE.fullmatch(name) else None
 
 
-def _segments(command):
-    """The command cut at ; & | and line ends that are outside quotes."""
-    out, cur, quote, i = [], [], "", 0
-    while i < len(command):
-        c = command[i]
+class Segment:
+    """One simple command: its text, what stands before it (";", "|", "&&", a line end, "") and the heredoc bodies it is fed."""
+
+    def __init__(self, sep=""):
+        self.text, self.sep, self.body = "", sep, ""
+
+    @property
+    def whole(self):
+        return self.text + "\n" + self.body if self.body else self.text
+
+
+HEREDOC = re.compile(r"<<(?P<dash>-?)[ \t]*(?P<q>['\"\\]?)(?P<word>[\w.!-]+)(?P=q)?")
+
+
+def _parse(command):
+    """(segments, sure): the command cut at ; & | and line ends outside quotes, comments left out, heredoc bodies kept with their command.
+    sure is False when a quote or a heredoc is not closed: then nothing about the parts can be trusted."""
+    segs, quote, i, n, sure = [Segment()], "", 0, len(command), True
+    waiting = []            # heredocs opened on this line: (segment, end word, may be indented)
+    while i < n:
+        c, seg = command[i], segs[-1]
         if c == "\\" and quote != "'":
-            cur.append(command[i:i + 2])
+            seg.text += command[i:i + 2]
             i += 2
             continue
         if quote:
-            quote = "" if c == quote else quote
+            quote = "" if c == quote[-1:] else quote
         elif c in "'\"":
-            quote = c
-        elif c in ";|&\n" and not (c == "&" and (command[i - 1:i] == ">" or command[i + 1:i + 2] == ">")) and not (c == "|" and command[i - 1:i] == ">"):
-            out.append("".join(cur))
-            cur = []
-            i += 1
+            quote = "$'" if c == "'" and command[i - 1:i] == "$" else c        # $'it\'s' knows \', 'it' does not
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()") and "${" not in seg.text[seg.text.rfind("}") + 1:]:
+            while i < n and command[i] != "\n":
+                i += 1
             continue
-        cur.append(c)
+        elif c == "<" and command[i:i + 3] == "<<<":
+            seg.text += "<<<"
+            i += 3
+            continue
+        elif c == "<" and HEREDOC.match(command, i) and "((" not in seg.text[seg.text.rfind("))") + 1:]:
+            m = HEREDOC.match(command, i)
+            waiting.append((seg, m.group("word"), bool(m.group("dash"))))
+            seg.text += m.group(0)
+            i = m.end()
+            continue
+        elif c == "\n" and waiting:
+            i += 1
+            for owner, word, dash in waiting:
+                closed = False
+                while i < n and not closed:
+                    end = command.find("\n", i)
+                    end = n if end < 0 else end
+                    line = command[i:end]
+                    i = end + 1
+                    closed = (line.lstrip("\t") if dash else line) == word
+                    if not closed:
+                        owner.body += line + "\n"
+                sure = sure and closed
+            waiting = []
+            segs.append(Segment("\n"))
+            continue
+        elif c in ";|&\n" and not (c == "&" and (command[i - 1:i] in ("<", ">") or command[i + 1:i + 2] == ">")) and not (c == "|" and command[i - 1:i] == ">"):
+            k = i
+            while k < n and command[k] in ";|&":
+                k += 1
+            k = max(k, i + 1)
+            segs.append(Segment(command[i:k]))
+            i = k
+            continue
+        seg.text += c
         i += 1
-    out.append("".join(cur))
-    return [s for s in out if s.strip()]
+    # An empty part between two separators (a line end after a pipe) hands its separator on: "cat .env |<line end> tool" is a pipeline.
+    out, carried = [], ""
+    for seg in segs:
+        if not seg.text.strip():
+            carried = carried if carried.startswith("|") and carried != "||" and seg.sep == "\n" else carried + seg.sep
+            continue
+        if carried:
+            seg.sep = carried if seg.sep == "\n" else carried + seg.sep
+            carried = ""
+        out.append(seg)
+    return out, sure and not quote and not waiting
 
 
-def _words(seg):
+def _segments(command):
+    return [seg.whole for seg in _parse(command)[0]]
+
+
+def _split(seg):
+    """(words after sudo, VAR=x and the like, True when the quoting could be read)"""
     lead = LEAD_WORD.match(seg)
     seg = seg[lead.end():] if lead else seg
     try:
-        return shlex.split(seg)
+        return shlex.split(seg), True
     except ValueError:
-        return seg.split()
+        return seg.split(), False
 
 
-def _without_pattern(words):
-    """A search command's words without its pattern: grep '\\.env' src looks FOR the name, it does not read the file."""
-    out, skip, seen = [words[0]], False, False
-    for w in words[1:]:
-        if skip:
-            skip, seen = False, True
-            continue
-        if w in ("-e", "--regexp"):
-            skip = True
-        elif w.startswith("-"):
-            continue
-        elif not seen:
-            seen = True
-        else:
-            out.append(w)
-    return out
+def _words(seg):
+    return _split(seg)[0]
 
 
-def _segment_mode(seg, cwd, ledger):
-    words = _words(seg)
-    if not words:
-        return None
+# grep, rg: one-letter options that take a value, and long options that take none
+_GREP_ARGS = {"grep": "ABCmdD", "egrep": "ABCmdD", "fgrep": "ABCmdD", "rg": "ABCmtTjMrEdg"}
+_GREP_PLAIN = re.compile(r"--(?:recursive|dereference-recursive|line-number|ignore-case|no-ignore-case|no-messages|with-filename|no-filename|word-regexp"
+                         r"|line-regexp|extended-regexp|fixed-strings|perl-regexp|basic-regexp|invert-match|text|binary|hidden|no-ignore(?:-\w+)*|follow"
+                         r"|multiline|only-matching|line-buffered|no-heading|heading|pcre2|smart-case|null|color|colour|initial-tab|byte-offset)")
+_GREP_QUIET = re.compile(r"--(?:count|files-with-matches|files-without-match|quiet|silent)")
+
+
+def _grep_words(words):
+    """(words, prints): a search command's words without its pattern (grep '\\.env' src looks FOR the name, it does not read the file), and
+    False when it prints no line. When an option is not known every word is kept: a file taken for a pattern would be a leak."""
     head = os.path.basename(words[0])
-    runs_inside = "$(" in seg or "`" in seg or "<(" in seg
-    if not runs_inside:
-        if head in QUIET or QUIET_COMPOSE.search(seg):
-            return None
-        if head == "git" and len(words) > 1:
-            sub = [w for w in words[1:] if not w.startswith("-")]
-            if words[1] == "-C":
-                sub = sub[1:]
-            if sub and sub[0] in QUIET_GIT:
-                return None
-            if sub and sub[0] == "log" and not re.search(r"\s(?:-p|--patch|-u|-L|-G|-S)\b", seg):
-                return None
-        if head == "gh" and QUIET_GH.match(" ".join(words[1:])):
-            return None
-        if head == "find" and not re.search(r"-exec|-ok|-printf|-fprint", seg):
-            return None
-        if head in ("grep", "egrep", "fgrep", "rg", "ag"):
-            if any(re.fullmatch(r"-[a-zA-Z]*[clLq]|--(?:count|files-with-matches|files-without-match|quiet)", w) for w in words[1:]):
-                return None
-            words = _without_pattern(words)
-            seg = " ".join(words)
-    text = NOT_A_FILE.sub("", seg)
-    if FULL_RE.search(text) or FULL_CMD.search(text) or ENV_ALONE.search(text) or head == "env" and len(words) == 1 or any(_is_copy(w, cwd, ledger) for w in words):
+    takes = _GREP_ARGS.get(head)
+    if takes is None:
+        return words, True
+    out, prints, pattern, positional, rest = [words[0]], True, False, [], list(words[1:])
+
+    def value(given):
+        return given if given else rest.pop(0) if rest else ""
+    while rest:
+        w = rest.pop(0)
+        if w == "--":
+            positional += rest
+            break
+        if w.startswith("--"):
+            name, eq, val = w.partition("=")
+            if name == "--regexp":
+                pattern = True
+                value(val)
+            elif name == "--file":
+                pattern = True
+                out.append(value(val))
+            elif name in ("--include", "--glob", "--iglob"):
+                val = value(val)
+                out += [] if val.startswith("!") else [val]
+            elif _GREP_QUIET.fullmatch(name):
+                prints = False
+            elif not (eq or _GREP_PLAIN.fullmatch(name)):
+                return words, True
+        elif w.startswith("-") and len(w) > 1:
+            for k, ch in enumerate(w[1:], 2):
+                if ch == "e":
+                    pattern = True
+                    value(w[k:])
+                elif ch == "f":
+                    pattern = True
+                    out.append(value(w[k:]))
+                elif ch == "g" and head == "rg":
+                    val = value(w[k:])
+                    out += [] if val.startswith("!") else [val]
+                elif ch in takes:
+                    value(w[k:])
+                else:
+                    if ch in "clq" or ch == "L" and head != "rg":
+                        prints = False
+                    continue
+                break
+        else:
+            positional.append(w)
+    return out + positional[0 if pattern else 1:], prints
+
+
+# Quiet commands that do print what is in the file when asked to.
+LOUD_OPTION = {"file": r"-\w*f|--files-from", "cmp": r"-\w*[lb]|--(?:verbose|print-bytes)", "rsync": r"--files-from", "sha256sum": r"-\w*c|--check",
+               "md5sum": r"-\w*c|--check", "command": r"(?![-])", "pytest": r"-\w*[sv]"}
+
+
+def _loud(words):
+    rx = LOUD_OPTION.get(os.path.basename(words[0]))
+    return bool(rx) and any(re.match(rx, w) for w in words[1:])
+
+
+def _is_value_tool(seg):
+    """The whole command is [python3] ~/.claude/scripts/settings_value.py FILE NAME: nothing else on it can print."""
+    words, sure = _split(re.sub(r"\s2>(?:&1|/dev/null)(?=\s|$)", " ", seg.text))
+    if not sure or seg.body or re.search(r"[<>`]|\$\(", " ".join(words)) or LEAD_WORD.match(seg.text).group(0).strip():
+        return False
+    if words and re.fullmatch(r"(?:/usr/bin/)?python3?", words[0]):
+        words = words[1:]
+    if len(words) != 3 or words[1].startswith("-") and words[1] != "-" or os.path.basename(words[0]) != VALUE_TOOL:
+        return False
+    folder = os.path.dirname(os.path.expanduser(os.path.expandvars(words[0])))
+    live = os.path.join(os.path.expanduser("~"), ".claude", "scripts")
+    return os.path.isabs(folder) and os.path.normpath(folder) in (live, HERE)
+
+
+def _feeds_only(seg):
+    """Everything this command prints goes into the pipe behind it."""
+    text = re.sub(r"2>(?:&1|/dev/null)", " ", seg.text)
+    return not re.search(r">|/dev/(?!null)|/proc/self|(?<![\w./-])tee(?![\w-])", text)
+
+
+# A script that prints every setting it was started with: print(os.environ), console.log(process.env), node -p process.env
+DUMPS_ENV = re.compile(r"""(?:print\w*|log|dir|dumps?|stringify|write|var_dump|print_r|inspect|str|repr|dict)\s*\(\s*(?:os\.environ|process\.env|\$_ENV|\$_SERVER|getenv\(\s*\))\s*[),]
+    |os\.environ\.(?:items|values|copy)\(|Object\.(?:entries|values)\(\s*process\.env\s*\)|-p\s+['"]?process\.env['"]?\s*(?:$|[;&|)\n<>]|\d>)
+    |Deno\.env\.toObject|\bENV\.(?:to_h|inspect|each)\b|%ENV\b""", re.X)
+DOT_NAMES = (".env", ".env.local", ".env.production", ".netrc", ".pgpass")
+
+
+def _glob_hits(word):
+    """cat .en*  cat .e?v: a wildcard in a name that starts with a dot and fits a settings file."""
+    name = os.path.basename(word)
+    return name.startswith(".") and bool(re.search(r"[*?\[]", name)) and any(fnmatch.fnmatchcase(x, name) for x in DOT_NAMES)
+
+
+def _reads_settings(text, words, cwd, ledger):
+    text += "\n" + " ".join(words)         # and as the shell reads it: .e''nv and .\\env are .env
+    dumps, text = DUMPS_ENV.search(text), NOT_A_FILE.sub("", text)
+    if dumps or any(_glob_hits(w) for w in words):
         return "full"
-    if ENV_RE.search(text) or ENV_CMD.search(text):
-        return "env"
-    return None
+    if "*" in text:
+        text += "\n" + text.replace("*", "")         # docker-compose*.yml  *.env*
+    if (FULL_RE.search(text) or FULL_CMD.search(text) or ENV_ALONE.search(text) or words and os.path.basename(words[0]) == "env" and len(words) == 1
+            or any(_is_copy(w, cwd, ledger) for w in words)):
+        return "full"
+    return "env" if ENV_RE.search(text) or ENV_CMD.search(text) else None
+
+
+def _segment_mode(part, cwd, ledger, names_run=False):
+    """names_run: something in this command opens files by names it reads, so a quiet command that prints a name is no longer quiet."""
+    seg = part.text
+    words, sure = _split(seg)
+    if not words:
+        return _reads_settings(part.whole, [], cwd, ledger)
+    head = os.path.basename(words[0])
+    if sure and not re.search(r"\$\(|`|<\(", part.whole):
+        if not names_run:
+            if head in QUIET and not _loud(words) or QUIET_COMPOSE.search(seg):
+                return None
+            if head == "git" and len(words) > 1 and not re.search(r"\s(?:-p|--patch|-i|--interactive|-v|--verbose)(?=\s|$)", seg):
+                sub = [w for w in words[1:] if not w.startswith("-")]
+                if words[1] == "-C":
+                    sub = sub[1:]
+                if sub and sub[0] in QUIET_GIT or sub and sub[0] == "log" and not re.search(r"\s-(?:u|L|G|S)", seg):
+                    return None
+            if head == "gh" and QUIET_GH.match(" ".join(words[1:])):
+                return None
+            if head == "find" and not re.search(r"-exec|-ok|-printf|-fprint", seg):
+                return None
+        if head in ("grep", "egrep", "fgrep", "rg", "ag"):
+            kept, prints = _grep_words(words)
+            if not prints and not names_run:
+                return None
+            words = words if names_run else kept        # ls -a | grep .env inside $( ): the pattern is the name that gets opened
+            seg = " ".join(words)
+    return _reads_settings(seg + "\n" + part.body, words, cwd, ledger)
 
 
 def typed_command(line):
@@ -216,18 +386,35 @@ def typed_command(line):
     return words[k + 1] if k >= 0 and "pwd -P >| " in line else line
 
 
+def _opens_names(seg):
+    words, sure = _split(seg.text)
+    head = os.path.basename(words[0]) if words else ""
+    return not sure or head not in FILTERS or head in ("sed", "awk") and bool(OPENS_NAMES.search(seg.text)) or "$(" in seg.text or "`" in seg.text
+
+
 def command_mode(command, cwd=None):
     """How the output of this shell command must be shown."""
     ledger = _ledger()
-    # A heredoc body and a pipeline belong together, so one settings read anywhere decides for the whole output.
-    modes, segs = [], _segments(command)
-    for k, seg in enumerate(segs):
-        m = _segment_mode(seg, cwd, ledger)
-        if m and not VALUE_TOOL.search(seg) and not any(VALUE_TOOL.search(s) for s in segs[k + 1:k + 2]):
-            modes.append(m)
+    segs, sure = _parse(command)
+    if not sure:                    # an open quote or heredoc: where one command ends is a guess, so the text is judged as one read
+        modes = [_reads_settings(command, _words(command), cwd, ledger)]
+    else:
+        # A heredoc body and a pipeline belong together, so one settings read anywhere decides for the whole output.
+        modes, piped = [], [s.sep in ("|", "|&") for s in segs] + [False]
+        # cat $(ls -a | grep .env), f=`ls .env`: what a quiet command prints becomes a name to open
+        names_run = bool(RUNS_NAMES.search(command) or re.search(r"\$\((?!\()|`", command))
+        for k, seg in enumerate(segs):
+            if _is_value_tool(seg):
+                continue
+            if piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg):
+                continue
+            j = k + 1
+            while piped[j] and not _opens_names(segs[j]):
+                j += 1
+            modes.append(_segment_mode(seg, cwd, ledger, names_run or piped[j]))
     if "full" in modes:
         return "strict" if SLICES.search(command) else "full"
-    return "env" if modes else None
+    return "env" if "env" in modes else None
 
 
 def tool_mode(tool, tool_input, cwd=None):
@@ -239,6 +426,12 @@ def tool_mode(tool, tool_input, cwd=None):
         m = file_mode(ti.get(key), cwd) if isinstance(ti.get(key), str) else None
         if m:
             return m
+    if tool == "Grep":
+        glob = str(ti.get("glob") or "")
+        for one in re.split(r"[\s,{}]+", glob):
+            mode = None if one.startswith("!") else _reads_settings(one, [], cwd, set())
+            if mode:
+                return mode
     if tool in ("Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep", "MultiEdit"):
         return None
     text = NOT_A_FILE.sub("", " ".join(_strings(ti)))
@@ -312,7 +505,7 @@ def _full_line(line):
     return lead + HIDDEN
 
 
-ENV_EQ = re.compile(r"(?<![\w$.{/-])(?P<name>[A-Z][A-Z0-9_]{1,63})=(?P<val>[^\n]*)")
+ENV_EQ = re.compile(r"(?<![\w$.{/-])(?P<name>[A-Z][A-Z0-9_]{0,63}|(?:(?<=[\"'])|(?<=- ))[A-Za-z_][\w.-]{0,63})=(?P<val>[^\n]*)")
 ENV_COLON = re.compile(r"^(?P<lead>\s*(?:- +)?[\"']?(?P<name>[A-Z][A-Z0-9_]{1,63})[\"']?\s*:[ \t]+)(?P<val>\S[^\n]*)$")
 REF = re.compile(r"\$\{\w+(?::?\?[^}]*)?\}")
 
@@ -321,10 +514,11 @@ def _env_line(line):
     m = ENV_COLON.match(line)
     if m:
         return line if REF.fullmatch(m.group("val").strip().strip("\"',")) else m.group("lead") + HIDDEN
-    out, pos = [], 0
-    for m in ENV_EQ.finditer(line):
-        if m.start() < pos:
-            continue
+    out, pos, at = [], 0, 0
+    while True:
+        m = ENV_EQ.search(line, at)
+        if not m:
+            break
         before = line[m.start() - 1:m.start()]
         end = len(line)
         if before in ("\"", "'"):
@@ -332,6 +526,7 @@ def _env_line(line):
             while k < len(line) and line[k] != before:
                 k += 2 if line[k] == "\\" else 1
             end = min(k, len(line))
+        at = max(end, m.start("val"))
         val = line[m.start("val"):end]
         if not val or REF.fullmatch(val.strip().strip("\"'")) or val == HIDDEN:
             continue
@@ -349,9 +544,14 @@ def _split_lead(line, known=None):
         return line[:m.end()], None, line[m.end():]
     for m in LEAD_END.finditer(line[:400]):
         path = line[:m.start()]
-        if not path or re.search(r"[\s'\"=<>|]", path):
+        if not path:
             break
         name = os.path.basename(path)
+        if re.search(r"[\s'\"=<>|]", path):     # app data/.env:12:  a real path when the file is there; if not, the whole line is a settings line
+            if FULL_RE.fullmatch(name) or ENV_RE.fullmatch(name):
+                kind = "full" if FULL_RE.fullmatch(name) else "env"
+                return (line[:m.end()], kind, line[m.end():]) if os.path.isfile(path) else ("", kind, line)
+            continue
         if FULL_RE.fullmatch(name):
             return line[:m.end()], "full", line[m.end():]
         if ENV_RE.fullmatch(name):
@@ -366,12 +566,17 @@ def _split_lead(line, known=None):
     return "", None, line
 
 
+DIFF_HEAD = re.compile(r"^diff --(?:git|cc|combined) (?P<path>.+)$")
+TAIL_HEAD = re.compile(r"^==> (?P<path>.+) <==$")          # head and tail over several files
+
+
 class Renderer:
     """Renders lines one after another; SIGNATURE can switch the mode on part way (not in source code, which may only quote one)."""
 
     def __init__(self, mode, signature=True):
         self.mode = mode
         self.signature = signature
+        self.asked = mode           # what the command itself called for; a header below switches the mode for one file only
         self.changed = 0
         self.known = {}
 
@@ -384,6 +589,11 @@ class Renderer:
         if self.mode == "strict":
             new = body if STRUCTURE.match(body) or body.strip() == NOTICE else LINE_HIDDEN
         else:
+            head = DIFF_HEAD.match(body[:2000]) or TAIL_HEAD.match(body[:2000])
+            if head and self.asked != "full":
+                names = [os.path.basename(x) for x in head.group("path").strip("\"").split(" ")]
+                self.mode = ("full" if any(FULL_RE.fullmatch(x) for x in names) else "env" if any(ENV_RE.fullmatch(x) for x in names) else self.asked)
+                return line
             if self.signature and self.mode != "full" and SIGNATURE.search(body[:2000]):
                 self.mode = "full"
             lead, by_path, rest = _split_lead(body, self.known)
