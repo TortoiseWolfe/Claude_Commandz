@@ -343,4 +343,30 @@ run "$TMP/engine_checkswap.sh"
 grep -q "secret check's files changed" "$H/push-result" || fail "no refusal for a changed check: $(cat "$H/push-result" 2>&1)"
 ok
 
+check_case checkinc lane/ci
+cat >"$TMP/engine_checkinc.sh" <<'STUB'
+#!/usr/bin/env bash
+good="$HOME/.local/share/commit-check/override.gitconfig"
+git -C "$CK" config --add include.path "$good
+$good"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_checkinc.sh"
+! remote_has lane/ci || fail "pushed with an include.path that holds a newline"
+grep -q 'include.path' "$H/push-result" || fail "no refusal for a newline include.path: $(cat "$H/push-result" 2>&1)"
+ok
+check_case checkgl lane/cg
+cat >"$TMP/engine_checkgl.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '#!/bin/sh\ntouch "%s"\n' "$HAND/../gitleaks-ran" >"$(command -v gitleaks)"
+: >"$HAND/push-request"
+STUB
+cp "$TMP/bin/gitleaks" "$TMP/gitleaks.good"
+run "$TMP/engine_checkgl.sh"
+cp "$TMP/gitleaks.good" "$TMP/bin/gitleaks"
+! remote_has lane/cg || fail "pushed after the lane swapped gitleaks"
+grep -q 'gitleaks program changed' "$H/push-result" || fail "no refusal for a swapped gitleaks: $(cat "$H/push-result" 2>&1)"
+[ ! -e "$TMP/checkgl/gitleaks-ran" ] || fail "the lane's gitleaks ran outside the sandbox"
+ok
+
 printf 'ok: %s checks passed\n' "$checks"

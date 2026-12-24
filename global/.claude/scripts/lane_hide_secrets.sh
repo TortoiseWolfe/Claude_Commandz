@@ -218,8 +218,14 @@ check_sig() {  # <folder>: one hash a line, or "missing"
     else printf '%s missing\n' "$f"; fi
   done
 }
-pin_check=""
-if [ "$(git config --global --get core.hooksPath 2>/dev/null || true)" = "$check_dir/hooks" ]; then pin_check="$(check_sig "$check_dir")"; fi
+# The gitleaks program runs outside the sandbox at push time, so its path and content are recorded too.
+pin_check="" pin_gitleaks="" pin_gitleaks_sum=""
+if [ "$(git config --global --get core.hooksPath 2>/dev/null || true)" = "$check_dir/hooks" ]; then
+  pin_check="$(check_sig "$check_dir")"
+  pin_gitleaks="$(command -v gitleaks 2>/dev/null || true)"; [ -n "$pin_gitleaks" ] || pin_gitleaks="$HOME/.local/bin/gitleaks"
+  pin_gitleaks="$(realpath -e -- "$pin_gitleaks" 2>/dev/null || true)"
+  [ -z "$pin_gitleaks" ] || pin_gitleaks_sum="$(sha256sum <"$pin_gitleaks" | cut -d' ' -f1)"
+fi
 
 # 4. Run the command with the settings files hidden.
 started="$(mktemp)"; touch -d '1 second ago' "$started"
@@ -293,15 +299,16 @@ push_for_lane() {
     }' | head -n 3 | tr '\n' ' ')"
   [ -z "$bad" ] || { say "PUSH FOR HUB: the repo config in $checkout holds key(s) a push from outside the sandbox does not trust ($bad); nothing pushed"; return; }
   # The one include a repo may hold is the secret check's own, and only while that check is installed and unchanged.
-  local inc line
-  inc="$(git -C "$checkout" config --no-includes --local --get-all include.path 2>/dev/null || true)"
-  while IFS= read -r line; do
-    [ -z "$line" ] || { [ -n "$pin_check" ] && [ "$line" = "$check_dir/override.gitconfig" ]; } ||
+  # Values are read NUL-separated: a value holding a newline must not pass as two good lines.
+  local inc
+  while IFS= read -r -d '' inc; do
+    { [ -n "$pin_check" ] && [ "$inc" = "$check_dir/override.gitconfig" ]; } ||
       { say "PUSH FOR HUB: the repo config in $checkout holds key(s) a push from outside the sandbox does not trust (include.path); nothing pushed"; return; }
-  done <<<"$inc"
+  done < <(git -C "$checkout" config -z --no-includes --local --get-all include.path 2>/dev/null)
   if [ -n "$pin_check" ]; then
     case "$pin_check" in *" missing"*) say "PUSH FOR HUB: the secret check is on but its files are not all in $check_dir; nothing pushed"; return ;; esac
     [ "$(check_sig "$check_dir")" = "$pin_check" ] || { say "PUSH FOR HUB: the secret check's files changed while the lane ran; nothing pushed"; return; }
+    [ -n "$pin_gitleaks" ] || { say "PUSH FOR HUB: the secret check is on but there is no gitleaks program; nothing pushed"; return; }
   fi
   # The push goes to the address recorded before the lane started, passed to git directly: what the lane may have put in remote.origin.url since
   # is never used, so a lane cannot send its branch to another repository.
@@ -325,9 +332,13 @@ push_for_lane() {
     mkdir -m 700 -- "$priv/check" && mv -- "$priv/pre-push" "$priv/hub-pre-push" || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not set up the secret check; nothing pushed"; return; }
     for f in "${CHECK_FILES[@]}"; do install -m 600 -- "$check_dir/$f" "$priv/check/$f" || break; done
     [ "$(check_sig "$priv/check")" = "$pin_check" ] || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not copy the secret check; nothing pushed"; return; }
+    install -m 700 -- "$pin_gitleaks" "$priv/check/gitleaks" && [ "$(sha256sum <"$priv/check/gitleaks" | cut -d' ' -f1)" = "$pin_gitleaks_sum" ] ||
+      { rm -rf -- "$priv"; say "PUSH FOR HUB: the gitleaks program changed while the lane ran; nothing pushed"; return; }
     cat >"$priv/pre-push" <<'WRAP'
 #!/bin/sh
 here="${0%/*}"
+# the verified gitleaks first, then system programs: a folder the lane can write does not get to stand in for them
+PATH="$here/check:/usr/bin:/bin:$PATH"; export PATH
 refs=$(cat)
 printf '%s\n' "$refs" | GIT_NO_REPLACE_OBJECTS=1 python3 -I "$here/check/git_secret_hook.py" check-push "$2" || exit 1
 printf '%s\n' "$refs" | "$here/hub-pre-push" "$@"
