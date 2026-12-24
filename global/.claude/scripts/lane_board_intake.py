@@ -1444,11 +1444,16 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
 
 
-def _deck_left_out_why(cards):
-    """Why the Deck tile counts more cards than the In list holds: cards a lane is working, and cards already in Completed."""
+def _deck_left_out_why(cards, lanes=None):
+    """Why the Deck tile counts more cards than the In list holds: cards a lane holds, and cards already in Completed. 24 Dec 2026: the tile said
+    "22 a lane is already working" when 1 of the 22 had a lane that was still open, so a finished or failed lane is named as stopped."""
+    open_lanes = {l.get("name") for l in lanes or [] if isinstance(l, dict) and l.get("group") in ("working", "waiting", "blocked")}
     done = sum(1 for c in cards if "complet" in str(c.get("stack", "")).lower())
-    held = sum(1 for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower())
-    bits = [b for b in ("%d a lane is already working" % held if held else "", "%d already in Completed" % done if done else "") if b]
+    held = [c for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower()]
+    live = sum(1 for c in held if open_lanes.intersection(c["lanes"]))
+    bits = [b for b in ("%d an open lane has" % live if live else "",
+                        "%d last worked by a lane that has stopped" % (len(held) - live) if len(held) > live else "",
+                        "%d already in Completed" % done if done else "") if b]
     return ", ".join(bits) or "cards no lane can take"
 
 
@@ -1485,7 +1490,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             sources.append({"key": key, "name": src["name"], "count": None if unread else len(cards), "missing": sorted(deck_missing),
                             "as_of": min(reads) if reads else None,
                             "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
-                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or []),
+                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or [], lanes),
                             "flow": snapshot_flow(key, ["%s-%s" % (c.get("board"), c.get("id")) for c in cards] if cards else None, now_ts, hist),
                             "url": deck_board_url(deck, top_board),
                             "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
