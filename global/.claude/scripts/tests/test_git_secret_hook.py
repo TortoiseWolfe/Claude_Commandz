@@ -1,0 +1,268 @@
+"""The commit and push secret check: secret_literals.py, git_secret_hook.py, install_commit_check.py.
+
+A fake gitleaks stands in for the real one (CI has none); prove_commit_check.py is the proof with the real program.
+Every value here is made up at run time or is a plain placeholder word."""
+
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(SCRIPTS))
+from tmpdirs import fresh_dir  # noqa: E402
+
+import git_secret_hook as hook  # noqa: E402
+import secret_literals as lit  # noqa: E402
+
+FAKE_GITLEAKS = """#!{py}
+import json, os, sys
+a = sys.argv[1:]
+if os.path.exists(os.path.join(os.environ["HOME"], "gitleaks-broken")):
+    sys.exit(3)
+found = []
+for folder, _dirs, files in os.walk("."):
+    for f in files:
+        path = os.path.relpath(os.path.join(folder, f), ".")
+        with open(path, "rb") as fh:
+            for n, line in enumerate(fh.read().split(b"\\n"), 1):
+                if b"SHAPE-MARK" in line:
+                    found.append({{"RuleID": "fake-rule", "File": path, "StartLine": n, "EndLine": n}})
+with open(a[a.index("--report-path") + 1], "w") as out:
+    json.dump(found, out)
+sys.exit(1 if found else 0)
+"""
+
+
+def compose(line):
+    return "services:\n  app:\n    environment:\n      " + line + "\n"
+
+
+class Literals(unittest.TestCase):
+    def names(self, path, text):
+        return [name for _line, _kind, name in lit.find(path, text)]
+
+    def test_placeholder_word_in_compose_is_found(self):
+        for word in ("changeme", "password", "letmein"):
+            text = compose("- FIRST_ADMIN_PASSWORD=" + word)
+            self.assertEqual(lit.find("compose.yaml", text), [(4, lit.LITERAL, "FIRST_ADMIN_PASSWORD")])
+
+    def test_each_config_form_is_found(self):
+        value = secrets.token_hex(16)
+        for path, text in (("docker-compose.yml", compose("Ingest__Key: " + value)),
+                           ("stack.env", "export API_TOKEN=" + value),
+                           ("app.json", '{"clientSecret": "%s"}' % value),
+                           ("app.toml", 'password = "%s"' % value),
+                           ("Dockerfile", "ENV DB_PASSWORD " + value),
+                           ("settings.py", 'SECRET_KEY = "%s"' % value),
+                           ("pod.yaml", "  - name: DB_PASSWORD\n    value: " + value),
+                           ("compose.yml", compose("DB_PASSWORD: ${DB_PASSWORD:-%s}" % value))):
+            self.assertTrue(lit.find(path, text), path)
+
+    def test_references_and_empty_values_pass(self):
+        for value in ("${DB_PASSWORD}", "$DB_PASSWORD", "${DB_PASSWORD:?set it}", "${DB_PASSWORD:-}", "''", "",
+                      "${{ secrets.DB }}", "{{ db_password }}", "<your-password>", "/run/secrets/db", "!secret db"):
+            self.assertEqual(lit.find("compose.yml", compose("DB_PASSWORD: " + value)), [], value)
+
+    def test_names_that_only_point_at_a_secret_pass(self):
+        for name in ("PASSWORD_MIN_LENGTH", "TOKEN_FILE", "PUBLIC_KEY", "PRIMARY_KEY", "cache_key"):
+            self.assertEqual(self.names("app.env", name + "=abcdefgh12345678"), [], name)
+
+    def test_password_in_a_url_is_found_in_any_file(self):
+        url = "postgres://%s:%s@db.internal/app" % ("app", secrets.token_hex(8))
+        self.assertEqual(lit.find("notes.md", url), [(1, lit.URL_LITERAL, "URL")])
+
+    def test_private_key_is_found_in_any_file(self):
+        text = "-----BEGIN %s KEY-----\n%s\n" % ("PRIVATE", "A" * 64)
+        self.assertEqual(lit.find("notes.txt", text), [(1, lit.PEM_KIND, "PEM")])
+
+    def test_code_that_is_not_a_config_file_and_lock_files_are_left_alone(self):
+        line = 'password = "%s"' % secrets.token_hex(8)
+        self.assertEqual(lit.find("src/login.py", line), [])
+        self.assertEqual(lit.find("package-lock.json", "{%s}" % line), [])
+
+
+class WhoseRepo(unittest.TestCase):
+    def test_owner_is_read_from_every_address_form(self):
+        for url, owner in (("https://github.com/TortoiseWolfe/x.git", "TortoiseWolfe"),
+                           ("git@github.com:Someone/x.git", "Someone"),
+                           ("ssh://git@host.example:222/Org/x.git", "Org")):
+            self.assertEqual(hook.HOSTED.match(url).group(1), owner)
+
+    def test_a_folder_address_is_ours(self):
+        for url in ("/srv/git/x.git", "file:///srv/git/x.git", "../x.git"):
+            self.assertIsNone(hook.HOSTED.match(url), url)
+
+
+class Installed(unittest.TestCase):
+    def setUp(self):
+        self.root = fresh_dir(self)
+        bin_dir = os.path.join(self.root, ".local/bin")
+        os.makedirs(bin_dir)
+        os.makedirs(os.path.join(self.root, "repos/keep"))
+        self.gitleaks = os.path.join(bin_dir, "gitleaks")
+        with open(self.gitleaks, "w") as fh:
+            fh.write(FAKE_GITLEAKS.format(py=sys.executable))
+        os.chmod(self.gitleaks, 0o755)
+        self.known = secrets.token_urlsafe(24)
+        self.write("repos/keep", ".env", "SERVICE_TOKEN=%s\n" % self.known)
+        self.env = {"HOME": self.root, "PATH": bin_dir + ":/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8"}
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.invalid"), ("init.defaultBranch", "main")):
+            self.git(self.root, "config", "--global", key, value)
+        self.bare = os.path.join(self.root, "bare.git")
+        self.repo = os.path.join(self.root, "repos/app")
+        self.git(self.root, "init", "-q", "--bare", self.bare)
+        self.git(self.root, "init", "-q", self.repo)
+        self.write("repos/app", "README", "hello\n")
+        self.git(self.repo, "add", "README")
+        self.git(self.repo, "commit", "-qm", "first")
+        self.git(self.repo, "remote", "add", "origin", self.bare)
+        self.git(self.repo, "push", "-q", "origin", "main")
+
+    def run_in(self, cwd, *cmd):
+        return subprocess.run(list(cmd), cwd=cwd, env=self.env, capture_output=True, text=True, timeout=120)
+
+    def git(self, cwd, *args):
+        return self.run_in(cwd, "git", *args)
+
+    def install(self, what="install"):
+        return self.run_in(self.root, sys.executable, "-I", str(SCRIPTS / "install_commit_check.py"), what)
+
+    def write(self, folder, name, text):
+        with open(os.path.join(self.root, folder, name), "w") as fh:
+            fh.write(text)
+
+    def stage(self, name, text):
+        self.write("repos/app", name, text)
+        self.git(self.repo, "add", "-f", name)
+
+    def commit(self, *extra):
+        return self.git(self.repo, "commit", "-m", "add", *extra)
+
+    def on(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LIVE ON 1 of 1", r.stdout)
+
+    def stopped_both_times(self, name, text, hidden):
+        self.on()
+        self.stage(name, text)
+        r = self.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("secret check:", r.stderr)
+        self.commit("--no-verify", "-q")
+        p = self.git(self.repo, "push", "origin", "main")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("secret check:", p.stderr)
+        self.assertNotIn(hidden, r.stdout + r.stderr + p.stdout + p.stderr)
+
+    def test_literal_is_stopped_at_commit_and_push(self):
+        value = secrets.token_hex(20)
+        self.stopped_both_times("compose.yml", compose("API_KEY: " + value), value)
+
+    def test_known_value_is_stopped_at_commit_and_push(self):
+        self.stopped_both_times("notes.md", "use %s\n" % self.known, self.known)
+
+    def test_gitleaks_finding_is_stopped_at_commit_and_push(self):
+        value = "SHAPE-MARK-" + secrets.token_hex(8)
+        self.stopped_both_times("notes.md", value + "\n", value)
+
+    def test_env_file_is_stopped(self):
+        self.on()
+        self.stage(".env", "REGION=somewhere\n")
+        self.assertIn(".env file", self.commit().stderr)
+
+    def test_a_reference_commits_and_pushes(self):
+        self.on()
+        self.stage("compose.yml", compose("API_KEY: ${API_KEY}"))
+        self.assertEqual(self.commit().returncode, 0)
+        self.assertEqual(self.git(self.repo, "push", "-q", "origin", "main").returncode, 0)
+
+    def test_one_staged_line_excuses_and_only_that_line(self):
+        self.on()
+        self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
+        line = [x for x in self.commit().stderr.split("\n") if "false alarm?" in x][0].split(":  ", 1)[1]
+        self.write("repos/app", ".gitleaksignore", line + "\n")
+        self.assertNotEqual(self.commit().returncode, 0, "not staged yet, so it does not count")
+        self.git(self.repo, "add", ".gitleaksignore")
+        self.assertEqual(self.commit().returncode, 0)
+        self.assertEqual(self.git(self.repo, "push", "-q", "origin", "main").returncode, 0)
+        self.stage("compose.yml", compose("DB_PASSWORD: letmein"))
+        self.assertNotEqual(self.commit().returncode, 0)
+
+    def test_broken_or_missing_gitleaks_refuses(self):
+        self.on()
+        self.stage("new.txt", "nothing secret\n")
+        self.write(".", "gitleaks-broken", "")
+        r = self.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not run", r.stderr)
+        self.commit("--no-verify", "-q")
+        r = self.git(self.repo, "push", "origin", "main")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not run", r.stderr)
+
+    def test_missing_check_file_refuses(self):
+        self.on()
+        os.remove(os.path.join(self.root, ".local/share/commit-check/secret_scan.py"))
+        self.stage("new.txt", "nothing secret\n")
+        self.assertNotEqual(self.commit().returncode, 0)
+
+    def test_nothing_to_compare_known_values_with_refuses(self):
+        self.on()
+        os.remove(os.path.join(self.root, "repos/keep/.env"))
+        self.stage("new.txt", "nothing secret\n")
+        self.assertIn("could not run", self.commit().stderr)
+
+    def test_someone_elses_repo_is_left_alone(self):
+        self.on()
+        self.git(self.repo, "remote", "set-url", "origin", "https://github.com/Someone/app.git")
+        self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
+        self.assertEqual(self.commit().returncode, 0)
+
+    def test_the_repos_own_hook_still_runs(self):
+        mark = os.path.join(self.root, "ran")
+        own = os.path.join(self.repo, ".git/hooks/pre-commit")
+        os.makedirs(os.path.dirname(own), exist_ok=True)
+        with open(own, "w") as fh:
+            fh.write("#!/bin/sh\ntouch %s\nexit 7\n" % mark)
+        os.chmod(own, 0o755)
+        self.on()
+        self.stage("new.txt", "nothing secret\n")
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertTrue(os.path.exists(mark))
+
+    def test_a_repo_with_its_own_hook_folder_is_covered_and_undo_puts_it_back(self):
+        self.git(self.repo, "config", "core.hooksPath", ".husky/_")
+        self.on()
+        self.git(self.repo, "config", "core.hooksPath", ".husky/_")
+        self.stage("compose.yml", compose("DB_PASSWORD: changeme"))
+        self.assertIn("secret check:", self.commit().stderr)
+        self.assertEqual(self.install("status").returncode, 0)
+        self.assertEqual(self.install("undo").returncode, 0)
+        self.assertEqual(self.git(self.repo, "config", "--get", "core.hooksPath").stdout.strip(), ".husky/_")
+        self.assertEqual(self.git(self.root, "config", "--global", "--get", "core.hooksPath").stdout, "")
+        self.assertEqual(self.commit().returncode, 0)
+
+    def test_install_will_not_replace_another_global_hook_folder(self):
+        self.git(self.root, "config", "--global", "core.hooksPath", "/somewhere/else")
+        r = self.install()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("REFUSED", r.stderr)
+
+    def test_install_without_gitleaks_is_refused(self):
+        os.remove(self.gitleaks)
+        only_git = os.path.join(self.root, "only-git")      # so a real gitleaks on this machine is not found
+        os.makedirs(only_git)
+        os.symlink(shutil.which("git"), os.path.join(only_git, "git"))
+        self.env["PATH"] = only_git
+        self.assertEqual(self.install().returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
