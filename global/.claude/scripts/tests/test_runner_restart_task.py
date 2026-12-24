@@ -46,9 +46,10 @@ class TaskXml(unittest.TestCase):
         self.assertIn("WScript.Quit", v)
 
     def test_install_refuses_to_point_the_task_at_a_checkout(self):
-        with mock.patch.object(t, "SCRIPT", Path("/work/repo/global/scripts/runner_restart.sh")), \
-             mock.patch.object(t.subprocess, "run", side_effect=AssertionError("must not run anything")):
-            self.assertEqual(t.install(), 2)
+        for bad in ("/work/repo/global/scripts/runner_restart.sh", "/work/repo/global/.claude/scripts/runner_restart.sh"):
+            with mock.patch.object(t, "SCRIPT", Path(bad)), \
+                 mock.patch.object(t.subprocess, "run", side_effect=AssertionError("must not run anything")):
+                self.assertEqual(t.install(), 2, bad)
 
     def test_a_bad_user_name_is_refused(self):
         with mock.patch.object(t, "_out", return_value="oops"):

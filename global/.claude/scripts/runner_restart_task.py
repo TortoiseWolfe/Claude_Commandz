@@ -88,7 +88,8 @@ def signed_in_user():
 
 
 def install():
-    if "/.claude/scripts/" not in str(SCRIPT):
+    live = Path.home() / ".claude" / "scripts" / "runner_restart.sh"
+    if SCRIPT != live.resolve() or live.parent.is_symlink() or live.is_symlink():
         print("refusing: the task must run the installed script (~/.claude/scripts/runner_restart.sh), not %s;" % SCRIPT)
         print("install the scripts first, then run python3 ~/.claude/scripts/runner_restart_task.py install")
         return 2
