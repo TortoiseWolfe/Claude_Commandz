@@ -21,6 +21,7 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import secret_scrubber as ss  # noqa: E402
+import settings_names as sn  # noqa: E402
 
 MORE_SECRET_NAMES = re.compile(r"pass|pwd|(?:^|[_.-])pw(?:$|[_.-])|secret|token|key|salt|credential|cookie|nonce|psk|auth|login|cert|signature|dsn|"
                                r"conn(?:ection)?_?str|webhook|private|seed|mnemonic|(?:^|[_.-])pin(?:$|[_.-])|otp", re.I)
@@ -29,6 +30,9 @@ BARE = re.compile(r"[+-]?\d{1,6}|v?\d{1,4}(?:\.\d{1,6}){1,4}(?:[-+.](?:rc|beta|a
                   r"debug|info|notice|warn(?:ing)?|error|critical|fatal|trace|production|development|staging|test", re.I)
 _Q = r"\\?[\"']?"
 NO_NAME = {"value", "val", "values", "data", "content", "contents", "default"}      # the setting's real name stands somewhere else
+# The same three kinds of file by what is in them: a copy under another name, or the text on standard input.
+LOGIN_LINES = re.compile(r"^[^:\s/#]{1,200}:(?:\d{1,5}|\*):[^:\n]{1,100}:[^:\n]{1,100}:\S|^\s*(?:machine\s+\S+|default)(?:\s+(?:login|account|password)\b|\s*$)"
+                         r"|^\s*(?:login|password|account)[ \t]+\S+[ \t]*$|^[^:\s]{1,200}:(?:\$\w{1,6}\$|\{\w{3,8}\})", re.M)
 NAMELESS_FILE = re.compile(r"\.?(?:pgpass|netrc|htpasswd)(?:[.~-][\w.~-]*)?", re.I)
 
 
@@ -67,13 +71,30 @@ def _names_beside(obj):
     return [v for k, v in obj.items() if ss.NAME_KEY.search(str(k)) and isinstance(v, str)]
 
 
-def _under_secret_json(obj, name, above):
+def _walk_json(obj, name, above, seen):
+    """Every place where name stands as a setting: seen gets True when something around it has a secret-looking name, else False. JSON kept
+    as text inside a value ("{\\"password\\": ...}" or NAME={...}) is opened as well."""
     if isinstance(obj, dict):
         around = above + _names_beside(obj)
-        return any((str(k) == name and any(map(secret_name, around))) or _under_secret_json(v, name, around + [str(k)]) for k, v in obj.items())
-    if isinstance(obj, list):
-        return any(_under_secret_json(v, name, above) for v in obj)
-    return isinstance(obj, str) and re.match(re.escape(name) + r"\s*[=:]", obj) is not None and any(map(secret_name, above))
+        for k, v in obj.items():
+            if str(k) == name:
+                seen.append(any(map(secret_name, around)))
+            _walk_json(v, name, around + [str(k)], seen)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_json(v, name, above, seen)
+    elif isinstance(obj, str):
+        lead = re.match(r"\s*([A-Za-z_][\w.-]{0,80})\s*[=:]\s*", obj)
+        if lead and lead.group(1) == name:
+            seen.append(any(map(secret_name, above)))
+        for text, names in ((obj, above), (obj[lead.end():], above + [lead.group(1)]) if lead else ("", above)):
+            if text.lstrip()[:1] in ("{", "["):
+                try:
+                    inner = json.loads(text)
+                except ValueError:
+                    continue
+                _walk_json(inner, name, names, seen)
+                break
 
 
 def _names_on(line):
@@ -88,9 +109,14 @@ def under_secret(text, name):
     """True when a setting around this one has a secret-looking name: the key or section it stands under, another name on its line, or the
     name: or key: field beside it. password: { current: v }, - name: DB_PASSWORD / setting: v."""
     try:
-        return _under_secret_json(json.loads(text), name, [])
+        obj = json.loads(text)
     except (ValueError, RecursionError):
-        pass
+        obj = None
+    if obj is not None:
+        seen = []
+        _walk_json(obj, name, [], seen)
+        # found by its shape in more places than the walk came past: one of them is in a part the walk could not read
+        return any(seen) or len(seen) < sum(n == name for n, _ in pairs(text))
     lines = text.split("\n")
     for i, line in enumerate(lines):
         if name not in line or name not in _names_on(line):
@@ -111,6 +137,8 @@ def under_secret(text, name):
                     return True
             if _indent(up) < depth:
                 depth = _indent(up)
+                if re.fullmatch(r"\s*(?:array\s*)?[(\[{]\s*", up):         # var_export: 'password' => stands above "array (", no deeper
+                    depth += 1
                 if any(map(secret_name, _names_on(up))):
                     return True
             if not depth and section:
@@ -170,6 +198,9 @@ def main(argv):
                 text = fh.read(20_000_000)
     except OSError as exc:
         sys.stderr.write("settings_value: cannot read the file (%s)\n" % exc.strerror)
+        return 1
+    if LOGIN_LINES.search(text) or source != "-" and sn.copy_of_logins(source):
+        sys.stderr.write("settings_value: refused, this text holds logins without a name beside them\n")
         return 1
     found = list(pairs(text))
     values = list(dict.fromkeys(v for n, v in found if n == name))

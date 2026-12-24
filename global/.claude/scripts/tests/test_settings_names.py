@@ -119,6 +119,32 @@ class Modes(unittest.TestCase):
             self.assertEqual(sn.tool_mode(tool, ti, self.tmp), want, (tool, ti))
 
 
+    def test_only_known_harmless_commands_may_stand_beside_the_reader(self):
+        """The reader for one value is excused by its path, ~/.claude/scripts/settings_value.py. A command that can change HOME can make that path
+        another program, so the excuse goes with it."""
+        tool = "~/.claude/scripts/settings_value.py"
+        for ok in ("python3 %s .env LOG_LEVEL", "cd /srv && python3 %s .env LOG_LEVEL", "cat .env | python3 %s - LOG_LEVEL", "echo x; python3 %s .env LOG_LEVEL; date"):
+            self.assertIsNone(sn.command_mode(ok % tool, "/tmp"), ok)
+        for first in ("HOME=/tmp/x", "export HOME=/tmp/x", "read HOME <<< /tmp/x", "printf -v HOME /tmp/x", "unset HOME", "for HOME in /tmp/x; do true; done", "declare HOME=/tmp/x",
+                      "source ./x.sh", ". ./x.sh", "eval x", "alias python3=cat", "function python3 { cat .env; }", "echo ${HOME:=/tmp/x}", "PATH=/tmp/x:$PATH", "mapfile HOME", "cp x y"):
+            for join in ("; ", " && ", "\n"):
+                self.assertIsNotNone(sn.command_mode(first + join + "python3 " + tool + " .env LOG_LEVEL", "/tmp"), first)
+
+    def test_a_copy_of_a_login_file_is_not_fed_to_the_reader(self):
+        tool = " | python3 ~/.claude/scripts/settings_value.py - bob"
+        for n, copy in enumerate(("cp ~/.netrc %s", "cat ~/.pgpass > %s", "cat .htpasswd | sort > %s", "cat .netrc | tee %s", "mv .htpasswd %s")):
+            path = os.path.join(self.tmp, "c%d.txt" % n)
+            self.assertFalse(sn.copy_of_logins(path), copy)
+            sn.remember_copies(copy % path, self.tmp)
+            self.assertTrue(sn.copy_of_logins(path), copy)
+            self.assertIsNotNone(sn.command_mode("cat " + path + tool, self.tmp), copy)
+            again = path + ".b"
+            sn.remember_copies("cp %s %s" % (path, again), self.tmp)
+            self.assertTrue(sn.copy_of_logins(again), copy)
+        sn.remember_copies("cp .env %s/e.txt" % self.tmp, self.tmp)
+        self.assertFalse(sn.copy_of_logins(self.tmp + "/e.txt"))
+
+
 class Rendering(unittest.TestCase):
     def test_no_value_is_left_in_any_line(self):
         for name, line in LINES.items():
@@ -260,6 +286,32 @@ class OneValue(unittest.TestCase):
             r = self.ask(text, name)
             self.assertEqual((r.returncode, r.stdout), (1, ""), text)
             self.assertNotIn("hunter", r.stderr)
+
+    def test_a_secret_parent_inside_embedded_json_is_seen(self):
+        for text in ('{"a": "{\\"password\\": {\\"current\\": \\"hunter\\"}}"}', '{"Env": ["DB={\\"password\\": {\\"current\\": \\"hunter\\"}}"]}',
+                     '{"Env": ["DB_PASSWORD={\\"current\\": \\"hunter\\"}"]}', '{"token": "current=hunter"}', '["password: {current: hunter}"]'):
+            r = self.ask(text, "current")
+            self.assertEqual((r.returncode, r.stdout), (1, ""), text)
+            self.assertNotIn("hunter", r.stderr)
+
+    def test_a_secret_parent_above_an_opener_on_its_own_line_is_seen(self):
+        """PHP's var_export: 'password' =>  and then  array (  on the next line, no deeper."""
+        for opener, close in (("array (", "),"), ("[", "],"), ("(", "),"), ("{", "},")):
+            text = "array (\n  'password' => \n  %s\n    'x' => 1,\n    'current' => 'hunter',\n  %s\n)" % (opener, close)
+            r = self.ask(text, "current")
+            self.assertEqual((r.returncode, r.stdout), (1, ""), text)
+        text = "array (\n  'log' => \n  array (\n    'level' => 'info',\n  ),\n  'password' => 'x7y8z9qq',\n)"
+        r = self.ask(text, "level")
+        self.assertEqual((r.returncode, r.stdout), (0, "info\n"), r.stderr)
+
+    def test_the_text_of_a_login_file_is_refused_under_any_name(self):
+        for text, name in (("db.example.org:5432:shop:bob:hunter\n", "shop"), ("machine x.example login bob password hunter\n", "machine"),
+                           ("machine x.example\n  login bob\n  password hunter\n", "login"), ("bob:$apr1$abcdefgh$xyz\n", "bob"), ("bob:{SHA}abcdefgh\n", "bob"),
+                           ("default login bob password hunter\n", "bob")):
+            for stdin in (False, True):
+                r = self.ask(text, name, stdin)
+                self.assertEqual((r.returncode, r.stdout), (1, ""), text)
+                self.assertNotIn("hunter", r.stderr)
 
     def test_a_harmless_setting_in_a_file_with_secrets_is_shown(self):
         v = made_up()

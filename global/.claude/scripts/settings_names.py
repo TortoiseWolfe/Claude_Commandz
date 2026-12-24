@@ -85,33 +85,54 @@ def _ledger():
 
 def remember_copies(command, cwd=None):
     """Write down where a settings file is being copied to, so a later read of the copy is names only too."""
-    targets = []
+    ledger, targets = _ledger(), []            # (where to, True when the source holds logins and nothing else)
+    known = [p for p in ledger if not p.startswith(LOGINS)]
+    whole = False
     for seg in _segments(command):
-        if not (FULL_RE.search(seg) or any(p in seg for p in _ledger())):
+        if not (FULL_RE.search(seg) or any(p in seg for p in known)):
             continue
-        targets += re.findall(r"(?<![0-9&])[0-9]?>{1,2}\|?\s*['\"]?([^\s'\"&|;<>()]+)", seg)
         words = _words(seg)
+        logins = any(NAMELESS.fullmatch(os.path.basename(w.rstrip("\"';)"))) or _logins(w, cwd, ledger) for w in re.split(r"[\s'\"<>=:]+", seg) + words if w)
+        whole = whole or logins
+        targets += [(t, logins) for t in re.findall(r"(?<![0-9&])[0-9]?>{1,2}\|?\s*['\"]?([^\s'\"&|;<>()]+)", seg)]
         head = os.path.basename(words[0]) if words else ""
         if head in ("cp", "mv", "scp", "rsync", "install", "ln") and len(words) > 2:
-            targets.append(words[-1])
+            targets.append((words[-1], logins))
         if head == "docker" and "cp" in words[1:3]:
-            targets.append(words[-1])
-    for m in re.finditer(r"\btee\s+(?:-a\s+)?['\"]?([^\s'\"&|;<>()-][^\s'\"&|;<>()]*)", command):
-        if FULL_RE.search(command):
-            targets.append(m.group(1))
+            targets.append((words[-1], logins))
+    if targets or FULL_RE.search(command) or any(p in command for p in known):
+        for m in re.finditer(r"\btee\s+(?:-a\s+)?['\"]?([^\s'\"&|;<>()-][^\s'\"&|;<>()]*)", command):
+            targets.append((m.group(1), whole))
+        if whole:                       # cat .netrc | sort > x: the redirect stands in a later part of the same command
+            targets += [(t, True) for t in re.findall(r"(?<![0-9&])[0-9]?>{1,2}\|?\s*['\"]?([^\s'\"&|;<>()]+)", command)]
     keep = set()
-    for t in targets:
+    for t, logins in targets:
         t = os.path.expanduser(os.path.expandvars(t))
-        if "$" in t or t.startswith("/dev/") or t in ("-", ".") or FULL_RE.search(t):
+        if "$" in t or t.startswith("/dev/") or t in ("-", ".") or FULL_RE.search(t) and not logins:
             continue
         path = os.path.normpath(os.path.join(cwd or os.getcwd(), t))
         if not os.path.isdir(path):
             keep.add(path)
-    keep -= _ledger()
+            if logins:
+                keep.add(LOGINS + path)
+    keep -= ledger
     if keep:
         os.makedirs(os.path.dirname(LEDGER), exist_ok=True)
         with open(LEDGER, "a", encoding="utf-8") as fh:
             fh.write("".join(p + "\n" for p in sorted(keep)))
+
+
+LOGINS = "logins:"          # a ledger line "logins:PATH": that copy was made from a .pgpass, .netrc or .htpasswd
+
+
+def _logins(word, cwd, ledger):
+    """word is a copy of a file that holds logins and nothing else."""
+    path = os.path.normpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(os.path.expandvars(word))))
+    return LOGINS + path in ledger or LOGINS + os.path.realpath(path) in ledger
+
+
+def copy_of_logins(path):
+    return _logins(path, None, _ledger())
 
 
 def _is_copy(word, cwd, ledger):
@@ -321,17 +342,27 @@ FEEDERS = re.compile(r"(?:cat(?: (?!-)" + _WORD + r")+|docker (?:container )?ins
                      r"|(?:docker exec (?:(?:-i|-u (?!-)" + _WORD + r"|--user (?!-)" + _WORD + r") )*(?!-)" + _WORD + r" )?(?:php )?(?:(?!-)[\w./-]*/)?occ config:list(?: (?!-)" + _WORD + r")*)")
 # files where a value has no name beside it, or a login name in its place
 NAMELESS = re.compile(r"\.?(?:pgpass|netrc|htpasswd)(?:[.~-][\w.~-]*)?", re.I)
+# What may stand on the same command line as the tool. Nothing here can set a variable, so ~ and $HOME still lead to the real tool. A list of
+# what is allowed, not of what is not: read HOME, printf -v HOME, for HOME in, unset HOME and the next one nobody thought of all stay out.
+BESIDE = {"cd", "ls", "pwd", "date", "true", "echo", "wc", "head", "tail", "grep", "sort", "uniq", "cat", "stat"}
+SETS_A_NAME = re.compile(r"`|\$\(|\$\{|\$\[|<\(|>\(")
 REDEFINES = re.compile(r"\(\s*\)|\b(?:function|alias|enable|hash|source|eval|trap)\b|(?:^|[\s;&|(])\.\s|\b(?:PATH|BASH_ENV|LD_PRELOAD|PYTHON\w*)=")
 
 
-def _feeds_only(seg):
+def _harmless_beside(seg):
+    """This command cannot change what the word python3, ~ or $HOME means to the commands after it."""
+    words, sure = _split(seg.text)
+    return bool(sure and words) and not LEAD_WORD.match(seg.text).group(0).strip() and words[0] in BESIDE and not SETS_A_NAME.search(seg.whole)
+
+
+def _feeds_only(seg, cwd=None, ledger=()):
     """This command is on the short list above, so all it prints of the file goes into the pipe behind it."""
     text = re.sub(r"\s2>(?:&1|/dev/null)(?=\s|$)", " ", seg.text)
     if seg.body or re.search(r"[\\'\"$`<>*?\[\]{}()#=\n]", text):
         return False
     words = text.split()
     return bool(FEEDERS.fullmatch(" ".join(words))) and not any(
-        NAMELESS.fullmatch(os.path.basename(w)) or re.match(r"/(?:dev|proc)(?:/|$)", os.path.normpath(w)) for w in words[1:])
+        NAMELESS.fullmatch(os.path.basename(w)) or _logins(w, cwd, ledger) or re.match(r"/(?:dev|proc)(?:/|$)", os.path.normpath(w)) for w in words[1:])
 
 
 # A script that prints every setting it was started with: print(os.environ), console.log(process.env), node -p process.env
@@ -417,11 +448,12 @@ def command_mode(command, cwd=None):
         modes, piped = [], [s.sep in ("|", "|&") for s in segs] + [False]
         # cat $(ls -a | grep .env), f=`ls .env`: what a quiet command prints becomes a name to open
         names_run = bool(RUNS_NAMES.search(command) or re.search(r"\$\((?!\()|`", command))
-        plain = not REDEFINES.search(command)          # cat() { ... >&2; } makes another command of cat
+        # cat() { ... >&2; } makes another command of cat, and HOME=/x makes another file of ~/.claude/scripts/settings_value.py
+        plain = not REDEFINES.search(command) and all(_is_value_tool(s) or _feeds_only(s, cwd, ledger) or _harmless_beside(s) for s in segs)
         for k, seg in enumerate(segs):
             if plain and _is_value_tool(seg):
                 continue
-            if plain and piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg):
+            if plain and piped[k + 1] and segs[k + 1].sep == "|" and _is_value_tool(segs[k + 1]) and _feeds_only(seg, cwd, ledger):
                 continue
             j = k + 1
             while piped[j] and not _opens_names(segs[j]):
