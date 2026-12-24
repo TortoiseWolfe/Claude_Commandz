@@ -6,7 +6,7 @@
 # it always runs; after hours only within two hours of a note moving either way. (NX-01 also wakes
 # after hours when Jonathan typed within the hour, via hooks/muse-drafts.sh; that hook is off here
 # because [MUSE>CC] belongs to NX-01, so this tower has no typing stamp.) How often it actually
-# checks scales with use: right after a note either way it checks every minute; as the exchange
+# checks scales with use (publishing the heartbeat and lane list is the exception: every hour of the day): right after a note either way it checks every minute; as the exchange
 # goes quiet it waits a quarter of the quiet time between checks, up to every 30 minutes, but never
 # more than every 5 minutes inside a show window (see below). The clock
 # is peer-active.stamp, touched by `peer_poll_record.sh active` whenever a session writes a note,
@@ -36,6 +36,29 @@ S=${PEER_SCRIPTS:-$HOME/.claude/scripts}
 H=${PEER_POLL_HOUR:-$(date +%-H)}
 exec 9>"${PEER_POLL_LOCK:-/tmp/peer-poll.lock}"
 flock -n 9 || exit 0
+# Publish this tower's heartbeat and lane list for NX-01's lane board and hub page. No model is called, so this runs at EVERY hour,
+# before the after-hours exit below (23 Dec 2026: lanes worked on past 10 PM and the board lost them, because publishing sat behind
+# that exit). One round every 10 minutes (PEER_PUBLISH_EVERY seconds). The heartbeat line is rewritten once it is an hour old, so an
+# old line means this tower or its poller is down. A failure is logged and never stops the poller. The lane list (names, states,
+# line 1 of each report) is skipped when lane_board.py is not installed; notes_check.py publishes only what changed.
+publish_board() {
+  local state=${PEER_STATE:-$HOME/.claude/state} stamp log
+  stamp=$state/peer-publish.stamp; log=$state/peer-poll.log
+  [[ -e "$stamp" ]] && (($(date +%s) - $(stat -c %Y "$stamp") < ${PEER_PUBLISH_EVERY:-600} - 15)) && return 0
+  mkdir -p "$state/heartbeats" && touch "$stamp"
+  timeout 20 python3 -I "$S/machine_heartbeat.py" write "$state/heartbeats/tower.txt" --machine tower --refresh-minutes 60 >>"$log" 2>&1
+  echo "$(date '+%F %T') heartbeat write (exit $?)" >>"$log"
+  PATH=$HOME/.local/bin:$PATH timeout 60 python3 $S/notes_check.py \
+    --publish-file "$state/heartbeats/tower.txt" hub/tower/heartbeat.txt >>"$log" 2>&1
+  echo "$(date '+%F %T') heartbeat publish (exit $?)" >>"$log"
+  [[ -f "$S/lane_board.py" ]] || return 0
+  timeout 60 python3 -I "$S/lane_board.py" export-lanes --out "$state/heartbeats/tower-lanes.json" >>"$log" 2>&1
+  echo "$(date '+%F %T') lane list write (exit $?)" >>"$log"
+  PATH=$HOME/.local/bin:$PATH timeout 60 python3 $S/notes_check.py \
+    --publish-lanes "$state/heartbeats/tower-lanes.json" hub/tower/lanes.json >>"$log" 2>&1
+  echo "$(date '+%F %T') lane list publish (exit $?)" >>"$log"
+}
+publish_board
 
 STATE=${PEER_STATE:-$HOME/.claude/state}
 ACTIVE=$STATE/peer-active.stamp
@@ -138,25 +161,6 @@ if [[ "$check" == NEW* ]]; then
   fi
 fi
 echo "$(ts) check ($mode): ${check:-<no output>}${own:+ (skipped our own outgoing:$own)}${nosubj:+ (no SUBJECT line for:$nosubj)}" >>"$LOG"
-# One heartbeat line a day (fleet review C8): write it, then publish it the way the read record is published, so NX-01's hub page can say
-# whether this tower is idle. It runs on every due poll, not only when a note arrived (the read record block below is reached only then).
-# The write skips a line under 20 hours old; a failure is logged and never stops the poller.
-mkdir -p "$STATE/heartbeats"
-timeout 20 python3 -I "$S/machine_heartbeat.py" write "$STATE/heartbeats/tower.txt" --machine tower >>"$LOG" 2>&1
-echo "$(ts) heartbeat write (exit $?)" >>"$LOG"
-PATH=$HOME/.local/bin:$PATH timeout 60 python3 $S/notes_check.py \
-  --publish-file "$STATE/heartbeats/tower.txt" hub/tower/heartbeat.txt >>"$LOG" 2>&1
-echo "$(ts) heartbeat publish (exit $?)" >>"$LOG"
-# The lane list for NX-01's lane board: this tower's own lanes (names, states, line 1 of each report), written and published the
-# same way. Skipped when lane_board.py is not installed yet; a failure is logged and never stops the poller. Published only
-# when the list changed (notes_check.py compares it with the file already up there).
-if [ -f "$S/lane_board.py" ]; then
-  timeout 60 python3 -I "$S/lane_board.py" export-lanes --out "$STATE/heartbeats/tower-lanes.json" >>"$LOG" 2>&1
-  echo "$(ts) lane list write (exit $?)" >>"$LOG"
-  PATH=$HOME/.local/bin:$PATH timeout 60 python3 $S/notes_check.py \
-    --publish-lanes "$STATE/heartbeats/tower-lanes.json" hub/tower/lanes.json >>"$LOG" 2>&1
-  echo "$(ts) lane list publish (exit $?)" >>"$LOG"
-fi
 [[ "$check" == NEW* ]] || exit 0
 # a note for this machine arrived: the exchange is live. A cc:<id> item alone is only a line queued for the hub, so it does not speed the poll up.
 for item in ${check#NEW}; do [[ "$item" == cc:* ]] || { touch "$ACTIVE"; break; }; done

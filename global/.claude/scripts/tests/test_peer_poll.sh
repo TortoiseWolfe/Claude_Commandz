@@ -400,6 +400,25 @@ lines"; do
 done
 check "lane_send.sh refuses one argument and three arguments" '! "$T/ls/lane_send.sh" rec-137 >/dev/null 2>&1 && ! "$T/ls/lane_send.sh" rec-137 a b >/dev/null 2>&1'
 
+# 23 Dec 2026: the lane board lost this tower's lanes at 10 PM, because publishing sat behind the after-hours exit. Publishing calls no
+# model, so it runs at every hour; its own stamp keeps it to one round every 10 minutes.
+published() { grep -c "$2 publish (exit" "$T/$1/home/.claude/state/peer-poll.log" 2>/dev/null; }
+run_poll n PEER_POLL_HOUR=23
+check "after hours with no recent note: the heartbeat and the lane list are still published" \
+  '[ "$(published n heartbeat)" = 1 ] && [ "$(published n "lane list")" = 1 ]'
+check "after hours with no recent note: no model is called" '! ran n'
+run_poll n PEER_POLL_HOUR=23
+check "a minute later: not published again" '[ "$(published n heartbeat)" = 1 ]'
+touch -d "11 minutes ago" "$T/n/home/.claude/state/peer-publish.stamp"
+run_poll n PEER_POLL_HOUR=23
+check "11 minutes later: published again" '[ "$(published n heartbeat)" = 2 ] && [ "$(published n "lane list")" = 2 ]'
+# the heartbeat line is kept current, so an old one means the tower or its poller is down, not that a day has not passed
+old="$(date -Iseconds -d "3 hours ago") tower up_hours=1 lanes=0 mem_free_mb=1"
+printf '%s\n' "$old" >"$T/n/home/.claude/state/heartbeats/tower.txt"
+touch -d "11 minutes ago" "$T/n/home/.claude/state/peer-publish.stamp"
+run_poll n PEER_POLL_HOUR=23
+check "a heartbeat line 3 hours old is rewritten" '[ "$(cat "$T/n/home/.claude/state/heartbeats/tower.txt")" != "$old" ]'
+
 # The public-repo rule: no mailbox address or home-network IP in anything this test covers.
 for f in peer_poll.sh peer_poll.check.prompt peer_poll.handle.prompt peer_poll_record.sh; do
   check "$f: no email address or LAN IP" '! grep -Eq "[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]{2,}|192\.168\." "$D/$f"'
