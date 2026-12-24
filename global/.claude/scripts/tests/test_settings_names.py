@@ -138,7 +138,7 @@ class Modes(unittest.TestCase):
         for ok in ("ls -l 2>&1", "ls x 2>/dev/null", "grep -c a b.txt >/dev/null", "sort -rn a.txt", "sort -k2 -t: a.txt", "cat a.txt | uniq -c", "date"):
             self.assertIsNone(sn.command_mode(ok + "; " + tool, self.tmp), ok)
         for bad in ("echo x > " + it, "echo x >> " + it, "cat a.py >| " + it, "echo x &> " + it, "echo x 1> " + it, "sort -o %s a.py" % it, "sort -uo %s a.py" % it, "sort --output=%s a.py" % it,
-                    "sort a.py -o " + it, "sort --compress-program=./x a", "uniq a.py " + it, "uniq -c a.py " + it, "cat a.py | uniq - " + it, "cat a.py | tee " + it):
+                    "sort a.py -o " + it, "sort --compress-program=./x a", "uniq a.py " + it, "sort {-o,%s} a.py" % it, "sort $X a.py", "sort * a.py", "uniq -c a.py " + it, "cat a.py | uniq - " + it, "cat a.py | tee " + it):
             for join in ("; ", " && ", "\n"):
                 self.assertIsNotNone(sn.command_mode(bad + join + tool, self.tmp), bad)
 
@@ -157,6 +157,8 @@ class Modes(unittest.TestCase):
         sn.remember_copies("(cp .env first.txt)", self.tmp)
         sn.remember_copies("cp first.txt sub/", self.tmp)
         self.assertIsNotNone(sn.command_mode("cat first.txt", sub))
+        for read in ("eval 'cd sub'; cat c1.txt", "builtin cd sub; cat c1.txt", "command cd sub; cat c1.txt", "dd if=sub/c1.txt", "curl -d@sub/c1.txt file:sub/c1.txt", "awk 1 <sub/c1.txt"):
+            self.assertIsNotNone(sn.command_mode(read, self.tmp), read)
         # a copy made in a folder nobody can work out is known by its name
         sn.remember_copies('cd "$SOMEWHERE" && cp .env lost.txt', self.tmp)
         self.assertEqual(sn.command_mode("cat lost.txt", "/srv"), "full")
@@ -337,6 +339,7 @@ class OneValue(unittest.TestCase):
     def test_json_that_cannot_be_followed_is_refused(self):
         """A key that stands twice, where only the last one is kept, and JSON text that will not open."""
         for text in ('{"password": {"current": "hunter"}, "password": 1, "log": {"current": "hunter"}}',
+                     '{"password": 1,\n "a": {"x": 1},\n "a": {\n"current": "7"}}',
                      '{"a": "{\\"password\\": {\\"current\\": \\"hunter\\"}, "}', '{"a": "x {\\"password\\": {\\"current\\": \\"hunter\\"}}"}'):
             r = self.ask(text, "current")
             self.assertEqual((r.returncode, r.stdout), (1, ""), text)

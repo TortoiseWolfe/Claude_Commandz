@@ -94,6 +94,7 @@ def _folders(segs, cwd):
     now, out = [cwd or os.getcwd()], []
     for seg in segs:
         words, sure = _split(seg.text.lstrip(" \t({"))         # (cd x; cat y)   { cd x; cat y; }
+        words = words[1:] if words[:1] == ["builtin"] else words
         if words and words[0] in ("cd", "pushd"):
             to = [w.rstrip(")") for w in words[1:] if w == "-" or not w.startswith("-")]
             to = os.path.expanduser(os.path.expandvars(to[0])) if to else os.path.expanduser("~")
@@ -104,7 +105,9 @@ def _folders(segs, cwd):
             now = list(dict.fromkeys(now))
             out.append(tuple(now))
         else:
-            out.append(tuple(now + [UNKNOWN]) if CD_INSIDE.search(seg.whole) else tuple(now))
+            if CD_INSIDE.search(seg.whole):         # eval "cd x", ls && cd x inside a word: it may hold for what follows as well
+                now = list(dict.fromkeys(now + [UNKNOWN]))
+            out.append(tuple(now))
     return out
 
 
@@ -402,6 +405,8 @@ def _harmless_beside(seg):
     words, sure = _split(text)
     if ">" in text or not sure or not words:
         return False
+    if words[0] in ("sort", "uniq") and re.search(r"[{}*?\[\]$`~]", text):
+        return False                    # sort {-o,FILE} a: the shell makes other words of it
     if words[0] == "sort" and not all(re.fullmatch(r"-[bdfghinMRrsuVz]+|-[kt]\S*|[^-].*", w) for w in words[1:]):
         return False                    # -o FILE writes, --compress-program runs one
     if words[0] == "uniq" and not all(re.fullmatch(r"-[cdiuDz]+|-[fsw]\d+", w) for w in words[1:]):
@@ -435,7 +440,7 @@ def _glob_hits(word):
 def _reads_settings(text, words, cwd, ledger):
     text += "\n" + " ".join(words)         # and as the shell reads it: .e''nv and .\\env are .env
     dumps, text = DUMPS_ENV.search(text), NOT_A_FILE.sub("", text)
-    inside = [p for w in words if re.search(r"\s", w) for p in re.split(r"[\s'\"<>=:;|&()]+", w)] if ledger else []      # sh -c 'cd x; cat copy.txt'
+    inside = [p for w in words for p in re.split(r"[\s'\"<>=:;|&()]+", w)] if ledger else []      # sh -c 'cd x; cat copy.txt'
     if dumps or any(_glob_hits(w) for w in words):
         return "full"
     if "*" in text:

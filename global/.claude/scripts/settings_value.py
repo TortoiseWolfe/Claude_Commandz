@@ -71,11 +71,15 @@ def _names_beside(obj):
     return [v for k, v in obj.items() if ss.NAME_KEY.search(str(k)) and isinstance(v, str)]
 
 
+class Twice(ValueError):
+    pass
+
+
 def _load(text):
     """json.loads, but a key that stands twice in one object is an error: the first one would be dropped unseen."""
     def once(items):
         if len({k for k, _ in items}) < len(items):
-            raise ValueError("a key stands twice")
+            raise Twice("a key stands twice")
         return dict(items)
     return json.loads(text, object_pairs_hook=once)
 
@@ -124,6 +128,8 @@ def under_secret(text, name):
     name: or key: field beside it. password: { current: v }, - name: DB_PASSWORD / setting: v."""
     try:
         obj = _load(text)
+    except Twice:
+        return True                     # which of the two counts, and what the first one held, is not known
     except (ValueError, RecursionError):
         obj = None
     if obj is not None:
