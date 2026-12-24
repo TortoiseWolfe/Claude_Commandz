@@ -322,6 +322,7 @@ def find(path, text):
     pairs = list(assignments(lines))
     if path.lower().endswith(SLASH_COMMENTS):
         pairs += assignments([without_comment_marks(row) for row in lines])
+        pairs += assignments([row.rsplit("*/", 1)[-1] for row in lines])     # a block that ends part way along
     for n, name, value in pairs:
         kind = name_kind(name)
         if kind and is_literal(value, kind):

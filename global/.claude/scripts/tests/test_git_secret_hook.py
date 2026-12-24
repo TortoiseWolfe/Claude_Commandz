@@ -131,7 +131,8 @@ class Literals(unittest.TestCase):
             self.assertTrue(lit.find(path, text % word), path)
         for path, text in (("config.js", "const re = /a\\/*b/; const password = '%s'; /* c */\n"),
                            ("config.php", "# conf/*.php\n$password = '%s';\n// */\n"),
-                           ("config.js", "// const password = '%s';\n")):
+                           ("config.js", "// const password = '%s';\n"),
+                           ("app.json5", "{\n  /* old\n  settings */ password: '%s',\n}\n")):
             self.assertTrue(lit.find(path, text % word), path)
         self.assertEqual(lit.find("gitleaks.toml", "secretGroup = 1\n"), [])
 
