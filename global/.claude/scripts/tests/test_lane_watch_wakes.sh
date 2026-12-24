@@ -437,7 +437,7 @@ lk_clean
 # recycle or an update. It wakes the hub once per lock, naming the lane; a dead lock gets only the stale line.
 lk_clean; mkdir "$lk_lock"; touch -d '150 seconds ago' "$lk_lock"
 lk_watch "$TMP/sl-out1"; lk_watch "$TMP/sl-out2"
-if grep -qE "^slow recycle lock: rl \(its recycle or update lock has been held [0-9]+ s, over the 120 s limit; the lane waits until it ends; $rl_dir/recycle\.log says why\)$" "$TMP/sl-out1" \
+if grep -qE "^slow recycle lock: rl \(its recycle or update lock has been held [0-9]+ s, over the 120 s limit; the lane waits until it ends; $rl_dir/recycle\.log may say why\)$" "$TMP/sl-out1" \
    && grep -q '^WAKE-REASON slow-lock$' "$TMP/sl-out1" && ! grep -q '^slow recycle lock' "$TMP/sl-out2" && [ -d "$lk_lock" ]; then
   echo "ok   a lock held over 120 s is named once, not again by a re-armed watcher, and is left in place"
 else echo "FAIL slow lock naming: first=$(cat "$TMP/sl-out1") second=$(cat "$TMP/sl-out2")"; failures=$((failures + 1)); fi
