@@ -216,12 +216,201 @@ class SettingsShapes(unittest.TestCase):
                  "set password", "identified by", "sshpass -p", "curl -u ", "mysql ", "PASS: ", "requirepass ", "12:", "<password ")
         cases = {repr(h) + " then blanks": h + " " * 50000 + "x" for h in heads}
         cases["rows of blanks"] = "\n".join(["password" + " " * 4000] * 50)
-        for part in ("pass.", "--password ", "password='", "sshpass -p ", "curl -u ", "<password>\n"):
+        for part in ("pass.", "a=", "pass:", "pass=f(", "--password ", "password='", "sshpass -p ", "curl -u ", "<password>\n"):
             cases[repr(part) + " repeated"] = part * (100000 // len(part))
         for name, text in cases.items():
             start = time.monotonic()
             self.scrub(text)
             self.assertLess(time.monotonic() - start, 4, name)
+
+    # ---- found by the second blind review and a security review of the same pull request.
+    THIRD_ROUND = {
+        "a hint word and a comma, a bar or a tab inside the value": [
+            "{P}: {V},key,{W}", "{K}={V}|secret|{W}", "run {K}={V}|secret|{W} now", "{T}={V}\tapi_key\t{W}", '{P}: "{V},secret,{W}"',
+            "{P}: {V} --{P} {W}"],
+        "a quoted value after the file's name": [
+            'c.yml:12:{P}: "{V}"', 'c.yml-12-{P}: "{V}"', 'conf/app.php:12:{K}="{V}"', 'settings.py:12:{P} = "{V}"', "app.php:{K}={V}",
+            'secret.yml:12:{P}: "{V}"'],
+        "a field inside another field's value": ['cmd: "{K}={V} x"', "x=1\\n{K}={V}\\ny=2", '{T} = make({P}="{V}")'],
+        "an argument list over several lines": [
+            '["sshpass", "-p",\n  "{V}", "ssh"]', '["sshpass",\n "-p",\n "{V}"]', '[\\"sshpass\\", \\"-p\\", \\"{V}\\"]',
+            '["redis-cli", "-a", "{V}"]', '["docker", "login", "-p", "{V}"]', "{C} https://x.example \\\n  -u bob:{V}"],
+        "a name and a value side by side": [
+            '{"option_name": "smtp_{P}", "option_value": "{V}"}', '{"configkey":"smtp_{P}","configvalue":"{V}"}',
+            "  option_name: smtp_{P}\n option_value: {V}", "<{P}>{V}<\\/{P}>"],
+    }
+    LETTERS_ONLY = ["smtp_{P}|{V}", "smtp_{P},{V}", 'smtp_{P},"{V}"', "smtp_{P}\t{V}", "| smtp_{P} | {V} |", "requirepass {V}", "masterauth {V}",
+                    "CONFIG SET requirepass {V}", "tool --{P} {V}", "machine h\n  login bob\n  {P} {V}\n"]
+
+    def fill(self, line, v, w=""):
+        for mark, text in (("{C}", "curl"), ("{P}", "password"), ("{K}", "DB_PASSWORD"), ("{T}", "token"), ("{V}", v), ("{W}", w)):
+            line = line.replace(mark, text)
+        return line
+
+    def test_shapes_the_second_review_found(self):
+        for group, lines in self.THIRD_ROUND.items():
+            for line in lines:
+                for _ in range(10):
+                    v, w = made_up()[:-2], made_up()[:-2]
+                    new = self.scrub(self.fill(line, v, w))
+                    self.assertEqual([x for x in (v, w) if x in new], [], (group, line))
+
+    def test_letters_only_beside_a_password_name(self):
+        for line in self.LETTERS_ONLY:
+            for size in (8, 16):
+                v = "".join(secrets.choice(string.ascii_lowercase) + secrets.choice(string.ascii_uppercase) for _ in range(size // 2))
+                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+        self.assertNotIn("hunter", self.scrub("requirepass hunter"))
+
+    def test_random_letters_that_hold_a_label_word(self):
+        v = "aB" * 4 + "pwd" + "Cd" * 4
+        self.assertNotIn(v, self.scrub(self.fill("{K}='{V}'", v)))
+        for v in ("tG" + "pWd" + "HpK", "x" + "PwD" + "kRmN"):          # eight letters, as in a row of a table
+            for line in self.LETTERS_ONLY:
+                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+        for v in ("X" + "PWD" + "4K9", "K4X" + "PWD" + "9", "PWD" + "4KX9", "K7X9" + "PWD"):         # capitals and digits, not a setting's name
+            for line in ("+{P}: {V}", "{P}: {V}", "'{P}' => '{V}'", "{K}={V}"):
+                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+        for v in ("userPassword", "smtp_password", "newPwd", "accessToken", "apiKey", "DB1_PWD", "DB_PASSWORD"):       # a label stays
+            line = "{K}='{V}'".replace("{K}", "db_" + "password").replace("{V}", v)
+            self.assertEqual(self.scrub(line), line)
+
+    def test_a_long_value_with_no_line_end(self):
+        v = "".join(secrets.choice(ALNUM) for _ in range(200)) * 120
+        self.assertNotIn(v[:200], self.scrub("token=" + v))
+
+    def test_a_sign_at_one_end_is_no_placeholder(self):
+        word = "Pass" + "word"
+        for v in ("My" + word + "@", word + "$", "SEC" + "RET2024$", "$ecret9", "@bcd9efg", "%pct9xyz", "<ab9cdef"):
+            for line in ("'{P}' => '{V}'", "{P}: '{V}'", '{P}: str = "{V}"', '{"name": "{K}", "value": "{V}"}'):
+                self.assertNotIn(v, self.scrub(self.fill(line, v)), line)
+            for reply in ({"password": v}, {"name": "password", "value": v}, {"option_name": "smtp_password", "option_value": v}):
+                self.assertNotIn(v, repr(ss.scrub_obj(reply, 2, [])[0]))
+
+    def test_whole_placeholders_stay(self):
+        for v in (":password", "<password>", "%password%", "$password", "@password@", "{password}", "{$password}"):
+            line = "'password' => '%s'" % v
+            self.assertEqual(self.scrub(line), line)
+            self.assertEqual(ss.scrub_obj({"password": v}, 2, [])[0], {"password": v})
+
+    def test_scrubbing_twice_changes_nothing_more(self):
+        for line in list(SHAPES.values()) + ["password: %s  # the old one", "token: Bearer %s", "x --password=%s, y"]:
+            once = self.scrub(line % made_up())
+            self.assertEqual(self.scrub(once), once)
+
+    def test_a_label_in_a_name_and_value_reply_stays(self):
+        for reply in ({"name": "theme", "value": "dark"}, {"username": "bob", "value": "x9"}, {"name": "token", "value": "access_token"}):
+            self.assertEqual(ss.scrub_obj(reply, 2, [])[0], reply)
+
+
+# {P} a password name, {K} DB_PASSWORD, {M} smtp_password, {C} curl, {V} a made-up value
+THIRD_REVIEW = {
+    "yaml list": "    - name: {K}\n      value: {V}",
+    "yaml list, quoted": '    - name: {K}\n      value: "{V}"',
+    "yaml list, grep -n": "a.yml:3:    - name: {K}\na.yml:4:      value: {V}",
+    "yaml list, cat -n": "     3\t    - name: {K}\n     4\t      value: {V}",
+    "mysql rows, cat -n": "     1\toption_name: {M}\n     2\toption_value: {V}",
+    "mysql rows, grep -n": "1:option_name: {M}\n2:option_value: {V}",
+    "yaml block": "{P}: |\n  {V}",
+    "yaml next line": "  {P}:\n    {V}",
+    "yaml next line, grep -n": "3:  {P}:\n4:    {V}",
+    "yaml next line, windows line ends": "{P}:\r\n  {V}\r",
+    "xml siblings, grep -n": "3:<name>{M}</name>\n4:<value>{V}</value>",
+    "php serialized": 's:4:"pass";s:14:"{V}";',
+    "php serialized, nested": 'a:1:{s:13:"{M}";s:14:"{V}";}',
+    "php serialized, escaped": 's:4:\\"pass\\";s:14:\\"{V}\\";',
+    "tab row in a json string": '"a\\n{M}\\t{V}\\nb"',
+    "pipe row in a json string": '"a\\n{M}|{V}\\nb"',
+    "a setting named stdin": "{P}_stdin={V}",
+    "mysql, far apart": "mysql " + "-hx " * 300 + "-p{V} db",
+    "redis, far apart": "redis-cli " + "-hx " * 300 + "-a {V}",
+    "docker login, far apart": "docker login " + "-hx " * 300 + "-p {V}",
+    "{C}, far apart": "{C} " + "-Hxxx " * 100 + "-u bob:{V}",
+    "php arrow, value below": "'{P}' =>\n  '{V}',",
+    "argument list, value below": '"--{P}",\n  "{V}",',
+}
+
+
+class ThirdReview(unittest.TestCase):
+    """Whole text (Read, Grep, MCP) and the line filter that Bash output goes through."""
+
+    def fill(self, line, v):
+        for mark, text in (("{C}", "curl"), ("{P}", "password"), ("{K}", "DB_PASSWORD"), ("{M}", "smtp_password"), ("{V}", v)):
+            line = line.replace(mark, text)
+        return line
+
+    def stream(self, parts, flush=False):
+        lf, out = ss.LineFilter(2), b""
+        with unittest.mock.patch.object(ss, "known_needles", return_value=[]):
+            for part in parts:
+                out += lf.feed(part.encode())
+                if flush:
+                    out += lf.flush_partial()
+            return (out + lf.finish()).decode()
+
+    def test_every_shape_in_whole_text(self):
+        for name, line in THIRD_REVIEW.items():
+            for _ in range(5):
+                v = "".join(secrets.choice(ALNUM) for _ in range(13)) + "7"
+                self.assertNotIn(v, ss.scrub_text(self.fill(line, v), 2, [])[0], name)
+
+    def test_every_shape_line_by_line(self):
+        for name, line in THIRD_REVIEW.items():
+            for _ in range(5):
+                v = "".join(secrets.choice(ALNUM) for _ in range(13)) + "7"
+                out = self.stream([self.fill(line, v) + "\n"])
+                self.assertNotIn(v, out, name)
+                self.assertEqual(out.count("\n"), line.count("\n") + 1, name)
+
+    def test_a_command_over_three_lines_and_a_tag_on_its_own_line(self):
+        for text in ("{C} -s \\\n  -H x \\\n  -u bob:{V}\n", "<{P}>\n  {V}\n</{P}>\n"):
+            v = made_up()
+            self.assertNotIn(v, self.stream([self.fill(text, v)]), text)
+
+    def test_a_line_that_comes_in_two_pieces(self):
+        for parts in (["{P}=", "{V}\n"], ["DB_PASS", "WORD={V}\n"], ["'{P}' => '", "{V}',\n"], ["{P}:", "\n", "  {V}\n"]):
+            v = made_up()
+            self.assertNotIn(v, self.stream([self.fill(p, v) for p in parts], flush=True), parts)
+
+    def test_the_context_never_masks_less_than_the_piece_alone(self):
+        v, w = made_up(), made_up()
+        out = self.stream([self.fill("some words ", v), self.fill("{P}={V} " + w + "\n", v)], flush=True)
+        self.assertNotIn(v, out)
+        self.assertNotIn(w, out)
+
+    def test_a_key_marker_that_comes_in_two_pieces(self):
+        v, kind = made_up(), "RSA PRIV" + "ATE KEY-----"
+        out = self.stream(["-----BEG", "IN " + kind + "\n" + v + "\n", "-----END " + kind + "\nafter\n"], flush=True)
+        self.assertNotIn(v, out)
+        self.assertIn("after", out)
+
+    def test_ordinary_lines_come_through_the_stream_unchanged(self):
+        text = ORDINARY + "password:\n  type: string\npassword:\n  - one1\ntoken count: 5\nnext line\n- name: DB_PASSWORD\n  valueFrom: x\n"
+        self.assertEqual(self.stream([text]), text)
+        self.assertEqual(self.stream(["Loading ", ". ", ". ", "done\n", "next\n"], flush=True), "Loading . . done\nnext\n")
+
+    def test_whole_texts_that_stay(self):
+        for text in ("docker login --password-stdin registry.example.com", "{P}:\n  type: string", "{P}:\n  required: true\n  minLength: 8",
+                     "- name: {K}\n  valueFrom: x", "name: {M}\nvalue: ${X}", "password = cfg.dbPass1", "password = s3Client.secretKey2"):
+            text = self.fill(text, "")
+            self.assertEqual(ss.scrub_text(text, 2, [])[0], text)
+
+    def test_random_values_with_dots_and_signs(self):
+        """A bare dotted value can read as code (cfg.token). One made-up value in ten showed before; now fewer than one in 30."""
+        for line in ("{M}: {V}", "{M}={V}", "{M}|{V}"):
+            shown = 0
+            for _ in range(600):
+                v = "".join(secrets.choice(ALNUM + "._") for _ in range(12))
+                shown += v in ss.scrub_text(self.fill(line, v), 2, [])[0]
+            self.assertLess(shown, 20, line)
+
+    def test_long_runs_stay_fast(self):
+        p = "password"
+        for text in (p + ":" + " " * 90000, p + ":\n  a" + " " * 90000 + "x", (p + ":\n") * 10000, ("name: " + p + "\n") * 8000,
+                     "mysql " * 16000, "login " * 20000, "redis-cli " * 12000, "curl -u " * 12000, ("\\n" + p + "|") * 8000):
+            start = time.monotonic()
+            ss.scrub_text(text, 2, [])
+            self.assertLess(time.monotonic() - start, 5, text[:20])
 
 if __name__ == "__main__":
     unittest.main()
