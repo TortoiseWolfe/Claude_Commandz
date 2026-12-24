@@ -493,17 +493,33 @@ def _is_settings(path, ledger):
 
 def _on_disk(words, cwd, ledger, given=None):
     """(settings files that the wildcards in these words open, how many files they open in all)."""
-    found, total = [], 0
+    found, opens = [], {}
     for word in words:
         word = re.sub(r"\$\{?(\w+)\}?", lambda m: (given or {}).get(m.group(1), m.group(0)), word)
         for one in _braces(word):
             if one == word and not re.search(r"[*?\[]", one):
                 continue
-            for path in _places(one, cwd)[0]:
+            for n, path in enumerate(_places(one, cwd)[0]):
                 hits = list(itertools.islice(glob.iglob(path), 20000)) if len(path) < 1000 else []
-                total += len(hits)
+                opens[n] = opens.get(n, 0) + len(hits)
                 found += [h for h in hits if _is_settings(h, ledger) and not os.path.isdir(h)]
-    return found, total
+    return found, _fewest(opens.values())
+
+
+def _fewest(counts):
+    """How many files a command opens at the least, when it may run in more than one folder: one file alone is printed without its name."""
+    return min((n for n in counts if n), default=0)
+
+
+def _no_prefix(words):
+    """This search leaves the file's name off its lines. rg says -I for it, which means something else to grep."""
+    return any(NO_PREFIX.fullmatch(w) or os.path.basename(words[0]) == "rg" and re.fullmatch(r"-[a-zA-Z]*I[a-zA-Z]*", w) or w == "--nofilename" for w in words[1:])
+
+
+def _follows(words):
+    """This search also goes into folders that a link points to."""
+    rg = os.path.basename(words[0]) == "rg"
+    return any(re.fullmatch(r"-[a-zA-Z]*L[a-zA-Z]*|--follow" if rg else r"-[a-zA-Z]*R[a-zA-Z]*|--dereference-recursive", w) for w in words[1:])
 
 
 def _never_settings(pattern, ledger):
@@ -513,24 +529,31 @@ def _never_settings(pattern, ledger):
     return bool(NO_SETTINGS.fullmatch(pattern)) or not re.search(r"[*?\[$`]", pattern) and not _is_settings(pattern, ())
 
 
-def _below(folder, ledger, deep=True, hidden=True, only=()):
-    """Settings files in a folder and below it. only: --include patterns."""
+def _below(folder, ledger, deep=True, hidden=True, only=(), follow=False):
+    """Settings files in a folder and below it, and UNSEEN when a part of it cannot be looked into. only: --include patterns."""
     if only and all(_never_settings(x, ledger) for x in only):
         return []
-    end, out, todo = time.time() + MOST_SECONDS, [], [folder]
+    end, out, todo, seen = time.time() + MOST_SECONDS, [], [folder], set()
     while todo:
         if time.time() > end:
             return out + [UNSEEN]
         here = todo.pop()
+        if follow:
+            real = os.path.realpath(here)
+            if real in seen:
+                continue
+            seen.add(real)
         try:
             with os.scandir(here) as entries:
                 for e in entries:
                     if e.name.startswith(".") and not hidden:
                         continue
-                    if e.is_dir(follow_symlinks=False):
+                    if e.is_dir(follow_symlinks=follow):
                         todo += [e.path] if deep else []
                     elif _is_settings(e.path, ledger):
                         out.append(e.path)
+        except PermissionError:
+            out.append(UNSEEN)          # sudo can
         except OSError:
             continue
     return out
@@ -543,6 +566,13 @@ def _search(words, targets, cwd=None, seconds=None):
     if head not in ("grep", "egrep", "fgrep", "rg") or any(re.search(r"\$[A-Za-z_{(]|`|\x01", w) or w.startswith("--") and len(w) > 2 and not (
             _GREP_PLAIN.fullmatch(w) or _GREP_QUIET.fullmatch(w) or re.match(r"--(?:in|ex)clude(?:-dir)?=", w)) for w in args):
         return None
+    if any(re.match(r"-[A-Za-z]*f", w) for w in args):
+        return None                     # -f words.txt: a file it reads its patterns from, which is not one it searches
+    if any(args.count(w) > 1 for w in _grep_words(words)[0][1:]):
+        return None
+    if head != "rg":                    # -s would hide which files it could not open
+        args = [w for w in (re.sub(r"^(-[^-ABCmdDe]*?)s", r"\1", w) for w in args) if w != "-"]
+    args = [w for w in args if w != "--no-messages"]
     keep = _includes(words)
     for w in reversed(_grep_words(words)[0][1:]):
         if w in keep:
@@ -554,12 +584,14 @@ def _search(words, targets, cwd=None, seconds=None):
     out, end = [], time.time() + (MOST_SECONDS if seconds is None else seconds)
     for k in range(0, len(targets), 500):
         try:
-            r = subprocess.run([head] + first + args + targets[k:k + 500], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(0, end - time.time()))
+            r = subprocess.run([head] + first + args + targets[k:k + 500], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(0, end - time.time()),
+                               env=dict(os.environ, LANGUAGE="C", LC_MESSAGES="C", **({"LC_ALL": "", "LC_CTYPE": os.environ["LC_ALL"]} if os.environ.get("LC_ALL") else {})))
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
         if r.returncode > 1 and not r.stdout and not re.search(rb"No such file|Permission denied|Is a directory", r.stderr):
             return None                 # a pattern or an option it does not take
-        out += [os.path.normpath(os.path.join(cwd or os.getcwd(), os.fsdecode(n))) for n in r.stdout.split(b"\0") if n.strip()]
+        names = r.stdout.split(b"\0") + re.findall(rb"^\w*(?:grep|rg): (.*?): (?:Permission denied|IO error[^\n]*Permission denied)", r.stderr, re.M)     # sudo grep finds a line there
+        out += [os.path.normpath(os.path.join(cwd or os.getcwd(), os.fsdecode(n))) for n in names if n.strip()]
     return out
 
 
@@ -582,10 +614,21 @@ def _opened(reader, files, total, cwd, cut):
     if head in GREPS:
         if not _grep_words(reader)[1]:
             return []
-        if total > 1 and not cut and not any(NO_PREFIX.fullmatch(w) for w in reader[1:]):
+        if total > 1 and not cut and not _no_prefix(reader):
             return []                   # every line starts with its file, and is judged by that
         return _grep_finds(reader, files, cwd)
     return files
+
+
+ONE_EACH = re.compile(r"-(?:[0rtpx]*(?:[nL]1|I.*|i.*|l1?))|--(?:max-args=1|max-lines(?:=1)?|replace(?:=.*)?)")
+
+
+def _one_each(words):
+    """This xargs starts its command once for every name: -n1, -n 1, -L 1, -I{}. parallel always does."""
+    if os.path.basename(words[0]) == "parallel":
+        return True
+    options = words[:len(words) - len(_after_xargs(words))]
+    return any(ONE_EACH.fullmatch(w) for w in options) or any(re.fullmatch(r"-[0rtpx]*[nL]|--max-args|--max-lines", a) and b == "1" for a, b in zip(options, options[1:]))
 
 
 def _after_xargs(words):
@@ -615,9 +658,9 @@ def _find_lists(words, cwd, ledger):
         k += 1
     if "-print0" not in test:
         test.append("-print0")
-    files, total = [], 0
+    files, opens = [], []
     if none:
-        return readers, files, total
+        return readers, files, 0
     for here in cwd if isinstance(cwd, tuple) else (cwd or os.getcwd(),):
         if here == UNKNOWN or not os.path.isdir(here):
             continue
@@ -626,25 +669,40 @@ def _find_lists(words, cwd, ledger):
                 raise OSError
             got = subprocess.run(test, cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=MOST_SECONDS).stdout
         except (OSError, ValueError, subprocess.SubprocessError):
-            files, total = files + [UNSEEN], total + 2
+            files = files + [UNSEEN]
             continue
         names = [os.path.normpath(os.path.join(here, os.fsdecode(n))) for n in got.split(b"\0") if n]
-        total += len(names)
+        opens.append(len(names))
         files += [n for n in names if _is_settings(n, ledger) and not os.path.isdir(n)]
-    return readers, files, total
+    return readers, files, _fewest(opens)
+
+
+def _names_in(folder):
+    try:
+        return len(os.listdir(folder))
+    except OSError:
+        return 0
 
 
 def _listed(words, cwd, ledger, given):
     """(settings files whose names this command prints, how many names in all): ls, find, git ls-files, grep -l."""
-    head = os.path.basename(words[0]) if words else ""
+    head, hits = os.path.basename(words[0]) if words else "", []
     if head == "find":
         return _find_lists(words, cwd, ledger)[1:]
     if head in GREPS and not ("--files" in words or _grep_words(words)[1]):
         kept = _grep_words(words)[0][1:]
+        for here in (cwd if isinstance(cwd, tuple) else (cwd,)) if not any(re.search(r"[*?\[{$~]", w) for w in kept) else ():
+            names = _search(words, kept or ["."], here) if here != UNKNOWN else None
+            if names is None:
+                break
+            hits.append(names)
+        else:
+            if hits:                    # it ran: these are the names it prints
+                return [n for names in hits for n in names if _is_settings(n, ledger)], _fewest(len(names) for names in hits)
         found, total = _on_disk(kept, cwd, ledger, given)
         if _recursive(head, words):
             found += [f for w in kept or ["."] for at in _places(w, cwd)[0] if os.path.isdir(at) for f in _below(at, ledger)]
-        return _grep_finds(words, found, None), max(total, 2)
+        return _grep_finds(words, found, None), 1       # how many names it prints is not known here, and one alone goes without its name
     if head in ("ls", "fd", "rg") or head == "git" and "ls-files" in words:
         plain = [w for w in words[1:] if not w.startswith("-")]
         found, total = _on_disk(plain, cwd, ledger, given)
@@ -654,11 +712,13 @@ def _listed(words, cwd, ledger, given):
             tops = [at for at in _places(".", cwd)[0]]
         if "-d" not in words:
             deep = head != "ls" or any(re.fullmatch(r"-\w*R\w*", w) for w in words)
+            follow = any(re.fullmatch(r"-\w*L\w*|--follow|--dereference", w) for w in words) and head != "git"
             hidden = head == "git" or any(re.fullmatch(r"-\w*[aAHu]\w*|--(?:hidden|all|almost-all)", w) for w in words)
-            below = [f for at in tops for f in _below(at, ledger, deep, hidden)]
+            below = [f for at in tops for f in _below(at, ledger, deep, hidden, (), follow)]
             asked = [w for w in plain[plain.index("ls-files") + 1:]] if "ls-files" in plain else []
             found += [f for f in below if not asked or f == UNSEEN or any(fnmatch.fnmatchcase(f, at.rstrip("/") + end) for w in asked for at in _places(w, cwd)[0] for end in ("", "/*"))]
-        return found, max(total, 2)
+            total += _fewest([_names_in(at) for at in tops])
+        return found, total
     return [], 0
 
 
@@ -726,7 +786,7 @@ def _unnamed(segs, k, here, ledger):
             files, total = _listed(words, here, ledger, given)
             rest = segs[segs.index(s) + 1:]
             reader = _after_xargs(does) if name in ("xargs", "parallel") else [":"] if _all_quiet(rest) else None
-            out += _opened(reader, files, total, at, cut)
+            out += _opened(reader, files, 1 if name in ("xargs", "parallel") and _one_each(does) else total, at, cut)
             break
     if head == "find":
         if any(w in ("-exec", "-execdir", "-ok", "-okdir") for w in words):
@@ -742,7 +802,7 @@ def _unnamed(segs, k, here, ledger):
         if not prints:
             return out
         found, total = _on_disk(kept[1:], here, ledger, given)
-        if _recursive(head, words) and (cut or any(NO_PREFIX.fullmatch(w) for w in words[1:])):
+        if _recursive(head, words) and (cut or _no_prefix(words)):
             only, paths = _includes(words), kept[1:]
             for x in only:
                 if x in paths:
@@ -752,7 +812,7 @@ def _unnamed(segs, k, here, ledger):
             for w in paths:
                 w = re.sub(r"\$\{?(\w+)\}?", lambda m: given.get(m.group(1), m.group(0)), w)
                 tops = [t for one in _places(w, here)[0] for t in ([one] if not re.search(r"[*?\[]", one) else itertools.islice(glob.iglob(one), 200))]
-                found += [f for top in tops if os.path.isdir(top) for f in _below(top, ledger, True, hidden, only)]
+                found += [f for top in tops if os.path.isdir(top) for f in _below(top, ledger, True, hidden, only, _follows(words))]
             total = 2
         return out + _opened(words, found, total, at, cut)
     if re.fullmatch(r"python[\d.]*|node|ruby|perl|php", head):

@@ -5,6 +5,7 @@ Every value is made up at test time, so nothing here is in a known-secrets list.
 """
 import os
 import secrets
+import shutil
 import string
 import subprocess
 import sys
@@ -310,6 +311,32 @@ class NotNamed(unittest.TestCase):
                 self.assertIn(self.value, out, "the command does not show the value, so it proves nothing")
                 self.assertIn(mode, ("full", "strict"))
                 self.assertNotIn(self.value, sn.render(out, mode)[0])
+
+    def test_one_file_in_each_folder_a_link_and_a_list_of_words(self):
+        for path, text in {"a/prod.env": "MAIL_HOST=%s\n" % self.value, "b/prod.env": "MAIL_HOST=%s\n" % self.value, "words.txt": "MAIL\nPORT\n", "t/x.md": "a\n"}.items():
+            os.makedirs(os.path.dirname(os.path.join(self.dir, path)) or ".", exist_ok=True)
+            with open(os.path.join(self.dir, path), "w") as fh:
+                fh.write(text)
+        os.symlink(os.path.join(self.dir, "sub", "app"), os.path.join(self.dir, "t", "link"))
+        commands = ["[ -n \"$NOT_SET\" ] && cd a || cd b; grep MAIL prod*", "cd \"$NOT_SET/x\" 2>/dev/null || cd a || cd b; grep MAIL prod*", "grep -hf words.txt a/pro*", "grep -f words.txt a/pro*",
+                    "grep -Rh MAIL t", "grep -R -h MAIL t | cut -c1-90", "ls a/pro* | xargs grep MAIL", "find a b -type f | xargs -I{} grep MAIL {}", "find a b -type f -print0 | xargs -0 -L 1 grep MAIL",
+                    "find a b -type f | xargs -n1 grep MAIL", "grep -l MAIL a/* | xargs grep MAIL", "grep -rl MAIL a | xargs grep MAIL"]
+        if shutil.which("rg"):
+            commands += ["rg -L --hidden -I MAIL t", "rg --follow --hidden --no-filename MAIL t", "rg -I MAIL a"]
+        for command in commands:
+            with self.subTest(command=command):
+                out, mode = self.shown(command)
+                self.assertIn(self.value, out, "the command does not show the value, so it proves nothing")
+                self.assertIn(mode, ("full", "strict"))
+                self.assertNotIn(self.value, sn.render(out, mode)[0])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_a_folder_that_only_sudo_can_read_counts_as_settings(self):
+        shut = os.path.join(self.dir, "shut")
+        os.makedirs(shut)
+        os.chmod(shut, 0)
+        self.addCleanup(os.chmod, shut, 0o700)
+        self.assertEqual(sn.command_mode("sudo grep -rh MAIL shut", self.dir), "full")
 
     def test_a_copy_made_through_a_wildcard_is_known(self):
         for k, make in enumerate(("cp prod* {}", "cat prod* > {}", "cp conf/* {}")):
