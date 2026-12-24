@@ -36,6 +36,7 @@ Never prints, logs or returns a secret value except inside the text it was asked
 Environment (tests): KNOWN_SECRETS_REPOS, KNOWN_SECRETS_DIR, KNOWN_SECRETS_IGNORE, KNOWN_SECRETS_CACHE (same names
 secret-guard.py reads), SECRET_SCRUBBER_FAIL=1 (crash on every call), SECRET_SCRUBBER_FAIL_AFTER=N (crash after N calls).
 """
+import bisect
 import importlib.util
 import json
 import os
@@ -234,7 +235,7 @@ def _tier1(text, needles):
 # ---------------------------------------------------------------------------------------------- tier 1: 2-step secrets, HTML keys
 # A two-step (TOTP) setup secret and a licence or API key sitting in a page. Names are kept, values go.
 # otpauth://totp/Site:user?secret=BASE32&issuer=...   (also in an HTML attribute: ...&amp;secret=..., or url-encoded)
-OTPAUTH = re.compile(r"""(?P<pre>otpauth(?:-migration)?://[^\s"'<>]*?(?:[?&;]|%3F|%26)(?:secret|data)(?:=|%3D))
+OTPAUTH = re.compile(r"""(?P<pre>otpauth(?:-migration)?://(?:(?!otpauth)[^\s"'<>])*?(?:[?&;]|%3F|%26)(?:secret|data)(?:=|%3D))
                          (?P<val>[A-Za-z0-9%+/=_-]{6,})""", re.I | re.X)
 # A bare base32 secret beside a "secret" or "key" label:  Secret: JBSW...   <strong>Key</strong> <code>JBSW...</code>
 B32_LABEL = re.compile(r"""(?P<pre>\b(?i:secret|key|seed|totp|otp|authenticator|manual(?:ly)?)\b
@@ -288,13 +289,16 @@ def _otp_tag(m, count):
     if not attrs:
         return m.group(0)
     low = {a.group("name").lower(): a for a in attrs}
+    named = low.get("key") if "value" in low and secret_name(low["key"].group("val") if "key" in low else "")[0] else None
     ident = [a.group("val") for key in ("name", "id") for a in [low.get(key)] if a]
     typ = low.get("type")
-    tag_is_key = any(_keyish(i) for i in ident) or bool(typ and typ.group("val").lower() == "password")
+    tag_is_key = named is not None or any(_keyish(i) for i in ident) or bool(typ and typ.group("val").lower() == "password")
     own = ("value", "content") if m.group("tag").lower() in ("input", "meta", "textarea", "option", "param") else ("value",)
     body, shift = m.group("body"), 0
     for a in attrs:
         nm = a.group("name").lower()
+        if a is named:
+            continue
         hit = ((tag_is_key and nm in own) or (nm not in ("name", "id", "class", "for", "type") and _keyish(nm)))
         if not hit or not _html_value_secret(a.group("val"), tag_is_key and nm in own):
             continue
@@ -370,9 +374,12 @@ SECRET_NAME_PARTS = ("password", "passwd", "pwd", "passphrase", "secret", "token
                      "private_key", "privatekey", "service_role_key", "servicerolekey", "user_pass", "userpass")
 SECRET_KEY_COMPOUND = re.compile(r"(?:^|[_.-])(?:api|private|service[_-]?role|signing|access|encryption|master|stream|"
                                  r"auth|licen[cs]e|client|jwt|session|anon|secret|logged[_-]?in|nonce|app|hash|hmac|"
-                                 r"webhook|consumer|shared|account|smtp|deploy|crypt)[_-]?key$|[a-z0-9][_.-]salt$")
+                                 r"webhook|consumer|shared|account|smtp|deploy|crypt|site|sign|creds?|credentials?|service|ssh|gpg|pgp|rsa|tls|ssl|"
+                                 r"wireguard|cron|admin|root|db|database|server|stripe|resend|supabase|openai|anthropic|openrouter|"
+                                 r"gemini|groq|mistral|github|gitlab|sendgrid|mailgun|twilio|cloudflare|aws|azure|firebase|"
+                                 r"typesafe|maps)[_-]?keys?$|[a-z0-9][_.-]salt$")
 # Whole words that name a password on their own: SMTP_PASS, DB_PW, dbpass.
-PASS_NAMES = {"pass", "dbpass", "smtppass", "mailpass", "ftppass", "sqlpass", "pw", "dbpw", "rootpw", "psk", "requirepass", "masterauth"}
+PASS_NAMES = {"pass", "dbpass", "adminpass", "rootpass", "redispass", "ldappass", "bindpass", "adminpw", "smtppass", "mailpass", "ftppass", "sqlpass", "pw", "dbpw", "rootpw", "psk", "requirepass", "masterauth"}
 PASS_ENDINGS = ("password", "passwd", "pwd", "passphrase")
 # ... unless one of these WHOLE words is also in the name (next_page_token, token_type, secret_name, password_path).
 NAME_SKIP_WORDS = {"page", "next", "prev", "previous", "cursor", "type", "count", "counts", "id", "ids", "url", "uri",
@@ -447,9 +454,9 @@ ENV_FIELD_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 PASSWORD_WORDS = {"password", "passwd", "pwd", "passphrase", "pass"}
 # {"name": "JWT_SECRET", "value": "..."}  (also "key"/"value", either order); plain and backslash-escaped quotes.
 PAIR_RES = []
-for _q in ('"', '\\\\"'):
+for _q, _in in (('"', r'(?:[^"\\\n]|\\.)*'), ('\\\\"', r'(?:[^"\\\n]|\\\\(?:\\["\\])?)*')):
     _name = r'%s(?:\w{0,20}_|config)?(?:name|key)%s\s*:\s*%s(?P<n>[^"\\\n]{1,80})%s' % (_q, _q, _q, _q)
-    _value = r'%s(?:\w{0,20}_|config)?value%s\s*:\s*%s(?P<v>[^"\\\n]*)%s' % (_q, _q, _q, _q)
+    _value = r'%s(?:\w{0,20}_|config)?value%s\s*:\s*%s(?P<v>%s)%s' % (_q, _q, _q, _in, _q)
     PAIR_RES.append(re.compile(_name + r'\s*,\s*' + _value))
     PAIR_RES.append(re.compile(_value + r'\s*,\s*' + _name))
 HAS_DIGIT = re.compile(r"\d")
@@ -465,6 +472,8 @@ def secret_name(name):
     snake, words = _words(name)
     if snake == "key":
         return True, True
+    if snake == "salt":
+        return True, False
     if _ends_in_password(name):          # DB_HOST_PASSWORD: "host" does not make it a host
         return True, False
     if words & NAME_SKIP_WORDS:
@@ -497,6 +506,38 @@ def _mixed_up(v):
 
 def _random_looking(v):
     return _jumbled(v) or len(v) >= 20 and not re.search(r"\s", v) and bool(HAS_DIGIT.search(v)) and bool(re.search(r"[A-Za-z]", v))
+
+
+# Digits that stand inside ordinary names of code: sha256, base64, oauth2, k8s.
+TECH_WORD = re.compile(r"(?i:sha\d{1,3}|base\d\d|b64|utf\d{1,2}|oauth\d|k8s|(?<![a-z])(?:s3|ec2|v\d)|x509|ed25519|[rhe]s\d{3}|p256|md5|u?int\d{1,2}|float\d\d|"
+                       r"argon2(?:id?)?|pbkdf2|bcrypt|http2|ipv[46]|i18n|l10n|a11y|e2e)")
+CODE_QUOTED = re.compile(r"\"(?:[^\"\\\n]|\\.)*(?:\"|$)|'[^'\n]*(?:'|$)")
+
+
+def _random_atom(w):
+    """One run of letters and digits that nobody would write as a name in code: x4Kq9b, EkvLlsdImu, ummer2024. Not getApiKey, sha256, user2."""
+    left = TECH_WORD.sub("", w) if HAS_DIGIT.search(w) else w
+    if re.search(r"\d[A-Za-z]", left) and re.search(r"[A-Za-z]", left) and len(left) >= 4 or re.search(r"[A-Za-z]\d{3,}$", left):
+        return True
+    letters = left.rstrip("0123456789")
+    if len(letters) < 8 or letters.islower() or letters.isupper():
+        return False
+    pieces = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[A-Z]", letters)
+    return sum(len(p) < 3 for p in pieces) * 5 >= len(pieces) * 2 or len(letters) < 3 * len(pieces) or len(left) > len(letters)      # loadApiKey2 goes too: hiding a name costs nothing
+
+
+def _odd(v):
+    """v has the first characters of code (get(, $x, %s, <x>, {{ x) yet holds what no code holds: a random run of letters and digits, a
+    sign code does not use there, or a bracket that never closes round a piece with a digit in it. Quoted text is not looked at."""
+    v = CODE_QUOTED.sub('""', v)
+    if any(_random_atom(w) for w in re.findall(r"[A-Za-z0-9]+", v)):
+        return True
+    if re.search(r"(?<=\w)[!#^~@?%$](?=\w)", v) and HAS_DIGIT.search(v):
+        return True
+    if HAS_DIGIT.search(v) and re.match(r"%(?![^%]*%|[-+ #0]*\d*(?:\.\d+)?[a-z]\b)|<(?![^>]*>)|\{\{(?!.*\}\})", v) and not re.search(r"\s", v):
+        return True
+    opened = CODE_CALL.match(v)
+    return bool(opened and not re.search(r"[)\]]", v) and not re.search(r"[\s,\"]", v[opened.end():]) and HAS_DIGIT.search(v[opened.end():]))
 
 
 PLACEHOLDER = re.compile(r"^(?:\$\{\{?[^}]*\}\}?|\{\{.*\}\}|\$\([^)]*\)|%[sdr]|%\(\w+\)s)$")      # ${VAR}  {{ var }}  $(cat f)
@@ -539,13 +580,18 @@ def literal_secret(value, bare_key=False, as_written=False):
     if as_written:                   # 'v' or "name": "v": no shell and no template reads it, so $ecret9 is the value itself
         if _placeholder(v):
             return False
-    elif v.startswith(("$", "%", "<", "{{")) or (v.startswith("@") or DOTTED.match(v)) and not _mixed_up(v):
+    elif v.startswith(("$", "%", "<", "{{")) and not _odd(v) or (v.startswith("@") or DOTTED.match(v)) and not _mixed_up(v):
         return False
     if VALUE_SECRET_WORDS.search(v) and _label_like(v):
         return False
     if bare_key and not _random_looking(v):
         return False
     return True
+
+
+def _all_digits(name, v):
+    """A password of digits only: six digits or more under a name that ends in a password word."""
+    return _ends_in_password(name) and bool(re.fullmatch(r"\d{6,}", str(v).strip()))
 
 
 CODE_KEYWORD = re.compile(r"^(?:await|new|async|function|lambda|yield|typeof|not|return)\s")   # token = await getToken()
@@ -615,7 +661,7 @@ def _code_operator(rest, field_name="", sep="", quoted_name=False):
 def _bare_is_secret(value, bare_key, field_name="", sep="", quoted_name=False):
     """A bare (unquoted) value: code like get_token(), os.environ["X"], await getToken() or cfg.token or env is left
     alone; trailing , ; ) } ] are not judged as part of the value."""
-    if (CODE_CALL.match(value) or CODE_KEYWORD.match(value) or JSX_EXPR.match(value)
+    if (CODE_CALL.match(value) and not _odd(value) or CODE_KEYWORD.match(value) or JSX_EXPR.match(value)
             or _code_operator(value, field_name, sep, quoted_name)):
         return False
     return literal_secret(VALUE_TAIL.sub("", value), bare_key)
@@ -654,7 +700,7 @@ def _annotation(val, bare_key, label, as_written=False):
 
 
 # ---- settings-file shapes (23 Dec 2026)
-NAME_HINT = re.compile(r"pass|pwd|pw\b|secret|token|key|salt|psk|masterauth|identified|curl|login|mysql|mariadb|redis-cli|:(?:5432|5433|6432|3306|\*):", re.I)
+NAME_HINT = re.compile(r"pass|pwd|pw\b|secret|token|key|salt|psk|salt|masterauth|identified|curl|login|mysql|mariadb|redis-cli|:(?:5432|5433|6432|3306|\*):", re.I)
 _HINTED = r"(?=[\w.:$-]{0,80}?(?i:pass|pwd|pw|secret|token|key|salt|psk|masterauth))"
 _NAME = _HINTED + r"(?P<name>[A-Za-z_][\w.:-]{0,80})"
 _Q = r"\\?[\"']"
@@ -692,7 +738,9 @@ ROW_BY_ROW = re.compile(_ITEM + r"(?:name|key)[\"']?:[ \t]*(?P<nq>[\"']?)" + _NA
 NAME_ALONE = re.compile(r"^(?P<lead>" + _LEAD + r")(?:-[ \t]+|(?:variable|output|resource|secret)[ ]+)?(?P<nq>[\"']?)" + _NAME + r"(?P=nq)(?:[ \t]{0,9}[:=]?[ \t]{0,9}(?P<brace>\{)[ \t]{0,40}|:[ \t]{0,40}(?P<block>[|>][+-]?\d?[+-]?[ \t]{0,40})?)(?:[ \t]#[^\n]*)?\r?$", re.M)
 LINE_LEAD = re.compile(r"^" + _LEAD)
 NOT_A_VALUE = re.compile(r"[\w.\"'-]{1,80}:(?:\s|$)")                    # a "key: x" of its own
-VALUE_LINE = re.compile(r"(?P<q>[\"']?)(?i:value|plaintext|plain|default|data|content|current)(?P=q)[ \t]*[:=][ \t]*(?P<v>\S.*)")     # db_password:  then  value: v
+VALUE_LINE = re.compile(r"(?P<q>[\"']?)(?i:value|plaintext|plain|default|data|content|current)(?P=q)[ \t]*[:=][ \t]*(?P<v>\S.*|$)")     # db_password:  then  value: v
+OPENS_BLOCK = re.compile(r"(?:[|>][+-]?\d?[+-]?|<<[-~]?[\"']?(?P<stop>\w+)[\"']?|(?P<quotes>\"\"\"|''\')|)(?:[ \t]+#.*)?$")      # value: |   value: <<EOF
+COMMENT_AFTER = re.compile(r"(?P<q>[\"'])(?:(?!(?P=q)).)*(?P=q)(?=[ \t]*[,;]?[ \t]*(?:#|//))|[^\s\"'#]\S*(?=[ \t]+(?:#|//))")
 LIST_ITEM = re.compile(r"-[ \t]+")                                      # passwords:  then  - v  on each line
 
 
@@ -706,6 +754,12 @@ def _line_parts(line, like):
     return len(lead), len(lead) - len(prefix)
 
 
+def _without_comment(v):
+    """v up to the comment that follows it on the same line:  V  # note   "V"  // note"""
+    m = COMMENT_AFTER.match(v)
+    return m.group(0) if m else v
+
+
 def _below_names(text, judge):
     """judge(name, value) for each line that holds the value of a NAME: on a line above it; the lines it says yes to are masked."""
     masks = {}          # where a masked value starts: (its end, the mask). One line can stand below two names; the first says yes.
@@ -715,12 +769,24 @@ def _below_names(text, judge):
         lead, at, gap, items, child = m.group("lead"), m.end() + 1, False, False, None
         prefix = lead.rstrip(" ")
         like, depth = re.sub(r"\d+", "0", prefix).replace(":", "-").strip(), len(lead) - len(prefix)
+        name, block = m.group("name").rsplit(":", 1)[-1], None      # block: how deep value: | stands, and the word that ends it
         while at < len(text):
             stop = text.find("\n", at)
             stop = len(text) if stop < 0 else stop
             line = text[at:stop]
             start, deep = _line_parts(line, like)
             v = line[start:].rstrip()
+            if block:
+                if not v or v != block[1] and (block[1] or deep > block[0]):
+                    new = judge(name, v) if v and at + start not in masks and (block[2] or not NOT_A_VALUE.match(v)) else None
+                    if new is not None:
+                        masks[at + start] = (at + start + len(v), new)
+                    at = stop + 1
+                    continue
+                closed, block = bool(block[1]), None
+                if closed:
+                    at = stop + 1
+                    continue
             item = LIST_ITEM.match(v) if not m.group("block") else None
             if v and (deep < depth or deep == depth and not item) and (m.group("block") or gap or items):
                 break
@@ -729,10 +795,13 @@ def _below_names(text, judge):
             if item:
                 items, start, v = True, start + item.end(), v[item.end():]
             if v and not item and not items and not m.group("block") and deep > depth and (m.group("brace") or NOT_A_VALUE.match(v)):
-                child = deep if child is None else child            # the settings of this name: only value: holds the secret itself
+                child = deep if child is None else min(child, deep)     # the settings of this name: only value: holds the secret itself
                 own = VALUE_LINE.match(v) if deep == child else None
-                if own and at + start + own.start("v") not in masks:
-                    new = judge(m.group("name").rsplit(":", 1)[-1], own.group("v"))
+                opens = OPENS_BLOCK.match(own.group("v")) if own else None
+                if opens:
+                    block = (deep, opens.group("stop") or opens.group("quotes"), bool(own.group("v")))
+                elif own and at + start + own.start("v") not in masks:
+                    new = judge(name, _without_comment(own.group("v")))
                     if new is not None:
                         masks[at + start + own.start("v")] = (at + start + own.end("v"), new)
                 gap, at = True, stop + 1
@@ -748,7 +817,7 @@ def _below_names(text, judge):
             else:
                 rest = bool(m.group("block") or items)
             if v and (m.group("block") or not NOT_A_VALUE.match(v)) and at + start not in masks:
-                new = judge(m.group("name").rsplit(":", 1)[-1], v)
+                new = judge(name, v if m.group("block") else _without_comment(v))
                 if new is not None:
                     masks[at + start] = (at + start + len(v), new)
             if v and not rest:
@@ -762,8 +831,31 @@ def _below_names(text, judge):
     return "".join(out) + text[done:] if out else text
 
 
+VALUE_LEAD = re.compile(r"^" + _LEAD + r"(?=" + VALUE_LINE.pattern + r")")
+OPEN_TAG = re.compile(r"<\w[^<>\n]{0,400}$")
+
+
+def _open_block(text, last):
+    """text is value: | (or value: <<EOF, or value: alone) and last, a line after it, does not end that block."""
+    lead = VALUE_LEAD.match(text)
+    if not lead:
+        return False
+    prefix = lead.group(0).rstrip(" ")
+    like, depth = re.sub(r"\d+", "0", prefix).replace(":", "-").strip(), len(lead.group(0)) - len(prefix)
+    own = VALUE_LINE.match(text[lead.end():].rstrip())
+    opens = OPENS_BLOCK.match(own.group("v")) if own else None
+    if not opens:
+        return False
+    word = opens.group("stop") or opens.group("quotes")
+    start, deep = _line_parts(last, like)
+    v = last[start:].strip()
+    return not v or (v != word if word else deep > depth)
+
+
 def _still_open(text, last):
     """last, a whole line, comes after the lines in text: can the line after it still hold the value of a NAME: in text?"""
+    if OPEN_TAG.search(text) and ">" not in last:
+        return True                     # <add key="NAME"  then other attributes, each on a line of its own
     m = NAME_ALONE.search(text)
     if not m or not secret_name(m.group("name").rsplit(":", 1)[-1])[0]:
         return False
@@ -808,8 +900,8 @@ CLI_VALUES = [
 ]
 # wp config set DB_PASSWORD v    gh secret set API_KEY --body v    occ config:system:set mail_smtppassword --value=v    git config x.password v
 SET_NAMED = re.compile(r"(?:\b(?:config|configure|options?|secrets?|env|param(?:eter)?s?|variables?|kv)(?:(?::\w+){0,3}:|[ \t]+)(?:set|update|add|put|create|patch)\b|\bgit[ \t]+config\b)"
-                       r"(?:" + _SP + r"+(?!-)[\w./:-]{1,80}){0,2}?(?:" + _SP + r"+--?[\w-]+(?:=[^\s\"']+)?){0,6}" + _SP + r"+(?P<nq>[\"']?)(?://[^\s\"']{0,200}?[:/])?" + _NAME + r"(?P=nq)"
-                       r"(?:" + _SP + r"+--?(?!(?:value|body|b)\b|b[\"'])[\w-]+(?:=[^\s\"']+|" + _SP + r"+(?!-)[^\s\"']+)?){0,6}(?P<how>" + _SP + r"+(?:--(?:value|body)(?:=|" + _SP + r"+)|-b=?" + _SP + r"*)|" + _SP + r"+(?![-<>|&;#]))" + _ARG)
+                       r"(?:" + _SP + r"+(?!-)[\w./:-]{1,80}){0,2}?(?:" + _SP + r"+--?[\w-]+(?:=[^\s\"']+|" + _SP + r"+(?!-)[^\s\"']+)??){0,6}" + _SP + r"+(?P<nq>[\"']?)(?://[^\s\"']{0,200}?[:/])?" + _NAME + r"(?P=nq)"
+                       r"(?:" + _SP + r"+(?:--(?!(?:value|body)\b)[\w-]+|-(?![b-])[\w-]+)(?:=[^\s\"']+|" + _SP + r"+(?!-)[^\s\"']+)?){0,6}(?P<how>" + _SP + r"+(?:--(?:value|body)(?:=|" + _SP + r"+)|-b=?" + _SP + r"*)|" + _SP + r"+(?![-<>|&;#]))" + _ARG)
 PRINTF = re.compile(r"\bprintf[ \t]+(?:--[ \t]+)?(?P<fq>[\"'])(?P<fmt>(?:(?!(?P=fq))(?:\\.|[^\\\n])){1,400})(?P=fq)(?P<args>(?:" + _SP + r"+(?![|&;<>])" + _ARG.replace("?P<val>", "?:") + r"){1,20})")
 PRINTF_SLOT = re.compile(r"%%|%[-+ #0]*\d*(?:\.\d+)?[a-zA-Z]")
 PRINTF_NAME = re.compile(r"(?P<name>[A-Za-z_][\w.-]{0,80})[\"']?[ \t]*[:=][ \t]*[\"']?$")
@@ -863,7 +955,7 @@ def _dataish(v, name=""):
     return _jumbled(v, name) or _mixed_up(v) or len(v) >= 6 and bool(HAS_DIGIT.search(v) or re.search(r"[^\w.\-/:`]", v))
 
 
-NEXT_NAME = re.compile(r"(?<=[\s,;)&|}\]])-{0,2}(?P<name>[A-Za-z_][\w.-]{0,80})[ \t]*(?P<sep>(?:[:=]>?)?)[ \t]*$")
+NEXT_NAME = re.compile(r"(?<=[^\w.$-])-{0,2}(?P<name>[A-Za-z_][\w.-]{0,80})[ \t]*(?P<sep>(?:[:=]>?)?)[ \t]*$")
 
 
 def _next_name(raw, after):
@@ -874,7 +966,7 @@ def _next_name(raw, after):
         return 0
     if not m.group("sep") and not re.match(r"\s*[:=]", after) and not (raw[m.start()] == "-" and re.match(r"\s+\S", after)):
         return 0                        # Acme@Password2024 is all value
-    return len(raw) - m.start() + (raw[m.start() - 1] in ",;)&|")
+    return len(raw) - m.start() + (raw[m.start() - 1] in ",;)&|+/?")
 
 
 def _settings_shapes(text):
@@ -1034,7 +1126,11 @@ def _each_field(text, judge):
             pos = head.end()
             continue
         new, end = judge(m), m.end()
-        owner = NAME_THEN_QUOTE.search(m.group("val")) if text[end:end + 1] in ("'", '"', "\\") and m.group("val")[:1] not in "\"'\\" else None
+        bare = m.group("val")[:1] not in "\"'\\"
+        tail = _next_name(m.group("val"), text[end:end + 8]) if bare and new != m.group(0) else 0
+        if 0 < tail < len(m.group("val")):
+            new, end = new, end - tail                              # password = V&token: W   the mask leaves &token: where it is
+        owner = None if tail else NAME_THEN_QUOTE.search(m.group("val")) if text[end:end + 1] in ("'", '"', "\\") and m.group("val")[:1] not in "\"'\\" else None
         if owner and new != m.group(0) and secret_name(owner.group("name"))[0]:
             keep = len(m.group("val")) - owner.start()              # "password": token="v"   the mask leaves token= where it is
             new, end = (new, end - keep) if owner.start() else (m.group(0), end)
@@ -1046,7 +1142,46 @@ def _each_field(text, judge):
     return "".join(out) + text[done:] if out else text
 
 
+TWICE = re.compile(r"\\{3,}(?=[\"'])")
+MASKED = re.compile(r"<redacted[^<>\n]{0,200}>")
+
+
+def _runs_back(single, once, runs):
+    """once is single with masks in it. Give every backslash that stood for a longer run (runs: place in single, the run) its run
+    back, so code that merely holds \\\\\\" is shown as it was written. A piece that cannot be placed keeps its one backslash."""
+    places, out, at, last = [p for p, _ in runs], [], 0, 0
+    for m in list(MASKED.finditer(once)) + [None]:
+        piece = once[last:m.start() if m else len(once)]
+        if m is None:                   # the last piece ends where the text ends
+            found = len(single) - len(piece) if piece and single.endswith(piece) else -1
+        else:
+            found = single.find(piece, at) if piece else -1
+        if found >= at:
+            done = 0
+            for p, run in runs[bisect.bisect_left(places, found):bisect.bisect_left(places, found + len(piece))]:
+                out.append(piece[done:p - found] + run)
+                done = p - found + 1
+            out.append(piece[done:])
+            at = found + len(piece)
+        else:
+            out.append(piece)
+        if m:
+            out.append(m.group(0))
+            last = m.end()
+    return "".join(out)
+
+
 def _tier2(text):
+    if TWICE.search(text):              # {\\\"NAME\\\": \\\"V\\\"}: read with one backslash; shown that way only when something was masked
+        at, runs, size = 0, [], 0
+        for m in TWICE.finditer(text):
+            size += m.start() - at + 1
+            runs.append((size - 1, m.group(0)))
+            at = m.end()
+        single = TWICE.sub(lambda m: "\\", text)
+        once, n = _tier2(single)
+        if n:
+            return _runs_back(single, once, runs), n
     if len(text) > 20000 and BLOB.fullmatch(text):
         return text, 0
     text, n = _fields(text)
@@ -1062,7 +1197,7 @@ def _fields(text):
     def pair(m):
         nonlocal n
         ok, bare = secret_name(m.group("n"))
-        if not ok or not literal_secret(m.group("v"), bare, _ends_in_password(m.group("n"))):
+        if not ok or not (literal_secret(m.group("v"), bare, _ends_in_password(m.group("n"))) or _all_digits(m.group("n"), m.group("v"))):
             return m.group(0)
         n += 1
         s, a, b = m.group(0), m.start("v") - m.start(), m.end("v") - m.start()
@@ -1088,7 +1223,7 @@ def _fields(text):
         if stripped[-1:] in (";", ",") and _is_word(stripped):
             return m.group(0)       # privateKey: CryptoKey;   a word and a code ending (an UPPER=word pair: field() judges)
         q = m.group("q")
-        if not _bare_is_secret(stripped, bare, m.group("name"), m.group("sep"), bool(q)):
+        if not (_bare_is_secret(stripped, bare, m.group("name"), m.group("sep"), bool(q)) or _all_digits(m.group("name"), VALUE_TAIL.sub("", stripped))):
             return m.group(0)
         n += 1
         return "%s%s%s%s%s%s%s" % (m.group("lead"), q, m.group("name"), q, m.group("sep"),
@@ -1124,11 +1259,11 @@ def _fields(text):
             lq, inner, rq = "", val, ""
         if lq:
             as_written = (lq == "'" or bool(m.group("q"))) and _ends_in_password(m.group("name"))
-            if not literal_secret(inner, bare, as_written):
+            if not (literal_secret(inner, bare, as_written) or _all_digits(m.group("name"), inner)):
                 return m.group(0)
             if WORD_VALUE.match(inner) and not _jumbled(inner) and not _password_family(m.group("name")):
                 return m.group(0)   # colorToken: 'primary'   (a password-named field still masks "hunter")
-        elif not _bare_is_secret(inner, bare):
+        elif not (_bare_is_secret(inner, bare) or _all_digits(m.group("name"), VALUE_TAIL.sub("", inner))):
             return m.group(0)
         elif _is_word(inner) and not _jumbled(inner) and not (m.group("dash") or (m.group("sep") == "=" and ENV_FIELD_NAME.match(m.group("name")))):
             return m.group(0)       # privateKey: CryptoKey  /  secrets=x; but not --password=hunter or PGPASSWORD=hunter
@@ -1177,6 +1312,33 @@ NAME_KEY = re.compile(r"(?:^|_|config)(?:name|key)$", re.I)        # name, key, 
 VALUE_KEY = re.compile(r"(?:^|_|config)value$", re.I)
 
 
+def _under(name, bare, v):
+    """v stands below a secret name in a structured reply: {"NAME": ["V"]}, {"NAME": {"value": "V"}}. (new v, count)"""
+    if isinstance(v, (str, int)) and not isinstance(v, bool):
+        s = str(v)
+        hit = _all_digits(name, s) or isinstance(v, str) and "\n" not in s and literal_secret(s, bare, _ends_in_password(name)) and _dataish(s, name)
+        return (_mask("field " + name), 1) if hit else (v, 0)
+    if isinstance(v, (list, tuple)):
+        pairs = [_under(name, bare, x) if not isinstance(x, (dict, list, tuple)) else (x, 0) for x in v]
+        return type(v)(x for x, _ in pairs), sum(c for _, c in pairs)
+    if isinstance(v, dict):
+        pairs = {k: _under(name, bare, x) if isinstance(k, str) and VALUE_KEY.search(k) and not isinstance(x, dict) else (x, 0) for k, x in v.items()}
+        return {k: x for k, (x, _) in pairs.items()}, sum(c for _, c in pairs.values())
+    return v, 0
+
+
+def _row(items):
+    """["smtp_pass", "V"], a database row as a list: what follows a secret name in it is judged as its value."""
+    out, n = list(items), 0
+    for i, x in enumerate(items[:-1]):
+        if isinstance(x, str) and len(x) <= 80 and re.fullmatch(r"-{0,2}[A-Za-z_][\w.:-]*", x):
+            ok, bare = secret_name(x)
+            if ok and out[i] == x and isinstance(items[i + 1], (str, int)):
+                out[i + 1], c = _under(x.lstrip("-"), bare, items[i + 1])
+                n += c
+    return out, n
+
+
 def scrub_obj(obj, tier=2, needles=None):
     """Walk dicts, lists and tuples; scrub every string; keep the shape. (new_obj, count)."""
     if needles is None:
@@ -1205,11 +1367,16 @@ def scrub_obj(obj, tier=2, needles=None):
                     out[k] = _mask("field " + k)    # a structured reply: {"jwt_secret": "..."}
                     total += 1
                     continue
+            if tier >= 2 and isinstance(k, str) and not isinstance(v, str) and secret_name(k)[0]:
+                v, c = _under(k, secret_name(k)[1], v)
+                total += c
             out[k], c = scrub_obj(v, tier, needles)
             total += c
         return out, total
     if isinstance(obj, (list, tuple)):
         items, total = [], 0
+        if tier >= 2 and len(obj) > 1:
+            obj, total = (lambda r: (type(obj)(r[0]), r[1]))(_row(obj))
         for v in obj:
             nv, c = scrub_obj(v, tier, needles)
             items.append(nv)
@@ -1267,7 +1434,7 @@ class LineFilter:
         scrubbed = self._scrub(body)
         if not before:
             return scrubbed
-        shown = self._scrub(before).rsplit("\n", 1)[-1]        # the part of this same line that is already out, or ""
+        shown = "" if before.endswith("\n") else self._scrub(before).rsplit("\n", 1)[-1]        # the part of this same line that is already out, or ""
         close = "\n</" if before.rstrip().endswith(">") else ""      # <password> alone on its line: the end tag is still to come
         out = self._scrub(before + scrubbed + close)
         if close and out.endswith(close):
@@ -1285,6 +1452,9 @@ class LineFilter:
         last, above = lines[-1], lines[:-1]
         if end and above:
             keep = [i for i, x in enumerate(above) if _still_open(x, last)]
+            blocks = [i for i, x in enumerate(above) if _open_block(x, last)]
+            if blocks:                  # the lines of value: | belong to the name above it
+                keep = sorted({*keep, *range(blocks[-1] + 1)})
             keep = keep[:1] + keep[1:][-6:]
             if above[-1].rstrip("\r").endswith("\\"):
                 first, final = {}, {}   # two lines for each command: a user name or a web address that holds the same word does not push it out

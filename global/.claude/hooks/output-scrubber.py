@@ -64,7 +64,7 @@ def emit(new, context=None):
     out = {"hookEventName": "PostToolUse", "updatedToolOutput": new}
     if context:
         out["additionalContext"] = context
-    json.dump({"hookSpecificOutput": out}, sys.stdout)
+    sys.stdout.write(json.dumps({"hookSpecificOutput": out}))        # written whole or not at all
 
 
 def log(tool, count, note=""):
@@ -228,7 +228,10 @@ def main():
         signal.alarm(0)
         sys.stderr.write("output scrubber: failed (%s), so this result is withheld\n" % type(exc).__name__)
         log(tool, 0, "failed " + type(exc).__name__)
-        emit(withhold(response))
+        try:
+            emit(withhold(response))
+        except Exception:         # nested too deep to walk: the whole result goes
+            emit("[withheld: the output scrubber failed on this result]")
     return 0
 
 

@@ -174,6 +174,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["list"][1], 4)
 
     # ---- co-op step
+    def test_a_result_nested_too_deep_is_withheld(self):
+        line = "DB_" + "PASSWORD=" + "Zq7" * 6
+        for depth in (3000, 100000):
+            r = self.run_hook(None, tool="mcp__x__y", raw='{"tool_name": "mcp__x__y", "tool_response": ' + "[" * depth + json.dumps(line) + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+            self.assertNotIn("Zq7Zq7", r.stdout + r.stderr)
+
     def test_coop_step_runs_after_secret_step_in_coop_folder(self):
         text = "%s wrote %s with %s" % (fx.ZELDA, fx.ZELDA_EMAIL, FAKE_JWT)
         r = self.run_hook(self.bash(text), cwd=self.coop)
