@@ -53,6 +53,7 @@ from big_output import emit  # noqa: E402
 import deadlines as _dl  # noqa: E402  (hub/deadlines.tsv: the reader, the Deadlines section lines and the wake check)
 from deadlines import contest_check_line, deadline_lines, read_deadlines  # noqa: E402,F401
 import board_notes as _bn  # noqa: E402  (open GitHub board notes for this machine: numbers and counts only)
+import gh_room  # noqa: E402  (background readers skip their turn when GitHub's hourly requests run low)
 import blocked_lanes as _bl  # noqa: E402  (every lane whose report.md line 1 starts BLOCKED; reads them through lane_board_next.py)
 from openclaw_status_digest import clock12, parse_lane_status, parse_roadmap  # noqa: E402
 
@@ -161,6 +162,11 @@ def green_pr_rows(now_ts, min_hours=GREEN_PR_MIN_HOURS_OPEN, gh=None, cache=None
             rows = c["rows"]
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if rows is None and not gh_room.check(need=200, gh=gh)[0]:
+        try:
+            rows = json.loads(cache.read_text())["rows"]      # skipped turn: the last sweep stands, however old
+        except (OSError, ValueError, KeyError, TypeError):
+            rows = []
     if rows is None:
         cands = []
         for repo in merge_repos(gh):

@@ -7,7 +7,7 @@
     lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only. When the
                                         page at the installed commit differs from the one the image was built from, it rebuilds the image and
                                         replaces the container first, so a merged page change reaches the address
-    lane_board_task.py refresh          run lane_board.py tick --full, then copy model.json into ~/.claude/state/lane-board/web/
+    lane_board_task.py refresh          run lane_board.py tick --full --keep-github, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
     lane_board_task.py install          register \\AFA\\LaneBoard (idempotent, schtasks /F); xml prints the task, registers nothing
     lane_board_task.py url              print the address
@@ -190,7 +190,7 @@ def _start():
 
 def refresh():
     env = dict(os.environ)
-    r = subprocess.run([sys.executable, str(HERE / "lane_board.py"), "tick", "--full"], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, str(HERE / "lane_board.py"), "tick", "--full", "--keep-github"], capture_output=True, text=True,
                        errors="replace", timeout=TICK_TIMEOUT, env=env)
     if r.returncode != 0:
         print("lane_board_task: tick failed: " + (r.stderr.strip().splitlines() or ["?"])[-1], file=sys.stderr)
