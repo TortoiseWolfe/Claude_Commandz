@@ -1,13 +1,14 @@
 """wsl_bridge_watchdog.py: the 19 Oct 2026 buddyinfo (no free block at order 7 or above) triggers a heal, the healed state does not,
 a heal that fails or a probe that fails wakes the hub (alert file), and nothing runs twice inside five minutes."""
 
+import fcntl
 import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -78,6 +79,11 @@ class Watchdog(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"WSL_BRIDGE_STATE": self.sd})
         self.env.start()
         self.addCleanup(self.env.stop)
+        # this machine's installed memory guard and its heartbeat are never read by a test
+        for name, value in (("GUARD_SCRIPT", os.path.join(self.sd, "no-guard")), ("GUARD_STATE", os.path.join(self.sd, "no-guard.json"))):
+            patch = mock.patch.object(wd, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.t = 1_000_000.0
 
     def go(self, box, *argv, probe=True, dt=0, churn="", statvfs=None, display=True, sleeps=None):
@@ -97,6 +103,60 @@ class Watchdog(unittest.TestCase):
     def heal_log(self):
         p = os.path.join(self.sd, "heal.log")
         return open(p).read() if os.path.exists(p) else ""
+
+    # ---- 24 Dec 2026: a cut-off heal left no line, and the memory guard must not die unseen
+    def test_a_heal_cut_off_part_way_still_leaves_a_line(self):
+        box = Box()
+
+        def killed(script):  # the run is ended while root is working: nothing after this runs
+            raise SystemExit("killed by a time limit")
+
+        box.root = killed
+        with self.assertRaises(SystemExit):
+            self.go(box)
+        self.assertIn("heal-start order7+ blocks 0", self.heal_log())
+
+    def test_the_heal_runs_before_the_disk_reader_is_named(self):
+        # naming it redacts a command line, which took 1 min 45 s on the loaded machine of 24 Dec: the heal must not wait for that
+        order, box = [], Box(effects={"compact_memory": (HEALED, HIGH_FREE)})
+        root = box.root
+        box.root = lambda script: order.append("root") or root(script)
+        with redirect_stdout(io.StringIO()):
+            wd.run([], read=box.read, root=box.root, probe=lambda: True, now=lambda: self.t, churn_of=lambda: order.append("named") or "",
+                   statvfs=self.statvfs, tmp_dir=self.tmp, sleep=lambda s: None)
+        self.assertEqual((order[0], order[-1]), ("root", "named"))
+
+    def test_a_second_run_says_it_did_nothing_instead_of_saying_nothing(self):
+        with open(os.path.join(self.sd, "watchdog.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc, out = self.go(Box())
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("holds the lock", err.getvalue())
+
+    def guard_files(self, age=None):
+        script, state = os.path.join(self.sd, "guard.py"), os.path.join(self.sd, "guard.json")
+        Path(script).write_text("")
+        if age is not None:
+            Path(state).write_text("{}")
+            os.utime(state, (self.t - age, self.t - age))
+        wd.GUARD_SCRIPT, wd.GUARD_STATE = script, state  # the patches of setUp restore both
+
+    def test_an_installed_guard_that_went_quiet_wakes_the_hub(self):
+        self.guard_files(age=wd.GUARD_QUIET_S)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIn("memory guard", self.alert())
+
+    def test_an_installed_guard_that_never_started_wakes_the_hub(self):
+        self.guard_files()
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIn("memory guard", self.alert())
+
+    def test_a_guard_that_is_beating_wakes_nobody(self):
+        self.guard_files(age=30)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIsNone(self.alert())
 
     # ---- local Alpine selection (#312: a pruned alpine:3 tag must not strand the Docker route)
     def test_run_root_uses_an_existing_alpine_tag_without_pulling(self):

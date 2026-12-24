@@ -65,6 +65,11 @@ EARLY_HEAL_EVERY_S = 1800  # ... and at most this often, so a cache that refills
 ALERT_GAP_S = 1800  # a standing failure re-wakes the hub at most every half hour
 IMAGE = "alpine:3"
 
+# The root loop that does the early work (24 Dec 2026). Once installed, a quiet heartbeat wakes the hub.
+GUARD_SCRIPT = "/usr/local/lib/afa-root-check/wsl_bridge_guard.py"
+GUARD_STATE = "/run/afa-bridge-guard.json"
+GUARD_QUIET_S = 20 * 60  # the root check restarts a dead guard every 15 minutes
+
 INODE_WARN_PCT = 85  # wake the hub at this share of inodes used ...
 SPACE_WARN_PCT = 90  # ... or this share of space used
 TMP_DIR = "/tmp"
@@ -489,6 +494,11 @@ def check_disk(sd, t, dry_run, statvfs, tmp_dir):
         print(msg)
 
 
+def guard_quiet(t):
+    """True when the memory guard is installed and has not written its heartbeat for GUARD_QUIET_S."""
+    return os.path.exists(GUARD_SCRIPT) and file_age(GUARD_STATE, t) >= GUARD_QUIET_S
+
+
 def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.time, churn_of=None, statvfs=os.statvfs, tmp_dir=TMP_DIR, display=None, sleep=time.sleep):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--probe", action="store_true", help="run the bridge probe even when nothing needed healing")
@@ -506,10 +516,13 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        return 0  # another run is healing; it will log
+        print("another run holds the lock: nothing done (it writes its own line in heal.log)", file=sys.stderr)
+        return 0
 
     t = now()
     check_disk(sd, t, args.dry_run, statvfs, tmp_dir)
+    if not args.dry_run and guard_quiet(t):
+        write_alert(sd, t, "the WSL memory guard (wsl_bridge_guard.py) is installed but has been quiet for 20 minutes: see /var/log/afa-bridge-guard.log and wsl-root-check.log")
     buddy = read("/proc/buddyinfo")
     before = big_blocks(buddy)
     meminfo_before = read("/proc/meminfo")
@@ -530,9 +543,6 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
     # answered in 0.05 s): only the probe decides whether the hub is woken. Inside the heal gap nothing is healed: a down bridge backs off (the gap doubles after each failed heal) and a probe that answers resets the streak.
     low = before < MIN_BLOCKS
     steps, route, after, probe_ok, root_failed = [], "none", buddy, None, False
-    churn = ""
-    if low and not args.dry_run:
-        churn = (churn_of or describe_churn)()
     if low and args.dry_run:
         notes.append("would-heal")
     elif low:
@@ -552,6 +562,8 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
             else:
                 notes.append("heal-skipped(<%ds since the last, bridge DOWN: backing off after %d failed heal%s)" % (gap, streak, "" if streak == 1 else "s"))
         if not inside_gap:
+            # written before the heal: a run killed during it (a time limit, a hung docker or wsl.exe) still leaves a trace (24 Dec 2026)
+            log_line(sd, "%s heal-start order%d+ blocks %d" % (stamp(t), ORDER, before))
             steps, route, after, _ = heal(read, root, buddy, sleep)
             root_failed = any(x.endswith("-failed") for x in steps)
             write_stamped(os.path.join(sd, "last-heal"), stamp(t) + "\n", t)
@@ -563,6 +575,8 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
         probe_ok = probe()
     if not low and not args.dry_run:
         write_streak(sd, 0)  # the blocks are back: the next low spell starts from the plain gap
+    # Named AFTER the heal: redact_text collects every known secret first, which took 1 min 45 s on a loaded machine (24 Dec 2026).
+    churn = (churn_of or describe_churn)() if low and not args.dry_run else ""
 
     now_blocks = big_blocks(after)
     if not args.dry_run and (steps or notes):

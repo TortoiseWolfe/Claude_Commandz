@@ -1,4 +1,5 @@
 """Tests for wsl_root_check.py (issue 368). Every outside program is a fake; the gateway shell snippet runs for real against a temp folder."""
+import fcntl
 import os
 import stat
 import subprocess
@@ -387,6 +388,51 @@ class RecordTests(Base):
         self.assertTrue(text.startswith("# Recovery\n"))
         self.assertIn("PROBLEM: y", text)
         self.assertEqual(len(os.listdir(rec)), 1)
+
+
+class GuardStartTests(Base):
+    """The memory guard is started when it is not running: nothing else starts it, and it needs no Windows and no Docker."""
+
+    def guard_ctx(self, spawn):
+        open(os.path.join(self.tmp, rc.GUARD), "w").close()
+        return self.ctx(guard_dir=self.tmp, guard_lock=os.path.join(self.tmp, "guard.lock"), spawn=spawn, sleep=lambda s: None)
+
+    def holder(self, lock):
+        f = open(lock, "a")
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(f.close)
+
+    def test_a_guard_that_is_not_running_is_started_isolated(self):
+        spawned = []
+        ctx = self.guard_ctx(None)
+        ctx.spawn = lambda argv: (spawned.append(argv), self.holder(ctx.guard_lock))
+        self.assertEqual(rc.check_guard(ctx), (["the memory guard was not running: started it"], []))
+        self.assertEqual(spawned, [[sys.executable, "-I", os.path.join(self.tmp, rc.GUARD)]])
+
+    def test_a_running_guard_is_left_alone(self):
+        spawned = []
+        ctx = self.guard_ctx(spawned.append)
+        self.holder(ctx.guard_lock)
+        self.assertEqual((rc.check_guard(ctx), spawned), (([], []), []))
+
+    def test_a_guard_that_dies_at_once_is_a_problem(self):
+        changes, problems = rc.check_guard(self.guard_ctx(lambda argv: None))
+        self.assertEqual(changes, [])
+        self.assertIn("is not running", problems[0])
+
+    def test_without_the_file_or_a_folder_nothing_is_started(self):
+        spawned = []
+        self.assertEqual(rc.check_guard(self.ctx(spawn=spawned.append)), ([], []))
+        self.assertEqual(rc.check_guard(self.ctx(guard_dir=self.tmp, spawn=spawned.append)), ([], []))
+        self.assertEqual(spawned, [])
+
+    def test_the_guard_is_started_before_the_checks_that_need_windows(self):
+        ran = []
+        with mock.patch.object(rc, "check_guard", lambda ctx: ran.append("guard") or ([], [])), \
+                mock.patch.object(rc, "check_interop", lambda ctx: ran.append("interop") or ([], ["WSLInterop is missing"])), \
+                mock.patch.object(rc, "check_sysctl", lambda ctx: ([], [])):
+            rc.run_all(self.ctx())
+        self.assertEqual(ran, ["guard", "interop"])
 
 
 class WatchdogRootRouteTests(unittest.TestCase):
