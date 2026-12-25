@@ -3,6 +3,7 @@
 It stands alone (standard library only) because the root check runs as root from a root-owned folder (/usr/local/lib/afa-root-check),
 beside wsl_root_check.py and nothing else: root never imports code from a folder a person's own processes can write.
 """
+import os
 
 # Reserve of free memory the kernel keeps by reclaiming clean cache, so freed pages can merge back into big blocks.
 #  min_free_kbytes 1 GiB: 2.5% of the 40 GB VM. WSL returns free pages to Windows (free page reporting), so it costs nothing real.
@@ -13,6 +14,15 @@ DESIRED = {
     "vm.watermark_scale_factor": 50,
     "vm.compaction_proactiveness": 30,
 }
+
+
+def root_only(path, owner=0):
+    """True when `path` and its folder belong to `owner` (root) and nobody else can write them, so a root program may run it."""
+    try:
+        both = [os.stat(path), os.stat(os.path.dirname(os.path.abspath(path)))]
+    except OSError:
+        return False
+    return all(st.st_uid == owner and not st.st_mode & 0o022 for st in both)
 
 
 def sysctl_path(key):
