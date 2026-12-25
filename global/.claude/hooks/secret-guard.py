@@ -8367,11 +8367,12 @@ _TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t
 _TEXT_EDIT_METHODS = {"read", "write", "replace", "count"}
 
 
-def _text_edit_only(body, argv=None):
+def _text_edit_only(body, argv=None, extended=False, paths_out=None):
     """True when a python program (a heredoc body) can do nothing but read one named file, replace and count text in it and write it back: no print, no import,
     no name, call or expression beyond that, and the file name is a plain string that names no sensitive file. Such a program cannot show or read a credential
     file, whatever its replacement strings say (guard-redesign refusal 7, 4 Dec 2026: str.replace on lock-steps.sh, the new text naming a settings file's path).
-    The path a file is opened by must be a name whose every assignment is a plain string without a ~, $, glob character or sensitive word."""
+    The path a file is opened by must be a name whose every assignment is a plain string without a ~, $, glob character or sensitive word.
+    extended is only for _row_edit_shape: the program may also open with encoding='utf-8', assert, and print fixed text and numbers. paths_out gets every path."""
     try:
         tree = ast.parse(body)
     except (SyntaxError, ValueError):
@@ -8384,7 +8385,9 @@ def _text_edit_only(body, argv=None):
             return isinstance(node.ctx, ast.Load)
         if isinstance(node, ast.Call):
             f = node.func
-            if node.keywords:
+            utf8 = extended and isinstance(f, ast.Name) and f.id == "open" and all(
+                k.arg == "encoding" and isinstance(k.value, ast.Constant) and k.value.value in ("utf-8", "utf8") for k in node.keywords)
+            if node.keywords and not utf8:
                 return False
             if isinstance(f, ast.Name) and f.id == "open":
                 if not (1 <= len(node.args) <= 2) or not isinstance(node.args[0], ast.Name):
@@ -8395,6 +8398,17 @@ def _text_edit_only(body, argv=None):
             if isinstance(f, ast.Attribute) and f.attr in _TEXT_EDIT_METHODS and plain_expr(f.value):
                 return all(plain_expr(a) for a in node.args)
         return False
+    def shown(node):  # what may be said aloud: fixed text, or a number counted from plain values
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, int))
+        if not isinstance(node, ast.Call) or node.keywords or len(node.args) != 1 or not plain_expr(node.args[0]):
+            return False
+        f = node.func
+        return isinstance(f, ast.Name) and f.id == "len" or isinstance(f, ast.Attribute) and f.attr == "count" and plain_expr(f.value)
+    def checked(node):
+        if isinstance(node, ast.Compare):
+            return all(plain_expr(n) or shown(n) for n in [node.left, *node.comparators])
+        return shown(node)
     opened = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
@@ -8411,12 +8425,20 @@ def _text_edit_only(body, argv=None):
             if not is_argv and not plain_expr(stmt.value):
                 return False
             name = stmt.targets[0].id
+            if extended and name in ("open", "print", "len"):
+                return False
             if is_argv and paths.get(name, []) is not None:
                 paths.setdefault(name, []).append(argv)
             elif isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str) and paths.get(name, []) is not None:
                 paths.setdefault(name, []).append(stmt.value.value)
             else:
                 paths[name] = None  # a name that is ever given anything but a plain string is no safe file name
+        elif extended and isinstance(stmt, ast.Assert):
+            if not checked(stmt.test) or not (stmt.msg is None or shown(stmt.msg)):
+                return False
+        elif extended and isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "print":
+            if stmt.value.keywords or not all(shown(a) for a in stmt.value.args):
+                return False
         elif isinstance(stmt, ast.Expr):
             if not plain_expr(stmt.value):
                 return False
@@ -8429,6 +8451,8 @@ def _text_edit_only(body, argv=None):
         for value in values:
             if not value or re.search(r"[~$*?\[\]{}`\\]|\.\.", value) or sensitive_in(value):
                 return False
+        if paths_out is not None:
+            paths_out.extend(values)
     return True
 
 
@@ -8497,6 +8521,58 @@ def _outside_runs_nothing(outside, scripts_ok=False, note_vars=frozenset()):
                 re.match(r"--(?:output|compress|exec|to-command|pre|files-from)\b", a) for a in args):
             return False
     return True
+
+
+# 24 Dec 2026 (Jonathan: Voyager's refused edit to a row of the twin table). The whole command must be these lines and nothing else, so there is no room for a
+# line that runs, plants or shows anything; a command of any other shape is judged exactly as before. No quote, $, brace or glob fits any line but grep's one
+# single-quoted word, and every file is a note (.md or .txt), so no line can write a program or send a settings file.
+_ROW_NOTE = r"(?:~/|/)?[\w.][\w./+-]*\.(?:md|txt)"
+_ROW_ISSUE = r"[ \t]+\d+(?:[ \t]+(?:-R|--repo)[ \t]+[A-Za-z0-9][\w.-]*/[\w.-]+)?"
+_ROW_TAIL = r"(?:[ \t]+2>(?:&1|/dev/null))?(?:[ \t]*\|[ \t]*(?:head|tail)[ \t]+-\d+)?[ \t]*"
+_ROW_LINE = re.compile("|".join((
+    r"gh[ \t]+issue[ \t]+view" + _ROW_ISSUE + r"[ \t]+--json[ \t]+body[ \t]+(?:-q|--jq)[ \t]+\.body[ \t]+>[ \t]*(?P<got>" + _ROW_NOTE + r")[ \t]*",
+    r"gh[ \t]+issue[ \t]+(?:edit|comment)" + _ROW_ISSUE + r"[ \t]+(?:--body-file|-F)[ \t]+(?P<sent>" + _ROW_NOTE + r")" + _ROW_TAIL,
+    r"gh[ \t]+issue[ \t]+view" + _ROW_ISSUE + r"(?:[ \t]+--comments)?" + _ROW_TAIL,
+    r"(?:grep[ \t]+-[cn]|wc[ \t]+-[lc])(?:[ \t]+'(?!-)[^'\n]*')?[ \t]+(?P<read>" + _ROW_NOTE + r")" + _ROW_TAIL,
+)))
+_ROW_PYTHON = re.compile(r"python3(?:[ \t]+-[IB])*[ \t]+-[ \t]+<<[ \t]*'(\w+)'[ \t]*")
+
+
+def _row_edit_shape(cmd):
+    """cmd with its python bodies taken out when the whole of it is a row edit: fetch an issue body to a note, edit the note with a quoted python heredoc that is
+    only a text edit (_text_edit_only, extended), check it, send it back. None for anything else."""
+    if "<<" not in cmd or "python3" not in cmd:
+        return None
+    lines, kept, programs, i = cmd.split("\n"), [], 0, 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        head = _ROW_PYTHON.fullmatch(line)
+        if head:
+            tag, start = head.group(1), i
+            while i < len(lines) and lines[i] != tag:
+                i += 1
+            paths = []
+            body = "\n".join(lines[start:i]) + "\n"
+            # a program that names its own source encoding is not this shape
+            if any(re.match(r"[ \t\f]*#.*coding[:=]", first) for first in re.split(r"\r\n?|\n", body)[:2]):
+                return None
+            if i >= len(lines) or not _text_edit_only(body, extended=True, paths_out=paths):
+                return None
+            if not all(re.fullmatch(_ROW_NOTE, p) and ".." not in p for p in paths):
+                return None
+            kept += [line, tag]
+            programs += 1
+            i += 1
+            continue
+        if line.strip(" \t"):
+            m = _ROW_LINE.fullmatch(line)
+            if not m or any(f and (".." in f or sensitive_in(f)) for f in m.group("got", "sent", "read")):
+                return None
+        kept.append(line)
+    if not programs or _path_shadows_tool({"python3", "gh"}):
+        return None
+    return "\n".join(kept)
 
 
 def _without_text_edit_programs(cmd):
@@ -8885,7 +8961,8 @@ def prints_sensitive(cmd):
 
 
 def _prints_sensitive(cmd):
-    cmd = _without_text_edit_programs(cmd)
+    shaped = _row_edit_shape(cmd)
+    cmd = _without_text_edit_programs(cmd) if shaped is None else shaped
     cmd = _without_data_heredoc_bodies(cmd)
     if viewer_output_only(cmd) or _viewer_with_inert_statements(cmd):
         return None
