@@ -4,13 +4,13 @@ Use when: shell_scrub_prefix.sh hands over a Bash tool call (it is called as: sh
 
 What it does: touches the heartbeat file, starts `bash -c "$1"` as a child in the same process group with stdin inherited
 and stdout/stderr as pipes, forwards SIGINT/SIGTERM/SIGHUP/SIGQUIT to the child, and pumps both pipes in one thread
-(selectors), each through its own secret_scrubber.LineFilter at tier 2. Exit code = the child's (128+n for a signal).
+(selectors), each through its own secret_scrubber.LineFilter at tier 2 (a command that touches a settings file: names only first). Exit code = the child's (128+n for a signal).
 A detached grandchild (nohup server &) that keeps a pipe open: once the child has exited and a pipe stays quiet for 0.15 s,
 the held partial lines are written out and a detached continuation (new session) keeps filtering until end of file; the
 parent exits at once. When the downstream pipe breaks the continuation keeps draining, so the background process never
 dies from a closed pipe.
-Fails closed: a filter error prints the withheld notice instead of the text and the pipes keep draining; if secret_scrubber
-cannot be imported every output line becomes a withheld notice naming the off switch file. Never raw output.
+Fails closed: a filter error prints the withheld notice instead of the text and the pipes keep draining; if secret_scrubber or
+settings_names cannot be imported every output line becomes a withheld notice naming the off switch file. Never raw output.
 Environment (tests): SHELL_SCRUB_HEARTBEAT (default ~/.claude/state/shell-scrub-heartbeat), SHELL_SCRUB_OFF_FILE (only named in
 the notice), SHELL_SCRUB_LIB_DIR (where secret_scrubber is imported from, default beside this file).
 """
@@ -91,13 +91,24 @@ def touch_heartbeat():
         pass
 
 
-def load_filters():
-    """(make_filter, load_error). Never raises."""
+def load_filters(cmd):
+    """(make_filter, load_error). Never raises. A command that touches a settings file gets names only (settings_names.py)."""
     sys.path[:] = [LIB_DIR] + [p for p in sys.path if os.path.realpath(p or ".") != HERE]
     try:
         import secret_scrubber as ss
+        import settings_names as sn
         ss.LineFilter(2)
-        return (lambda: ss.LineFilter(2)), None
+        typed = sn.typed_command(cmd)
+        sn.remember_copies(typed)           # first: "cp .env x; cat x" reads the copy in the same command
+        mode = sn.command_mode(typed)
+        values = sn.secret_values(typed) + list(ss.known_needles())
+
+        def make():
+            inner = ss.LineFilter(2)
+            inner.needles = values
+            return sn.NamesOnly(mode, inner)
+        make()
+        return make, None
     except BaseException as exc:    # noqa: BLE001 - anything: stay closed
         return None, type(exc).__name__
 
@@ -180,7 +191,7 @@ def main():
         return 0
     cmd = sys.argv[1]
     touch_heartbeat()
-    make_filter, err = load_filters()
+    make_filter, err = load_filters(cmd)
     if make_filter is None:
         notice = ("[withheld: the output filter could not load (%s), so this line is not shown; to run commands "
                   "unfiltered create the file %s]\n" % (err, OFF_FILE))

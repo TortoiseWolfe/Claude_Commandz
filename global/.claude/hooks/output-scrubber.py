@@ -6,12 +6,13 @@ Use when: registering the one PostToolUse output rewriter (secret masking first,
 stdin:  {"tool_name": ..., "tool_response": ..., "cwd": ...}
 stdout: {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": <same shape, strings scrubbed>}}
         printed only when something was masked; otherwise nothing at all (exit 0), so ordinary output passes untouched.
-Tier 1 (known values, token shapes, key blocks, URL passwords, auth headers) runs for every tool. Tier 2 (secret-named
-fields) runs for Bash, Grep, WebFetch, WebSearch and mcp__* tools, not for Read/Edit/Write/NotebookEdit.
+Both tiers run for every tool, Read, Edit, Write and NotebookEdit included (Jonathan, 23 Dec 2026: a password never reaches a
+lane's screen): known values, token shapes, key blocks, URL passwords, auth headers, and the value of any secret-named field.
 Then coop-scrubber.py's own main() runs on the result (it decides by its own test whether the folder is a co-op folder).
 Two PostToolUse rewriters in parallel would race, so register this hook and leave coop-scrubber.py out of settings.
 Fails closed: any exception or an 8 second alarm replaces every string of the result with a withheld notice.
 Libraries: scripts/secret_scrubber.py and coop-scrubber.py, found beside this file and in ~/.claude.
+A connector's large result that Claude Code saved in the session's tool-results folder is masked in that file too.
 PostToolUseFailure (updatedToolOutput is ignored there): every string except tool_input is scanned; a hit writes a count-only
 line "failed-call" to ~/.claude/state/secret-scrub-alerts.log (SECRET_SCRUB_ALERTS overrides) and returns additionalContext.
 PostToolUse for Bash with CLAUDE_CODE_SHELL_PREFIX set and no shell-scrub-off file: a hook-side mask logs "wrapper-missed"; a
@@ -27,6 +28,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -36,8 +38,11 @@ SCRIPTS = [os.path.join(HERE, "..", "scripts"), os.path.join(os.path.expanduser(
 for _p in reversed(SCRIPTS):
     sys.path.insert(0, _p)
 
-TIER1_ONLY = {"Read", "Edit", "Write", "NotebookEdit"}
 ALARM_SECONDS = 8
+SOURCE_CODE = re.compile(r"\.(?:py|js|mjs|cjs|jsx|ts|tsx|sh|md|html|css|java|go|rs|c|h|rb)$", re.I)     # code may quote a settings file's first line
+
+
+SAVED = re.compile(r"/[^\s\"'<>|\\]*/tool-results/[^\s\"'<>|/\\]+")
 
 
 class Timeout(BaseException):   # not an Exception: coop-scrubber's own handlers must not swallow it
@@ -63,7 +68,7 @@ def emit(new, context=None):
     out = {"hookEventName": "PostToolUse", "updatedToolOutput": new}
     if context:
         out["additionalContext"] = context
-    json.dump({"hookSpecificOutput": out}, sys.stdout)
+    sys.stdout.write(json.dumps({"hookSpecificOutput": out}))        # written whole or not at all
 
 
 def log(tool, count, note=""):
@@ -116,6 +121,41 @@ def alert(payload, tool, count, word):
         pass
 
 
+def saved_files(payload):
+    """The files Claude Code itself saved this result in: a connector's (MCP) large result goes to <session>/tool-results/ as it came,
+    and the lane gets the path. Only files of this session, and no links."""
+    tool, session = str(payload.get("tool_name") or ""), str(payload.get("session_id") or "")
+    if not session or not (tool.startswith("mcp__") or tool == "WebFetch"):
+        return []
+    found = set()
+    text = json.dumps(payload.get("tool_response"), ensure_ascii=False)
+    folder = re.sub(r"\.jsonl$", "", str(payload.get("transcript_path") or "")) + "/tool-results"
+    if folder.endswith("/%s/tool-results" % session) and os.path.isdir(folder):        # a folder with a blank or a quote in its name
+        found.update(f for f in (os.path.join(folder, n) for n in os.listdir(folder) if n in text) if os.path.isfile(f) and not os.path.islink(f))
+    for path in SAVED.findall(text):
+        for path in (path, path.rstrip(".,;:)")):
+            if "/%s/tool-results/" % session in path and "/../" not in path and os.path.isfile(path) and not os.path.islink(path):
+                found.add(path)
+    return sorted(found)
+
+
+def mask_saved(path, clean):
+    """Masks a saved result where it stands. clean(text) -> (text, count). A picture or another binary file stays as it is."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if b"\0" in raw[:8192]:
+        return 0
+    new, count = clean(raw.decode("utf-8", "surrogateescape"))
+    if count:
+        write_saved(path, new)
+    return count
+
+
+def write_saved(path, text):
+    with open(path, "wb") as fh:
+        fh.write(text.encode("utf-8", "surrogateescape"))
+
+
 def once_per_30_min(name=""):
     """True (and stamps) when no warning of this kind (name) went to the model in the last 30 minutes.
     Each kind has its own stamp file, so the off-switch notice cannot hide the heartbeat warning."""
@@ -141,11 +181,19 @@ def emit_context(event, text):
 def failed_call(payload, tool):
     """PostToolUseFailure: updatedToolOutput is ignored there, so a secret in a failed call's output cannot be masked.
     Scan every string except tool_input; on a hit write a count-only alert line and tell the model (additionalContext)."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
         rest = {k: v for k, v in payload.items() if k != "tool_input"}
-        _, count = ss.scrub_obj(rest, 1 if tool in TIER1_ONLY else 2)
-    except (Exception, Timeout):
+        _, count = ss.scrub_obj(rest, 2)
+        signal.alarm(0)
+    except (Exception, Timeout) as exc:       # not checked is not the same as clean: say so
+        signal.alarm(0)
+        alert(payload, tool, 0, "failed-call-not-checked " + type(exc).__name__)
+        emit_context("PostToolUseFailure",
+                     "Security notice: the output of this failed %s command could not be checked for passwords, keys or tokens (%s). "
+                     "Do not repeat it, quote it or write it anywhere." % (tool, type(exc).__name__))
         return 0
     if not count:
         return 0
@@ -200,21 +248,34 @@ def main():
         if "tool_response" not in payload:
             return 0
         response = payload["tool_response"]
-    except Exception:
+    except Exception as exc:      # input that cannot be read: nothing to rewrite, so say it instead of staying silent
+        sys.stderr.write("output scrubber: could not read this result (%s)\n" % type(exc).__name__)
+        emit("[withheld: the output scrubber could not read this result]")
         return 0
     signal.signal(signal.SIGALRM, _alarm)
     signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
-        tier = 1 if tool in TIER1_ONLY else 2
-        new, count = ss.scrub_obj(response, tier)
+        import settings_names as sn
+        tool_input, cwd = payload.get("tool_input"), payload.get("cwd")
+        path = str(tool_input.get("file_path") or tool_input.get("path") or "") if isinstance(tool_input, dict) else ""
+        named, hidden = sn.render_obj(response, sn.tool_mode(tool, tool_input, cwd), signature=not SOURCE_CODE.search(path))
+        new, count = ss.scrub_obj(named, 2)
         after_coop = coop_step(payload, new)
+        def clean(text):
+            text, names = sn.render_obj(text, None, signature=True)
+            text, secrets = ss.scrub_obj(text, 2)
+            return text, names + secrets
+        for saved in saved_files(payload):
+            in_file = mask_saved(saved, clean)
+            if in_file:
+                log(tool, in_file, "saved-file")
         signal.alarm(0)
         final = after_coop if after_coop is not None else new
         context = prefix_checks(payload, tool, count)
-        if count or after_coop is not None:
-            if count:
-                log(tool, count)
+        if count or hidden or after_coop is not None:
+            if count or hidden:
+                log(tool, count, "names-only=%d" % hidden if hidden else "")
             emit(final, context)
         elif context:
             emit_context("PostToolUse", context)
@@ -222,7 +283,15 @@ def main():
         signal.alarm(0)
         sys.stderr.write("output scrubber: failed (%s), so this result is withheld\n" % type(exc).__name__)
         log(tool, 0, "failed " + type(exc).__name__)
-        emit(withhold(response))
+        try:
+            for saved in saved_files(payload):      # not masked, so not kept either
+                write_saved(saved, "[withheld: the output scrubber failed on this saved result]\n")
+        except Exception as again:
+            sys.stderr.write("output scrubber: a saved result may still hold it all (%s)\n" % type(again).__name__)
+        try:
+            emit(withhold(response))
+        except Exception:         # nested too deep to walk: the whole result goes
+            emit("[withheld: the output scrubber failed on this result]")
     return 0
 
 

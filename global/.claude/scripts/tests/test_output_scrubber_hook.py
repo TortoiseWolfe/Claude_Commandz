@@ -71,6 +71,70 @@ class Hook(unittest.TestCase):
     def silent(self, r):
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
+    # ---- a connector's large result, saved in a file by Claude Code
+    def saved(self, body, name="mcp-x-show-1.txt", session="s1"):
+        folder = os.path.join(self.home, ".claude", "projects", "p", "s1", "tool-results")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        with open(path, "wb") as fh:
+            fh.write(body)
+        reply = "Error: result (300,000 characters) exceeds the limit. Output has been saved to %s.\nRead %s in parts." % (path, path)
+        return path, json.dumps({"tool_name": "mcp__x__show", "session_id": session, "cwd": self.other, "tool_response": reply})
+
+    def body(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def test_a_saved_connector_result_is_masked_in_its_file(self):
+        value = "Zq7" + os.urandom(6).hex()
+        for body in ("DB_PASSWORD=%s\nplain caf\u00e9 line\n" % value, json.dumps([{"type": "text", "text": '"smtp_password": "%s"\nplain caf\u00e9 line\n' % value}], ensure_ascii=False)):
+            path, raw = self.saved(body.encode())
+            self.assertEqual(self.run_hook(None, raw=raw).returncode, 0)
+            left = self.body(path).decode()
+            self.assertNotIn(value, left)
+            self.assertIn("plain caf\u00e9 line", left)
+
+    def test_a_saved_file_in_a_folder_with_a_blank_in_its_name(self):
+        value = "Zq7" + os.urandom(6).hex()
+        folder = os.path.join(self.home, "my projects", "s1", "tool-results")
+        os.makedirs(folder)
+        path = os.path.join(folder, "webfetch-1.txt")
+        with open(path, "w") as fh:
+            fh.write("DB_PASSWORD=%s\n" % value)
+        self.run_hook(None, raw=json.dumps({"tool_name": "WebFetch", "session_id": "s1", "cwd": self.other, "transcript_path": os.path.join(self.home, "my projects", "s1.jsonl"),
+                                            "tool_response": "Saved to %s" % path}))
+        self.assertNotIn(value, self.body(path).decode())
+
+    def test_saved_files_that_stay_as_they_are(self):
+        secret = b"DB_PASSWORD=Zq7" + os.urandom(6).hex().encode() + b"\n"
+        path, raw = self.saved(b"a plain list\nof things \xff\n")          # nothing to mask
+        self.silent(self.run_hook(None, raw=raw))
+        self.assertEqual(self.body(path), b"a plain list\nof things \xff\n")
+        for body, session in ((b"\x89PNG\0\0" + secret, "s1"), (secret, "another-session")):
+            path, raw = self.saved(body, session=session)
+            self.run_hook(None, raw=raw)
+            self.assertEqual(self.body(path), body)
+        path, raw = self.saved(secret)          # a link to a file elsewhere is not followed
+        target = os.path.join(self.tmp, "elsewhere")
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.run_hook(None, raw=raw)
+        self.assertEqual(self.body(target), secret)
+
+    def test_a_saved_result_is_emptied_when_the_scrubber_fails(self):
+        broken = os.path.join(self.tmp, "broken")
+        os.makedirs(os.path.join(broken, "hooks"))
+        os.makedirs(os.path.join(broken, "scripts"))
+        hook = shutil.copy(HOOK, os.path.join(broken, "hooks"))
+        with open(os.path.join(broken, "scripts", "secret_scrubber.py"), "w") as fh:
+            fh.write("raise RuntimeError('broken')\n")
+        value = "Zq7" + os.urandom(6).hex()
+        path, raw = self.saved(("DB_PASSWORD=%s\n" % value).encode())
+        r = subprocess.run([sys.executable, hook], input=raw, env=self.base_env, capture_output=True, text=True, timeout=60)
+        self.assertIn("withheld", r.stdout)
+        self.assertNotIn(value, self.body(path).decode())
+        self.assertIn("withheld", self.body(path).decode())
+
     # ---- masking
     def test_postgrest_config_reply(self):
         reply = json.dumps({"db_schemas": "public", "db_anon_role": "anon", "jwt_secret": FAKE_SECRET,
@@ -119,16 +183,17 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["file"]["content"], "1\tnote: <redacted:known-secret>")
         self.assertEqual(new["file"]["numLines"], 1)
 
-    def test_read_gets_tier_one_only(self):
-        resp = {"type": "text", "file": {"filePath": "/x", "numLines": 2,
-                                         "content": '1\tpassword = "%s"\n2\tDB_SECRET=%s' % (PLAIN_B, PLAIN_C)}}
-        self.silent(self.run_hook(resp, tool="Read"))
-        for tool in ("Edit", "Write", "NotebookEdit"):
-            self.silent(self.run_hook(resp, tool=tool))
-        resp["file"]["content"] += "\n3\ttoken " + FAKE_JWT
-        new = self.updated(self.run_hook(resp, tool="Read"))
-        self.assertIn("3\ttoken <redacted:jwt>", new["file"]["content"])
-        self.assertIn('password = "hunter2hunter2"', new["file"]["content"])
+    def test_file_tools_mask_named_fields_too(self):
+        # Until 23 Dec 2026 these four tools got tier 1 only, so a Read of a settings file showed its values.
+        for tool in ("Read", "Edit", "Write", "NotebookEdit"):
+            resp = {"type": "text", "file": {"filePath": "/x", "numLines": 3,
+                                             "content": '1\tpassword = "%s"\n2\tDB_SECRET=%s\n3\ttoken %s'
+                                                        % (PLAIN_B, PLAIN_C, FAKE_JWT)}}
+            new = self.updated(self.run_hook(resp, tool=tool))["file"]["content"]
+            for value in (PLAIN_B, PLAIN_C, FAKE_JWT):
+                self.assertNotIn(value, new, tool)
+            self.assertIn("DB_SECRET=", new)
+            self.assertEqual(new.count("\n"), 2)
 
     # ---- ordinary output passes
     def test_ordinary_output_prints_nothing(self):
@@ -141,9 +206,14 @@ class Hook(unittest.TestCase):
             self.silent(self.run_hook(self.bash(text)))
         self.silent(self.run_hook(self.bash(""), tool="Bash"))
 
-    def test_bad_input_never_fails(self):
-        for raw in ("", "not json", "[]", json.dumps({"cwd": self.other})):
-            self.silent(self.run_hook(None, raw=raw))
+    def test_input_it_cannot_read_is_withheld(self):
+        for raw in ("", "not json"):
+            r = self.run_hook(None, raw=raw)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+
+    def test_input_without_a_result_is_left_alone(self):
+        self.silent(self.run_hook(None, raw=json.dumps({"cwd": self.other})))
 
     def test_image_and_non_string_values_survive(self):
         resp = {"stdout": "", "stderr": "", "interrupted": False, "isImage": True, "n": 5, "x": None}
@@ -168,6 +238,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["list"][1], 4)
 
     # ---- co-op step
+    def test_a_result_nested_too_deep_is_withheld(self):
+        line = "DB_" + "PASSWORD=" + "Zq7" * 6
+        for depth in (3000, 100000):
+            r = self.run_hook(None, tool="mcp__x__y", raw='{"tool_name": "mcp__x__y", "tool_response": ' + "[" * depth + json.dumps(line) + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+            self.assertNotIn("Zq7Zq7", r.stdout + r.stderr)
+
     def test_coop_step_runs_after_secret_step_in_coop_folder(self):
         text = "%s wrote %s with %s" % (fx.ZELDA, fx.ZELDA_EMAIL, FAKE_JWT)
         r = self.run_hook(self.bash(text), cwd=self.coop)
@@ -222,6 +300,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.alert_lines(), [])
         r = self.failure("x", tool_response={"stderr": "got " + FAKE_JWT})
         self.assertIn("additionalContext", r.stdout)
+
+    def test_a_failed_call_that_cannot_be_checked_says_so(self):
+        for depth in (1500, 3000):
+            raw = json.dumps({"hook_event_name": "PostToolUseFailure", "session_id": "sess-1", "tool_name": "Bash", "error": "x"})[:-1]
+            r = self.run_hook(None, raw=raw + ', "tool_response": ' + "[" * depth + '"y"' + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("could not be checked", r.stdout)
+            self.assertIn("failed-call-not-checked", self.alert_lines()[-1])
 
     def test_failed_call_without_secret_is_silent(self):
         self.silent(self.failure("Exit code 2\ncommand not found: foo"))
@@ -345,6 +431,13 @@ class EveryCoopCheckThroughThisHook(coop_tests.Hook):
     """
     hook = HOOK
     drop_env = ("COOP_", "SECRET_SCRUB", "KNOWN_", "SHELL_SCRUB", "CLAUDE_CODE_SHELL_PREFIX", "OUTPUT_SCRUBBER")
+
+    def test_bad_input_never_fails(self):
+        """Not unchanged: this hook also holds back secrets, so what it cannot read it withholds instead of letting it through."""
+        for raw in ("", "not json"):
+            r = self.run_hook(self.coop, None, raw=raw)
+            self.assertEqual(r.returncode, 0, raw)
+            self.assertIn("withheld", r.stdout, raw)
 
     def more_env(self):
         # The secret step gets empty made-up stores, so it reads nothing from the machine running the tests.

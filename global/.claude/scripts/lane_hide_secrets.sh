@@ -68,6 +68,14 @@ if [ "${1:-}" = --inner ]; then
   # a writable folder (the engine's own config and credentials) read-only; LANE_BIND_RO=src=dst:src=dst shows a read-only view of src at dst (a file
   # that must exist for the engine but must not change). Runs after the hiding above, which the remount below keeps in place (a bind of /dev/null stays
   # a mount of its own and is made read-only like the rest).
+  # ssh reaches GitHub only (Jonathan, 23 Dec 2026: "a password, key or token never reaches a lane's screen, log, report, card or message"). Nothing can
+  # mask what an engine in here reads on a server, so it does not get to one. scp, sftp, rsync, git and docker -H ssh:// all start this same ssh.
+  sshdir="$listfile.ssh"
+  while IFS= read -r real; do
+    [ -n "$real" ] || continue
+    mount --bind "$real" "$sshdir/real" 2>/dev/null && mount --bind "$sshdir/ssh" "$real" 2>/dev/null || die "cannot limit ssh to GitHub; the lane is not started"
+    cmp -s "$real" "$sshdir/ssh" || die "the ssh limit did not take hold; the lane is not started"
+  done < <(for d in ${PATH//:/ } /usr/bin /usr/local/bin; do [ ! -x "$d/ssh" ] || readlink -f -- "$d/ssh"; done | sort -u)
   if [ -n "${LANE_WRITE_ROOTS:-}" ]; then
     mount --make-rprivate / 2>/dev/null || die "cannot make the mounts private for the write scope"
     while IFS= read -r mp; do
@@ -145,7 +153,34 @@ for tool in unshare setpriv mount python3; do command -v "$tool" >/dev/null 2>&1
 
 # 1. Scan what is about to reach the provider.
 scan_err="$(mktemp)"; scan_out="$(mktemp)"; listfile="$(mktemp)"
-trap 'rm -f "$scan_err" "$scan_out" "$listfile"' EXIT
+mkdir -m 700 "$listfile.ssh" && : >"$listfile.ssh/real" && {
+  printf '#!/usr/bin/env bash\nreal=%q\n' "$listfile.ssh/real"
+  cat <<'WRAP'
+# Put over ssh by lane_hide_secrets.sh, inside this lane only. ssh itself says which host the arguments and the config lead to.
+[ "$*" != -V ] || exec "$real" -V
+# In here root's files are nobody's, and then ssh reads none of /etc/ssh ("Bad owner or permissions") and goes nowhere, not to GitHub either. So where it
+# cannot work out the arguments it gets the user's own config by name, as the Codex start does. A -F of the caller comes later and holds.
+base=()
+"$real" -G "$@" >/dev/null 2>&1 || { base=(-F "$HOME/.ssh/config"); [ -f "$HOME/.ssh/config" ] || base=(-F /dev/null); }
+host="$("$real" "${base[@]}" -G "$@" 2>/dev/null | awk '$1 == "hostname" {print tolower($2); exit}')"
+via="$("$real" "${base[@]}" -G "$@" 2>/dev/null | awk '$1 ~ /^proxy(command|jump)$/ && $2 != "none" {print; exit}')"
+# ssh keeps the first value it meets for an option, so these hold over the caller's and the config's. -S, -J and -W are not options of that kind:
+# they are read back below, where -G has worked out all of them together.
+only=(-o "HostName=$host" -o CanonicalizeHostname=no -o ProxyCommand=none -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o KnownHostsCommand=none -o ForwardAgent=no)
+case "$host" in
+  github.com|ssh.github.com)
+    if [ -z "$via" ] && all="$("$real" "${base[@]}" "${only[@]}" -G "$@" 2>/dev/null)" && awk -v want="$host" '
+         $1 == "hostname" && tolower($2) == want {named = 1}
+         $1 ~ /^(proxycommand|proxyjump|controlpath)$/ && $2 != "none" {other = 1}
+         END {exit !(named && !other)}' <<<"$all"; then
+      exec "$real" "${base[@]}" "${only[@]}" "$@"
+    fi ;;
+esac
+echo "ssh: refused in this lane. What this engine reads on a server cannot be masked, so it may reach GitHub only. Give the step to a Claude lane." >&2
+exit 97
+WRAP
+} >"$listfile.ssh/ssh" && chmod 755 "$listfile.ssh/ssh" || die "cannot write the ssh limit; the lane is not started"
+trap 'rm -f "$scan_err" "$scan_out" "$listfile"; rm -rf "$listfile.ssh"' EXIT
 scan_targets=()
 [ -e "$prompt" ] && scan_targets+=("$prompt")
 [ -d "$hand" ] && scan_targets+=("$hand")
@@ -170,6 +205,22 @@ IFS=: read -r -a extra <<<"${LANE_HIDE_EXTRA_ROOTS:-}"
 for r in ${extra[@]+"${extra[@]}"}; do [ -n "$r" ] && roots+=("$r"); done
 [ -d "${LANE_HIDE_REPOS:-$HOME/repos}" ] && roots+=("${LANE_HIDE_REPOS:-$HOME/repos}")
 python3 -I "$SCRIPT_DIR/lane_secret_paths.py" hide "${roots[@]}" >"$listfile" || die "could not list the settings files; the lane is not started"
+# The ssh limit is a program, and an engine could start another copy of ssh. So the keys go as well: every private key in ~/.ssh but the ones ssh would
+# use for GitHub, and the agent, which holds keys for any host.
+if [ -d "$HOME/.ssh" ]; then
+  sshconf=(); [ ! -f "$HOME/.ssh/config" ] || sshconf=(-F "$HOME/.ssh/config")
+  forgithub="$(ssh ${sshconf[@]+"${sshconf[@]}"} -G git@github.com 2>/dev/null | awk '$1 == "identityfile" {sub(/^[^ ]+ /, ""); print}' || true)"
+  while IFS= read -r -d '' key; do
+    grep -qa -m1 -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$key" 2>/dev/null || continue
+    keep=0
+    while IFS= read -r used; do
+      [ -n "$used" ] && [ "$(readlink -f -- "${used/#\~/$HOME}")" = "$(readlink -f -- "$key")" ] && keep=1
+    done <<<"$forgithub"
+    [ "$keep" = 1 ] || printf 'F%s\0' "$(readlink -f -- "$key")" >>"$listfile"
+  done < <(find "$HOME/.ssh" -maxdepth 2 \( -type f -o -type l \) -print0 2>/dev/null)
+fi
+if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then printf 'F%s\0' "$(readlink -f -- "$SSH_AUTH_SOCK")" >>"$listfile"; fi
+unset SSH_AUTH_SOCK SSH_AGENT_PID
 
 # 3. Secrets the lane is granted by name, read before anything is hidden.
 if [ -n "${LANE_SECRET_ENV:-}" ]; then
@@ -210,7 +261,7 @@ pin_deps="$(pin_deps_sig)"
 
 # 4. Run the command with the settings files hidden.
 started="$(mktemp)"; touch -d '1 second ago' "$started"
-trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"' EXIT
+trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"; rm -rf "$listfile.ssh"' EXIT
 # With a write scope (issue 540) the command also gets its own process-id space and a fresh /proc: otherwise /proc/<pid of any process the same user runs
 # outside>/root/... would reach the hidden files and the folders the scope made read-only. Exit codes still pass through unshare --fork.
 if [ -n "${LANE_WRITE_ROOTS:-}" ]; then

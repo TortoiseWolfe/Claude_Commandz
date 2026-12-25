@@ -204,6 +204,8 @@ mkdir -p "$HOME_TEST/.codex/rules" "$HOME_TEST/.codex/sessions" "$TMP/cx_main/.g
 printf 'made-up-setting\n' >"$HOME_TEST/.codex/config.toml"; printf 'made-up-credential\n' >"$HOME_TEST/.codex/auth.json"
 printf 'made-up-history\n' >"$HOME_TEST/.codex/history.jsonl"; printf 'gitdir: %s\n' "$TMP/cx_main/.git/worktrees/w" >"$TMP/cx_repo/.git"
 printf '../..\n' >"$TMP/cx_main/.git/worktrees/w/commondir"
+# git itself must know whose checkout this is: an engine that nobody masks is refused where that cannot be told (guard_unmasked_engine).
+git init -q "$TMP/cx_main"; printf 'ref: refs/heads/w\n' >"$TMP/cx_main/.git/worktrees/w/HEAD"; printf '%s\n' "$TMP/cx_repo/.git" >"$TMP/cx_main/.git/worktrees/w/gitdir"
 run_lane --engine codex codex-scope-lane "$TMP/cx_repo" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'a Codex lane in a worktree starts'
 CX_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-codex-scope-lane"
@@ -517,13 +519,11 @@ assert_exit 0 "$LAST_STATUS" 'a start with every model recorded still goes ahead
 rm -rf -- "$BAD_REC"
 
 # The client guard covers opencode like the other engines, and ~/repos itself is refused too (the free APIs train on input).
-# A client repository no longer refuses opencode (codex stays refused: no real container run finished); (10 Dec 2026, Jonathan's "yes"): opencode runs inside lane_container.sh, which shows it only
-# the worktree and the lane folder. --dry-run prints the command the lane would send (the container itself is proven in run_lane_container_docker.sh).
+# Since 23 Dec 2026 a client repository refuses opencode, container or not: nothing masks its tool output (guard_unmasked_engine).
 run_lane --dry-run --engine opencode client-oc "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'opencode: a client repository runs in the container'
-assert_contains "$LAST_OUTPUT" 'lane_container.sh' 'opencode on a client repository goes through lane_container.sh'
-assert_contains "$LAST_OUTPUT" 'GOOGLE_GENERATIVE_AI_API_KEY=' 'opencode in the container gets its provider key by file, never on the command line'
-assert_not_contains "$LAST_OUTPUT" 'lane_hide_secrets.sh' 'a container run has no namespace wrapper'
+assert_exit 1 "$LAST_STATUS" 'opencode: a client repository is refused'
+assert_contains "$LAST_OUTPUT" 'its output cannot be masked' 'the refusal says why'
+assert_not_contains "$LAST_OUTPUT" 'lane_container.sh' 'a refused opencode lane never builds a container command'
 run_lane --dry-run --engine opencode plain-oc "$REPO" sonnet "$PROMPT"
 assert_not_contains "$LAST_OUTPUT" 'lane_container.sh' 'opencode outside a client repository runs as before'
 assert_contains "$LAST_OUTPUT" 'lane_hide_secrets.sh' 'opencode outside a client repository keeps the namespace wrapper'
@@ -531,8 +531,7 @@ run_lane --dry-run --engine opencode client-oc-cd "$HOME_TEST/repos/CD" sonnet "
 assert_exit 1 "$LAST_STATUS" 'opencode: ~/repos/CD stays refused for a vendor engine'
 assert_contains "$LAST_OUTPUT" '~/repos/CD' 'the CD refusal names the tree'
 run_lane --dry-run --engine opencode listed-oc "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'opencode: a repository only in client-repos.txt runs in the container'
-assert_contains "$LAST_OUTPUT" 'lane_container.sh' 'a client-repos.txt repository goes through lane_container.sh'
+assert_exit 1 "$LAST_STATUS" 'opencode: a repository only in client-repos.txt is refused'
 run_lane --engine copilot blocked-listed-copilot "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'copilot: client-repos-only repository is refused'
 run_lane --engine opencode blocked-cd-oc "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
@@ -545,12 +544,12 @@ assert_exit 1 "$LAST_STATUS" 'opencode: the folder above ~/repos is refused'
 run_lane --engine opencode blocked-root-oc / sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'opencode: / is refused'
 run_lane --engine opencode --allow-client allowed-client-oc "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'opencode: --allow-client bypasses the repository guard'
+assert_exit 1 "$LAST_STATUS" 'opencode: --allow-client does not open a client repository'
 # local: OpenCode on an Ollama server on this machine. Headless, same wrapper shape as opencode, never a hosted model, never a key.
 HELP_LOCAL="$(HOME="$HOME_TEST" bash "$SCRIPT" --help)"
 assert_contains "$HELP_LOCAL" '--engine claude|codex|copilot|agy|opencode|local' 'help lists the local engine'
-assert_not_contains "$HELP_LOCAL" 'opencode and local refuse repositories' 'help no longer says local refuses client repositories'
-assert_contains "$HELP_LOCAL" 'local runs on this machine' 'help explains why local skips the client-repo refusal'
+assert_contains "$HELP_LOCAL" 'opencode and local refuse repositories' 'help says local refuses client repositories'
+assert_contains "$HELP_LOCAL" 'Their tool output cannot be' 'help explains why'
 : >"$TMP/opencode-calls"; : >"$TMP/curl-calls"
 run_lane --engine local lo-lane "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'local lane starts'
@@ -629,18 +628,14 @@ done
 [ ! -s "$TMP/curl-calls" ] || fail 'a refused server URL must not be fetched'
 LOCAL_LANE_URL=http://localhost:11435/ run_lane --engine local lo-localhost "$REPO" sonnet "$PROMPT"
 assert_contains "$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-lo-localhost/out.log")" 'on http://localhost:11435' 'localhost with a port (and a trailing slash) is accepted'
-# local keeps every edit on this machine, so the client-repo refusal does not apply to it (the no-AI wall in test_lane_no_ai_wall.sh still does).
+# local keeps every edit on this machine, but its tool output is not masked either: the same refusal (23 Dec 2026).
 : >"$TMP/opencode-calls"; : >"$TMP/curl-calls"
-run_lane --engine local allowed-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local: client-senders.tsv repository starts without --allow-client'
-run_lane --engine local allowed-listed-lo "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local: client-repos.txt repository starts without --allow-client'
-run_lane --engine local allowed-cd-lo "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local: the CD tree starts without --allow-client'
-run_lane --engine local allowed-wt-lo "$PROTECTED_WORKTREE" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local: worktree of a client repository starts without --allow-client'
-run_lane --engine local allowed-home-repos-lo "$HOME_TEST/repos" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local: ~/repos itself starts without --allow-client'
+for where in "$HOME_TEST/repos/sample-client-repo" "$HOME_TEST/repos/listed-only-repo" "$HOME_TEST/repos/CD/nested" "$PROTECTED_WORKTREE" "$HOME_TEST/repos"; do
+  run_lane --engine local refused-client-lo "$where" sonnet "$PROMPT"
+  assert_exit 1 "$LAST_STATUS" "local: $where is refused"
+  assert_contains "$LAST_OUTPUT" 'its output cannot be masked' "local: the refusal of $where says why"
+done
+[ ! -s "$TMP/opencode-calls" ] || fail 'a refused local lane must not start OpenCode'
 
 mv "$HOME_TEST/repos/hub/client-repos.txt" "$TMP/client-repos.txt"
 run_lane --engine opencode missing-repos-list-oc "$REPO" sonnet "$PROMPT"
@@ -660,8 +655,6 @@ run_lane --dry-run --engine codex client-codex "$HOME_TEST/repos/sample-client-r
 assert_exit 1 "$LAST_STATUS" 'codex: a client repository is still refused (its container run has no proven task yet)'
 assert_contains "$LAST_OUTPUT" 'protected client repository' 'codex refusal explains the client-repository guard'
 assert_not_contains "$LAST_OUTPUT" 'lane_container.sh' 'a refused codex lane never builds a container command'
-run_lane --dry-run --engine opencode client-oc-scan "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_contains "$LAST_OUTPUT" '--scan' 'the prompt and lane folder are scanned for secret values before the container starts'
 run_lane --engine copilot blocked-client "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'copilot: protected repository is refused'
 assert_contains "$LAST_OUTPUT" 'protected client repository' 'refusal explains the client-repository guard'
@@ -674,7 +667,7 @@ assert_contains "$LAST_OUTPUT" 'protected client repository' 'agy refusal explai
 run_lane --engine agy blocked-listed-agy "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'agy: client-repos-only repository is refused'
 run_lane --engine agy --allow-client allowed-client-agy "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'agy: --allow-client bypasses the repository guard'
+assert_exit 1 "$LAST_STATUS" 'agy: --allow-client does not open a client repository'
 
 # client-repos.txt protects repositories absent from the sender list, including children.
 run_lane --dry-run --engine codex listed-only "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
@@ -689,8 +682,8 @@ run_lane --engine codex allowed-header-path "$TMP/repo_dir" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'client-senders.tsv header is not treated as a repository path'
 
 run_lane --engine copilot --allow-client allowed-client "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" '--allow-client bypasses the repository guard'
-assert_contains "$LAST_COMMAND" 'copilot -p ' '--allow-client starts the selected engine'
+assert_exit 1 "$LAST_STATUS" 'copilot: --allow-client does not open a client repository'
+assert_contains "$LAST_OUTPUT" 'its output cannot be masked' 'the refusal with --allow-client says why'
 
 # A protected main checkout also protects linked worktrees outside its path.
 run_lane --dry-run --engine codex container-protected-worktree "$PROTECTED_WORKTREE" sonnet "$PROMPT"
@@ -705,20 +698,20 @@ assert_exit 1 "$LAST_STATUS" 'subfolder of a protected worktree is refused'
 run_lane --engine codex allowed-unprotected-worktree "$UNPROTECTED_WORKTREE" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'worktree of an unprotected repository is allowed'
 run_lane --engine codex --allow-client allowed-protected-worktree "$PROTECTED_WORKTREE" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" '--allow-client overrides the protected worktree check'
+assert_exit 1 "$LAST_STATUS" '--allow-client does not open a worktree of a protected repository'
 
 run_lane --engine codex blocked-cd "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'the protected CD tree is refused'
 assert_contains "$LAST_OUTPUT" 'under the protected ~/repos/CD tree' 'CD refusal explains the guard'
 
-# A directory at either list path is invalid, and --allow-client still overrides it.
+# A directory at either list path is invalid, with or without --allow-client.
 mv "$HOME_TEST/repos/hub/client-senders.tsv" "$TMP/client-senders.tsv"
 mkdir "$HOME_TEST/repos/hub/client-senders.tsv"
 run_lane --engine codex directory-senders-list "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'directory at client-senders.tsv is refused'
 assert_contains "$LAST_OUTPUT" 'client-senders.tsv is missing or unreadable' 'directory sender-list refusal names the file'
 run_lane --engine codex --allow-client directory-senders-list-allowed "$REPO" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" '--allow-client overrides a directory at client-senders.tsv'
+assert_exit 1 "$LAST_STATUS" '--allow-client does not pass a directory at client-senders.tsv'
 rmdir "$HOME_TEST/repos/hub/client-senders.tsv"
 mv "$TMP/client-senders.tsv" "$HOME_TEST/repos/hub/client-senders.tsv"
 
@@ -728,17 +721,17 @@ run_lane --engine codex directory-repos-list "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'directory at client-repos.txt is refused'
 assert_contains "$LAST_OUTPUT" 'client-repos.txt is missing or unreadable' 'directory repo-list refusal names the file'
 run_lane --engine codex --allow-client directory-repos-list-allowed "$REPO" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" '--allow-client overrides a directory at client-repos.txt'
+assert_exit 1 "$LAST_STATUS" '--allow-client does not pass a directory at client-repos.txt'
 rmdir "$HOME_TEST/repos/hub/client-repos.txt"
 mv "$TMP/client-repos.txt" "$HOME_TEST/repos/hub/client-repos.txt"
 
-# A missing client-repos.txt also fails closed, unless explicitly overridden.
+# A missing client-repos.txt also fails closed.
 mv "$HOME_TEST/repos/hub/client-repos.txt" "$TMP/client-repos.txt"
 run_lane --engine codex missing-repos-list "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'missing client-repos.txt is refused'
 assert_contains "$LAST_OUTPUT" 'client-repos.txt is missing or unreadable' 'missing client-repos refusal names the file'
 run_lane --engine codex --allow-client missing-repos-list-allowed "$REPO" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" '--allow-client bypasses a missing client-repos.txt'
+assert_exit 1 "$LAST_STATUS" '--allow-client does not pass a missing client-repos.txt'
 mv "$TMP/client-repos.txt" "$HOME_TEST/repos/hub/client-repos.txt"
 
 # A missing TSV fails closed, including for a non-client repository.
@@ -747,7 +740,8 @@ run_lane --engine codex missing-list "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'missing repository list is refused'
 assert_contains "$LAST_OUTPUT" 'client-senders.tsv is missing or unreadable' 'missing-list refusal explains why'
 run_lane --engine codex --allow-client missing-list-allowed "$REPO" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" '--allow-client bypasses a missing list'
+assert_exit 1 "$LAST_STATUS" '--allow-client does not pass a missing list'
+mv "$TMP/client-senders.tsv" "$HOME_TEST/repos/hub/client-senders.tsv"
 
 INDEX="$HOME_TEST/.claude/state/lanes/index.tsv"
 # Resume checks use the latest index billing value before checking for a session id.
