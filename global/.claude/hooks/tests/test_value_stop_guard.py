@@ -1137,6 +1137,62 @@ class EleventhReview(unittest.TestCase):
         self.check([body % x for x in ("sed -n 1p prod.env", "sed -n 2,4p prod.env", "cat prod.env | sed -n 3p", "sed -n 2p prod.env | cut -d= -f2")], False)
         self.check(("cat -n s.md | cut -c8- | cut -d= -f2", "cat -A s.md | cut -d= -f2", "cat -n s.md | sed 's/.*=//'"), True)
 
+    def test_several_files_in_one_stream_have_no_line_numbers(self):
+        self.put("n.md", "a b\nc d\nDB_%s=%s\ne f\n" % (P.upper(), self.value))
+        self.put("m.md", "g h\ni j\n")
+        self.put("k.md", "DB_%s=%s\n" % (P.upper(), self.value))
+        cuts = ("cat m.md n.md | sed -n 5p | cut -d= -f2", "cat m.md - < n.md | sed -n 5p | cut -d= -f2", "cat [mn].md | sed -n 5p | cut -d= -f2", "cat {m,n}.md | sed -n 5p | cut -d= -f2",
+                "cat *.md | tail -5 | head -1 | cut -d= -f2", "F='m.md n.md'; cat $F | sed -n 5p | cut -d= -f2", "sed -n 5p [mn].md | cut -d= -f2", "sed -n 5p {m,n}.md | cut -d= -f2",
+                "sed -n 5p m.md n.md | cut -d= -f2", "tail -n +1 -q m.md n.md | sed -n 5p | cut -d= -f2", "head -q -n 9 m.md n.md | tail -2 | head -1 | cut -d= -f2",
+                "grep -h . m.md n.md | sed -n 5p | cut -d= -f2", "grep -rh . . | head -9 | tail -8 | head -7 | cut -d= -f2", "cut -d= -f2 m.md n.md | sed -n 5p", "awk -F= '{print $2}' m.md n.md | sed -n 5p",
+                "sed '' m.md n.md | sed -n 5p | cut -d= -f2")
+        self.check(cuts, True)
+        self.check(("cat n.md | sed -n 2p | cut -d' ' -f2", "cat m.md n.md | cut -d= -f1", "cat - < n.md | head -2 | cut -d' ' -f2", "cat m.md | sed -n 2p | cut -c2-", "sed -n 1p n.md | cut -d' ' -f2"), False)
+
+    def test_a_name_with_braces_is_several_files(self):
+        self.put("n.md", "ab\nDB_%s=%s\n" % (P.upper(), self.value))
+        self.put("m.md", "g h\n")
+        self.put("prod.env", "DB_%s=%s\n" % (P.upper(), self.value))
+        self.put("a.env", "A=1\n")
+        self.check(("cat {m,n}.md | cut -d= -f2", "cut -d= -f2 {m,n}.md", "cut -d= -f2 n.m{x,d}", "cut -d= -f2 {n.md,m.md}", "cut -d= -f2 n{,.md}", "cat {a,prod}.env >> report.md", "grep -o '[^=]*$' {m,n}.md",
+                    'gh issue comment 1 --body "$(cat {a,prod}.env)"'), True)
+        self.check(("cat {m,n}.md | cut -d= -f1", "cut -d' ' -f2 m.{md,txt}", "cat {a,m}.{env,md} | cut -d= -f2"), False)
+
+    def test_awk_leaves_the_lines_it_leaves(self):
+        """The fields of one print stand on one line, and a condition leaves lines out."""
+        self.put("n.md", "a b\nc d\ne f g\nx DB_%s %s\nh i\n" % (P.upper(), self.value))
+        self.check(("awk '{print $1,$3}' n.md | awk '{print $2}'", "awk '{print $1, $3}' n.md | cut -d' ' -f2", "awk '{print \"v\", $3}' n.md | awk '{print $2}'", "awk '{print $1 \":\" $3}' n.md | cut -d: -f2",
+                    "awk 'NF==3{print $3}' n.md | sed -n 2p", "awk 'NR>2{print $3}' n.md | head -2 | tail -1", "awk '/DB/{print $3}' n.md | head -1", "awk '{print $1,$3}' n.md | sed -n 4p | cut -c3-",
+                    "awk '{print $1,$3}' OFS=: n.md | cut -d: -f2", "awk '{print toupper($1),$3}' n.md | awk '{print $2}'", "awk -F'( |=)' '{print $3}' n.md", "awk '{print \"v\" $3}' n.md | tail -2 | head -1"), True)
+        self.check(("awk '{print $1,$3}' n.md | awk '{print $1}'", "awk '{print $3}' n.md | sed -n 3p", "awk '{print $1}' n.md | sort | head -2", "awk '{print \"v\", $3}' n.md | cut -d' ' -f1", "awk 'NR==2{print $1}' n.md"), False)
+
+    def test_cut_leaves_out_lines_without_the_sign(self):
+        self.put("n.md", "ab\ncd\nDB_%s=%s\nef\n" % (P.upper(), self.value))
+        self.check([x % w for x in ("cut -s -d= -f2 n.md | %s", "cut -d= -f2 --only-delimited n.md | %s", "cut -sd= -f2 n.md | %s") for w in ("head -1", "sed -n 1p", "tail -1")], True)
+        self.check(("cut -s -d= -f2 n.md | sed -n 2p", "cut -s -d= -f1 n.md | head -1", "cut -d= -f2 n.md | head -2"), False)
+
+    def test_a_sed_that_is_not_understood_leaves_nothing_known(self):
+        self.put("n.md", "ab\ncd\nDB_%s=%s\nef\n" % (P.upper(), self.value))
+        unknown = ("sed 'N;s/\\n/ x /' n.md | sed -n 2p | cut -d= -f2", "sed 'N;N' n.md | cut -d= -f2", "sed 1d n.md | sed -n 2p | cut -d= -f2", "sed 'y/=/:/' n.md | cut -d: -f2", "sed '1i\\x' n.md | sed -n 4p | cut -d= -f2",
+                   "sed '2a x' n.md | sed -n 4p | cut -d= -f2", "sed G n.md | sed -n 5p | cut -d= -f2", "sed -n 'H;${x;s/\\n/ /g;p}' n.md | cut -d= -f2", "sed '1!s/=/: /' n.md | cut -d: -f2",
+                   "sed 's/=/: /;1d' n.md | sed -n 2p | cut -d: -f2", "sed 's/a/b/p' n.md | sed -n 4p | cut -d= -f2", "sed --regexp-extended 's/(DB_%s)=/v:/' n.md | cut -d: -f2" % P.upper(),
+                   "sed '1!s/.*=/v: /' n.md")
+        self.check(unknown, True)
+        self.check(("sed 1d n.md", "sed -n 1,2p n.md | cut -c2-", "sed 's/=.*//' n.md | cut -c2-", "sed '/DB/d' n.md", "sed 's/^/> /' n.md | cut -d= -f1", "sed -i '2s/a.*/b/; /x/d' n.md", "sed -Ei.bak 's/(a)|b$/c/2' n.md"), False)
+
+    def test_an_option_is_read_whole(self):
+        self.put("n.md", "ab\ncd\nDB_%s=%s\nef\n" % (P.upper(), self.value))
+        self.put("o.md", "ab\nDB_%s %s\n" % (P.upper(), self.value))
+        self.check(("cat -un n.md | cut -c8- | cut -d= -f2", "cat -un n.md | cut -c%d-" % (len(P) + 12), "cat -uE n.md | cut -d= -f2", "cat -un n.md | sed 's/.*=//'", "cat -us n.md | cut -d= -f2", "cat -un o.md | awk '{print $3}'",
+                    "sed '1,2d' n.md | grep -n . | cut -d= -f2", "cat n.md | grep -H = | cut -c%d-" % (len(P) + 22)), True)
+        self.check(("cat -u n.md | cut -d= -f1", "cat n.md | tee -a x.txt | cut -d= -f1"), False)
+
+    def test_what_stands_after_the_last_line_is_no_line(self):
+        self.put("n.md", "ab\ncd\nDB_%s %s\n" % (P.upper(), self.value))
+        self.check(("sed 's/^/- /' n.md | tail -1 | cut -d' ' -f3", "awk '{print \"v\", $2}' n.md | tail -1 | cut -d' ' -f2", "head -3 n.md | tail -1 | cut -d' ' -f2", "grep -n '' n.md | tail -1 | cut -d' ' -f2"), True)
+        self.put("o.md", "ab\nDB_%s %s\n\nef\n" % (P.upper(), self.value))
+        self.check(("head -3 o.md | tail -2 | head -1 | cut -d' ' -f2",), True)
+
 
 if __name__ == "__main__":
     unittest.main()

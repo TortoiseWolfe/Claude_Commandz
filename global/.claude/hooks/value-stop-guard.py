@@ -1137,7 +1137,7 @@ def _operands(words):
     import settings_names as sn
     head, words = os.path.basename(words[0]), [w for w in words if not re.match(r"\d?[<>]", w)]
     if head in sn._GREP_ARGS or head == "ugrep":
-        return [w for w in sn._grep_words(["grep"] + words[1:] if head == "ugrep" else words)[0][1:] if not w.startswith("-")]
+        return [x for w in sn._grep_words(["grep"] + words[1:] if head == "ugrep" else words)[0][1:] if not w.startswith("-") for x in sn._braces(w)]
     takes = {"head": "nc", "tail": "nc", "cut": "dfcb", "sort": "kto", "nl": "bdfhilnsvw", "sed": "ef", "awk": "Fvf", "jq": "fL"}.get(head, "")
     out, i, script = [], 1, head not in ("sed", "awk", "jq", "tr", "envsubst")
     while i < len(words):
@@ -1159,7 +1159,7 @@ def _operands(words):
         elif w != "-":
             out.append(w)
         i += 1
-    return [] if head in ("tr", "envsubst") else out if script else out[1:]
+    return [] if head in ("tr", "envsubst") else [x for w in (out if script else out[1:]) for x in sn._braces(w)]        # {a,b}.env is two files
 
 
 def _files_shown(command, folders, before=()):
@@ -1304,7 +1304,8 @@ def _sed(words, lines):
     one = re.compile(SED.pattern + r"(?P<how>\w*)", re.S)
     flags = [w for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w)]
     scripts = _sed_scripts(words)
-    if len(scripts) != 1 or any(set(w[1:]) - set("nErse") for w in flags) or re.sub(r"[;\s]", "", one.sub("", scripts[0])):
+    if len(scripts) != 1 or any(set(w[1:]) - set("nErse") for w in flags) or any(w.startswith("--") and not w.startswith("--expression") for w in words[1:]) \
+            or re.sub(r"[;\s]", "", one.sub("", scripts[0])):
         return None
     quiet, extended = any("n" in w for w in flags), any(set("Er") & set(w[1:]) for w in flags)
     if quiet and len(one.findall(scripts[0])) > 1:
@@ -1313,7 +1314,7 @@ def _sed(words, lines):
     for m in one.finditer(scripts[0]):
         old, new, how = m.group("old"), m.group("new"), m.group("how")
         old = _for_python(old if extended else _extended(old), "sed")
-        if old is None or set(how) - set("gpI"):
+        if old is None or set(how) - set("gpI") or "p" in how and not quiet:         # s///p without -n prints a line twice
             return None
         try:
             by = re.compile(old, re.I if "I" in how else 0)
@@ -1321,7 +1322,76 @@ def _sed(words, lines):
         except (re.error, IndexError):
             return None
         out = [x for x, n in done if n] if quiet and "p" in how else [] if quiet else [x for x, _ in done]
-    return "\n".join(out)
+    return _joined(out)
+
+
+def _joined(lines):
+    """These lines as a program prints them, the last one ended like the others: what stands after it is not one more line."""
+    return "".join(x + "\n" for x in lines)
+
+
+ADDRESS = r"(?:\d+~\d+|[+~]?\d+|\$|/(?:\\.|\[\^?\]?[^\]]*\]|[^/\\\[])*/[IM]*)"
+ONLY_LINES = re.compile(r"(?:[;\s{}]|(?:%s(?:\s*,\s*%s)?\s*!?\s*)?(?:[pd](?=[;\s}]|$)|[qQ]\s*\d*(?=[;\s}]|$)|\{))*" % (ADDRESS, ADDRESS))
+
+
+def _sed_picks_lines(words):
+    """A sed that prints some of its lines and changes none: 1,20p, /X/d, 5q."""
+    given, rest, bare = [], list(words[1:]), []
+    while rest:
+        w = rest.pop(0)
+        if re.fullmatch(r"-[nsuEr]*e|--expression", w):
+            given.append(rest.pop(0) if rest else "")
+        elif w.startswith("--expression="):
+            given.append(w.split("=", 1)[1])
+        elif w.startswith("-") and len(w) > 1:
+            if not re.fullmatch(r"-[nsuEr]+|--(?:quiet|silent|separate|unbuffered|regexp-extended|posix)", w):
+                return False
+        else:
+            bare.append(w)
+    given = given or bare[:1]
+    return bool(given) and all(ONLY_LINES.fullmatch(x) for x in given)
+
+
+def _awk(words, lines):
+    """(what an awk of one print leaves, whether each line of it stands as awk prints it), or None. A print of all of the line: None."""
+    line = " ".join(words[1:])
+    m = re.fullmatch(r"(?:-F\s*(?P<d>\S+)\s+)?(?P<if>[^{}]*)\{\s*print(?P<what>\s[^{};]*);?\s*\}(?P<files>\s+[^{}]*)?", line, re.S)
+    fields = re.findall(r"\$(\w+|\W)", m.group("what")) if m else []
+    if not fields or any(not re.fullmatch(r"[1-9]\d*|NF", f) for f in fields) or re.search(r"(?<![=!<>])=(?!=)|sub\s*\(|getline|-v|^-", m.group("if")):
+        return None
+    d = (m.group("d") or "").replace("\\t", "\t") or None
+    if d == "t":                        # a tab to some, the letter to others
+        return None
+    if d and len(d) > 1:
+        plain = re.fullmatch(r"\(?(?:\\?[^\w\s]|\w|\[[^\]]*\])(?:\|(?:\\?[^\w\s]|\w|\[[^\]]*\]))*\)?", d)           # =|: finds the same whichever way is tried first
+        d = None if re.search(r"\\[\w<>`']|\[[:.=]", d) else _for_python(d, "posix", not plain)
+        if d is None:
+            return None
+    try:
+        by = re.compile(d) if d and len(d) > 1 else None
+    except re.error:
+        return None
+    what = re.findall(r"\$(?:NF|\d+)|\"(?:[^\"\\]|\\[t\"\\])*\"|,|\S", m.group("what"))
+    exact = all(re.match(r"\$|\".|,", x) for x in what) and not re.search(r"\w=", m.group("files") or "")
+    out = []
+    for x in lines:
+        if d is None:
+            f = re.findall(r"[^ \t]+", x)
+        elif by is None:
+            f = x.split(d)
+        else:
+            f, at = [], 0
+            for hit in by.finditer(x):
+                if hit.end() > hit.start():
+                    f.append(x[at:hit.start()])
+                    at = hit.end()
+            f.append(x[at:])
+        value = lambda name: (f[-1] if f else "") if name == "NF" else f[int(name) - 1] if int(name) <= len(f) else ""
+        if exact:
+            out.append("".join(" " if w == "," else value(w[1:]) if w[0] == "$" else w[1:-1].replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\") for w in what))
+        else:
+            out += [value(name) for name in fields]
+    return _joined(out), exact
 
 
 def _cut(words, lines):
@@ -1367,9 +1437,9 @@ def _cut(words, lines):
             else:
                 merged.append([a, b])
         raw = [x.encode("utf-8", "replace") for x in lines]                 # cut -c counts bytes too
-        return "\n".join("".join(x[a - 1:b].decode("utf-8", "ignore") for a, b in merged) for x in raw)
+        return _joined("".join(x[a - 1:b].decode("utf-8", "ignore") for a, b in merged) for x in raw)
     between = apart if between is None else between
-    return "\n".join(between.join(y for n, y in enumerate(x.split(apart), 1) if any(a <= n <= b for a, b in ranges)) if apart in x else "" if only else x for x in lines)
+    return _joined(between.join(y for n, y in enumerate(x.split(apart), 1) if any(a <= n <= b for a, b in ranges)) if apart in x else x for x in lines if apart in x or not only)
 
 
 SIZES = {"": 1, "b": 512, "k": 1024, "kB": 1000, "K": 1024, "KiB": 1024, "KB": 1000, "M": 1 << 20, "MB": 10 ** 6, "MiB": 1 << 20, "G": 1 << 30, "GB": 10 ** 9, "GiB": 1 << 30}
@@ -1397,15 +1467,48 @@ def _how_much(words):
 
 
 WHOLE, LINES, LOST = 0, 1, 2
-LINE_BY_LINE = {"cut", "grep", "egrep", "rg", "ugrep", "awk", "gawk", "mawk"}
+LINE_BY_LINE = {"cut", "grep", "egrep", "rg", "ugrep", "sed"}
 STILL_LINES = re.compile(r"-[ivwxEPFhsaABCme\d]+|--(?:invert-match|ignore-case|word-regexp|line-regexp|no-filename|text|color(?:=\w+)?|(?:after-|before-)?context(?:=\d+)?|max-count(?:=\d+)?)")
+
+
+def _lines(text):
+    """The lines of a text; a line break at its end begins no other one."""
+    lines = text.split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
+
+
+def _awk_condition(words):
+    """What stands in front of { print } in an awk of one print, and decides which lines it prints."""
+    m = re.match(r"(?:-F\s*\S+\s+)?([^{}]*)\{", " ".join(words[1:]))
+    return m.group(1) if m else "?"
+
+
+def _reads_several(words):
+    """This command prints more than one file, or may: cat a b, cat a -, cat *.env, cat $F, grep -r X . What it prints of one of them stands anywhere in the stream."""
+    import settings_names as sn
+    head = os.path.basename(words[0])
+    if head == "tee":
+        return False                    # those are the files it writes
+    if head in sn._GREP_ARGS and sn._recursive(head, words):
+        return True
+    named = _operands(words)
+    return len(named) + ("-" in words[1:]) > 1 or any(re.search(r"[*?\[{$`\x01]", w) for w in named)
 
 
 def _next(words, text, state=WHOLE, pieces=False):
     """(what this command of a pipe leaves of the text, None when it cannot be told; what is known after it). WHOLE: just this text comes out. LINES: some
     of its lines, in some order, so only what works on each line for itself can be worked out after it. LOST: nothing can."""
+    several = _reads_several(words)
+    if several and os.path.basename(words[0]) == "sed" and not any(re.fullmatch(r"-[nEr]*s[nEre]*|--separate", w) for w in words[1:]):
+        state = max(state, LINES)       # it counts its lines through all of the files; head and tail begin again with each
+    left, state = _after(words, text, state, pieces)
+    return left, max(state, LINES) if several else state
+
+
+def _after(words, text, state, pieces):
     head = os.path.basename(words[0])
-    if head in ("cat", "tee") and not any(re.match(r"-[^uai]", w) for w in words[1:]):
+    if head == "cat" and all(re.fullmatch(r"-u+", w) for w in words[1:] if w.startswith("-") and w != "-") \
+            or head == "tee" and all(re.fullmatch(r"-[ai]+|--append|--ignore-interrupts", w) for w in words[1:] if w.startswith("-") and w != "-"):
         return text, state
     import settings_names as sn
     if head in sn._GREP_ARGS and not sn._grep_words(words)[1]:
@@ -1413,12 +1516,20 @@ def _next(words, text, state=WHOLE, pieces=False):
     if state == LOST:
         return None, LOST
     by_lines = head in ("head", "tail") and (_how_much(words) or "c")[0] == "n"
-    if state == LINES and head not in LINE_BY_LINE:
-        left = None
-    else:
+    if head == "sed" and any(re.match(r"-[nEruszb]*i|--in-place", w) for w in words[1:]):
+        return "", WHOLE                # it writes into the file and prints nothing
+    if head == "sed" and _sed_picks_lines(words):
+        left = _what_is_left(words, text, pieces) if state == WHOLE else None
+        return (text, LINES) if left is None else (left, state)
+    if head in ("awk", "gawk", "mawk"):
+        done = _awk(words, _lines(text))
+        if done:                        # its condition is not looked at: any of these lines may be missing
+            return done[0], LOST if not done[1] else max(state, LINES) if re.search(r"\S", _awk_condition(words)) else state
+    elif state == WHOLE or head in LINE_BY_LINE:
         left = _what_is_left(words, text, pieces)
         if left is not None:
-            return left, max(state, LINES) if head == "sed" and left is text else state
+            flags = "".join(w[1:] for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w)) if head in sn._GREP_ARGS or head == "ugrep" else ""
+            return left, LOST if "n" in flags and state != WHOLE or "H" in flags and not _operands(words) else state      # it puts a number or a name in front that is not known here
     options = [w for w in words[1:] if w.startswith("-") and len(w) > 1]
     if by_lines or head == "sort" and all(re.fullmatch(r"-[bdfghinMRrsuVkt\d,.]+", w) for w in options) or head in ("tac", "uniq") and not options \
             or head in ("grep", "egrep", "fgrep", "rg", "ugrep") and all(STILL_LINES.fullmatch(w) for w in options) \
@@ -1429,8 +1540,7 @@ def _next(words, text, state=WHOLE, pieces=False):
 
 def _what_is_left(words, text, pieces=False):
     """What this command of a pipe prints of text, for the few that are easy to tell. None: cannot tell. pieces: text is a long file without most of its middle."""
-    head, line = os.path.basename(words[0]), " ".join(words[1:])
-    lines = text.split("\n")
+    head, lines = os.path.basename(words[0]), _lines(text)
     if head == "cut":
         return _cut(words[1:], lines)
     if head in ("head", "tail"):
@@ -1440,40 +1550,17 @@ def _what_is_left(words, text, pieces=False):
         unit, sign, n = asked
         if pieces:                      # its lines cannot be counted here: all of them, or none that is sure to keep its name
             return None if unit == "c" and head == "tail" else text
-        whole = text.encode("utf-8", "replace") if unit == "c" else lines[:-1] if lines[-1] == "" else lines
+        whole = text.encode("utf-8", "replace") if unit == "c" else lines
         if head == "head":
             part = whole[:max(0, len(whole) - n)] if sign == "-" else whole[:n]
         else:
             part = whole[max(0, n - 1):] if sign == "+" else whole[max(0, len(whole) - n):]
-        return part.decode("utf-8", "replace") if unit == "c" else "\n".join(part)
-    if head in ("awk", "gawk", "mawk"):
-        # one print, whatever its condition: the fields it names, of every line. A condition that changes a field or a print of all of the line: no.
-        m = re.fullmatch(r"(?:-F\s*(?P<d>\S+)\s+)?(?P<if>[^{}]*)\{\s*print(?P<what>\s[^{};]*);?\s*\}(?:\s+[^{}]*)?", line, re.S)
-        fields = re.findall(r"\$(\w+|\W)", m.group("what")) if m else []
-        if not fields or any(not re.fullmatch(r"[1-9]\d*|NF", f) for f in fields) or re.search(r"(?<![=!<>])=(?!=)|sub\s*\(|getline|-v|^-", m.group("if")):
-            return None
-        d = (m.group("d") or "").replace("\\t", "\t") or None
-        if d and len(d) > 1 and re.search(r"\\[\w<>`']|\[[:.=]", d):
-            return None
-        out = []
-        for x in lines:
-            try:
-                f = x.split() if d is None else re.split(d, x) if len(d) > 1 else x.split(d)
-            except re.error:
-                return None
-            for field in fields:
-                n = len(f) if field == "NF" else int(field)
-                out.append(f[n - 1] if 0 < n <= len(f) else "")
-        return "\n".join(out)
-    if head == "cat":
-        return None if any(re.match(r"-[^u]", w) for w in words[1:]) else text          # -n and -A put signs in
+        return part.decode("utf-8", "replace") if unit == "c" else _joined(part)
     if head == "sed":
-        if len(words) in (3, 4) and words[1] == "-n" and re.fullmatch(r"[1-9]\d{0,8}(?:,[1-9]\d{0,8})?p", words[2]) and not words[-1].startswith("-") and not pieces:
+        if len(words) in (3, 4) and words[1] == "-n" and re.fullmatch(r"[1-9]\d{0,8}(?:,[1-9]\d{0,8})?p", words[2]) and not words[-1].startswith("-") and not pieces and not _reads_several(words):
             first, _, last = words[2][:-1].partition(",")
-            return "\n".join(lines[int(first) - 1:max(int(first), int(last or first))])
-        left = _sed(words, lines)
-        strips = any(not SED.search(w) or any(not re.sub(r"\\\d|&", "", m.group("new")) for m in SED.finditer(w)) for w in _sed_scripts(words))
-        return text if left is None and not strips else left
+            return _joined(lines[int(first) - 1:max(int(first), int(last or first))])
+        return _sed(words, lines)
     if head in ("grep", "egrep", "rg", "ugrep"):
         import settings_names as sn
         flags = "".join(w[1:] for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w))
@@ -1491,8 +1578,8 @@ def _what_is_left(words, text, pieces=False):
             return None
         front = (lambda k: "%d:" % k) if "n" in flags else lambda k: ""
         if "o" in flags:
-            return "\n".join(front(k) + m.group(0) for k, x in enumerate(lines, 1) for m in found_by.finditer(x))
-        return "\n".join(front(k) + x for k, x in enumerate(lines, 1) if found_by.search(x))
+            return _joined(front(k) + m.group(0) for k, x in enumerate(lines, 1) for m in found_by.finditer(x))
+        return _joined(front(k) + x for k, x in enumerate(lines, 1) if found_by.search(x))
     return None
 
 
