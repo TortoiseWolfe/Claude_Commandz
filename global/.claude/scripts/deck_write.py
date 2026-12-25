@@ -13,6 +13,7 @@ Actions:
     create   --stack "Stack title" --title T [--description D] [--assign UID ...]
     assign   --card N --uid UID [--uid UID ...]  assign existing user(s) to an open card; read back, NOT PROVEN if one is missing
     comment  --card N --text MESSAGE           add a comment after a strict chat voice check
+    attach   --card N --file /full/path        put one file on the card; refused if the card has one of that name; read back byte for byte
 
 Pacing (a person does not post a dozen comments in one second, and the co-op watches this board):
     - Every write records its time in ~/.claude/state/deck-last-write with a random wait of 6 to 18 minutes.
@@ -55,6 +56,7 @@ import argparse
 import base64
 import fcntl
 import json
+import mimetypes
 import os
 import random
 import subprocess
@@ -71,6 +73,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from deck_board import NoRedirect, read_env  # noqa: E402
 
 API = "/index.php/apps/deck/api/v1.0"
+API_FILES = "/index.php/apps/deck/api/v1.1"      # v1.1 keeps an upload as a "file" shared to the card, as the web page does
 EASTERN = ZoneInfo("America/New_York")
 
 GAP_MIN_S, GAP_MAX_S = 6 * 60, 18 * 60          # the wait after any write, drawn at random each time
@@ -186,20 +189,32 @@ def show_due(value):
     return when.astimezone(EASTERN).strftime("%a %-d %b %Y %-I:%M %p")
 
 
-def call(c, method, path, body=None, api=API):
-    data = json.dumps(body).encode() if body is not None else None
+def call(c, method, path, body=None, api=API, payload=None, ctype="application/json", raw_answer=False):
+    """One request. `body` goes as JSON; `payload` is bytes already encoded as `ctype`; raw_answer returns the answer's bytes (a file)."""
+    data = payload if payload is not None else json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(c["URL"].rstrip("/") + api + path, data=data, method=method, headers={
-        "OCS-APIRequest": "true", "Accept": "application/json", "Content-Type": "application/json",
+        "OCS-APIRequest": "true", "Accept": "*/*" if raw_answer else "application/json", "Content-Type": ctype,
         "Authorization": "Basic " + base64.b64encode(f"{c['USER']}:{c['PASS']}".encode()).decode()})
     opener = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=30) as r:
             raw = r.read()
+            if raw_answer:
+                return raw
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         if method != "GET" and e.code in MAYBE_TAKEN:
             raise MaybeTaken(f"{method} {path}: HTTP {e.code}") from None
         sys.exit(f"deck_write: {method} {path}: HTTP {e.code}")
+
+
+def upload_form(name, data):
+    """The multipart body Deck's attachment call takes (fields type=file and file), and its Content-Type."""
+    edge = uuid.uuid4().hex
+    kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    head = (f'--{edge}\r\nContent-Disposition: form-data; name="type"\r\n\r\nfile\r\n'
+            f'--{edge}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\nContent-Type: {kind}\r\n\r\n')
+    return head.encode() + data + f"\r\n--{edge}--\r\n".encode(), f"multipart/form-data; boundary={edge}"
 
 
 def find_card(c, board, card_id):
@@ -815,6 +830,9 @@ def build_parser():
     p = sub.add_parser("comment")
     p.add_argument("--card", type=int, required=True)
     p.add_argument("--text", required=True)
+    p = sub.add_parser("attach")
+    p.add_argument("--card", type=int, required=True)
+    p.add_argument("--file", required=True, help="full path of one file")
     return ap
 
 
@@ -837,6 +855,12 @@ def prepare(a):
     """Checks that need no credentials and no network. Returns the due date in UTC for a due action."""
     if a.action == "comment":
         require_chat_voice(a.text)
+    if a.action == "attach":
+        f = Path(a.file)
+        if not (f.is_absolute() and f.is_file() and f.stat().st_size):
+            sys.exit(f"deck_write: --file must be the full path of a file with something in it, got {a.file!r}; no request was made")
+        if any(ch in f.name for ch in '"\r\n'):
+            sys.exit("deck_write: the file's name has a quote or a line break in it; rename it. No request was made")
     if a.action == "title" and not a.text.strip():
         sys.exit("deck_write: --text is empty; a card needs a title")
     return eastern_due(a.date) if a.action == "due" else None   # a bad date stops here, before credentials or requests
@@ -851,6 +875,26 @@ def run_one(c, b, a, new_due):
         before = comment_ids(c, a.card, a.text)   # read first, so an older comment with the same text can never stand in as the proof
         answer = change(lambda: call(c, "POST", f"/cards/{a.card}/comments", {"message": a.text}, api=OCS))
         readback("comment", a.card, lambda: check_comment(c, a.card, a.text, answer, before))
+    elif a.action == "attach":
+        s, cd = find_card(c, b, a.card)
+        name, data = Path(a.file).name, Path(a.file).read_bytes()
+        where = f"/boards/{b}/stacks/{s['id']}/cards/{a.card}/attachments"
+        before = call(c, "GET", where, api=API_FILES) or []
+        if any(x.get("data") == name for x in before):
+            sys.exit(f"deck_write: card {a.card} already has a file named {name!r}; nothing sent")
+        payload, ctype = upload_form(name, data)
+        change(lambda: call(c, "POST", where, api=API_FILES, payload=payload, ctype=ctype))
+
+        def check():
+            had = {x.get("id") for x in before}
+            new = [x for x in call(c, "GET", where, api=API_FILES) or [] if x.get("id") not in had and x.get("data") == name]
+            if len(new) != 1:
+                raise Mismatch("the file is not in the card's attachment list")
+            got = call(c, "GET", f"{where}/{new[0].get('type') or 'file'}/{new[0]['id']}", api=API_FILES, raw_answer=True)
+            if got != data:
+                raise Mismatch("the file read back from the card is not the one sent")
+            print(f"attached {name} ({len(data)} bytes) to #{a.card}; read back: attachment {new[0]['id']}, same bytes")
+        readback("attach", a.card, check)
     elif a.action in ("replace", "append"):
         s, cd = find_card(c, b, a.card)
         desc = cd.get("description") or ""
