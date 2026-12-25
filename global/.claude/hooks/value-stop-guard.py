@@ -545,18 +545,23 @@ def _written_by_the_pipe(segs, k, given):
 OPENER = re.compile(r"\s*(?:(?:function\s+[\w.:-]+\s*(?:\(\s*\))?|[\w.:-]+\s*\(\s*\))\s*[{(]\s*|case\s[^;]*?\sin\s+\(?[^\s()]+\)\s*|\(?[\w*?.|\"'\[\]-]+\)[ \t]+(?=[\w./~$\"'\[]))")
 
 
+CURL_PLAIN = r"[0-9aBfgGiIjJklLnNOpqRsSvZ#]"         # the letters of curl that take no value
+
+
 def _words(text):
     import settings_names as sn
     m = OPENER.match(text)
     words = sn._split((text[m.end():] if m else text).lstrip(" \t({"))[0]
     if words and any(os.path.basename(w) in ("sed", "gsed", "perl") for w in words[:4]):
-        words = [x for w in words for x in _script_apart(w)]
+        words = [x for w in words for x in _script_apart(w, any(os.path.basename(p) in ("sed", "gsed") for p in words[:4]))]
+    elif words and any(os.path.basename(w) == "curl" for w in words[:4]):               # -sSd @f is -sS -d @f
+        words = [x for w in words for x in re.sub(r"^(-%s+)([dFTHK])" % CURL_PLAIN, "\\1\0-\\2", w).split("\0")]
     return words
 
 
-def _script_apart(word):
+def _script_apart(word, sed):
     """-nes/a/b/ is -ne s/a/b/ , and --expr=X is --expression=X."""
-    m = re.match(r"(-[A-HJ-Za-hj-z]*?e)((?:[\d,$]*|/[^/]*/)\s*[{]?\s*(?:s[^\w\s\\]|[pdwe]$).*)", word, re.S)
+    m = re.match(r"(-[A-HJ-Za-hj-z]*?e)((?:[\d,$]*|/[^/]*/)\s*[{]?\s*(?:s[^\w\s\\]|[pdwe]$).*)", word, re.S) or sed and re.match(r"(-[nErsuzb]*e)(.+)", word, re.S)
     return [m.group(1), m.group(2)] if m else [re.sub(r"^--e[a-z]*=", "--expression=", word)] if word.startswith("--e") else [word]
 
 
@@ -1228,7 +1233,7 @@ def _drops_the_names(words):
     if head in ("awk", "gawk", "mawk"):
         if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
             return True
-        ends = re.search(r"\bRS\s*=\s*(?:\"([^\"]*)\"|(\S*))", line)
+        ends = re.search(r"\bRS(?:=|\s+=\s*)(?:\"([^\"]*)\"|(\S*))", line)
         if ends and not re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", ends.group(1) or ends.group(2) or ""):
             return True                 # a line ends at another sign: the name on one, the value on the next
         return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
@@ -1328,7 +1333,7 @@ def _sed(words, lines):
         old = _for_python(old if extended else _extended(old), "sed")
         if old is None or set(how) - set("gpI") or "p" in how and not quiet:         # s///p without -n prints a line twice
             return None
-        if any("\n" in x for x in out) or re.search(r"\\(?![\d&\\tn/#,~@|])|\n", new) or m.group("d") == "|" and "\\|" in m.group("old"):          # \n, \x3d, \L and the like
+        if any("\n" in x for x in out) or re.search(r"\\(?:[^\W\d_tn]|\n)|(?<!\\)\n", new) or m.group("d") == "|" and "\\|" in m.group("old"):          # \n, \x3d, \L and the like
             return None
         put = lambda x, new=new: re.sub(r"\\(\d)|\\(\D)|&", lambda y: {"t": "\t", "n": "\n"}.get(y.group(2), y.group(2)) if y.group(2) else x.group(int(y.group(1) or 0)) or "", new)
         try:
@@ -1352,16 +1357,25 @@ ONLY_LINES = re.compile(r"(?:[;\s{}]|(?:%s(?:\s*,\s*%s)?\s*!?\s*)?(?:[pd](?=[;\s
 def _in_place(words):
     """sed -i, and nothing in it that writes elsewhere as well (w /dev/stdout) or runs a command."""
     return os.path.basename(words[0]) == "sed" and any(re.match(r"-[nEruszb]*i|--in-place", w) for w in words[1:]) \
-        and not any(re.match(r"-[nEruszb]*f|--f", w) for w in words[1:]) and all(_only_changes(w) for w in _sed_given(words))
+        and all(re.fullmatch(r"-[nEruszb]*(?:e|i.*)?|--(?:in-place(?:=.*)?|expression(?:=.*)?|quiet|silent|regexp-extended|separate|posix)", w, re.S) for w in words[1:] if w.startswith("-")) \
+        and all(_only_changes(w) for w in _sed_given(words))
 
 
 _AT = r"(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n])*/I?)"
-SAFE_SED = re.compile(r"(?:[\s;{}]*(?:%s(?:,(?:\+\d+|%s))?\s*!?)?[\s{]*(?:s(?P<d>[^\w\s\\])(?:\\.|(?!(?P=d))[^\\])*(?P=d)(?:\\.|(?!(?P=d))[^\\])*(?P=d)[gpIiMm\d]*|[dDpPqgGhHxnN=])\s*(?=[;}]|\n|$))*[\s;}]*" % (_AT, _AT), re.S)
+SAFE_SED = re.compile(r"(?:%s(?:,(?:\+\d+|%s))?\s*!?[\s{]*)?(?:s(?P<d>[^\w\s\\])(?:\\.|(?!(?P=d))[^\\])*(?P=d)(?:\\.|(?!(?P=d))[^\\])*(?P=d)[gpIiMm\d]*|[dDpPqgGhHxnN=])(?=[ \t\r]*(?:[;}\n]|$))" % (_AT, _AT), re.S)
 
 
 def _only_changes(script):
     """Every command of this sed is one that neither writes to another file nor runs anything (w, e). What is not known is not one of them."""
-    return bool(SAFE_SED.fullmatch(script))
+    at = 0
+    while True:                         # one command at a time: a pattern for all of them at once can take minutes
+        at = re.compile(r"[\s;{}]*").match(script, at).end()
+        if at == len(script):
+            return True
+        one = SAFE_SED.match(script, at)
+        if not one:
+            return False
+        at = one.end()
 
 
 def _sed_given(words):
@@ -1370,31 +1384,30 @@ def _sed_given(words):
     return given or [w for w in words[1:] if not w.startswith("-")][:1]
 
 
-RUNS_CODE = re.compile(r"python[\d.]*|node|ruby|php")
+QUIET = {"ls", "wc", "cd", "rm", "mkdir", "touch", "chmod", "stat", "test", "[", "true", "sleep", "echo", "printf", "export", "exit", "set", "for"}
+SUMMARY = re.compile(r"--(?:stat|numstat|shortstat|name-only|name-status|quiet|check|cached|staged|oneline|no-pager)|-q|-C|-\d+|--")
 
 
 def _read_again(path, later):
-    """One of these commands prints the file at path, or may: it names it, or a folder, a wildcard that fits it or a variable that may hold its name."""
+    """One of these commands may print the file at path: it names it, or a folder, a wildcard that fits it or a variable that may hold its name. Only a few
+    are known not to print; running the file is one of them."""
     import fnmatch
     import settings_names as sn
-    names = {os.path.basename(path)}
-    fits = lambda w: w in names or re.search(r"[{$`\x01]", w) or re.search(r"[*?\[]", w) and any(fnmatch.fnmatch(x, w) for x in names)
-    shows = PRINTS_FILES | ENCODES | {"less", "more", "bat", "diff", "paste", "fold", "dd", "perl", "xargs", "uniq", "column", "strings", "tee", "pr", "comm", "join", "expand", "fmt", "cmp"}
+    name = os.path.basename(path)
+    fits = lambda w: w == name or re.search(r"[$`\x01]|\{[^{}]*(?:,|\.\.)", w) or re.search(r"[*?\[]", w) and fnmatch.fnmatch(name, w)
     for seg in later:
-        words = _words(_ungrouped(seg.text))
-        if words and os.path.basename(words[0]) in WRAPS:
-            words = words[next((i for i, w in enumerate(words) if i and (os.path.basename(w) in shows | {"git", "cp", "mv", "ln"} or RUNS_CODE.fullmatch(os.path.basename(w)))), 0):]
-        head, named = os.path.basename(words[0]) if words else "", any(x in seg.text for x in names)
-        if head in ("cp", "mv", "ln") and named:
-            names |= {os.path.basename(w) for w in words[1:] if w[0:1] not in ("-", "") and os.path.basename(w) not in ("", ".", "..")}
-        elif head in shows and not _in_place(words):
-            if named or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in _operands(words)):
+        text = seg.text if re.search(r"\sconfig\b", seg.text) else re.sub(r"--env-file[= ]\s*\S+", "", seg.text)         # docker reads it and prints nothing
+        words = [w for w in _words(_ungrouped(text)) if not re.match(r"\w+=", w)]
+        head = os.path.basename(words[0]) if words else ""
+        if not words or head in QUIET or _in_place(words):
+            continue
+        if head == "git":
+            if {"diff", "show", "log", "stash", "grep", "blame", "cat-file"} & set(words) and not ({"diff", "show", "log"} & set(words) and any(re.match("--(?:stat|name|numstat|shortstat|quiet|check|oneline)", w) for w in words)
+                                                                                                  and all(SUMMARY.fullmatch(w) for w in words[1:] if w.startswith("-"))) and not ("log" in words and not any(w.startswith("-") for w in words)):
                 return True
-        elif head == "git" and {"diff", "show"} & set(words) and not any(re.match(r"--(?:stat|name|quiet|check|numstat|shortstat)", w) for w in words):
-            return True
-        elif head == "git" and {"diff", "show"} & set(words) and any(re.match(r"-[a-z]*[pu]|-U|-W|--(?:patch|unified|function|word-diff|color-words)", w) for w in words):
-            return True                 # --stat -p
-        elif named and RUNS_CODE.fullmatch(head) and any(re.fullmatch(r"-[A-Za-z]*[cerp]", w) for w in words):
+        elif re.fullmatch(r"python[\d.]*|bash|sh|node", head) and len(words) > 1 and (not words[1].startswith("-") or words[1] == "-m"):
+            continue
+        elif name in text or head in ("xargs", "parallel") or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words[1:]):
             return True
     return False
 
@@ -2024,7 +2037,7 @@ def nameless(command, cwd):
                 if stages[0] and _in_place(stages[0]):         # prints nothing; what is judged is the file as it leaves it, if this line prints that
                     if not _read_again(one, segs[last + 1:] + [x for t in subs for x in _parsed(t)[0]]):
                         continue
-                    stages = [[w for w in stages[0] if not re.match(r"-[nEruszb]*i|--in-place", w)]]
+                    stages = [[w for w in (re.sub(r"^(-[nEruszb]*?)i.*", r"\1", w, flags=re.S) for w in stages[0]) if w != "-" and not w.startswith("--in-place")]]
                 for front in _file_in_front(stages[0], one, ways[n]):
                     encoded, bare, text, state = None, False, whole, LINES if n < first or _closes_a_group(segs[first].text) else WHOLE
                     for stage in stages:
@@ -2534,7 +2547,7 @@ def _into_a_report(segs, k, places):
                 yield from _values_through(inner, i, places[at], segs[:n])
 
 
-TAKES_FILES = re.compile(r"gh (?:gist (?:create|add|edit)|release (?:create|upload))\b|(?:curl|wget)\b.*(?:-T|-F|-d|--upload-file|--form|--data[\w-]*|--json|--post-file|--body-file)|gh\b.*(?:-F|--body-file|--notes-file|--input)", re.S)
+TAKES_FILES = re.compile(r"gh (?:gist (?:create|add|edit)|release (?:create|upload))\b|(?:curl|wget)\b.*(?:-[0-9aBfgGiIjJklLnNOpqRsSvZ#]*[TFd]|--upload-file|--form|--data[\w-]*|--json|--post-file|--body-file)|gh\b.*(?:-F|--body-file|--notes-file|--input)", re.S)
 
 
 def _named_by_a_list(segs, k, places):
@@ -2630,7 +2643,7 @@ def _bash_texts(command, cwd, before=(), depth=0):
         for m in re.finditer(r"(?<!<)<(?![<(&])\s*(?P<f>[^\s<>|;&()]+)", _arrows(bare).replace("\x01", " ")):
             if QUOTED.sub("", bare).count("<"):
                 yield "a file it sends", _sent_file(m.group("f").strip("\"'"), places[k], segs[:k])
-        settings_only = head == "curl" and re.search(r"(?<!\S)(?:-H|--header)[ =]?[\"']?@-|(?<!\S)(?:-K|--config)[ =]?[\"']?-(?=[\"'\s]|$)", seg.text) and not re.search(r"(?<!\S)(?:-d|-F|-T|--data[\w-]*|--form|--json|--upload-file)\b", seg.text)
+        settings_only = head == "curl" and re.search(r"(?<!\S)(?:-H|--header)[ =]?[\"']?@-|(?<!\S)(?:-K|--config)[ =]?[\"']?-(?=[\"'\s]|$)", seg.text) and not re.search(r"(?<!\S)(?:-[0-9aBfgGiIjJklLnNOpqRsSvZ#]*[dFT]|--data[\w-]*|--form|--json|--upload-file)\b", seg.text)
         for j in _feeding(segs, k) if not settings_only else ():        # printf ... "$KEY" | curl -H @-   the sign-in again
             made = _ungrouped(segs[j].text)
             fed = _words(made)
