@@ -8591,8 +8591,24 @@ def _without_data_heredoc_bodies(cmd):
         kept = []
         feeds, starts_lane = [], False
         i = 0
+        # guard-328, 22 Dec 2026 (the hub's `gh issue edit` job line): the body may also be one double-quoted command substitution that only prints a quoted heredoc,
+        # `--body "$(cat <<'EOF'` ... `EOF` and then a line that is exactly `)"`. Bash prints the body as one word and runs nothing in it, as with the stdin form. The line is
+        # kept as `gh issue ... --body X`, so the words before --body are read as plain words as before; anything else on either line, or a second command after the `)"`, reads the whole text.
+        subst = re.compile(r"([ \t]*gh[ \t]+issue[ \t]+(?:create|comment|edit)(?:[ \t]+[\w./~=:,@%+\-]+)*)[ \t]+--body[ \t]+\"\$\([ \t]*cat[ \t]+<<[ \t]*'(\w+)'[ \t]*")
         while i < len(lines):
             line = lines[i]
+            if (sm := subst.fullmatch(line)):
+                j = i + 1
+                while j < len(lines) and lines[j] != sm.group(2):
+                    if lines[j].lstrip("\t").startswith(sm.group(2)):  # `EOF)"` ends the note early in some bash versions and what follows runs: not the plain shape (security review of PR 662)
+                        return cmd
+                    j += 1
+                if j + 1 >= len(lines) or lines[j + 1] != ")\"":
+                    return cmd
+                feeds.append(sm.group(1))
+                kept.append(sm.group(1) + " --body X")
+                i = j + 2
+                continue
             if "<<" in line:
                 decls = re.findall(quoted, line)
                 rest = re.sub(quoted, " ", line)
