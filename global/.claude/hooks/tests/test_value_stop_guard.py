@@ -1184,9 +1184,14 @@ class EleventhReview(unittest.TestCase):
         """It prints nothing, but the file has no names any more when a later command of the same line prints it."""
         self.put("n.md", "ab\ncd\nDB_%s=%s\nef\n" % (P.upper(), self.value))
         strip = "sed -i 's/^.*=//' n.md"
-        self.check([strip + x for x in ("; cat n.md", " && grep -n . n.md", "; cat *.md", "; grep -rh . .", "; F=n.md; cat $F", "; cat ?.md", "; cat {n,m}.md", "; tail -2 < n.md", "; cat ./n.md | head")]
-                   + ["sed -i 's/^.*=//w /dev/stdout' n.md", "sed -i 's/^.*=//e' n.md", "sed -i 's/^.*=//w out.txt' n.md", "sed -i -e 's/^.*=//' -e 'w /dev/stderr' n.md", "sed --in-place 's/^.*=//' n.md; cat n.md", "sed -i '2,$s/^.*=//' n.md; cat n.md"], True)
-        self.check((strip, strip + "; echo done", strip + "; ls -la; wc -l n.md", "sed -i 's/ab/x/' n.md; cat n.md", strip + "; cat m.txt", strip + "; cat $S/m.txt", strip + "; cat *.txt", "sed -i 's/@example/@e/; 3s/^.*=//' n.md; cat m.txt", "sed -i '2s/a.*/b/; /x/d' n.md; git status"), False)
+        self.check([strip + x for x in ("; cat n.md", " && grep -n . n.md", "; cat *.md", "; grep -rh . .", "; F=n.md; cat $F", "; cat ?.md", "; sudo cat n.md", "; timeout 5 cat n.md", "; echo \"$(cat n.md)\"", "; cp n.md x.txt; cat x.txt", "; git diff", "; bat n.md", "; python3 -c 'print(open(\"n.md\").read())'", "; cat {n,m}.md", "; tail -2 < n.md", "; cat ./n.md | head")]
+                   + ["sed -i 's/^.*=//w /dev/stdout' n.md", "sed -i 's/^.*=//e' n.md", "sed -i 's/^.*=//wout.txt' n.md", "sed -i 's/^.*=//gw out.txt' n.md", "sed -i -es/^.*=// n.md; cat n.md", "sed -i --expr='s/^.*=//' n.md; cat n.md", "sed -i 's/^.*=//w out.txt' n.md", "sed -i -e 's/^.*=//' -e 'w /dev/stderr' n.md", "sed --in-place 's/^.*=//' n.md; cat n.md", "sed -i '2,$s/^.*=//' n.md; cat n.md"], True)
+        self.check((strip, strip + "; echo done", strip + "; ls -la; wc -l n.md", "sed -i 's/ab/x/' n.md; cat n.md", strip + "; cat m.txt", strip + "; cp n.md x.txt; cat m.txt", strip + "; git diff --stat; python3 n.md", "sed -i 's/ew/we/g; /we/d' n.md; cat m.txt", "sed -i '3s/@new\\.we/@e.we/g' n.md; cat m.txt", strip + "; cat $S/m.txt", strip + "; cat *.txt", "sed -i 's/@example/@e/; 3s/^.*=//' n.md; cat m.txt", "sed -i '2s/a.*/b/; /x/d' n.md; git status"), False)
+
+    def test_a_script_written_onto_its_option(self):
+        self.put("app.env", "DB_%s=%s\nA=1\n" % (P.upper(), self.value))
+        self.check(("sed -es/^.*=// app.env", "sed -nes/^.*=//p app.env", "sed -ne's/^.*=//p' app.env", "sed --expres='s/^.*=//' app.env", "perl -pes/^.*=// app.env", "sed -es/^.*=// app.env > report.md"), True)
+        self.check(("sed -es/A/B/ m.txt", "sed -ne1p app.env", "sed -e 1d app.env"), False)
 
     def test_awk_signs_given_behind_the_program(self):
         self.put("n.md", "ab\nDB_%s=%s\nef\n" % (P.upper(), self.value))

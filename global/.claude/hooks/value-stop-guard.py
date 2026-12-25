@@ -548,7 +548,16 @@ OPENER = re.compile(r"\s*(?:(?:function\s+[\w.:-]+\s*(?:\(\s*\))?|[\w.:-]+\s*\(\
 def _words(text):
     import settings_names as sn
     m = OPENER.match(text)
-    return sn._split((text[m.end():] if m else text).lstrip(" \t({"))[0]
+    words = sn._split((text[m.end():] if m else text).lstrip(" \t({"))[0]
+    if words and any(os.path.basename(w) in ("sed", "gsed", "perl") for w in words[:4]):
+        words = [x for w in words for x in _script_apart(w)]
+    return words
+
+
+def _script_apart(word):
+    """-nes/a/b/ is -ne s/a/b/ , and --expr=X is --expression=X."""
+    m = re.match(r"(-[A-HJ-Za-hj-z]*?e)((?:[\d,$]*|/[^/]*/)\s*[{]?\s*(?:s[^\w\s\\]|[pdwe]$).*)", word, re.S)
+    return [m.group(1), m.group(2)] if m else [re.sub(r"^--e[a-z]*=", "--expression=", word)] if word.startswith("--e") else [word]
 
 
 def _unwrapped(words):
@@ -1343,7 +1352,13 @@ ONLY_LINES = re.compile(r"(?:[;\s{}]|(?:%s(?:\s*,\s*%s)?\s*!?\s*)?(?:[pd](?=[;\s
 def _in_place(words):
     """sed -i, and nothing in it that writes elsewhere as well (w /dev/stdout) or runs a command."""
     return os.path.basename(words[0]) == "sed" and any(re.match(r"-[nEruszb]*i|--in-place", w) for w in words[1:]) \
-        and not any(re.search(r"/dev/|[/|#,~@][gpImM\d]*e[gpImM\d]*\s*(?:[;}\n]|$)|(?:^|[;{}\s\d/$])[ewW](?:\s|$)", w) for w in _sed_given(words)) and not any(re.match(r"-[nEruszb]*f|--file", w) for w in words[1:])
+        and not any(re.match(r"-[nEruszb]*f|--f", w) for w in words[1:]) and all(_only_changes(w) for w in _sed_given(words))
+
+
+def _only_changes(script):
+    """No w and no e, as a command or behind an s: they write to another file or run a command."""
+    one = re.compile(SED.pattern.replace(r"\b", r"(?<![A-Za-z_])", 1) + r"(?P<how>\w*)", re.S)               # 39s/a/b/
+    return not any(set(m.group("how")) & set("ewW") for m in one.finditer(script)) and not re.search(r"[ewW]", re.sub(r"/(?:\\.|[^/\\])*/", "", one.sub("", script)))
 
 
 def _sed_given(words):
@@ -1356,14 +1371,23 @@ def _read_again(path, later):
     """One of these commands prints the file at path, or may: it names it, or a folder, a wildcard that fits it or a variable that may hold its name."""
     import fnmatch
     import settings_names as sn
-    name = os.path.basename(path)
-    fits = lambda w: w == name or re.search(r"[{$`\x01]", w) or re.search(r"[*?\[]", w) and fnmatch.fnmatch(name, w)
+    names = {os.path.basename(path)}
+    fits = lambda w: w in names or re.search(r"[{$`\x01]", w) or re.search(r"[*?\[]", w) and any(fnmatch.fnmatch(x, w) for x in names)
+    shows = PRINTS_FILES | ENCODES | {"less", "more", "bat", "diff", "paste", "fold", "dd", "perl", "xargs", "uniq", "column", "strings", "tee", "pr", "comm", "join", "expand", "fmt", "cmp"}
     for seg in later:
         words = _words(_ungrouped(seg.text))
-        head = os.path.basename(words[0]) if words else ""
-        if head in PRINTS_FILES | ENCODES | {"less", "more", "diff", "paste", "fold", "dd", "perl", "xargs", "uniq", "column", "strings", "tee"} and not _in_place(words):
-            if name in seg.text or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in _operands(words)):
+        if words and os.path.basename(words[0]) in WRAPS:
+            words = words[next((i for i, w in enumerate(words) if i and os.path.basename(w) in shows | {"git", "cp", "mv"}), 0):]
+        head, named = os.path.basename(words[0]) if words else "", any(x in seg.text for x in names)
+        if head in ("cp", "mv", "ln") and named:
+            names.add(os.path.basename(words[-1]))
+        elif head in shows and not _in_place(words):
+            if named or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in _operands(words)):
                 return True
+        elif head == "git" and {"diff", "show"} & set(words) and not any(re.match(r"--(?:stat|name|quiet|check|numstat|shortstat)", w) for w in words):
+            return True
+        elif named and re.fullmatch(r"python[\d.]*|node|ruby|php", head) and any(re.fullmatch(r"-[A-Za-z]*[cerp]", w) for w in words):
+            return True
     return False
 
 
@@ -1990,7 +2014,7 @@ def nameless(command, cwd):
                 if os.path.basename(words[0]) not in ENCODES:
                     whole = _as_lines(whole)
                 if stages[0] and _in_place(stages[0]):         # prints nothing; what is judged is the file as it leaves it, if this line prints that
-                    if not _read_again(one, segs[last + 1:]):
+                    if not _read_again(one, segs[last + 1:] + [x for t in subs for x in _parsed(t)[0]]):
                         continue
                     stages = [[w for w in stages[0] if not re.match(r"-[nEruszb]*i|--in-place", w)]]
                 for front in _file_in_front(stages[0], one, ways[n]):
