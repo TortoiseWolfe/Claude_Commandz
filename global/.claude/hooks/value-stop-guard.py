@@ -983,7 +983,7 @@ SENDERS = {"gh", "curl", "wget", "http", "https", "xh", "lane.sh", "lane_send.sh
            "alert_issues.py", "tmux", "mail", "sendmail", "ntfy"}
 BODY_FILE = re.compile(r"^(?P<opt>--(?:body-file|field|file|notes-file|input|data|data-binary|data-raw|data-urlencode|json|message-file|text-file|post-file|upload-file)(?![\w-])=?|-[FdT])(?P<rest>.*)$", re.S)
 OWN_FILE = {"gh", "git", "deck_write.py", "talk_post.py", "gmail_api.py", "lane_note.py"}          # their -F FILE names a file; curl's -F and -d take @FILE
-PRINTS_FILES = {"cat", "head", "tail", "sed", "grep", "egrep", "awk", "jq", "tac", "nl", "sort", "tr", "cut", "envsubst"}
+PRINTS_FILES = {"cat", "head", "tail", "sed", "grep", "egrep", "fgrep", "rg", "ugrep", "awk", "jq", "tac", "nl", "sort", "tr", "cut", "envsubst"}
 
 
 def _strings(obj):
@@ -1174,12 +1174,32 @@ def _files_shown(command, folders, before=()):
         if m:                           # $(<FILE)
             yield _sent_file(m.group("f").strip("\"'"), places, earlier)
         elif words and os.path.basename(words[0]) in PRINTS_FILES and not _to_a_file(seg.text):
-            for w in _operands(words):
+            below = _found_below(segs, k, places)
+            yield from (t for _, t in below or ())
+            for w in _operands(words) if below is None else ():
                 if not w.startswith("/dev/") and "\n" not in w and len(w) < 1000:
                     yield _sent_file(w, places, earlier)
             for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", _arrows(QUOTED.sub(lambda q: q.group(0).replace("<", " "), seg.text))):
                 if not m.group("f").strip("\"'").startswith("/dev/"):
                     yield _sent_file(m.group("f").strip("\"'"), places, earlier)
+
+
+def _found_below(segs, k, places):
+    """[(file, its lines that are found)] of a search that goes through folders (grep -rh X ., git grep X), and None for any other command."""
+    import settings_names as sn
+    words = _words(_ungrouped(segs[k].text))
+    if not words or os.path.basename(words[0]) not in sn._GREP_ARGS or not sn._recursive(os.path.basename(words[0]), words):
+        return None
+    if any(re.fullmatch(r"-[A-Za-z]*[lLcq][A-Za-z]*", w) or sn._GREP_QUIET.fullmatch(w) for w in words[1:]):
+        return []                       # names or numbers, and no line
+    out = []
+    for f in _files_named(segs, k, places):
+        text = _as_lines(_read(f, None))
+        if len(text) > MOST:
+            raise CannotTell("%s is too long" % os.path.basename(f)[:80])
+        left = _what_is_left(words, text)
+        out.append((f, (OfSettings if _is_data(f) else str)(text if left is None else left)))
+    return out
 
 
 ENCODES = {"base64", "base32", "xxd", "od", "hexdump", "hd", "rev", "uuencode"}
@@ -1506,7 +1526,7 @@ def _files_named(segs, n, places, subs=()):
                     out += [path] if _there(path) else _made_from(path, segs[:n])
     if greps and out + ([] if not tree else ["."]):
         found = sn._search(words, out, None, SECONDS / 2) if out else _search_all(words, places)
-        if found and sn.UNSEEN in found:
+        if found and any(f.startswith((sn.UNSEEN, sn.NOT_NOW)) for f in found):
             raise CannotTell("a file as it was in another commit")
         if found is not None:                       # the search itself says which files it takes a line from
             shut = next((f for f in found if _there(f) and not os.access(f, os.R_OK)), None)
@@ -1684,19 +1704,27 @@ def _git_names(words, folder):
     return [f for n in names for f in {os.path.join(top, n), os.path.join(folder, n)} if os.path.isfile(f)]
 
 
-def _made_from(path, before, seen=()):
-    """The files that the commands before put into a file that is not there yet: cp a b; cut -d= -f2 b. Of a copy of a copy, the first one."""
-    out, short = [], os.path.basename(path)
-    for k, seg in enumerate(before):
-        if short in _filled(seg.whole, _given_by(before[:k])):
-            for w in _words(seg.text)[1:]:
-                w = os.path.normpath(os.path.join(os.path.dirname(path), os.path.expanduser(os.path.expandvars(_filled(w, _given_by(before[:k]))))))
-                if len(w) >= 1000 or "\0" in w or w == os.path.normpath(path) or w in seen:
+def _made_from(path, before):
+    """The files that the commands before put into a file that is not there yet: cp a b; cut -d= -f2 b. Of a copy of a copy, the first one.
+    Each name is looked up once, with the most commands before it, so a script that writes and reads one log many times stays quick."""
+    out, todo, looked, given = [], [(os.path.normpath(path), len(before))], {}, {}
+    while todo:
+        at, limit = todo.pop()
+        done = looked.get(at, 0)            # these commands were looked at for this name already
+        looked[at] = max(done, limit)
+        for k in range(done, limit):
+            if k not in given:
+                given[k] = _given_by(before[:k])
+            if os.path.basename(at) not in _filled(before[k].whole, given[k]):
+                continue
+            for w in _words(before[k].text)[1:]:
+                w = os.path.normpath(os.path.join(os.path.dirname(at), os.path.expanduser(os.path.expandvars(_filled(w, given[k])))))
+                if len(w) >= 1000 or "\0" in w or looked.get(w, 0) >= max(k, 1):
                     continue
                 if os.path.isfile(w):
                     out.append(w)
-                elif len(seen) < 8 and not os.path.exists(w) and re.fullmatch(r"[\w./~+@-]+", w):
-                    out += _made_from(w, before[:k], tuple(seen) + (os.path.normpath(path),))
+                elif not os.path.exists(w) and re.fullmatch(r"[\w./~+@-]+", w):
+                    todo.append((w, k))
     return list(dict.fromkeys(out))
 
 
@@ -2085,40 +2113,59 @@ WHOLE_FILE = re.compile(r"\s*(?:cat\s[^|;&]*|<\s*[^\s|;&<>]+)\s*")
 
 
 def _posted_whole(text, segs, k, places):
-    """curl -d "$(cat prod.env)": the files of more than one line that a web command posts as they are. A key in a file of one line is how it signs in."""
+    """curl -d "$(cat prod.env)": the files of more than one line that a web command posts, whole or cut up. One line of a file is how it signs in."""
     text = SIGNS_IN.sub(" ", text)
     subs = [(places[max(0, k - 1)], k, sub) for sub in _substitutions(text)[1]] + [(places[j], j, sub) for j, v in _given_before(text, segs[:k]) for sub in _substitutions(v)[1]]
     for at, n, sub in subs:
-        if WHOLE_FILE.fullmatch(sub) or _shows_lines(sub):
+        if WHOLE_FILE.fullmatch(sub) or _a_pipe(sub):
             try:
-                texts = [type(t)(_left_of(sub, t)) for t in _files_shown(sub, at, segs[:n])]
+                for t in _files_shown(sub, at, segs[:n]):
+                    left = _left_of(sub, t)
+                    if left is None:    # it cannot be told. What takes pieces out of lines is how a sign-in gets its one value
+                        left = "" if any(_drops_the_names(w) or os.path.basename(w[0]) == "jq" for w in (_words(x.text) for x in _parsed(sub)[0]) if w and os.path.basename(w[0]) not in ENCODES) else t
+                    if len([x for x in left.split("\n") if x.strip()]) > 1:
+                        yield type(t)(left)
+                        yield from _lines_holding(t, [v for v in _values_in(t, isinstance(t, OfSettings)) if v in left])
             except CannotRead:
                 if re.search(r"[\w\]]=\s*(?:\$\(|\$\{?\w)", text):
                     continue            # -d "client_secret=$(cat key.txt)": one field, as a sign-in has it
                 raise
-            yield from (t for t in texts if len([x for x in t.split("\n") if x.strip()]) > 1)
 
 
-def _shows_lines(sub):
-    """sed -n 1,20p FILE, grep . FILE, tail FILE | base64: a pipe of commands that each hand on lines of a file."""
+def _files_sent(sub, places, before=()):
+    """What $(sub) hands on of the files it reads: all of their text when that cannot be told."""
+    piped = _a_pipe(sub)
+    for t in _files_shown(sub, places, before):
+        left = _left_of(sub, t) if piped else None
+        if left is None:
+            yield t
+        else:
+            yield type(t)(left)
+            yield from _lines_holding(t, [v for v in _values_in(t, isinstance(t, OfSettings)) if v in left])
+
+
+def _a_pipe(sub):
+    """sed -n 1,20p FILE, grep . FILE, tail FILE | base64: one command or one pipe, each part of which hands on what it reads or some of it."""
     parts = _parsed(sub)[0]
-    return bool(parts) and all(x.sep in ("|", "|&") for x in parts[1:]) and all(w and os.path.basename(w[0]) in PRINTS_FILES | ENCODES for w in (_words(x.text) for x in parts))
+    return bool(parts) and all(x.sep in ("|", "|&") for x in parts[1:]) and all(w and os.path.basename(w[0]) in PRINTS_FILES | ENCODES | {"wc"} for w in (_words(x.text) for x in parts))
 
 
 def _left_of(sub, text):
-    """What this pipe leaves of the file's text. Of a command that cannot be told, one that takes pieces out of lines is how a sign-in gets its one value: nothing;
-    any other leaves all of it."""
+    """What this pipe leaves of the file's text, None when that cannot be told. Another writing of the same text counts as the text."""
     for x in _parsed(sub)[0]:
         words = _words(x.text)
         head = os.path.basename(words[0]) if words else ""
-        if head in ENCODES or not head:
-            continue
+        if head in ENCODES or head in ("sort", "tac", "nl", "tr", "envsubst", "") or head == "jq" and any(re.fullmatch(r"-\w*R\w*|--raw-input|\.", w) for w in words[1:]):
+            continue                    # each value is still there, though tr may have put all of it on one line
+        if head == "wc" or head in ("grep", "egrep", "fgrep", "rg") and any(re.fullmatch(r"-[A-Za-z]*[clLq][A-Za-z]*|--(?:count|quiet|silent|files-with(?:out)?-match(?:es)?)", w) for w in words[1:]):
+            return ""                   # numbers or names of files
         if head == "sed" and len(words) > 1 and any(re.fullmatch(r"\d+p", w) for w in words) and any(re.fullmatch(r"-\w*n", w) for w in words):
             n = int(next(w for w in words if re.fullmatch(r"\d+p", w))[:-1])
             text = "\n".join(text.split("\n")[n - 1:n])
             continue
-        left = _what_is_left(words, text)
-        text = left if left is not None else "" if _drops_the_names(words) or head in ("jq", "tr", "envsubst") else text
+        text = _what_is_left(words, text)
+        if text is None:
+            return None
     return text
 
 
@@ -2154,6 +2201,24 @@ def _as_far_as_seen(name, places, before):
     return (OfSettings if any(_is_data(p) for p in every) else str)("\n".join(_as_lines(_read(p, None)) for p in every))
 
 
+def _still_there(text, segs, k):
+    """The lines of this file's text whose value comes out of command k and the pipe behind it."""
+    values, left, n = _values_in(text, isinstance(text, OfSettings)), text, k
+    while values:
+        does = _words(_ungrouped(segs[n].text))
+        now = _what_is_left(does, left) if does else None
+        left = left if now is None else now
+        if n + 1 >= len(segs) or segs[n + 1].sep not in ("|", "|&") or _to_a_file(segs[n].text) and os.path.basename((does or [""])[0]) != "tee":
+            break
+        n += 1
+    yield from _lines_holding(text, [v for v in values if v in left])
+
+
+def _lines_holding(text, values):
+    if values:
+        yield type(text)("\n".join(x for x in text.split("\n") if any(v in x for v in values)))
+
+
 def _values_through(segs, k, places, earlier):
     """The lines whose value is still there after command k and the pipe behind it: cat prod.env | grep DB | cut -d= -f2."""
     words = _words(_ungrouped(segs[k].text))
@@ -2161,6 +2226,11 @@ def _values_through(segs, k, places, earlier):
         return
     words = [re.sub(r"^([^(]*?)\)+$", r"\1", w) for w in words]
     named = [w for w in _operands(words) if w] + [m.group("f") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", _arrows(QUOTED.sub(lambda q: q.group(0).replace("<", " "), segs[k].text)))]
+    below = _found_below(list(earlier) + segs, len(earlier) + k, places)
+    for _, text in below or ():
+        yield from _still_there(text, segs, k)
+    if below is not None:
+        return
     given, lists = _given_by(list(earlier) + segs[:k]), {}
     for seg in list(earlier) + segs[:k]:
         m = re.match(r"\s*(?:do\s+)?for\s+(\w+)\s+in\s+(.*)", seg.text, re.S)
@@ -2176,17 +2246,7 @@ def _values_through(segs, k, places, earlier):
                 text = _sent_file(one, places, earlier)
             except CannotRead:          # another program writes it in this line: what goes into it is looked at, and what it holds now
                 text = _as_far_as_seen(one, places, list(earlier) + segs[:k])
-            values, left, n = _values_in(text, isinstance(text, OfSettings)), text, k
-            while values:
-                does = _words(_ungrouped(segs[n].text))
-                now = _what_is_left(does, left) if does else None
-                left = left if now is None else now
-                if n + 1 >= len(segs) or segs[n + 1].sep not in ("|", "|&") or _to_a_file(segs[n].text) and os.path.basename((does or [""])[0]) != "tee":
-                    break
-                n += 1
-            values = [v for v in values if v in left]
-            if values:
-                yield type(text)("\n".join(x for x in text.split("\n") if any(v in x for v in values)))
+            yield from _still_there(text, segs, k)
 
 
 def _into_a_report(segs, k, places):
@@ -2298,7 +2358,7 @@ def _bash_texts(command, cwd, before=(), depth=0):
         for j, value in _given_before(read_here, segs[:k]):
             yield "what it sends", value
             for sub in _substitutions(value)[1]:
-                for text in _files_shown(sub, places[j], segs[:j]):
+                for text in _files_sent(sub, places[j], segs[:j]):
                     yield "a file it sends", text
         if head in WEB:
             for j, value in _given_before(seg.text, segs[:k]):
@@ -2308,7 +2368,7 @@ def _bash_texts(command, cwd, before=(), depth=0):
         for name in _gh_files(words):
             yield "the file it sends (%s)" % os.path.basename(name), _sent_file(name, here, segs[:k])
         for sub in inside:
-            for text in _files_shown(sub, places[k - 1] if k else (cwd or os.getcwd(),), segs[:k]):
+            for text in _files_sent(sub, places[k - 1] if k else (cwd or os.getcwd(),), segs[:k]):
                 yield "a file it sends", text
         for m in re.finditer(r"(?<!<)<(?![<(&])\s*(?P<f>[^\s<>|;&()]+)", _arrows(bare).replace("\x01", " ")):
             if QUOTED.sub("", bare).count("<"):

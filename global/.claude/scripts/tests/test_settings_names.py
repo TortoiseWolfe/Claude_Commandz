@@ -369,7 +369,7 @@ class NotNamed(unittest.TestCase):
         self.assertEqual(sn.command_mode("sudo grep -rh MAIL shut", self.dir), "full")
 
     def test_the_values_in_a_file_are_known_before_it_is_opened(self):
-        word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(14))
+        word = "".join(secrets.choice("abcdefghijklmnoqrstuvwxyz") for _ in range(14))
         os.makedirs(os.path.join(self.dir, "deep"))
         with open(os.path.join(self.dir, "deep", "config.yml"), "w") as fh:
             fh.write("db_host: localhost\ndb_" + "password: " + word + "\n")
@@ -379,7 +379,7 @@ class NotNamed(unittest.TestCase):
         self.assertEqual(sn.secret_values("ls deep; cat plain/a.md", self.dir), [])
 
     def test_the_values_that_a_search_inside_brackets_finds_are_known(self):
-        word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(14))
+        word = "".join(secrets.choice("abcdefghijklmnoqrstuvwxyz") for _ in range(14))
         os.makedirs(os.path.join(self.dir, "deep"))
         with open(os.path.join(self.dir, "deep", "app.yml"), "w") as fh:
             fh.write("db_host: localhost\ndb_" + "pass" + "word: %s\n" % word)
@@ -388,6 +388,14 @@ class NotNamed(unittest.TestCase):
         for command in ("x=$(grep -rh db_ .); echo ${x##* }", "x=$(git grep -h db_); echo ${x##* }", "for f in $(git grep -l db_); do cat $f; done", "x=$(git -C deep grep -h db_); echo ${x##* }",
                         "git grep -h db_ | while read a b; do echo $b; done", "x=`git grep db_`; echo ${x##* }", "git --no-pager grep -l db_ | xargs awk '{print $2}'"):
             self.assertIn((word, "file-secret"), sn.secret_values(command, self.dir), command)
+        git = lambda *a: subprocess.run(["git", "-C", self.dir, "-c", "user.name=a", "-c", "user.email=a@b.c", *a], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("commit", "-q", "--no-verify", "-m", "x")
+        git("branch", "older")
+        with open(os.path.join(self.dir, "deep", "app.yml"), "w") as fh:
+            fh.write("a: 1\n")
+        for command in ("x=$(git grep -h db_ HEAD); echo ${x##* }", "x=$(git grep -h db_ older); echo ${x##* }", "x=$(git grep -h --cached db_); echo ${x##* }", "git grep -h db_ older -- deep | while read a b; do echo $b; done"):
+            self.assertIn((word, "file-secret"), sn.secret_values(command, self.dir), command)
+        git("checkout", "-q", "--", ".")
         self.assertEqual(sn.command_mode("for f in $(git grep -l db_); do cat $f; done", self.dir), sn.command_mode("for f in $(grep -rl db_ .); do cat $f; done", self.dir))
 
     def test_history_of_a_settings_file_that_is_cut_up(self):

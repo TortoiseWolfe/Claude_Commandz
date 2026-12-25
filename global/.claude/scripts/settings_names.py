@@ -300,12 +300,13 @@ def _parse(command):
 
 
 TOKEN = re.compile(r"(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.|\$\([^()]*\)|[^\s\"'\\])+", re.S)
-_WORD = r"(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.|[^\s\"'\\;|&<>])+"
-GIT_GREP = re.compile(r"(?<![\w./=-])(?:[\w./-]*/)?git(?P<how>(?:\s+(?:-[Cc]\s+%s|--(?:git-dir|work-tree|namespace)[ =]%s|-[-\w]+(?:=%s)?))*)\s+grep(?=\s|$)" % (_WORD, _WORD, _WORD))
+GIT_WORD = r"(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.|[^\s\"'\\;|&<>])+"
+GIT_GREP = re.compile(r"(?<![\w./=-])(?:[\w./-]*/)?git(?P<how>(?:\s+(?:-[Cc]\s+%s|--(?:git-dir|work-tree|namespace)[ =]%s|-[-\w]+(?:=%s)?))*)\s+grep(?=\s|$)" % (GIT_WORD, GIT_WORD, GIT_WORD))
 # what only git's own search takes and what does not change which lines it finds; with a value of its own, and without
 GIT_ONLY_VALUE = re.compile(r"--(?:max-depth|threads)")
 GIT_ONLY = re.compile(r"--(?:cached|untracked|no-index|no-exclude-standard|exclude-standard|recurse-submodules|recursive|no-recursive|textconv|no-textconv|break|column|full-name|function-context"
-                      r"|show-function|all-match|max-depth=.*|threads=.*|open-files-in-pager(?:=.*)?)|-[pWr]|-O\S*")
+                      r"|show-function|all-match|max-depth=.*|threads=.*)|-[pWr]")
+GIT_OPENS = re.compile(r"-[A-Za-z]*O.*|--op.*", re.S)      # it hands the files to a program: never tried, and what that shows is not known
 IN_GIT = "--exclude-dir=.searched-by-git"           # a mark for _search: plain grep takes it and leaves nothing out for it. @REVISION may follow
 REVISION = re.compile(r"[\"']?((?:HEAD|FETCH_HEAD|ORIG_HEAD|main|master|origin/[\w./-]+|[0-9a-f]{7,40}|stash@.*)(?:[~^@{].*)?)[\"']?")
 
@@ -316,15 +317,15 @@ def _git_grep(text):
     at = next((m for m in GIT_GREP.finditer(text) if not any(a < m.start() < b for a, b in quotes)), None)
     if not at:
         return text
-    top = ""
-    for m in re.finditer(r"\s-C\s+(%s)" % _WORD, at.group("how")):
+    top, was = "", "?" if re.search(r"\s--(?:git-dir|work-tree|namespace)\b", at.group("how")) else ""
+    for m in re.finditer(r"\s-C\s+(%s)" % GIT_WORD, at.group("how")):
         top = m.group(1) if not top or re.match(r"[\"']?[/~$]", m.group(1)) else top + "/" + m.group(1)
     rest, tail = text[at.end():], ""
     bare = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.", lambda m: "_" * len(m.group(0)), rest)
     while bare.rstrip().endswith(")") and bare.count(")") > bare.count("("):          # ( cd x; git grep y )
         cut = len(bare.rstrip()) - 1
         rest, bare, tail = rest[:cut], bare[:cut], rest[cut:] + tail
-    words, options, paths, k, pattern, closed, only, was = TOKEN.findall(rest), [], [], 0, "", False, [], ""
+    words, options, paths, k, pattern, closed, only, maybe = TOKEN.findall(rest), [], [], 0, "", False, [], []
     given = any(re.match(r"-[A-Za-z]*[ef]|--(?:regexp|file)\b", w) for w in words)
     while k < len(words):
         w = words[k]
@@ -333,16 +334,18 @@ def _git_grep(text):
             tail = " " + w + (" " + words[k] if re.fullmatch(r"(?:\d?[<>]+\|?|&>>?)", w) and k < len(words) else "") + tail
             k += bool(re.fullmatch(r"(?:\d?[<>]+\|?|&>>?)", w))
         elif w == "--" and not closed:
-            closed, was, paths = True, " ".join(paths), []              # what stands before it are revisions
+            closed, was, paths = True, was or " ".join(paths), []              # what stands before it are revisions
         elif closed or not w.startswith("-") or w == "-":
             if not given and not pattern:
                 pattern = w
             else:
                 paths.append(w)
+        elif GIT_OPENS.fullmatch(w):
+            was = "?"
         elif GIT_ONLY_VALUE.fullmatch(w):
             k += 1
         elif GIT_ONLY.fullmatch(w):
-            was = w if w == "--cached" else was
+            was = was or w if w == "--cached" else was
         elif w == "--name-only":
             options.append("-l")
         elif re.fullmatch(r"-[A-Za-z]*[ABCmef]|--(?:regexp|file|after-context|before-context|context|max-count)", w) and k < len(words):
@@ -351,8 +354,9 @@ def _git_grep(text):
         else:
             options.append(re.sub(r"^(-[^-ABCmef]*?)[pWr]+", r"\1", w) if re.fullmatch(r"-[A-Za-z]+", w) else w)
     if not closed:                      # a word that can only be a revision is no file
-        was = was or " ".join(p for p in paths if REVISION.fullmatch(p))
-        paths = [p for p in paths if not REVISION.fullmatch(p)]
+        was = was or " ".join(p for p in paths if REVISION.fullmatch(p) or re.fullmatch(r"[\"']?[^\"':]+:.*", p))
+        paths = [p for p in paths if not REVISION.fullmatch(p) and not re.fullmatch(r"[\"']?[^\"':]+:.*", p)]
+        maybe = [p.strip("\"'") for p in paths if re.fullmatch(r"[\"']?[^\s$`\"'*?\[\]\\:,=./~-][^\s$`\"'*?\[\]\\:,=]*[\"']?", p)]       # a branch, or a file: _search looks
     paths = [p for p in paths if not re.match(r"[\"']?:[!^]", p)]
     for n, p in enumerate(paths):
         if re.match(r"[\"']?:", p):
@@ -364,7 +368,7 @@ def _git_grep(text):
     if only and len(only) == len(paths) and all(only):
         options += ["--include=" + shlex.quote(x) for x in only]
     paths = [p if not top or re.match(r"[\"']?[/~]", p) else top + "/" + p for p in dict.fromkeys(paths)] or [top or "."]
-    mark = [] if re.search(r"--(?:no-index|no-exclude-standard|recurse-submodules)\b", bare) else [IN_GIT + ("@" + ("?" if re.search(r"[\s$`\"'\x01]", was) else was) if was else "")]
+    mark = [] if re.search(r"--(?:no-index|no-exclude-standard|recurse-submodules)\b", bare) else [IN_GIT + ("@" + ("?" if re.search(r"[\s$`\"'=\x01]", was) else was) if was else "") + ("=" + shlex.quote(",".join(maybe)) if maybe else "")]
     return text[:at.start()] + " ".join(["grep", "-r"] + mark + options + ([pattern] if pattern else []) + paths) + tail
 
 
@@ -542,6 +546,7 @@ SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "eval"}
 GREPS = {"grep", "egrep", "fgrep", "rg", "ag"}
 MOST_SECONDS = 2.0                      # for one look at the disk; what takes longer counts as holding a settings file
 UNSEEN = "/could/not/look/.env"         # stands for the settings file that may be there
+NOT_NOW = "/could/not/look/then/"       # and in front of the name of a file as it was in another commit
 LISTED = re.compile(r"(?:\$\((?!\()|`)\s*((?:ls|find|fd|rg|grep|git\s+(?:-\S+\s+(?:\S+\s+)??){0,4}?(?:ls-files|grep))\b(?:\\.|[^`\\])*?)(?:\)|`)")
 NO_PREFIX = re.compile(r"-[a-zA-Z]*h[a-zA-Z]*|--no-filename")
 CUTS_PREFIX = re.compile(r"(?<![\w./-])(?:sed|perl|python3?|node|ruby)(?![\w-])")
@@ -563,6 +568,7 @@ def _braces(word, most=64):
     return out
 
 
+_THEN = []                              # and here the texts of files as they were in another commit
 _EVERY = False                          # True while secret_values looks for every file that could hold a password, not for settings files alone
 
 
@@ -675,18 +681,24 @@ def _search(words, targets, cwd=None, seconds=None):
         elif w in args:
             del args[len(args) - 1 - args[::-1].index(w)]
     args = [w for w in args if not _GREP_QUIET.fullmatch(w)]
-    run, extra, only, was = [head], {}, [], next((w[len(IN_GIT) + 1:] for w in args if w.startswith(IN_GIT + "@")), "")
+    run, extra, only, was = [head], {}, [], ""
     if any(w.startswith(IN_GIT) for w in args):         # the files git keeps, and not what lies beside them
         only = [w.split("=", 1)[1] for w in args if w.startswith("--include=")]
+        was, _, maybe = next(w for w in args if w.startswith(IN_GIT))[len(IN_GIT):].lstrip("@").partition("=")
         args = [w for w in args if w != "-r" and not w.startswith(("--include=", IN_GIT))]
-        run, extra = ["git", "-c", "core.fsmonitor=false", "grep", "--no-textconv", "--untracked"], {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+        if not _only_searches(args):
+            return None
+        run, extra = ["git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "grep", "--no-textconv", "--untracked"], {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
         if cwd is None and targets:
             cwd = targets[0] if os.path.isdir(targets[0]) else os.path.dirname(os.path.abspath(targets[0]))
+        for w in maybe.split(",") if maybe else []:
+            if not os.path.lexists(os.path.join(cwd or ".", w)) and not any("/" + w.strip("/") + "/" in t + "/" for t in targets):
+                was = "?" if was else w         # no file of that name: a branch or a tag
     first = ["--no-config", "-l", "-0"] if head == "rg" else ["-l", "-z"] if run[0] == "git" else ["-l", "-Z"]
     out, end = [], time.time() + (MOST_SECONDS if seconds is None else seconds)
     for k in range(0, len(targets), 500):
         try:
-            r = subprocess.run(run + first + args + targets[k:k + 500], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(0, end - time.time()),
+            r = subprocess.run(run + first + args + (["--"] if run[0] == "git" else []) + targets[k:k + 500], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(0, end - time.time()),
                                env=dict(os.environ, LANGUAGE="C", LC_MESSAGES="C", **extra, **({"LC_ALL": "", "LC_CTYPE": os.environ["LC_ALL"]} if os.environ.get("LC_ALL") else {})))
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
@@ -697,8 +709,43 @@ def _search(words, targets, cwd=None, seconds=None):
     if only:
         out = [n for n in out if any(fnmatch.fnmatchcase(os.path.basename(n), x) for x in only)]
     if was and not _as_it_was(was, targets, cwd):
-        out.append(UNSEEN)              # it prints the files as they were then, and nobody looked at those
+        then = _as_they_were(was, first + args, targets, cwd) if was != "?" else None
+        out += [UNSEEN] if then is None else [NOT_NOW + n for n in then]
     return out
+
+
+def _only_searches(args):
+    """These options of git grep choose what is found and how it is shown. -O names a program that git would start, also in the middle of -nOsh."""
+    k = 0
+    while k < len(args):
+        if args[k].startswith("-") and not args[k].startswith("--"):
+            m = re.fullmatch(r"-[hHinIwvEFGPaoclqz0-9]*([ABCme](.*))?", args[k], re.S)
+            if not m:
+                return False
+            k += bool(m.group(1) and not m.group(2))
+        k += 1
+    return True
+
+
+def _as_they_were(revision, args, targets, cwd):
+    """The names of the files in which git grep finds a line in this commit, or in what is staged, and None when that cannot be told. For secret_values their
+    texts go to _THEN."""
+    staged = revision == "--cached"
+    def git(*a):
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", *a], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=MOST_SECONDS, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1"))
+    try:
+        found = git("grep", "--no-textconv", "--full-name", *([revision] if staged else []), *args, *([] if staged else [revision]), "--", *targets[:500])
+        names = [n for n in found.stdout.split(b"\0") if n]
+        for name in names[:50] if _EVERY else ():
+            text = git("cat-file", "blob", (b":" if staged else b"") + name).stdout.decode("utf-8", "replace")
+            if len(text) <= MOST_TEXT and "\0" not in text:
+                _THEN.append(text)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if found.returncode > 1 or revision.startswith("-") and not staged:
+        return None
+    return [os.fsdecode(n if staged else n[len(revision) + 1:]) for n in names]
 
 
 def _as_it_was(revision, targets, cwd):
@@ -713,7 +760,7 @@ def _as_it_was(revision, targets, cwd):
 
 def _grep_finds(words, files, cwd):
     """Those of the files in which this search finds a line; all of them when that cannot be tried."""
-    found = _search(words, files, cwd) if files and UNSEEN not in files else None
+    found = _search(words, files, cwd) if files and not any(f.startswith((UNSEEN, NOT_NOW)) for f in files) else None
     return files if found is None else found
 
 
@@ -952,6 +999,10 @@ def _unnamed(segs, k, here, ledger):
                 tops = [t for one in _places(w, here)[0] for t in ([one] if not re.search(r"[*?\[]", one) else itertools.islice(glob.iglob(one), 200))]
                 found += [f for top in tops if os.path.isdir(top) for f in _below(top, ledger, True, hidden, only, _follows(words))]
             total = 2
+        if any(re.match(re.escape(IN_GIT) + "[@=]", w) for w in words):         # git grep X HEAD~1: also what is not on the disk any more
+            for place in here if isinstance(here, tuple) else (here,):
+                then = None if place == UNKNOWN else _search(words, [w for w in kept[1:] if os.path.lexists(os.path.join(place or "", w))] or ["."], place)
+                out += [UNSEEN] if then is None else [n for n in then if n.startswith(NOT_NOW) and _is_settings(n, ledger)]
         return out + _opened(words, found, total, at, cut)
     if re.fullmatch(r"python[\d.]*|node|ruby|perl|php", head):
         words = CODE_GLOB.findall(seg.whole)
@@ -1055,6 +1106,7 @@ def secret_values(command, cwd=None):
     if sure and OPENS_MORE.search(command):
         was = MOST_SECONDS
         _EVERY, MOST_SECONDS = True, 1.0
+        _THEN.clear()
         try:
             for k, here in enumerate(folders):
                 paths += _unnamed(segs, k, here, ())
@@ -1078,6 +1130,9 @@ def secret_values(command, cwd=None):
         files += 1
         if "\0" not in text:
             out |= _beside_names(ss, text)
+    for text in _THEN:
+        out |= _beside_names(ss, text)
+    _THEN.clear()
     return [(v, "file-secret") for v in sorted(out, key=lambda v: -len(v))]
 
 
