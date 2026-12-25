@@ -17,6 +17,8 @@ import pytest
 
 import lane_board_intake as intake
 import tmpdirs
+import trusted_issue
+from test_lane_filler_starts import FakeGitHub
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +31,7 @@ def _filler_log_in_a_temp_folder(monkeypatch):
     monkeypatch.setattr(intake, "LANES_STATE_DIR", log_dir / "lanes")
     monkeypatch.setattr(intake, "_disk_hold", lambda: None)              # tests/test_lane_filler_starts.py covers the two checks
     monkeypatch.setattr(intake, "_budget_hold", lambda now_ts: None)
+    monkeypatch.setattr(trusted_issue, "RUN", FakeGitHub())              # never the real gh
 
 
 def make_fake_model(intake_override=None, lanes_override=None):
@@ -363,7 +366,7 @@ def test_restart_vs_new():
     # harmonic-egg's own backlog lane stopped with work left (a finished one is not restarted: issue 639)
     folder = intake.LANES_STATE_DIR / "2026-12-17-harmonic-egg-backlog"
     folder.mkdir(parents=True)
-    (folder / "prompt.md").write_text("old prompt\n")
+    (folder / "prompt.md").write_text("old prompt\n%s\n" % intake.GITHUB_RULE_HEAD)
     lanes = model["lanes"] + [
         {"name": "harmonic-egg-backlog", "group": "failed", "state": "exit1", "folder": folder.name, "repo": "harmonic-egg"},
     ]
