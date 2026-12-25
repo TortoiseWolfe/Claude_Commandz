@@ -21,6 +21,13 @@ def verdict(cmd):
     return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}})
 
 
+@pytest.fixture(autouse=True)
+def system_path(monkeypatch):
+    """Only the system folders on PATH: a CI runner puts a fresh python3 ahead of the system one, which switches the row-edit allowance off and leaves
+    both sides of these tests judging nothing new."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+
 ENV = "." + "env"
 SETTINGS = ".claude/" + "settings.json"
 NOTE = "/tmp/x/body.md"
