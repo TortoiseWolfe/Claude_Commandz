@@ -119,16 +119,17 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["file"]["content"], "1\tnote: <redacted:known-secret>")
         self.assertEqual(new["file"]["numLines"], 1)
 
-    def test_read_gets_tier_one_only(self):
-        resp = {"type": "text", "file": {"filePath": "/x", "numLines": 2,
-                                         "content": '1\tpassword = "%s"\n2\tDB_SECRET=%s' % (PLAIN_B, PLAIN_C)}}
-        self.silent(self.run_hook(resp, tool="Read"))
-        for tool in ("Edit", "Write", "NotebookEdit"):
-            self.silent(self.run_hook(resp, tool=tool))
-        resp["file"]["content"] += "\n3\ttoken " + FAKE_JWT
-        new = self.updated(self.run_hook(resp, tool="Read"))
-        self.assertIn("3\ttoken <redacted:jwt>", new["file"]["content"])
-        self.assertIn('password = "hunter2hunter2"', new["file"]["content"])
+    def test_file_tools_mask_named_fields_too(self):
+        # Until 23 Dec 2026 these four tools got tier 1 only, so a Read of a settings file showed its values.
+        for tool in ("Read", "Edit", "Write", "NotebookEdit"):
+            resp = {"type": "text", "file": {"filePath": "/x", "numLines": 3,
+                                             "content": '1\tpassword = "%s"\n2\tDB_SECRET=%s\n3\ttoken %s'
+                                                        % (PLAIN_B, PLAIN_C, FAKE_JWT)}}
+            new = self.updated(self.run_hook(resp, tool=tool))["file"]["content"]
+            for value in (PLAIN_B, PLAIN_C, FAKE_JWT):
+                self.assertNotIn(value, new, tool)
+            self.assertIn("DB_SECRET=", new)
+            self.assertEqual(new.count("\n"), 2)
 
     # ---- ordinary output passes
     def test_ordinary_output_prints_nothing(self):
@@ -141,9 +142,14 @@ class Hook(unittest.TestCase):
             self.silent(self.run_hook(self.bash(text)))
         self.silent(self.run_hook(self.bash(""), tool="Bash"))
 
-    def test_bad_input_never_fails(self):
-        for raw in ("", "not json", "[]", json.dumps({"cwd": self.other})):
-            self.silent(self.run_hook(None, raw=raw))
+    def test_input_it_cannot_read_is_withheld(self):
+        for raw in ("", "not json"):
+            r = self.run_hook(None, raw=raw)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+
+    def test_input_without_a_result_is_left_alone(self):
+        self.silent(self.run_hook(None, raw=json.dumps({"cwd": self.other})))
 
     def test_image_and_non_string_values_survive(self):
         resp = {"stdout": "", "stderr": "", "interrupted": False, "isImage": True, "n": 5, "x": None}
@@ -168,6 +174,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(new["list"][1], 4)
 
     # ---- co-op step
+    def test_a_result_nested_too_deep_is_withheld(self):
+        line = "DB_" + "PASSWORD=" + "Zq7" * 6
+        for depth in (3000, 100000):
+            r = self.run_hook(None, tool="mcp__x__y", raw='{"tool_name": "mcp__x__y", "tool_response": ' + "[" * depth + json.dumps(line) + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("withheld", r.stdout)
+            self.assertNotIn("Zq7Zq7", r.stdout + r.stderr)
+
     def test_coop_step_runs_after_secret_step_in_coop_folder(self):
         text = "%s wrote %s with %s" % (fx.ZELDA, fx.ZELDA_EMAIL, FAKE_JWT)
         r = self.run_hook(self.bash(text), cwd=self.coop)
@@ -222,6 +236,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.alert_lines(), [])
         r = self.failure("x", tool_response={"stderr": "got " + FAKE_JWT})
         self.assertIn("additionalContext", r.stdout)
+
+    def test_a_failed_call_that_cannot_be_checked_says_so(self):
+        for depth in (1500, 3000):
+            raw = json.dumps({"hook_event_name": "PostToolUseFailure", "session_id": "sess-1", "tool_name": "Bash", "error": "x"})[:-1]
+            r = self.run_hook(None, raw=raw + ', "tool_response": ' + "[" * depth + '"y"' + "]" * depth + "}")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("could not be checked", r.stdout)
+            self.assertIn("failed-call-not-checked", self.alert_lines()[-1])
 
     def test_failed_call_without_secret_is_silent(self):
         self.silent(self.failure("Exit code 2\ncommand not found: foo"))
@@ -345,6 +367,13 @@ class EveryCoopCheckThroughThisHook(coop_tests.Hook):
     """
     hook = HOOK
     drop_env = ("COOP_", "SECRET_SCRUB", "KNOWN_", "SHELL_SCRUB", "CLAUDE_CODE_SHELL_PREFIX", "OUTPUT_SCRUBBER")
+
+    def test_bad_input_never_fails(self):
+        """Not unchanged: this hook also holds back secrets, so what it cannot read it withholds instead of letting it through."""
+        for raw in ("", "not json"):
+            r = self.run_hook(self.coop, None, raw=raw)
+            self.assertEqual(r.returncode, 0, raw)
+            self.assertIn("withheld", r.stdout, raw)
 
     def more_env(self):
         # The secret step gets empty made-up stores, so it reads nothing from the machine running the tests.

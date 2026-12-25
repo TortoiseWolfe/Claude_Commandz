@@ -57,8 +57,10 @@ fi
 # One machine switch (28 Oct 2026, fleet review finding 3): NX-01 owns the OpenClaw gateway, the Gmail sweeps, the CI runners and the hours
 # jobs, so it runs everything below. Any other machine (the tower, NCC-74656) is a keeper only: the steps above, plus its own hub digest, and
 # stops here. The name comes from ~/.config/afa/machine; a missing file counts as another machine, because doing less is the safe mistake.
-build_digest() { timeout 60 python3 "$here/hub_digest.py" "$@" --out "$state/hub-digest.md" || echo "openclaw_status_refresh: hub-digest build failed" >&2; }
-build_lane_board() { timeout 20 python3 "$here/lane_board.py" tick --full >/dev/null 2>&1 || echo "openclaw_status_refresh: lane-board build failed" >&2; }
+# Saturday 26 Dec, 2 to 5 AM: the Harmonic Egg release has GitHub to itself. The two page builds below read it, so they sit that out.
+release_hold() { python3 "$here/gh_room.py" hold >/dev/null 2>&1; [ $? -eq 75 ]; }
+build_digest() { release_hold && return 0; timeout 60 python3 "$here/hub_digest.py" "$@" --out "$state/hub-digest.md" || echo "openclaw_status_refresh: hub-digest build failed" >&2; }
+build_lane_board() { release_hold && return 0; timeout 20 python3 "$here/lane_board.py" tick --full --keep-github >/dev/null 2>&1 || echo "openclaw_status_refresh: lane-board build failed" >&2; }
 machine=$(cat "$HOME/.config/afa/machine" 2>/dev/null || echo unknown)
 if [ "$machine" != NX-01 ]; then
   # Merged fixes reach this machine unasked, the way NX-01 gets them from its own folder (tower_claude_refresh.sh runs at most hourly).
