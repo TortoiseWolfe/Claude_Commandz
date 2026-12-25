@@ -1,20 +1,7 @@
 # Rows of test-contrast.js that fail today, one per line (the row's id, as `node test-contrast.js --print-known` prints it).
 # The test fails on a failing row that is not here, and on a row here that now passes: each fix deletes its lines.
-# Issue 555 fixes the light-theme links, flags, lamp, intake change and machine chip. Issue 566 fixes the focus rings and the lit red zone.
+# Issue 566 fixes the focus rings and the lit red zone.
 dark | Dial red zone lit (UI)
-light | Link .tile .line a on panel
-light | Link .tile .act a on panel
-light | Link .tile .links a on panel
-light | Link .chip-lane a on panel
-light | Flag P0
-light | Flag P1
-light | Flag P2
-light | Flag P3
-light | Flag P4
-light | Lamp text lit
-light | Intake change down
-light | Intake change up
-light | Machine chip old
 light | Focus ring .engine:focus-visible on bg
 light | Focus ring .engine:focus-visible on panel
 light | Focus ring .count:focus-visible on bg
