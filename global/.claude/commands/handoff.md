@@ -46,18 +46,23 @@ skill: self-contained, two layers), and say his quoted
 answer back counts as his word (feedback_unanswered_questions_go_to_hatch.md). Read the open board notes to Hatch on
 the topic first. The rest stay in the file's order for the next hub.
 
-## 4. Roadmap
+## 4. Post to the board
+The persistent hand-off lives on the board (workspace#234, label `needs-jonathan`).
+- Post this session's hand-off file as a comment: `gh issue comment 234 -R TortoiseWolfe/workspace --body-file <path>`.
+- Update the issue body with the "Waiting on Jonathan" list (one line per item: the step, where, by when): `gh issue edit 234 -R TortoiseWolfe/workspace --body-file <path>`.
+
+## 5. Roadmap
 Run /session-prime's step 2 (facts, READ_AT) and step 4 with `--next-should` at least: one sentence naming the new
 hand-off file and the first thing to do. Also `--next3` or `--arc` when they changed. Exit 6 means the issue moved:
 re-read and redo, never force.
 
-## 5. Commit and push the hub
+## 6. Commit and push the hub
 Only files this session changed, from the allowlist (CLAUDE.md, ACCOUNTS.md, README.md, hub/...). Branch off main,
 commit with a message that says why (and the attribution line), run the README secrets scan on the index (gitleaks
 in Docker with `timeout`, then known_secrets_scan.py), fast-forward main, push. A non-fast-forward from a remote
 commit that touches other files: `git pull --rebase --autostash`, then push. A conflict: stop and say so.
 
-## 6. End
+## 7. End
 - `touch ~/.claude/state/hub-handed-off.<session id>` (the stop hook lets the session end once a fresh hand-off file
   and this marker both exist); then answer no more lane wakes.
   Never take the id from the newest transcript in the project folder: another session may have written one more
@@ -65,4 +70,4 @@ commit that touches other files: `git pull --rebase --autostash`, then push. A c
   lane-watch-guard block message, which says "this session's id is <id>, so run touch <path>": run that exact
   `touch`. If the guard has not blocked yet, end the turn once; its block message then names the path.
 - Last message, outcome first, two layers: what was handed off, the hand-off file path on its own line, the question
-  that went to Hatch, and: "Open a fresh terminal in ~/repos and run /prep."
+  that went to Hatch, and: "Hand-off posted to workspace#234; the next session reads it from there."

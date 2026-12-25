@@ -77,7 +77,7 @@ ROADMAP = """**Purpose:** fixture
 
 ### Next session should
 
-Start: open a fresh terminal in ~/repos and type /prep. The taproom roof lane is running; check it first.
+Start: write the hand-off on workspace#234 and end at the first natural break. The taproom roof lane is running; check it first.
 
 Second paragraph is not read.
 
@@ -345,7 +345,7 @@ class EndToEnd(Base):
         self.assertIn("CWBI 004 goes live", out)
         self.assertIn("Session +1 (hub):", out)
         self.assertIn("Read the tap1 lane report", out)
-        self.assertIn("Start: open a fresh terminal in repos and type /prep", out)
+        self.assertIn("Start: write the hand-off on workspace#234 and end at the first natural break", out)
         self.assertIn("Cancel the Wednesday stream", out)
         self.assertIn("Model: tap1-roof.skp built and saved", out)
 
