@@ -557,7 +557,7 @@ def _words(text):
     elif words and any(os.path.basename(w) == "curl" for w in words[:4]):               # -sSd @f is -sS -d @f
         words = [x for w in words for x in re.sub(r"^(-%s+)([dFTHK])" % CURL_PLAIN, "\\1\0-\\2", w).split("\0")]
     elif "commit" in words:                                                             # -aF f is -a -F f
-        words = [x for w in words for x in re.sub(r"^(-[aqsnve]+)F", "\\1\0-F", w).split("\0")]
+        words = [x for w in words for x in re.sub(r"^(-[aqsnveiopz]+)F", "\\1\0-F", w).split("\0")]
     return words
 
 
@@ -1235,7 +1235,7 @@ def _drops_the_names(words):
     if head in ("awk", "gawk", "mawk"):
         if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
             return True
-        ends = [m.group(1) or m.group(2) or "" for w in words[1:] for m in ([re.match(r"(?:-v)?RS=()(.*)", w, re.S)] if re.match(r"(?:-v)?RS=", w) else re.finditer(r"\bRS\s*=(?!=)\s*(?:\"([^\"]*)\"\s*(?=[;}\n]|$)|([^;}\n]*))", w))]
+        ends = [m.group(1) or m.group(2) or "" for w in words[1:] for m in ([re.match(r"(?:-\w*v|--assign=)?RS=()(.*)", w, re.S)] if re.match(r"(?:-\w*v|--assign=)?RS=", w) else re.finditer(r"\bRS\s*=(?!=)\s*(?:\"([^\"]*)\"\s*(?=[;}\n]|$)|([^;}\n]*))", w))]
         if not all(re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", e) for e in ends):
             return True                 # a line ends at another sign: the name on one, the value on the next
         return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
@@ -1309,7 +1309,7 @@ def _for_python(pattern, kind, pieces=False):
                 return None
             x = x.replace("\\", "\\\\")         # no escape there
         elif x[0] == "\\":
-            if not re.fullmatch(r"\\(?:[wWbBsS1-9]|[^\w\s`'])", x) and not (kind == "sed" and x in (r"\n", r"\t")):
+            if not re.fullmatch(r"\\(?:[wWbBsS1-9]|[^\w\s`'])", x) and not (kind == "sed" and x in (r"\n", r"\t", r"\r")):
                 return None
         elif (x in "*+?" or re.fullmatch(r"\{[\d,]+\}", x)) and (re.fullmatch(r"[*+?(|]|\{[\d,]+\}|", before) or pieces and before == ")") or pieces and x == "|":
             return None
@@ -1335,9 +1335,9 @@ def _sed(words, lines):
         old = _for_python(old if extended else _extended(old), "sed")
         if old is None or set(how) - set("gpI") or "p" in how and not quiet:         # s///p without -n prints a line twice
             return None
-        if any("\n" in x for x in out) or re.search(r"\\(?:[^\W\d_tn]|\n)|(?<!\\)\n", new) or m.group("d") == "|" and "\\|" in m.group("old"):          # \n, \x3d, \L and the like
+        if any("\n" in x for x in out) or re.search(r"\\(?:[^\W\d_tnr]|\n)|(?<!\\)\n", new) or m.group("d") == "|" and "\\|" in m.group("old"):          # \n, \x3d, \L and the like
             return None
-        put = lambda x, new=new: re.sub(r"\\(\d)|\\(\D)|&", lambda y: {"t": "\t", "n": "\n"}.get(y.group(2), y.group(2)) if y.group(2) else x.group(int(y.group(1) or 0)) or "", new)
+        put = lambda x, new=new: re.sub(r"\\(\d)|\\(\D)|&", lambda y: {"t": "\t", "n": "\n", "r": "\r"}.get(y.group(2), y.group(2)) if y.group(2) else x.group(int(y.group(1) or 0)) or "", new)
         try:
             by = re.compile(old, re.I if "I" in how else 0)
             done = [by.subn(put, x, count=0 if "g" in how else 1) for x in out]
@@ -1359,7 +1359,7 @@ ONLY_LINES = re.compile(r"(?:[;\s{}]|(?:%s(?:\s*,\s*%s)?\s*!?\s*)?(?:[pd](?=[;\s
 def _in_place(words):
     """sed -i, and nothing in it that writes elsewhere as well (w /dev/stdout) or runs a command."""
     return os.path.basename(words[0]) == "sed" and any(re.match(r"-[nEruszb]*i|--in-place", w) for w in words[1:]) \
-        and all(re.fullmatch(r"-[nEruszb]*(?:e|i.*)?|--(?:in-place(?:=.*)?|expression(?:=.*)?|quiet|silent|regexp-extended|separate|posix)", w, re.S) for w in words[1:] if w.startswith("-")) \
+        and all(re.fullmatch(r"-[nEruszb]*(?:e|i.*)?|--(?:in-place(?:=.*)?|expression(?:=.*)?|quiet|silent|regexp-extended|separate|posix)?", w, re.S) for w in words[1:] if w.startswith("-")) \
         and all(_only_changes(w) for w in _sed_given(words))
 
 
@@ -1386,13 +1386,14 @@ def _sed_given(words):
     return given or [w for w in words[1:] if not w.startswith("-")][:1]
 
 
-QUIET = {"ls", "wc", "cd", "rm", "mkdir", "touch", "chmod", "stat", "test", "[", "true", "sleep", "echo", "printf", "export", "exit", "set", "for"}
+QUIET = {"ls", "wc", "cd", "rm", "mkdir", "touch", "chmod", "stat", "file", "test", "[", "true", "sleep", "echo", "printf", "export", "exit", "set", "for"}
 GIT_COUNTS = r"--(?:stat|numstat|shortstat|name-only|name-status|quiet)"
 GIT_QUIET = {                           # the options with which each of these prints nothing of a file
     "add": r"-[Auf]+|--all", "rm": r"-[rfq]+|--cached", "restore": r"--staged|-q", "checkout": r"-[qbB]|--detach", "switch": r"-[qcC]|--detach",
     "branch": r"-[arDdmM]|--show-current", "fetch": r"-q|--all|--prune", "pull": r"-q|--ff-only|--rebase", "push": r"-[uq]|--set-upstream", "rev-parse": r"--[a-z-]+",
     "status": r"-[sb]+|--short|--porcelain|--branch", "commit": r"-[aqsm]+|--amend|--no-edit|--allow-empty",
-    "log": GIT_COUNTS + r"|--oneline|-n?\d+|-n", "diff": GIT_COUNTS + r"|--cached|--staged"}
+    "stash": r"-[um]|--include-untracked", "remote": r"-v",
+    "log": GIT_COUNTS + r"|--oneline|--all|-n?\d+|-n", "diff": GIT_COUNTS + r"|--cached|--staged"}
 
 
 def _git_quiet(words):
@@ -1433,6 +1434,8 @@ def _read_again(path, later):
     for seg in later:
         words = list(itertools.dropwhile(lambda w: re.match(r"\w+=", w), _words(_ungrouped(seg.text))))
         words = _unwrapped(words)
+        if re.match(r"\s*(?:\w+=\S*\s+)*(?:\S*/)?(?:%s)\s" % "|".join(sorted(WRAPS)), _ungrouped(seg.text)) and "git" in words[1:]:
+            return True                 # timeout -s KILL 9 git diff: git runs, and with which options is not clear
         kept = _without_env_file(words) if words else words
         text, words = (seg.text, words) if kept == words else (" ".join(kept), kept)
         head = os.path.basename(words[0]) if words else ""
@@ -1443,7 +1446,7 @@ def _read_again(path, later):
                 return True
         elif re.fullmatch(r"python[\d.]*", head) and (words[1:3] in (["-m", "unittest"], ["-m", "pytest"]) or len(words) > 1 and not words[1].startswith("-") and not any(name in w or fits(os.path.basename(w)) for w in words[2:])):
             continue                    # it runs the file
-        elif name in text or head in WRAPS or re.fullmatch(r"(?:ba|da|z)?sh", head) and re.match(r"-\w*c", "".join(words[1:2])) or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words):
+        elif name in text or head in WRAPS or head == "eval" or re.fullmatch(r"(?:ba|da|z|k)?sh", head) and any(re.match(r"-\w*c", w) for w in words[1:]) or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words):
             return True
     return False
 
@@ -2059,6 +2062,7 @@ def nameless(command, cwd):
                 inner = n                                  # { cat a.env | head -3; } | cut ...: the pipe in the group, then the one behind it
                 while inner < first and inner + 1 < first and segs[inner + 1].sep in ("|", "|&"):
                     inner += 1
+                edited = False
                 stages = [_words(_ungrouped(x.text)) for x in (segs[n:last + 1] if n >= first else segs[n:inner + 1] + segs[first + 1:last + 1])]
                 if time.monotonic() > end:             # reading comes before the look-through and takes time of its own
                     return os.path.basename(words[0]), "more text than can be looked through; name fewer files"
@@ -2073,7 +2077,8 @@ def nameless(command, cwd):
                 if stages[0] and _in_place(stages[0]):         # prints nothing; what is judged is the file as it leaves it, if this line prints that
                     if not _read_again(one, segs[last + 1:] + [x for t in subs for x in _parsed(t)[0]]):
                         continue
-                    stages = [[w for w in (re.sub(r"^(-[nEruszb]*?)i.*", r"\1", w, flags=re.S) for w in stages[0]) if w != "-" and not w.startswith("--in-place")]]
+                    stages = [[w for w in (re.sub(r"^(-[nEruszb]*?)i.*", r"\1", w, flags=re.S) for w in stages[0]) if w not in ("-", "--") and not w.startswith("--in-place")]]
+                    edited = True
                 for front in _file_in_front(stages[0], one, ways[n]):
                     encoded, bare, text, state = None, False, whole, LINES if n < first or _closes_a_group(segs[first].text) else WHOLE
                     for stage in stages:
@@ -2107,10 +2112,11 @@ def nameless(command, cwd):
                             return encoded, next(iter(values.values()))
                         continue
                     shown = None
+                    before = ss.scrub_text(whole, 2)[0] if edited and values else ""
                     for v, kind in values.items():
                         size = min(8, len(v))
                         shown = shown if shown is not None else text if bare else ss.scrub_text(text, 2)[0]
-                        if any(v[i:i + size] in shown for i in range(len(v) - size + 1)):
+                        if any(v[i:i + size] in shown and v[i:i + size] not in before for i in range(len(v) - size + 1)):       # before: what stood there without its name before the edit too
                             return os.path.basename(words[0]), kind
     return None
 
