@@ -15,7 +15,8 @@ binfmt table lost its WSLInterop entry (and Docker's). Without that entry no Lin
 nothing that runs from WSL could repair it, and it stayed broken until a person re-registered it. The cause is not one setting
 an update can reset, so this repairs the result: it checks, and fixes only what is missing.
 
-Checks, in this order (the first one is what every later Windows call needs):
+Checks, in this order (guard needs nothing from Windows; interop is what every later Windows call needs):
+  0. guard       wsl_bridge_guard.py (the loop that keeps big free memory blocks, 24 Dec 2026) is started when it is not running.
   1. interop     /proc/sys/fs/binfmt_misc is mounted and holds WSLInterop; registers it when missing.
   2. gateway     when the OpenClawGateway distro is ALREADY running (never started, never terminated): systemd-binfmt.service
                  stays masked and every binfmt.d file is pointed at /dev/null, so no unit can rewrite the table.
@@ -35,7 +36,7 @@ the owner's rights only and nothing is ever chown-ed.
 Exit 0 when nothing is left wrong, 1 when a problem could not be repaired.
 
 Test hooks (environment): ROOTCHECK_STATE (state folder), ROOTCHECK_BINFMT, ROOTCHECK_WSL, ROOTCHECK_SCHTASKS,
-ROOTCHECK_TASKLIST, ROOTCHECK_DOCKER, ROOTCHECK_DOCKER_WIN. No machine or user name is written here.
+ROOTCHECK_TASKLIST, ROOTCHECK_DOCKER, ROOTCHECK_DOCKER_WIN, ROOTCHECK_GUARD_DIR, ROOTCHECK_GUARD_LOCK. No machine or user name is written here.
 """
 import argparse
 import datetime
@@ -63,6 +64,8 @@ GATEWAY_CONTAINER = "openclaw-openclaw-gateway-1"
 DOCKER_RESTART_GAP_S = 3600
 DOCKER_FAILS_NEEDED = 2
 BACKUP_TIMEOUT_S = 1500
+GUARD = "wsl_bridge_guard.py"  # beside this file
+GUARD_LOCK = "/run/afa-bridge-guard.lock"  # wsl_bridge_guard.py holds it while it runs
 
 # Runs inside the gateway distro as root. Idempotent: prints "CHANGED ..." for each thing it repaired and "PROBLEM ..." for
 # anything it could not. ROOT_PREFIX and SYSTEMCTL exist for the tests only.
@@ -108,12 +111,16 @@ def decode(data):
 class Ctx:
     def __init__(self, state, binfmt="/proc/sys/fs/binfmt_misc", wsl="wsl.exe", schtasks="schtasks.exe", tasklist="tasklist.exe",
                  docker="docker", docker_win="docker.exe", run=None, write_register=None, now=time.time, proc="",
-                 gateway_env=None):
+                 gateway_env=None, guard_dir="", guard_lock=GUARD_LOCK, spawn=None, sleep=time.sleep, guard_owner=0):
         self.state, self.binfmt, self.wsl, self.schtasks = state, binfmt, wsl, schtasks
         self.tasklist, self.docker, self.docker_win = tasklist, docker, docker_win
         self._run = run or self._real_run
         self.write_register = write_register or self._real_write_register
         self.now = now
+        self.guard_dir, self.guard_lock = guard_dir, guard_lock  # no guard_dir: the guard step does nothing
+        self.guard_owner = guard_owner  # who must own the guard's file and folder (root; the tests own theirs)
+        self.spawn = spawn or self._real_spawn
+        self.sleep = sleep
         self.proc = proc  # prefix for /proc/sys paths (tests)
         self.gateway_env = gateway_env or {}
         self.mask_proven = False  # set by check_gateway when it saw the distro running with the mask in place
@@ -133,9 +140,38 @@ class Ctx:
             return 127, ""
 
     @staticmethod
+    def _real_spawn(argv):
+        # its own session and no open pipes, so it lives on after this run and the wsl.exe that started it have ended
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/", start_new_session=True)
+
+    @staticmethod
     def _real_write_register(path, entry):
         with open(path, "w") as f:
             f.write(entry)
+
+
+def guard_running(lock):
+    """True when some process holds the guard's lock."""
+    try:
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    return False  # we got it, so nobody had it; closing the file gave it back
+
+
+def check_guard(ctx):
+    script = os.path.join(ctx.guard_dir, GUARD) if ctx.guard_dir else ""
+    if not script or not os.path.exists(script) or guard_running(ctx.guard_lock):
+        return [], []
+    if not w.root_only(script, ctx.guard_owner):  # a root loop from a folder a person can write would run whatever is written there
+        return [], ["the memory guard was not started: %s is not root-only (windows/install-wsl-root-check.sh installs a root-only copy)" % script]
+    ctx.spawn([sys.executable, "-I", script])
+    for _ in range(50):
+        if guard_running(ctx.guard_lock):
+            return ["the memory guard was not running: started it"], []
+        ctx.sleep(0.1)
+    return [], ["the memory guard was started but is not running (see /var/log/afa-bridge-guard.log)"]
 
 
 def check_interop(ctx):
@@ -373,7 +409,7 @@ def _record(ctx, changes, problems):
 
 def run_all(ctx):
     changes, problems = [], []
-    for name, fn in (("interop", check_interop), ("gateway", check_gateway), ("sysctl", check_sysctl), ("tasks", check_tasks), ("docker", check_docker)):
+    for name, fn in (("guard", check_guard), ("interop", check_interop), ("gateway", check_gateway), ("sysctl", check_sysctl), ("tasks", check_tasks), ("docker", check_docker)):
         if name in ("gateway", "tasks", "docker") and any("WSLInterop" in p or "binfmt_misc" in p for p in problems):
             problems.append("%s check skipped: Windows programs cannot start while interop is broken" % name)
             continue
@@ -416,7 +452,9 @@ def main(argv=None):
               schtasks=os.environ.get("ROOTCHECK_SCHTASKS", "schtasks.exe"),
               tasklist=os.environ.get("ROOTCHECK_TASKLIST", "tasklist.exe"),
               docker=os.environ.get("ROOTCHECK_DOCKER", "docker"),
-              docker_win=os.environ.get("ROOTCHECK_DOCKER_WIN", "docker.exe"))
+              docker_win=os.environ.get("ROOTCHECK_DOCKER_WIN", "docker.exe"),
+              guard_dir=os.environ.get("ROOTCHECK_GUARD_DIR", HERE if os.geteuid() == 0 else ""),
+              guard_lock=os.environ.get("ROOTCHECK_GUARD_LOCK", GUARD_LOCK))
     changes, problems = run_all(ctx)
     record(ctx, changes, problems)
     for c in changes:

@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import unicodedata
 
 
@@ -26,17 +27,37 @@ def expanded_env_path(name, default):
     return Path(os.path.expanduser(os.environ.get(name, default)))
 
 
+_scrubber = None
+
+
+def load_scrubber():
+    """secret_scrubber.py from this folder, loaded once per run.
+
+    Each loaded copy builds its own list of known secret values by reading every env file (about 0.15 s on 24 Dec 2026). A new
+    copy per string did that 3,460 times a run, so the watcher hit its 200 s limit on every run from 21 Dec 2026."""
+    global _scrubber
+    if _scrubber is None:
+        path = Path(__file__).with_name("secret_scrubber.py")
+        spec = importlib.util.spec_from_file_location("secret_scrubber_for_channel_watch", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _scrubber = module
+    return _scrubber
+
+
+def forget_scrubber():
+    """The next string is masked with a fresh list, so a secret saved while the pull ran is on it."""
+    global _scrubber
+    _scrubber = None
+
+
 def scrub_secrets(text):
     """Chat text quoted into an inbox line is masked by secret_scrubber.py (tier 2) before it is cut to length.
 
     14 Dec 2026, workspace issue 152: a co-op Resend key posted in Talk was quoted into a "Client talk:" line and reached the hub's
     context. If the scrubber cannot be loaded or run, the text is withheld, never passed on raw."""
     try:
-        path = Path(__file__).with_name("secret_scrubber.py")
-        spec = importlib.util.spec_from_file_location("secret_scrubber_for_channel_watch", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module.scrub_text(str(text), tier=2)[0]
+        return load_scrubber().scrub_text(str(text), tier=2)[0]
     except Exception:
         return "[withheld: the secret scrubber could not run]"
 
@@ -137,6 +158,25 @@ def safe_exception_message(error):
         message,
     )
     return message
+
+
+def puller_failures(raw_dir, started):
+    """' (deck: URLError, timed out)' from the puller's own stamp for this pull, or ''. The puller's output is thrown away, and
+    its error text can carry a URL, so only the source name, the error type and "timed out" are repeated."""
+    try:
+        stamp = raw_dir / ".channels-pulled-at"
+        if stamp.stat().st_mtime < started - 1:
+            return ""
+        failed = json.loads(stamp.read_text(encoding="utf-8"))["failed"]
+        parts = []
+        for name, reason in failed.items():
+            kind = str(reason).split(":", 1)[0]
+            if not (re.fullmatch(r"[a-z]+", name) and re.fullmatch(r"[A-Za-z]+", kind)):
+                continue
+            parts.append(f"{name}: {kind}" + (", timed out" if "timed out" in str(reason) else ""))
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    return f" ({'; '.join(parts)})" if parts else ""
 
 
 def load_puller_module(puller):
@@ -372,14 +412,16 @@ def main():
         pull_kinds = {"talk", "deck"}
 
     only = ",".join(kind for kind in ("talk", "deck") if kind in pull_kinds)
+    started = time.time()
     try:
         subprocess.run(["python3", str(puller), "--since-days", "3", "--only", only],
                        timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         print("channel watch: puller timed out after 180 seconds; diffing cache", file=sys.stderr)
     except (OSError, subprocess.CalledProcessError):
-        print("channel watch: puller failed; diffing cache", file=sys.stderr)
+        print(f"channel watch: puller failed{puller_failures(raw_dir, started)}; diffing cache", file=sys.stderr)
 
+    forget_scrubber()
     messages = load_cache(raw_dir)
     seed_only = not watched_exists and not (args.dry_run and since is not None)
 
