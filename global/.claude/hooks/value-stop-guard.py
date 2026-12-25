@@ -556,6 +556,8 @@ def _words(text):
         words = [x for w in words for x in _script_apart(w, any(os.path.basename(p) in ("sed", "gsed") for p in words[:4]))]
     elif words and any(os.path.basename(w) == "curl" for w in words[:4]):               # -sSd @f is -sS -d @f
         words = [x for w in words for x in re.sub(r"^(-%s+)([dFTHK])" % CURL_PLAIN, "\\1\0-\\2", w).split("\0")]
+    elif "commit" in words:                                                             # -aF f is -a -F f
+        words = [x for w in words for x in re.sub(r"^(-[aqsnve]+)F", "\\1\0-F", w).split("\0")]
     return words
 
 
@@ -1233,7 +1235,7 @@ def _drops_the_names(words):
     if head in ("awk", "gawk", "mawk"):
         if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
             return True
-        ends = [m.group(1) or m.group(2) or "" for w in words[1:] for m in ([re.match(r"(?:-v)?RS=()(.*)", w, re.S)] if re.match(r"(?:-v)?RS=", w) else re.finditer(r"\bRS\s*=\s*(?:\"([^\"]*)\"|(\S*))", w))]
+        ends = [m.group(1) or m.group(2) or "" for w in words[1:] for m in ([re.match(r"(?:-v)?RS=()(.*)", w, re.S)] if re.match(r"(?:-v)?RS=", w) else re.finditer(r"\bRS\s*=(?!=)\s*(?:\"([^\"]*)\"\s*(?=[;}\n]|$)|([^;}\n]*))", w))]
         if not all(re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", e) for e in ends):
             return True                 # a line ends at another sign: the name on one, the value on the next
         return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
@@ -1389,8 +1391,8 @@ GIT_COUNTS = r"--(?:stat|numstat|shortstat|name-only|name-status|quiet)"
 GIT_QUIET = {                           # the options with which each of these prints nothing of a file
     "add": r"-[Auf]+|--all", "rm": r"-[rfq]+|--cached", "restore": r"--staged|-q", "checkout": r"-[qbB]|--detach", "switch": r"-[qcC]|--detach",
     "branch": r"-[arDdmM]|--show-current", "fetch": r"-q|--all|--prune", "pull": r"-q|--ff-only|--rebase", "push": r"-[uq]|--set-upstream", "rev-parse": r"--[a-z-]+",
-    "status": r"-[sb]+|--short|--porcelain|--branch", "commit": r"-[aqsmF]+|--amend|--no-edit|--allow-empty",
-    "log": GIT_COUNTS + r"|--oneline|-n?\d+|-n", "diff": GIT_COUNTS + r"|--cached|--staged", "show": GIT_COUNTS + r"|--oneline"}
+    "status": r"-[sb]+|--short|--porcelain|--branch", "commit": r"-[aqsm]+|--amend|--no-edit|--allow-empty",
+    "log": GIT_COUNTS + r"|--oneline|-n?\d+|-n", "diff": GIT_COUNTS + r"|--cached|--staged"}
 
 
 def _git_quiet(words):
@@ -1399,8 +1401,10 @@ def _git_quiet(words):
     while words[k:k + 1] in (["-C"], ["--no-pager"]):
         k += 2 if words[k] == "-C" else 1
     sub, rest = "".join(words[k:k + 1]), words[k + 1:]
+    if sub == "commit" and any(a == "-F" and b == "-" for a, b in zip(rest, rest[1:])):
+        rest.remove("-F")               # its message comes from the pipe, not from a file
     options = [w for w in rest if w.startswith("-") and w != "--"]
-    return sub in GIT_QUIET and all(re.fullmatch(GIT_QUIET[sub], w) for w in options) and (sub not in ("diff", "show") or any(re.fullmatch(GIT_COUNTS, w) for w in options))
+    return sub in GIT_QUIET and all(re.fullmatch(GIT_QUIET[sub], w) for w in options) and (sub != "diff" or any(re.fullmatch(GIT_COUNTS, w) for w in options))
 
 
 def _without_env_file(words):
@@ -1428,8 +1432,9 @@ def _read_again(path, later):
     fits = lambda w: w == name or re.search(r"[$`\x01]|\{[^{}]*(?:,|\.\.)", w) or re.search(r"[*?\[]", w) and fnmatch.fnmatch(name, w)
     for seg in later:
         words = list(itertools.dropwhile(lambda w: re.match(r"\w+=", w), _words(_ungrouped(seg.text))))
-        kept = _without_env_file(_unwrapped(words)) if words else words
-        text, words = (seg.text, words) if kept == _unwrapped(words) else (" ".join(kept), kept)
+        words = _unwrapped(words)
+        kept = _without_env_file(words) if words else words
+        text, words = (seg.text, words) if kept == words else (" ".join(kept), kept)
         head = os.path.basename(words[0]) if words else ""
         if not words or head in QUIET and not re.search(r"<", text) or _in_place(words):
             continue
@@ -1438,7 +1443,7 @@ def _read_again(path, later):
                 return True
         elif re.fullmatch(r"python[\d.]*", head) and (words[1:3] in (["-m", "unittest"], ["-m", "pytest"]) or len(words) > 1 and not words[1].startswith("-") and not any(name in w or fits(os.path.basename(w)) for w in words[2:])):
             continue                    # it runs the file
-        elif name in text or head in ("xargs", "parallel") or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words):
+        elif name in text or head in WRAPS or re.fullmatch(r"(?:ba|da|z)?sh", head) and re.match(r"-\w*c", "".join(words[1:2])) or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words):
             return True
     return False
 
