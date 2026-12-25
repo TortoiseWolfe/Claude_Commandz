@@ -6,8 +6,13 @@
                                         read or touched; with no install record, the checkout's own folder)
     lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only. When the
                                         page at the installed commit differs from the one the image was built from, it rebuilds the image and
-                                        replaces the container first, so a merged page change reaches the address
-    lane_board_task.py refresh          run lane_board.py tick --full --keep-github, then copy model.json into ~/.claude/state/lane-board/web/
+                                        replaces the container first, so a merged page change reaches the address. When the engine does not
+                                        answer and has not answered since Linux started, it asks Windows to open Docker Desktop (not elevated,
+                                        through explorer.exe), at most 3 times, and never while the disk squeeze is at work or Docker Desktop is
+                                        already open. Once the engine has answered, a later closure is left alone until Linux starts again.
+                                        A running page server (lane-board, hub-pages) that sees an empty folder while Linux's has files is
+                                        restarted, which mounts the folder again
+    lane_board_task.py refresh         run lane_board.py tick --full --keep-github, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
     lane_board_task.py install          register \\AFA\\LaneBoard (idempotent, schtasks /F); xml prints the task, registers nothing
     lane_board_task.py url              print the address
@@ -18,8 +23,10 @@ The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json 
 folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
 """
 import contextlib
+import datetime
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -41,6 +48,13 @@ VBS_NAME = "lane_board.vbs"
 VBS_DEFAULT = "%LOCALAPPDATA%\\afa\\" + VBS_NAME
 TICK_TIMEOUT = 120
 DOCKER_TIMEOUT = 120
+PROBE_TIMEOUT = 30            # "docker version": a wedged engine hangs, so do not wait the full two minutes on it
+DOCKER_APP = "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"
+START_TRIES = 3               # per Linux start, only while the engine has never answered
+SQUEEZE_HOURS = 3             # a "still working" note older than this is left from a run that died
+# the disk squeeze's notes in C:\AFA\state, and the words that mean "Docker is stopped on purpose"
+SQUEEZE_NOTES = {"squeeze.json": ("running",), "compact-now.json": ("started",),
+                 "compaction.json": ("started", "trimming", "compacting", "restarting")}
 
 
 def home():
@@ -160,14 +174,132 @@ def image_is_stale():
         return got.stdout.strip() != folder_hash(folder)
 
 
+def windows_tool(name, default):
+    """A Windows program, or its stand-in from the environment. With a made-up home and no stand-in: none, so a test never opens the real one."""
+    return os.environ.get(name) or (None if os.environ.get("LANE_BOARD_HOME") else default)
+
+
+def boot_note_path():
+    return home() / ".claude" / "state" / "lane-board" / "docker-start.json"
+
+
+def boot_note():
+    """What is known since Linux last started: has the engine answered, and how often Docker Desktop was asked for."""
+    try:
+        boot = Path(os.environ.get("LANE_BOARD_BOOT_ID") or "/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot = ""
+    try:
+        note = json.loads(boot_note_path().read_text())
+        if note["boot"] == boot:
+            return {"boot": boot, "answered": bool(note["answered"]), "tries": int(note["tries"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"boot": boot, "answered": False, "tries": 0}
+
+
+def save_boot_note(note):
+    path = boot_note_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(note) + "\n")
+
+
+def squeeze_at_work():
+    """The name of the disk squeeze's note that says it is working now, or None."""
+    folder = Path(os.environ.get("LANE_BOARD_AFA_STATE") or "/mnt/c/AFA/state")
+    for name, busy in SQUEEZE_NOTES.items():
+        try:
+            note = json.loads((folder / name).read_text(encoding="utf-8-sig"))
+            age = datetime.datetime.now() - datetime.datetime.fromisoformat(note["updated"])
+            if note["status"] in busy and age < datetime.timedelta(hours=SQUEEZE_HOURS):
+                return name
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def windows_processes():
+    """The names of the running Windows programs in lower case, or None when the list cannot be read."""
+    tool = windows_tool("LANE_BOARD_TASKLIST", "/mnt/c/Windows/System32/tasklist.exe")
+    if not tool:
+        return None
+    r = subprocess.run(["timeout", "30", tool, "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace")
+    names = {line[1:].split('"', 1)[0].lower() for line in r.stdout.splitlines() if line.startswith('"')}
+    return names if r.returncode == 0 and names else None
+
+
+def open_docker_desktop():
+    """The engine does not answer. Ask Windows to open Docker Desktop, only when that cannot undo something on purpose. Returns what was done."""
+    note = boot_note()
+    if note["answered"]:
+        return "it has answered since Linux started, so it was closed or broke after that; left as it is"
+    busy = squeeze_at_work()
+    if busy:
+        return "the disk squeeze is at work (%s); nothing started" % busy
+    names = windows_processes()
+    if names is None:
+        return "the Windows program list could not be read; nothing started"
+    if "diskpart.exe" in names:
+        return "diskpart is working on a disk; nothing started"
+    if "docker desktop.exe" in names:
+        return ("Docker Desktop is open but its engine does not answer; nothing started. If this lasts past a few minutes, "
+                "Windows needs a restart (25 Dec 2026: WSL could not start Docker)")
+    if note["tries"] >= START_TRIES:
+        return "asked %d times since Linux started and it has not answered; a person has to look" % START_TRIES
+    explorer = windows_tool("LANE_BOARD_EXPLORER", "/mnt/c/Windows/explorer.exe")
+    if not explorer:
+        return "no explorer.exe to open it with; nothing started"
+    note["tries"] += 1
+    save_boot_note(note)                # before the launch: a launch that hangs still counts
+    # explorer.exe starts it as the signed-in user, not elevated; its exit code is 1 even when it worked, so it is not read
+    subprocess.run(["timeout", "30", explorer, DOCKER_APP], capture_output=True)
+    return "asked Windows to open Docker Desktop (try %d of %d)" % (note["tries"], START_TRIES)
+
+
+def engine_answers():
+    """True when the engine answers; remembers that it has, since Linux started."""
+    if docker("version", "--format", "{{.Server.Version}}", timeout=PROBE_TIMEOUT).returncode != 0:
+        return False
+    note = boot_note()
+    if not note["answered"]:
+        save_boot_note({**note, "answered": True})
+    return True
+
+
 def up():
+    if not engine_answers():
+        print("lane_board_task: the Docker engine does not answer: %s" % open_docker_desktop(), file=sys.stderr)
+        return 3
     if image_is_stale():
         print("lane_board_task: the page at the installed commit changed since the image was built; rebuilding it")
         rebuilt = build()
         if rebuilt != 0:
             return rebuilt
         return 0                        # build replaced the container and started it
-    return _start()
+    started = _start()
+    remount_empty_folders()
+    return started
+
+
+def page_servers():
+    """The page servers on this machine: the container, the folder it serves inside, and the Linux folder that should be there."""
+    return ((CONTAINER, "/srv/data", web_dir()), ("hub-pages", "/usr/share/nginx/html", home() / ".claude" / "state" / "pages"))
+
+
+def remount_empty_folders():
+    """25 Dec 2026: after the disk squeeze Docker Desktop started these containers 11 seconds after Linux came back, before Linux's folders
+    were ready, so each served an empty folder (the board: data/model.json 404) until it was restarted. Restart one that sees nothing while
+    its Linux folder has files. A container that is stopped or not there is left alone."""
+    for name, inside, source in page_servers():
+        try:
+            if not any(source.iterdir()):
+                continue
+        except OSError:
+            continue
+        seen = docker("exec", name, "ls", "-A", inside, timeout=PROBE_TIMEOUT)
+        if seen.returncode == 0 and not seen.stdout.strip():
+            r = docker("restart", name)
+            print("lane_board_task: %s saw an empty folder; restarted it (exit %d)" % (name, r.returncode))
 
 
 def _start():

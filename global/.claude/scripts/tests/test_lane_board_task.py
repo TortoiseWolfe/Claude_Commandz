@@ -1,6 +1,10 @@
 """Tests for lane_board_task.py: made-up home, fake docker, fake lane_board.py tick. No real container or Windows task is touched."""
 import contextlib
 import io
+import contextlib
+import datetime
+import io
+import json
 import os
 import stat
 import sys
@@ -22,9 +26,120 @@ case "$1" in
   image) [ -f "$FAKE_IMAGE" ] || exit 1; [ -f "$FAKE_LABEL" ] && cat "$FAKE_LABEL"; exit 0 ;;
   build) for last; do :; done; : > "$FAKE_IMAGE"; echo "built-from-listing: $(ls "$last" | tr '\\n' ' ')" >> "$FAKE_LOG"; exit 0 ;;
   rm) rm -f "$FAKE_STATE"; exit 0 ;;
+  exec) [ -f "$FAKE_STOPPED-$2" ] && exit 1; [ -f "$FAKE_EMPTY-$2" ] || echo model.json; exit 0 ;;
   *) exit 0 ;;
 esac
 """
+
+
+FAKE_DOWN_DOCKER = """#!/bin/sh
+# fake docker with no engine behind it, as on 25 Dec 2026: every call fails until $FAKE_ENGINE exists
+echo "$@" >> "$FAKE_LOG"
+[ -f "$FAKE_ENGINE" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+case "$1" in
+  inspect) echo true ;;
+  image) exit 0 ;;
+esac
+"""
+
+
+class DockerDownTest(unittest.TestCase):
+    """Linux has restarted and Docker Desktop was left closed, or is not up yet."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.log = self.home / "calls.log"
+        self.launched = self.home / "launched"
+        self.programs = self.home / "programs"
+        self.engine = self.home / "engine"
+        self.boot = self.home / "boot_id"
+        self.afa = self.home / "afa"
+        self.afa.mkdir()
+        self.boot.write_text("first-boot\n")
+        self.programs.write_text('"explorer.exe","1","Console","1","1 K"\n')
+        fakes = {"docker": FAKE_DOWN_DOCKER,
+                 "explorer": '#!/bin/sh\necho "$1" >> "$FAKE_LAUNCHED"\nexit 1\n',       # the real one exits 1 when it worked
+                 "tasklist": '#!/bin/sh\ncat "$FAKE_PROGRAMS"\n'}
+        for name, text in fakes.items():
+            path = self.home / name
+            path.write_text(text)
+            path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        self.saved = dict(os.environ)
+        os.environ.update(LANE_BOARD_HOME=str(self.home), LANE_BOARD_DOCKER=str(self.home / "docker"),
+                          LANE_BOARD_EXPLORER=str(self.home / "explorer"), LANE_BOARD_TASKLIST=str(self.home / "tasklist"),
+                          LANE_BOARD_BOOT_ID=str(self.boot), LANE_BOARD_AFA_STATE=str(self.afa), FAKE_LOG=str(self.log),
+                          FAKE_LAUNCHED=str(self.launched), FAKE_PROGRAMS=str(self.programs), FAKE_ENGINE=str(self.engine))
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def launches(self):
+        return self.launched.read_text().splitlines() if self.launched.exists() else []
+
+    def up(self):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            code = t.up()
+        return code, said.getvalue()
+
+    def squeeze_note(self, name, status, age_hours=0):
+        when = datetime.datetime.now() - datetime.timedelta(hours=age_hours)
+        (self.afa / name).write_text(json.dumps({"status": status, "updated": when.strftime("%Y-%m-%dT%H:%M:%S")}))
+
+    def test_docker_desktop_left_closed_is_opened_and_the_board_comes_back_when_the_engine_answers(self):
+        code, said = self.up()
+        self.assertEqual(self.launches(), ["C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not answer", said)
+        self.assertNotIn("image lane-board:latest is missing", said, "a stopped engine is not a missing image")
+        self.engine.write_text("")
+        self.assertEqual(self.up()[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_it_is_left_alone_once_the_engine_has_answered_until_linux_starts_again(self):
+        self.engine.write_text("")
+        self.assertEqual(self.up()[0], 0)
+        self.engine.unlink()                       # closed on purpose, or C: filled up
+        self.assertIn("left as it is", self.up()[1])
+        self.assertEqual(self.launches(), [])
+        self.boot.write_text("second-boot\n")
+        self.up()
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_an_open_docker_desktop_that_does_not_answer_is_not_opened_again(self):
+        self.programs.write_text('"Docker Desktop.exe","2","Console","1","1 K"\n')
+        self.assertIn("Windows needs a restart", self.up()[1])
+        self.assertEqual(self.launches(), [])
+
+    def test_nothing_is_started_while_the_disk_squeeze_works(self):
+        for name, status in (("squeeze.json", "running"), ("compact-now.json", "started"), ("compaction.json", "compacting")):
+            with self.subTest(name):
+                self.squeeze_note(name, status)
+                self.assertIn(name, self.up()[1])
+                self.assertEqual(self.launches(), [])
+                (self.afa / name).unlink()
+        self.programs.write_text('"diskpart.exe","3","Console","1","1 K"\n')
+        self.up()
+        self.assertEqual(self.launches(), [])
+
+    def test_a_finished_or_abandoned_squeeze_note_does_not_hold_it(self):
+        self.squeeze_note("squeeze.json", "done")
+        self.squeeze_note("compaction.json", "compacting", age_hours=t.SQUEEZE_HOURS + 1)
+        self.up()
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_it_stops_asking_after_three_tries(self):
+        said = [self.up()[1] for _ in range(5)]
+        self.assertEqual(len(self.launches()), 3)
+        self.assertIn("a person has to look", said[-1])
+
+    def test_an_unreadable_program_list_starts_nothing(self):
+        self.programs.write_text("")
+        self.up()
+        self.assertEqual(self.launches(), [])
 
 
 class TaskTest(unittest.TestCase):
@@ -275,6 +390,58 @@ class TaskTest(unittest.TestCase):
         js = (SCRIPTS.parent.parent.parent / "lane-board" / "site" / "board.js").read_text()
         self.assertNotIn("innerHTML", js)
         self.assertNotIn("insertAdjacentHTML", js)
+
+
+class EmptyMountTest(unittest.TestCase):
+    """25 Dec 2026: containers started seconds after Linux saw empty folders, and the board answered data/model.json with 404."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        docker = self.home / "docker"
+        docker.write_text(FAKE_DOCKER)
+        docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
+        self.log = self.home / "calls.log"
+        (self.home / "state").write_text("true\n")
+        self.saved = dict(os.environ)
+        os.environ.update(LANE_BOARD_HOME=str(self.home), LANE_BOARD_DOCKER=str(docker), FAKE_LOG=str(self.log),
+                          FAKE_STATE=str(self.home / "state"), FAKE_IMAGE=str(self.home / "image"), FAKE_LABEL=str(self.home / "label"),
+                          FAKE_EMPTY=str(self.home / "empty"), FAKE_STOPPED=str(self.home / "stopped"))
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def restarts(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(t.up(), 0)
+        return [line.split()[1] for line in self.log.read_text().splitlines() if line.startswith("restart ")]
+
+    def linux_files(self):
+        for _name, _inside, source in t.page_servers():
+            source.mkdir(parents=True, exist_ok=True)
+            (source / "model.json").write_text("{}")
+
+    def test_a_page_server_that_sees_an_empty_folder_is_restarted(self):
+        self.linux_files()
+        (self.home / "empty-lane-board").write_text("")
+        (self.home / "empty-hub-pages").write_text("")
+        self.assertEqual(self.restarts(), ["lane-board", "hub-pages"])
+
+    def test_a_healthy_page_server_is_left_alone(self):
+        self.linux_files()
+        self.assertEqual(self.restarts(), [])
+
+    def test_an_empty_linux_folder_is_not_a_broken_mount(self):
+        (self.home / "empty-lane-board").write_text("")
+        self.assertEqual(self.restarts(), [])
+
+    def test_a_stopped_page_server_stays_stopped(self):
+        self.linux_files()
+        (self.home / "stopped-hub-pages").write_text("")
+        (self.home / "empty-hub-pages").write_text("")
+        self.assertEqual(self.restarts(), [])
 
 
 class FillerGate(unittest.TestCase):
