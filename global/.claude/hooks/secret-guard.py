@@ -8172,6 +8172,70 @@ def _names_pattern_grep(seg):
     return True
 
 
+# NAME_GREP_FLAGS plus -l (print only the names of files that match; in rg too). Not -L: rg reads it as "follow links".
+_PATTERN_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqcl]+$|^-[EFGivwxonhHsqcl]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match"
+                                 r"|only-matching|quiet|no-filename|with-filename|files-with-matches)$")
+
+
+def _grep_pattern_names_only(seg):
+    """Hub refusal of 22 Dec 2026 (guard-328, item 4): `grep -n -A20 'PATH/.claude/settings.json' notes.md`, `ls docs | xargs grep -l '.claude/settings.json'` and
+    `gh pr diff N | grep -v '.claude/settings.json'` search for a name; they read no settings file. True for a plain grep, egrep or fgrep (never rg, which recurses; behind `xargs`, `xargs -r` or
+    `xargs -0` only with -l) whose flags are all from NAME_GREP_FLAGS, with one pattern word and any number of plain file words, when NO file word names a credential file: the credential
+    name may stand only inside the pattern. It is the pattern-only rule of _names_pattern_grep with file words allowed. No -r, -f, -e or --include (none is in the flag list), no
+    glob, ~, = or substitution anywhere outside single quotes, no redirect and no pipe-in of a name: a name that arrives on standard input is looked at in the segment that
+    makes it."""
+    q = None
+    for c in seg:  # the quote walk of _names_pattern_grep: nothing is active inside single quotes, a sign anywhere else refuses
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c in "$`<>(){}\\":
+            return False
+        elif q is None and c in "*?[~=":
+            return False
+    if q:
+        return False
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    behind_xargs = words[:1] == ["xargs"]
+    if behind_xargs:
+        words = words[1:]
+        if words[:1] in (["-r"], ["-0"]):
+            words = words[1:]
+    # grep only, never rg: rg searches a folder word recursively by default, so `rg -n NAME ~/.claude` would open every file under it (automated review of 8d9f2496).
+    if len(words) < 2 or words[0] not in ("grep", "egrep", "fgrep"):
+        return False
+    # Behind xargs the file names arrive on standard input, from a segment this one cannot see (`echo ~/.claude/settings.json | xargs grep ...`), so the grep may only print
+    # names (-l): then it can print nothing the producer did not already print (automated review of 8d9f2496).
+    if behind_xargs and not any(re.fullmatch(r"-[A-Za-z]*l[A-Za-z]*|--files-with-matches", w) for w in words[1:] if w.startswith("-")):
+        return False
+    pattern, files, k = None, [], 1
+    while k < len(words):
+        w = words[k]
+        if NAME_GREP_CONTEXT.match(w):
+            if k + 1 >= len(words) or not re.fullmatch(r"\d{1,4}", words[k + 1]):
+                return False
+            k += 1
+        elif w.startswith("-"):
+            if not _PATTERN_GREP_FLAGS.match(w):
+                return False
+        elif pattern is None:
+            pattern = w
+        else:
+            files.append(w)
+        k += 1
+    # The pattern is literal text: letters, digits, `_ . / ~ - : , @ =` and a space. A regex sign (`|` for an empty alternative, `*`, `?`, `{0,}`, `^`, `$`, a bracket, a backslash)
+    # could widen it to match every line, and a grep or rg handed a folder would then print the settings file inside it: `rg -n '<name>|' ~/.claude`.
+    if not pattern or not re.fullmatch(r"[\w./~ :,@=-]+", pattern):
+        return False
+    return not any(sensitive_in(w, allow_throwaway=False) for w in files)
+
+
 # Issue 53: the flags a git grep may carry and still only search tracked text. None reads a pattern or a path from a file (-f, -e), opens an extra file (--no-index,
 # --untracked, -O, --open-files-in-pager) or runs a program; -A, -B and -C take a count as the next word, matched by NAME_GREP_CONTEXT.
 GIT_GREP_FLAGS = re.compile(r"^-[EFGivwxnhHqcIlLaP]+$|^-[EFGivwxnhHqcIlLaP]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|invert-match|line-number"
@@ -8922,6 +8986,10 @@ def _prints_sensitive(cmd):
         # issue 53: a git grep that searches for a module's name (api-key-rotation) prints lines of tracked files and reads no key file. Skipped only when
         # nothing in the command can have made `git` another program (a function, alias, search-path change or a planted file: the same test the notes use)
         if _git_grep_pattern_only(seg) and _names_cannot_change(cmd) and not _path_shadows_tool({"git"}):
+            continue
+        # guard-328 item 4: a plain grep whose pattern is the only place a credential file is named searches for a name. Same condition as the git grep above: nothing in the
+        # command can have made grep, rg or xargs another program. The segment that feeds it (ls, gh pr diff, cat FILE) is looked at in its own turn of this loop.
+        if _grep_pattern_names_only(seg) and _names_cannot_change(cmd) and not _path_shadows_tool({"grep", "rg", "xargs"}):
             continue
         scan = seg if SHELL_C.search(seg) else blank_quotes(seg)
         if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):
