@@ -158,18 +158,22 @@ mkdir -m 700 "$listfile.ssh" && : >"$listfile.ssh/real" && {
   cat <<'WRAP'
 # Put over ssh by lane_hide_secrets.sh, inside this lane only. ssh itself says which host the arguments and the config lead to.
 [ "$*" != -V ] || exec "$real" -V
-host="$("$real" -G "$@" 2>/dev/null | awk '$1 == "hostname" {print tolower($2); exit}')"
-via="$("$real" -G "$@" 2>/dev/null | awk '$1 ~ /^proxy(command|jump)$/ && $2 != "none" {print; exit}')"
+# In here root's files are nobody's, and then ssh reads none of /etc/ssh ("Bad owner or permissions") and goes nowhere, not to GitHub either. So where it
+# cannot work out the arguments it gets the user's own config by name, as the Codex start does. A -F of the caller comes later and holds.
+base=()
+"$real" -G "$@" >/dev/null 2>&1 || { base=(-F "$HOME/.ssh/config"); [ -f "$HOME/.ssh/config" ] || base=(-F /dev/null); }
+host="$("$real" "${base[@]}" -G "$@" 2>/dev/null | awk '$1 == "hostname" {print tolower($2); exit}')"
+via="$("$real" "${base[@]}" -G "$@" 2>/dev/null | awk '$1 ~ /^proxy(command|jump)$/ && $2 != "none" {print; exit}')"
 # ssh keeps the first value it meets for an option, so these hold over the caller's and the config's. -S, -J and -W are not options of that kind:
 # they are read back below, where -G has worked out all of them together.
 only=(-o "HostName=$host" -o CanonicalizeHostname=no -o ProxyCommand=none -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no -o KnownHostsCommand=none -o ForwardAgent=no)
 case "$host" in
   github.com|ssh.github.com)
-    if [ -z "$via" ] && all="$("$real" "${only[@]}" -G "$@" 2>/dev/null)" && awk -v want="$host" '
+    if [ -z "$via" ] && all="$("$real" "${base[@]}" "${only[@]}" -G "$@" 2>/dev/null)" && awk -v want="$host" '
          $1 == "hostname" && tolower($2) == want {named = 1}
          $1 ~ /^(proxycommand|proxyjump|controlpath)$/ && $2 != "none" {other = 1}
          END {exit !(named && !other)}' <<<"$all"; then
-      exec "$real" "${only[@]}" "$@"
+      exec "$real" "${base[@]}" "${only[@]}" "$@"
     fi ;;
 esac
 echo "ssh: refused in this lane. What this engine reads on a server cannot be masked, so it may reach GitHub only. Give the step to a Claude lane." >&2

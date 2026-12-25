@@ -204,6 +204,8 @@ mkdir -p "$HOME_TEST/.codex/rules" "$HOME_TEST/.codex/sessions" "$TMP/cx_main/.g
 printf 'made-up-setting\n' >"$HOME_TEST/.codex/config.toml"; printf 'made-up-credential\n' >"$HOME_TEST/.codex/auth.json"
 printf 'made-up-history\n' >"$HOME_TEST/.codex/history.jsonl"; printf 'gitdir: %s\n' "$TMP/cx_main/.git/worktrees/w" >"$TMP/cx_repo/.git"
 printf '../..\n' >"$TMP/cx_main/.git/worktrees/w/commondir"
+# git itself must know whose checkout this is: an engine that nobody masks is refused where that cannot be told (guard_unmasked_engine).
+git init -q "$TMP/cx_main"; printf 'ref: refs/heads/w\n' >"$TMP/cx_main/.git/worktrees/w/HEAD"; printf '%s\n' "$TMP/cx_repo/.git" >"$TMP/cx_main/.git/worktrees/w/gitdir"
 run_lane --engine codex codex-scope-lane "$TMP/cx_repo" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'a Codex lane in a worktree starts'
 CX_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-codex-scope-lane"

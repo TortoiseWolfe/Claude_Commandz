@@ -368,7 +368,7 @@ def _git_grep(text):
     if only and len(only) == len(paths) and all(only):
         options += ["--include=" + shlex.quote(x) for x in only]
     paths = [p if not top or re.match(r"[\"']?[/~]", p) else top + "/" + p for p in dict.fromkeys(paths)] or [top or "."]
-    mark = [] if re.search(r"--(?:no-index|no-exclude-standard|recurse-submodules)\b", bare) else [IN_GIT + ("@" + ("?" if re.search(r"[\s$`\"'=\x01]", was) else was) if was else "") + ("=" + shlex.quote(",".join(maybe)) if maybe else "")]
+    mark = [] if re.search(r"--(?:no-index|no-exclude-standard|recurse-submodules)\b", bare) else [IN_GIT + ("@" + (was if PLAIN_REVISION.fullmatch(was) else "?") if was else "") + ("=" + shlex.quote(",".join(maybe)) if maybe else "")]
     return text[:at.start()] + " ".join(["grep", "-r"] + mark + options + ([pattern] if pattern else []) + paths) + tail
 
 
@@ -727,9 +727,14 @@ def _only_searches(args):
     return True
 
 
+PLAIN_REVISION = re.compile(r"--cached|[A-Za-z0-9_@][\w./~^@{}:+-]*")        # never an option: git would take -Oprogram and start it
+
+
 def _as_they_were(revision, args, targets, cwd):
     """The names of the files in which git grep finds a line in this commit, or in what is staged, and None when that cannot be told. For secret_values their
     texts go to _THEN."""
+    if not PLAIN_REVISION.fullmatch(revision):
+        return None
     staged = revision == "--cached"
     def git(*a):
         return subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", *a], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -743,14 +748,14 @@ def _as_they_were(revision, args, targets, cwd):
                 _THEN.append(text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    if found.returncode > 1 or revision.startswith("-") and not staged:
+    if found.returncode > 1:
         return None
     return [os.fsdecode(n if staged else n[len(revision) + 1:]) for n in names]
 
 
 def _as_it_was(revision, targets, cwd):
     """These files and folders stand on the disk as they are in this revision, or in what is staged."""
-    if revision == "?" or revision.startswith("-") and revision != "--cached":
+    if not PLAIN_REVISION.fullmatch(revision):
         return False
     try:
         return not git_names("diff", ([] if revision == "--cached" else [revision]) + ["--"] + targets[:500], cwd).strip()

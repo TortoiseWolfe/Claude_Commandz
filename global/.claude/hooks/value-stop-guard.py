@@ -1190,7 +1190,7 @@ def _found_below(segs, k, places):
     words = _words(_ungrouped(segs[k].text))
     if not words or os.path.basename(words[0]) not in sn._GREP_ARGS or not sn._recursive(os.path.basename(words[0]), words):
         return None
-    if any(re.fullmatch(r"-[A-Za-z]*[lLcq][A-Za-z]*", w) or sn._GREP_QUIET.fullmatch(w) for w in words[1:]):
+    if not sn._grep_words(words)[1]:
         return []                       # names or numbers, and no line
     out = []
     for f in _files_named(segs, k, places):
@@ -1256,9 +1256,47 @@ def _sed_scripts(words):
 
 
 def _extended(pattern):
-    """A basic pattern (grep, sed) as an extended one: \\( is a group there and ( a bracket."""
-    return re.sub(r"\\.|\[\^?\]?[^\]]*\]|[(){}|+?]", lambda x: x.group(0) if x.group(0)[0] == "[" else x.group(0)[1:] if re.fullmatch(r"\\[(){}|+?]", x.group(0)) else x.group(0)
-                  if x.group(0)[0] == "\\" else "\\" + x.group(0), pattern)
+    """A basic pattern (grep, sed) as an extended one: \\( is a group there and ( a bracket, and ^ and $ are signs like any other in the middle."""
+    out, start = "", True
+    parts = re.findall(r"\\.|\[\^?\]?[^\]]*\]|.", pattern, re.S)
+    for k, x in enumerate(parts):
+        after = parts[k + 1] if k + 1 < len(parts) else None
+        if x[0] == "\\" and len(x) == 2 and x[1] in "(){}|+?":
+            out += x[1]
+        elif x in "(){}|+?" or x == "^" and not start or x == "$" and after not in (None, "\\)", "\\|"):
+            out += "\\" + x
+        else:
+            out += x
+        start = x in ("\\(", "\\|")
+    return out
+
+
+def _for_python(pattern, kind, pieces=False):
+    """This extended pattern as Python has to write it to find the same, None when that is not sure. kind: posix (grep, sed), rg or perl (grep -P).
+    pieces: what it finds is printed alone (-o). POSIX then takes the longest of the ways to match, and Python the first."""
+    if "\n" in pattern or re.search(r"\[[:.=]", pattern):
+        return None
+    if kind == "perl":
+        return pattern
+    out, before = "", ""
+    for x in re.findall(r"\\.|\[\^?\]?[^\]]*\]|\{[\d,]+\}|.", pattern, re.S):
+        if x in (r"\<", r"\>"):
+            x = r"\b(?=\w)" if x == r"\<" else r"\b(?<=\w)"
+        elif kind == "rg":
+            if x[0] == "[" and re.search(r"&&|--|~~|.\[", x):
+                return None
+        elif x[0] == "[" and len(x) > 1:
+            if kind == "sed" and re.search(r"\\[a-z]", x):
+                return None
+            x = x.replace("\\", "\\\\")         # no escape there
+        elif x[0] == "\\":
+            if not re.fullmatch(r"\\(?:[wWbBsS1-9]|[^\w\s`'])", x) and not (kind == "sed" and x in (r"\n", r"\t")):
+                return None
+        elif (x in "*+?" or re.fullmatch(r"\{[\d,]+\}", x)) and (re.fullmatch(r"[*+?(|]|\{[\d,]+\}|", before) or pieces and before == ")") or pieces and x == "|":
+            return None
+        before = x
+        out += x
+    return out
 
 
 def _sed(words, lines):
@@ -1274,8 +1312,8 @@ def _sed(words, lines):
     out = lines
     for m in one.finditer(scripts[0]):
         old, new, how = m.group("old"), m.group("new"), m.group("how")
-        old = old if extended else _extended(old)
-        if "[[:" in old or "[^[:" in old or set(how) - set("gpI"):
+        old = _for_python(old if extended else _extended(old), "sed")
+        if old is None or set(how) - set("gpI"):
             return None
         try:
             by = re.compile(old, re.I if "I" in how else 0)
@@ -1358,6 +1396,37 @@ def _how_much(words):
     return (unit, m.group(1), int(m.group(2)) * SIZES[m.group(3)]) if m and m.group(3) in SIZES else None
 
 
+WHOLE, LINES, LOST = 0, 1, 2
+LINE_BY_LINE = {"cut", "grep", "egrep", "rg", "ugrep", "awk", "gawk", "mawk"}
+STILL_LINES = re.compile(r"-[ivwxEPFhsaABCme\d]+|--(?:invert-match|ignore-case|word-regexp|line-regexp|no-filename|text|color(?:=\w+)?|(?:after-|before-)?context(?:=\d+)?|max-count(?:=\d+)?)")
+
+
+def _next(words, text, state=WHOLE, pieces=False):
+    """(what this command of a pipe leaves of the text, None when it cannot be told; what is known after it). WHOLE: just this text comes out. LINES: some
+    of its lines, in some order, so only what works on each line for itself can be worked out after it. LOST: nothing can."""
+    head = os.path.basename(words[0])
+    if head in ("cat", "tee") and not any(re.match(r"-[^uai]", w) for w in words[1:]):
+        return text, state
+    import settings_names as sn
+    if head in sn._GREP_ARGS and not sn._grep_words(words)[1]:
+        return "", WHOLE                # names of files or numbers, and no line
+    if state == LOST:
+        return None, LOST
+    by_lines = head in ("head", "tail") and (_how_much(words) or "c")[0] == "n"
+    if state == LINES and head not in LINE_BY_LINE:
+        left = None
+    else:
+        left = _what_is_left(words, text, pieces)
+        if left is not None:
+            return left, max(state, LINES) if head == "sed" and left is text else state
+    options = [w for w in words[1:] if w.startswith("-") and len(w) > 1]
+    if by_lines or head == "sort" and all(re.fullmatch(r"-[bdfghinMRrsuVkt\d,.]+", w) for w in options) or head in ("tac", "uniq") and not options \
+            or head in ("grep", "egrep", "fgrep", "rg", "ugrep") and all(STILL_LINES.fullmatch(w) for w in options) \
+            or head in ("awk", "gawk", "mawk") and not re.search(r"\{|sub\s*\(|(?<![=!<>])=(?!=)", " ".join(words[1:])):
+        return None, LINES
+    return None, LOST
+
+
 def _what_is_left(words, text, pieces=False):
     """What this command of a pipe prints of text, for the few that are easy to tell. None: cannot tell. pieces: text is a long file without most of its middle."""
     head, line = os.path.basename(words[0]), " ".join(words[1:])
@@ -1384,6 +1453,8 @@ def _what_is_left(words, text, pieces=False):
         if not fields or any(not re.fullmatch(r"[1-9]\d*|NF", f) for f in fields) or re.search(r"(?<![=!<>])=(?!=)|sub\s*\(|getline|-v|^-", m.group("if")):
             return None
         d = (m.group("d") or "").replace("\\t", "\t") or None
+        if d and len(d) > 1 and re.search(r"\\[\w<>`']|\[[:.=]", d):
+            return None
         out = []
         for x in lines:
             try:
@@ -1395,8 +1466,11 @@ def _what_is_left(words, text, pieces=False):
                 out.append(f[n - 1] if 0 < n <= len(f) else "")
         return "\n".join(out)
     if head == "cat":
-        return text
+        return None if any(re.match(r"-[^u]", w) for w in words[1:]) else text          # -n and -A put signs in
     if head == "sed":
+        if len(words) in (3, 4) and words[1] == "-n" and re.fullmatch(r"[1-9]\d{0,8}(?:,[1-9]\d{0,8})?p", words[2]) and not words[-1].startswith("-") and not pieces:
+            first, _, last = words[2][:-1].partition(",")
+            return "\n".join(lines[int(first) - 1:max(int(first), int(last or first))])
         left = _sed(words, lines)
         strips = any(not SED.search(w) or any(not re.sub(r"\\\d|&", "", m.group("new")) for m in SED.finditer(w)) for w in _sed_scripts(words))
         return text if left is None and not strips else left
@@ -1407,10 +1481,12 @@ def _what_is_left(words, text, pieces=False):
         pattern = next((w for w in words[1:] if w not in kept and not re.fullmatch(r"-[A-Za-z]+|--\S*", w)), "")
         extended = head != "grep" or "E" in flags or "P" in flags
         flags += "i" if head == "rg" and "S" in flags else ""
-        if set(flags) - set("oiNnIHSF" if head == "rg" else "oiEPnhHasFrR") or not pattern or re.search(r"\\K|\[\[:", pattern) or any(re.match(r"--(?!color|text|exclude-dir=)|-[ABCmef]", w) for w in words[1:]):
+        if pattern and "F" not in flags and "\\K" not in pattern:
+            pattern = _for_python(pattern if extended else _extended(pattern), "rg" if head == "rg" else "perl" if "P" in flags else "posix", "o" in flags)
+        if set(flags) - set("oiNnIHSF" if head == "rg" else "oiEPnhHasFrR") or not pattern or "\n" in pattern or "\\K" in pattern or any(re.match(r"--(?!color|text|exclude-dir=)|-[ABCmef]", w) for w in words[1:]):
             return None
         try:
-            found_by = re.compile(re.escape(pattern) if "F" in flags else pattern if extended else _extended(pattern), re.I if "i" in flags else 0)
+            found_by = re.compile(re.escape(pattern) if "F" in flags else pattern, re.I if "i" in flags else 0)
         except re.error:
             return None
         front = (lambda k: "%d:" % k) if "n" in flags else lambda k: ""
@@ -1789,12 +1865,12 @@ def nameless(command, cwd):
                 if os.path.basename(words[0]) not in ENCODES:
                     whole = _as_lines(whole)
                 for front in _file_in_front(stages[0], one, ways[n]):
-                    encoded, bare, text = None, False, whole
+                    encoded, bare, text, state = None, False, whole, WHOLE
                     for stage in stages:
                         if stage and os.path.basename(stage[0]) in ENCODES:
                             encoded = os.path.basename(stage[0])
                             break
-                        left = _what_is_left(stage, text, pieces) if stage else text
+                        left, state = _next(stage, text, state, pieces) if stage else (text, state)
                         if left is None:
                             bare = bare or _drops_the_names(stage)
                         else:
@@ -2119,8 +2195,7 @@ def _posted_whole(text, segs, k, places):
     for at, n, sub in subs:
         if WHOLE_FILE.fullmatch(sub) or _a_pipe(sub):
             try:
-                for t in _files_shown(sub, at, segs[:n]):
-                    left = _left_of(sub, t)
+                for t, left in _what_each_leaves(sub, at, segs[:n]):
                     if left is None:    # it cannot be told. What takes pieces out of lines is how a sign-in gets its one value
                         left = "" if any(_drops_the_names(w) or os.path.basename(w[0]) == "jq" for w in (_words(x.text) for x in _parsed(sub)[0]) if w and os.path.basename(w[0]) not in ENCODES) else t
                     if len([x for x in left.split("\n") if x.strip()]) > 1:
@@ -2132,11 +2207,17 @@ def _posted_whole(text, segs, k, places):
                 raise
 
 
+def _what_each_leaves(sub, places, before):
+    """(text of a file, what the pipe leaves of it), from the command that reads it on: in cut -d= -f1 a | cat - b nothing cuts b."""
+    parts = _parsed(sub)[0]
+    for k, x in enumerate(parts):
+        for t in _files_shown(x.text, places, before):
+            yield t, _left_of(parts[k:], t)
+
+
 def _files_sent(sub, places, before=()):
     """What $(sub) hands on of the files it reads: all of their text when that cannot be told."""
-    piped = _a_pipe(sub)
-    for t in _files_shown(sub, places, before):
-        left = _left_of(sub, t) if piped else None
+    for t, left in _what_each_leaves(sub, places, before) if _a_pipe(sub) else ((t, None) for t in _files_shown(sub, places, before)):
         if left is None:
             yield t
         else:
@@ -2150,22 +2231,23 @@ def _a_pipe(sub):
     return bool(parts) and all(x.sep in ("|", "|&") for x in parts[1:]) and all(w and os.path.basename(w[0]) in PRINTS_FILES | ENCODES | {"wc"} for w in (_words(x.text) for x in parts))
 
 
-def _left_of(sub, text):
-    """What this pipe leaves of the file's text, None when that cannot be told. Another writing of the same text counts as the text."""
-    for x in _parsed(sub)[0]:
+def _left_of(parts, text):
+    """What these commands of a pipe leave of the file's text, None when that cannot be told. Another writing of the same text counts as the text."""
+    state = WHOLE
+    for x in parts:
         words = _words(x.text)
         head = os.path.basename(words[0]) if words else ""
-        if head in ENCODES or head in ("sort", "tac", "nl", "tr", "envsubst", "") or head == "jq" and any(re.fullmatch(r"-\w*R\w*|--raw-input|\.", w) for w in words[1:]):
-            continue                    # each value is still there, though tr may have put all of it on one line
-        if head == "wc" or head in ("grep", "egrep", "fgrep", "rg") and any(re.fullmatch(r"-[A-Za-z]*[clLq][A-Za-z]*|--(?:count|quiet|silent|files-with(?:out)?-match(?:es)?)", w) for w in words[1:]):
-            return ""                   # numbers or names of files
-        if head == "sed" and len(words) > 1 and any(re.fullmatch(r"\d+p", w) for w in words) and any(re.fullmatch(r"-\w*n", w) for w in words):
-            n = int(next(w for w in words if re.fullmatch(r"\d+p", w))[:-1])
-            text = "\n".join(text.split("\n")[n - 1:n])
+        if head == "wc":
+            return ""                   # numbers
+        if not words:
             continue
-        text = _what_is_left(words, text)
-        if text is None:
-            return None
+        left, state = _next(words, text, state)
+        if left is not None:
+            text = left
+        elif state == LINES:
+            continue                    # some of these lines, whichever they are
+        elif not (head in ENCODES or head in ("sort", "tac", "nl", "tr", "envsubst") or head == "jq" and any(re.fullmatch(r"-\w*R\w*|--raw-input|\.", w) for w in words[1:])):
+            return None                 # after those each value is still there, though tr may have put all of it on one line
     return text
 
 
@@ -2203,10 +2285,10 @@ def _as_far_as_seen(name, places, before):
 
 def _still_there(text, segs, k):
     """The lines of this file's text whose value comes out of command k and the pipe behind it."""
-    values, left, n = _values_in(text, isinstance(text, OfSettings)), text, k
+    values, left, n, state = _values_in(text, isinstance(text, OfSettings)), text, k, WHOLE
     while values:
         does = _words(_ungrouped(segs[n].text))
-        now = _what_is_left(does, left) if does else None
+        now, state = _next(does, left, state) if does else (None, LOST)
         left = left if now is None else now
         if n + 1 >= len(segs) or segs[n + 1].sep not in ("|", "|&") or _to_a_file(segs[n].text) and os.path.basename((does or [""])[0]) != "tee":
             break
