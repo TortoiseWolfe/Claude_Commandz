@@ -1210,7 +1210,7 @@ class EleventhReview(unittest.TestCase):
         fix = "sed -i 's/\\r$//' w.env"
         self.check([fix + x for x in (" && source w.env", " && set -a && . ./w.env && set +a", " && file w.env", " && git stash", "; cat w.env")]
                    + ["sed -i -- 's/Q/R/' w.env; cat w.env", "sed -i 's/^class Old(Base):/class New(Base):/' t.py && grep -n '^class' t.py && git add -A && git diff"], False)
-        self.check(["sed -i -- 's/^.*=//' w.env; cat w.env", "sed -i 's/^.*=//;s/\\r$//' w.env; cat w.env"], True)
+        self.check(["sed -i 's/^X_[A-Z]* = //' t.py; head -1 t.py", "sed -i -- 's/^.*=//' w.env; cat w.env", "sed -i 's/^.*=//;s/\\r$//' w.env; cat w.env"], True)
 
     def test_a_commit_message_from_a_file(self):
         self.put("a.env", "DB_%s=%s\nA=1\n" % (P.upper(), self.value))

@@ -2116,7 +2116,7 @@ def nameless(command, cwd):
                     for v, kind in values.items():
                         size = min(8, len(v))
                         shown = shown if shown is not None else text if bare else ss.scrub_text(text, 2)[0]
-                        if any(v[i:i + size] in shown and v[i:i + size] not in before for i in range(len(v) - size + 1)):       # before: what stood there without its name before the edit too
+                        if any(shown.count(v[i:i + size]) > before.count(v[i:i + size]) for i in range(len(v) - size + 1)):       # before: what stood there without its name before the edit too
                             return os.path.basename(words[0]), kind
     return None
 
