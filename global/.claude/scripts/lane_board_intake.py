@@ -197,14 +197,19 @@ def run_pr_list(repo, runner=None):
     return [p for p in data if isinstance(p, dict) and isinstance(p.get("number"), int)]
 
 
+def _skipped(runner):
+    """True when this turn's reads are skipped on purpose (gh_room): the last good list then stands however old, so held work never reads as free."""
+    return getattr(runner, "skipped", False)
+
+
 def prs_for(repo, now_ts, cache, full=False, runner=None):
-    """-> the repo's open pull requests or None (unknown). Cached PR_INTERVAL; a failed read keeps the last good list for PR_KEEP."""
+    """-> the repo's open pull requests or None (unknown). Cached PR_INTERVAL; a failed read keeps the last good list for PR_KEEP, a skipped one for as long as the skip."""
     store = cache.setdefault("intake_prs", {}) if isinstance(cache, dict) else {}
     entry = store.get(repo)
     cached = entry if isinstance(entry, dict) else {}
     good = isinstance(cached.get("prs"), list) and _number(cached.get("as_of")) is not None
     checked = _number(cached.get("checked_at"))
-    if not full and good and checked is not None and 0 <= now_ts - checked < PR_INTERVAL:
+    if good and ((not full and checked is not None and 0 <= now_ts - checked < PR_INTERVAL) or _skipped(runner)):
         return cached["prs"]
     prs = run_pr_list(repo, runner)
     if prs is not None:
@@ -244,11 +249,11 @@ def run_jonathan_list(runner=None):
 
 
 def jonathan_list_for(now_ts, cache, full=False, runner=None):
-    """-> the set of issues on Jonathan's list, or None (unknown). Cached LIST_INTERVAL; a failed read keeps the last good set for an hour."""
+    """-> the set of issues on Jonathan's list, or None (unknown). Cached LIST_INTERVAL; a failed read keeps the last good set for an hour, a skipped one for as long as the skip."""
     store = cache.setdefault("intake_jlist", {}) if isinstance(cache, dict) else {}
     checked, saved = _number(store.get("checked_at")), store.get("items")
     good = isinstance(saved, list)
-    if not full and good and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL:
+    if good and ((not full and checked is not None and 0 <= now_ts - checked < LIST_INTERVAL) or _skipped(runner)):
         return {(str(a), int(b)) for a, b in saved}
     got = run_jonathan_list(runner)
     if got is not None:
@@ -1472,25 +1477,28 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
 
 
-def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None):
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None, gh_full=None, gh_runner=None):
     rules = rules or load_rules(problems=problems)
+    # GitHub reads can keep their own saved copies when everything else is read again (lane_board.py tick --keep-github)
+    gh_full = full if gh_full is None else gh_full
+    gh_runner = gh_runner or runner
     issue_lists, flows, today, open_prs = {}, {}, {}, {}
     for src in rules.get("sources", []):
         if src.get("kind") == "issues":
-            open_prs[src["key"]] = prs_for(src["repo"], now_ts, cache, full=full, runner=runner)       # one gh call per repo; None = unknown, jobs listed as before
-            issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
+            open_prs[src["key"]] = prs_for(src["repo"], now_ts, cache, full=gh_full, runner=gh_runner)       # one gh call per repo; None = unknown, jobs listed as before
+            issues, as_of = issues_for(src["repo"], now_ts, cache, full=gh_full, runner=gh_runner)
             if issues is None:
                 problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
             issue_lists[src["key"]] = (issues, as_of)
-            flows[src["key"]] = flow_for(src["repo"], now_ts, cache, full=full, runner=runner)
-            today[src["key"]] = closed_today_for(src["repo"], now_ts, cache, full=full, runner=runner)
+            flows[src["key"]] = flow_for(src["repo"], now_ts, cache, full=gh_full, runner=gh_runner)
+            today[src["key"]] = closed_today_for(src["repo"], now_ts, cache, full=gh_full, runner=gh_runner)
     rows = None
     if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
         import deadlines as dl
         rows = dl.read_deadlines(deadlines_path)
     out_cfg = rules.get("out") if isinstance(rules.get("out"), dict) else {}
     owner = out_cfg.get("github_owner")
-    out_in = {"gh": github_out(owner, now_ts, cache, full=full, runner=runner) if owner else None,
+    out_in = {"gh": github_out(owner, now_ts, cache, full=gh_full, runner=gh_runner) if owner else None,
               "mail": mail_for(senders_path, now_ts, cache, full=full, runner=runner) if out_cfg.get("mail") else None}
     if deck_read or deck_fetch is not None:        # not asked (a test, an old caller): the snapshot reading stays, labelled as it was
         out_in["deck"] = deck_closed_for(now_ts, cache, full=full, fetch=deck_fetch)
@@ -1499,7 +1507,7 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     if owner and not out_in["gh"]:
         problems.append("Out read failed: %s finished work unavailable" % owner)
     card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
-    his = jonathan_list_for(now_ts, cache, full=full, runner=runner) if any(s.get("kind") == "issues" for s in rules.get("sources", [])) else None
+    his = jonathan_list_for(now_ts, cache, full=gh_full, runner=gh_runner) if any(s.get("kind") == "issues" for s in rules.get("sources", [])) else None
     return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
                         open_prs=open_prs, jonathan_list=his,
                         hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)

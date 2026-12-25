@@ -1,10 +1,13 @@
 """Tests for lane_board_task.py: made-up home, fake docker, fake lane_board.py tick. No real container or Windows task is touched."""
+import contextlib
+import io
 import os
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
@@ -272,6 +275,21 @@ class TaskTest(unittest.TestCase):
         js = (SCRIPTS.parent.parent.parent / "lane-board" / "site" / "board.js").read_text()
         self.assertNotIn("innerHTML", js)
         self.assertNotIn("insertAdjacentHTML", js)
+
+
+class FillerGate(unittest.TestCase):
+    def _run(self, verdict):
+        with mock.patch.object(t, "up", return_value=0), mock.patch.object(t, "refresh", return_value=0), \
+                mock.patch.object(t.gh_room, "check", return_value=verdict), mock.patch.object(t, "_run_filler") as filler, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(t.run(), 0)
+        return filler.call_count
+
+    def test_filler_runs_when_github_has_room(self):
+        self.assertEqual(self._run((True, "")), 1)
+
+    def test_no_lane_starts_on_a_skipped_turn(self):
+        self.assertEqual(self._run((False, "skipped: the Harmonic Egg release window")), 0)
 
 
 if __name__ == "__main__":

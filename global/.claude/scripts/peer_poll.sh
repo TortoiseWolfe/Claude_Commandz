@@ -36,6 +36,8 @@ S=${PEER_SCRIPTS:-$HOME/.claude/scripts}
 H=${PEER_POLL_HOUR:-$(date +%-H)}
 exec 9>"${PEER_POLL_LOCK:-/tmp/peer-poll.lock}"
 flock -n 9 || exit 0
+# Saturday 26 Dec, 2 to 5 AM: the Harmonic Egg release has GitHub to itself (gh_room.py); no poll in that window.
+python3 "$(dirname "${BASH_SOURCE[0]}")/gh_room.py" hold >/dev/null 2>&1; [ $? -ne 75 ] || exit 0
 
 STATE=${PEER_STATE:-$HOME/.claude/state}
 ACTIVE=$STATE/peer-active.stamp
