@@ -1219,6 +1219,9 @@ def _drops_the_names(words):
     if head in ("awk", "gawk", "mawk"):
         if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
             return True
+        ends = re.search(r"\bRS\s*=\s*(?:\"([^\"]*)\"|(\S*))", line)
+        if ends and not re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", ends.group(1) or ends.group(2) or ""):
+            return True                 # a line ends at another sign: the name on one, the value on the next
         return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
     if head in ("sed", "perl"):
         return bool(_sed_scripts(words))
@@ -1304,7 +1307,7 @@ def _sed(words, lines):
     one = re.compile(SED.pattern + r"(?P<how>\w*)", re.S)
     flags = [w for w in words[1:] if re.fullmatch(r"-[A-Za-z]+", w)]
     scripts = _sed_scripts(words)
-    if len(scripts) != 1 or any(set(w[1:]) - set("nErse") for w in flags) or any(w.startswith("--") and not w.startswith("--expression") for w in words[1:]) \
+    if len(scripts) != 1 or len(_sed_given(words)) != 1 or any(set(w[1:]) - set("nErse") for w in flags) or any(w.startswith("--") and not w.startswith("--expression") for w in words[1:]) \
             or re.sub(r"[;\s]", "", one.sub("", scripts[0])):
         return None
     quiet, extended = any("n" in w for w in flags), any(set("Er") & set(w[1:]) for w in flags)
@@ -1316,9 +1319,12 @@ def _sed(words, lines):
         old = _for_python(old if extended else _extended(old), "sed")
         if old is None or set(how) - set("gpI") or "p" in how and not quiet:         # s///p without -n prints a line twice
             return None
+        if any("\n" in x for x in out) or re.search(r"\\(?![\d&\\tn/#,~@|])|\n", new) or m.group("d") == "|" and "\\|" in m.group("old"):          # \n, \x3d, \L and the like
+            return None
+        put = lambda x, new=new: re.sub(r"\\(\d)|\\(\D)|&", lambda y: {"t": "\t", "n": "\n"}.get(y.group(2), y.group(2)) if y.group(2) else x.group(int(y.group(1) or 0)) or "", new)
         try:
             by = re.compile(old, re.I if "I" in how else 0)
-            done = [by.subn(lambda x: re.sub(r"\\(\d)|&", lambda y: x.group(int(y.group(1) or 0)) or "", new), x, count=0 if "g" in how else 1) for x in out]
+            done = [by.subn(put, x, count=0 if "g" in how else 1) for x in out]
         except (re.error, IndexError):
             return None
         out = [x for x, n in done if n] if quiet and "p" in how else [] if quiet else [x for x, _ in done]
@@ -1332,6 +1338,33 @@ def _joined(lines):
 
 ADDRESS = r"(?:\d+~\d+|[+~]?\d+|\$|/(?:\\.|\[\^?\]?[^\]]*\]|[^/\\\[])*/[IM]*)"
 ONLY_LINES = re.compile(r"(?:[;\s{}]|(?:%s(?:\s*,\s*%s)?\s*!?\s*)?(?:[pd](?=[;\s}]|$)|[qQ]\s*\d*(?=[;\s}]|$)|\{))*" % (ADDRESS, ADDRESS))
+
+
+def _in_place(words):
+    """sed -i, and nothing in it that writes elsewhere as well (w /dev/stdout) or runs a command."""
+    return os.path.basename(words[0]) == "sed" and any(re.match(r"-[nEruszb]*i|--in-place", w) for w in words[1:]) \
+        and not any(re.search(r"/dev/|[/|#,~@][gpImM\d]*e[gpImM\d]*\s*(?:[;}\n]|$)|(?:^|[;{}\s\d/$])[ewW](?:\s|$)", w) for w in _sed_given(words)) and not any(re.match(r"-[nEruszb]*f|--file", w) for w in words[1:])
+
+
+def _sed_given(words):
+    """The words of a sed that hold its script."""
+    given = [words[i + 1] for i, w in enumerate(words[:-1]) if re.fullmatch(r"-[A-Za-z]*e|--expression", w)] + [w.split("=", 1)[1] for w in words if w.startswith("--expression=")]
+    return given or [w for w in words[1:] if not w.startswith("-")][:1]
+
+
+def _read_again(path, later):
+    """One of these commands prints the file at path, or may: it names it, or a folder, a wildcard that fits it or a variable that may hold its name."""
+    import fnmatch
+    import settings_names as sn
+    name = os.path.basename(path)
+    fits = lambda w: w == name or re.search(r"[{$`\x01]", w) or re.search(r"[*?\[]", w) and fnmatch.fnmatch(name, w)
+    for seg in later:
+        words = _words(_ungrouped(seg.text))
+        head = os.path.basename(words[0]) if words else ""
+        if head in PRINTS_FILES | ENCODES | {"less", "more", "diff", "paste", "fold", "dd", "perl", "xargs", "uniq", "column", "strings", "tee"} and not _in_place(words):
+            if name in seg.text or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in _operands(words)):
+                return True
+    return False
 
 
 def _sed_picks_lines(words):
@@ -1372,7 +1405,9 @@ def _awk(words, lines):
     except re.error:
         return None
     what = re.findall(r"\$(?:NF|\d+)|\"(?:[^\"\\]|\\[t\"\\])*\"|,|\S", m.group("what"))
-    exact = all(re.match(r"\$|\".|,", x) for x in what) and not re.search(r"\w=", m.group("files") or "")
+    exact = all(re.match(r"\$|\".|,", x) for x in what) 
+    if re.search(r"\w=", m.group("files") or ""):
+        return None                     # FS== FILE
     out = []
     for x in lines:
         if d is None:
@@ -1450,7 +1485,7 @@ def _how_much(words):
     unit, amount, rest = "n", "10", list(words[1:])
     while rest:
         w = rest.pop(0)
-        long, short = re.fullmatch(r"--(lines|bytes)(?:=(.*))?", w), re.fullmatch(r"-([qvzfF]*)([nc])(.*)", w)
+        long, short = re.fullmatch(r"--(lines|bytes)(?:=(.*))?", w), re.fullmatch(r"-([qvfF]*)([nc])(.*)", w)
         if long:
             unit, amount = "n" if long.group(1) == "lines" else "c", long.group(2) if long.group(2) is not None else rest.pop(0) if rest else ""
         elif short:
@@ -1516,7 +1551,7 @@ def _after(words, text, state, pieces):
     if state == LOST:
         return None, LOST
     by_lines = head in ("head", "tail") and (_how_much(words) or "c")[0] == "n"
-    if head == "sed" and any(re.match(r"-[nEruszb]*i|--in-place", w) for w in words[1:]):
+    if head == "sed" and _in_place(words):
         return "", WHOLE                # it writes into the file and prints nothing
     if head == "sed" and _sed_picks_lines(words):
         left = _what_is_left(words, text, pieces) if state == WHOLE else None
@@ -1570,7 +1605,7 @@ def _what_is_left(words, text, pieces=False):
         flags += "i" if head == "rg" and "S" in flags else ""
         if pattern and "F" not in flags and "\\K" not in pattern:
             pattern = _for_python(pattern if extended else _extended(pattern), "rg" if head == "rg" else "perl" if "P" in flags else "posix", "o" in flags)
-        if set(flags) - set("oiNnIHSF" if head == "rg" else "oiEPnhHasFrR") or not pattern or "\n" in pattern or "\\K" in pattern or any(re.match(r"--(?!color|text|exclude-dir=)|-[ABCmef]", w) for w in words[1:]):
+        if set(flags) - set("oiNnIHSFv" if head == "rg" else "oiEPnhHasFrRv") or {"o", "v"} <= set(flags) or not pattern or "\n" in pattern or "\\K" in pattern or any(re.match(r"--(?!color|text|exclude-dir=)|-[ABCmef]", w) for w in words[1:]):
             return None
         try:
             found_by = re.compile(re.escape(pattern) if "F" in flags else pattern, re.I if "i" in flags else 0)
@@ -1579,7 +1614,7 @@ def _what_is_left(words, text, pieces=False):
         front = (lambda k: "%d:" % k) if "n" in flags else lambda k: ""
         if "o" in flags:
             return _joined(front(k) + m.group(0) for k, x in enumerate(lines, 1) for m in found_by.finditer(x))
-        return _joined(front(k) + x for k, x in enumerate(lines, 1) if found_by.search(x))
+        return _joined(front(k) + x for k, x in enumerate(lines, 1) if bool(found_by.search(x)) != ("v" in flags))
     return None
 
 
@@ -1938,9 +1973,12 @@ def nameless(command, cwd):
         while last + 1 < len(segs) and segs[last + 1].sep in ("|", "|&"):
             last += 1
         ways = ways or _all_folders(segs, cwd)
-        for n in range(first, k + 1):
+        for n in sorted({n for n in _feeding(segs, k) if n < first} | set(range(first, k + 1))):
             for one in _files_named(segs, n, ways[n], subs):
-                stages = [_words(x.text) for x in segs[n:last + 1]]
+                inner = n                                  # { cat a.env | head -3; } | cut ...: the pipe in the group, then the one behind it
+                while inner < first and inner + 1 < first and segs[inner + 1].sep in ("|", "|&"):
+                    inner += 1
+                stages = [_words(_ungrouped(x.text)) for x in (segs[n:last + 1] if n >= first else segs[n:inner + 1] + segs[first + 1:last + 1])]
                 if time.monotonic() > end:             # reading comes before the look-through and takes time of its own
                     return os.path.basename(words[0]), "more text than can be looked through; name fewer files"
                 try:
@@ -1951,8 +1989,12 @@ def nameless(command, cwd):
                     raise CannotTell(os.path.basename(one)[:80]) from None
                 if os.path.basename(words[0]) not in ENCODES:
                     whole = _as_lines(whole)
+                if stages[0] and _in_place(stages[0]):         # prints nothing; what is judged is the file as it leaves it, if this line prints that
+                    if not _read_again(one, segs[last + 1:]):
+                        continue
+                    stages = [[w for w in stages[0] if not re.match(r"-[nEruszb]*i|--in-place", w)]]
                 for front in _file_in_front(stages[0], one, ways[n]):
-                    encoded, bare, text, state = None, False, whole, WHOLE
+                    encoded, bare, text, state = None, False, whole, LINES if n < first or _closes_a_group(segs[first].text) else WHOLE
                     for stage in stages:
                         if stage and os.path.basename(stage[0]) in ENCODES:
                             encoded = os.path.basename(stage[0])
@@ -2370,17 +2412,31 @@ def _as_far_as_seen(name, places, before):
     return (OfSettings if any(_is_data(p) for p in every) else str)("\n".join(_as_lines(_read(p, None)) for p in every))
 
 
-def _still_there(text, segs, k):
-    """The lines of this file's text whose value comes out of command k and the pipe behind it."""
-    values, left, n, state = _values_in(text, isinstance(text, OfSettings)), text, k, WHOLE
-    while values:
+def _still_there(text, segs, k, path, places, searched=False):
+    """The lines of this file's text whose value comes out of command k and the pipe behind it. searched: the text is what command k found already."""
+    values, first = _values_in(text, isinstance(text, OfSettings)), _words(_ungrouped(segs[k].text))
+    path = os.path.normpath(os.path.join(places[0], os.path.expanduser(path))) if places and places[0] != _unknown() else path
+    for front in _file_in_front(first, path, places) if values else ():
+        yield from _lines_holding(text, [v for v in values if v in _left_behind(text, segs, k, front, searched)])
+
+
+def _left_behind(text, segs, k, front, searched):
+    left, n, state = text, k, LINES if _closes_a_group(segs[k].text) else WHOLE
+    while True:
         does = _words(_ungrouped(segs[n].text))
         now, state = _next(does, left, state) if does else (None, LOST)
-        left = left if now is None else now
+        left = left if now is None or n == k and searched else now
+        if n == k and front:
+            left = "\n".join(front + x if x else x for x in left.split("\n"))
         if n + 1 >= len(segs) or segs[n + 1].sep not in ("|", "|&") or _to_a_file(segs[n].text) and os.path.basename((does or [""])[0]) != "tee":
-            break
+            return left
         n += 1
-    yield from _lines_holding(text, [v for v in values if v in left])
+
+
+def _closes_a_group(text):
+    """{ ...; }, ( ... ) or a loop ends here: what comes out is more than what this one command prints."""
+    plain = QUOTED.sub("", text)
+    return bool(re.match(r"\s*(?:\}|(?:done|fi|esac)\b)", plain)) or plain.count(")") > plain.count("(")
 
 
 def _lines_holding(text, values):
@@ -2396,8 +2452,8 @@ def _values_through(segs, k, places, earlier):
     words = [re.sub(r"^([^(]*?)\)+$", r"\1", w) for w in words]
     named = [w for w in _operands(words) if w] + [m.group("f") for m in re.finditer(r"(?<!<)<(?![<(&])[ \t]*(?P<f>[^\s<>|;&()]+)", _arrows(QUOTED.sub(lambda q: q.group(0).replace("<", " "), segs[k].text)))]
     below = _found_below(list(earlier) + segs, len(earlier) + k, places)
-    for _, text in below or ():
-        yield from _still_there(text, segs, k)
+    for one, text in below or ():
+        yield from _still_there(text, segs, k, one, places, searched=True)
     if below is not None:
         return
     given, lists = _given_by(list(earlier) + segs[:k]), {}
@@ -2415,7 +2471,7 @@ def _values_through(segs, k, places, earlier):
                 text = _sent_file(one, places, earlier)
             except CannotRead:          # another program writes it in this line: what goes into it is looked at, and what it holds now
                 text = _as_far_as_seen(one, places, list(earlier) + segs[:k])
-            yield from _still_there(text, segs, k)
+            yield from _still_there(text, segs, k, one, places)
 
 
 def _into_a_report(segs, k, places):

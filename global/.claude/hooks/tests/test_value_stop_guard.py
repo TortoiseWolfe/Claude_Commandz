@@ -268,7 +268,7 @@ class RuleD(unittest.TestCase):
             Path(d, "bad.md").write_text("DB_" + "PASSWORD=" + made_up() + "\n")
             Path(d, "good.md").write_text("fine\n")
             for command in ("cat >> bad.md " + text + send + "bad.md", "tee -a bad.md " + text + send + "bad.md", "D=.; cat >> $D/bad.md " + text + send + "$D/bad.md",
-                            send + "\"$(cat good.md bad.md)\"", "gh pr comment 3 --body \"$(head -n 3 bad.md)\"", "gh pr comment 3 --body \"$(grep -v x bad.md)\"", "gh pr comment 3 --body \"$(sed -n 1,3p bad.md)\"",
+                            send + "\"$(cat good.md bad.md)\"", "gh pr comment 3 --body \"$(head -n 3 bad.md)\"", "gh pr comment 3 --body \"$(grep -v '#' bad.md)\"", "gh pr comment 3 --body \"$(sed -n 1,3p bad.md)\"",
                             "gh pr comment 3 --body \"$(sort < bad.md)\"", "F=good.md; F=bad.md; " + send + "$F", "F=bad.md; " + send + "$F; F=good.md"):
                 with self.subTest(command=command):
                     try:
@@ -1179,6 +1179,45 @@ class EleventhReview(unittest.TestCase):
                    "sed '1!s/.*=/v: /' n.md")
         self.check(unknown, True)
         self.check(("sed 1d n.md", "sed -n 1,2p n.md | cut -c2-", "sed 's/=.*//' n.md | cut -c2-", "sed '/DB/d' n.md", "sed 's/^/> /' n.md | cut -d= -f1", "sed -i '2s/a.*/b/; /x/d' n.md", "sed -Ei.bak 's/(a)|b$/c/2' n.md"), False)
+
+    def test_a_sed_that_changes_the_file_itself(self):
+        """It prints nothing, but the file has no names any more when a later command of the same line prints it."""
+        self.put("n.md", "ab\ncd\nDB_%s=%s\nef\n" % (P.upper(), self.value))
+        strip = "sed -i 's/^.*=//' n.md"
+        self.check([strip + x for x in ("; cat n.md", " && grep -n . n.md", "; cat *.md", "; grep -rh . .", "; F=n.md; cat $F", "; cat ?.md", "; cat {n,m}.md", "; tail -2 < n.md", "; cat ./n.md | head")]
+                   + ["sed -i 's/^.*=//w /dev/stdout' n.md", "sed -i 's/^.*=//e' n.md", "sed -i 's/^.*=//w out.txt' n.md", "sed -i -e 's/^.*=//' -e 'w /dev/stderr' n.md", "sed --in-place 's/^.*=//' n.md; cat n.md", "sed -i '2,$s/^.*=//' n.md; cat n.md"], True)
+        self.check((strip, strip + "; echo done", strip + "; ls -la; wc -l n.md", "sed -i 's/ab/x/' n.md; cat n.md", strip + "; cat m.txt", strip + "; cat $S/m.txt", strip + "; cat *.txt", "sed -i 's/@example/@e/; 3s/^.*=//' n.md; cat m.txt", "sed -i '2s/a.*/b/; /x/d' n.md; git status"), False)
+
+    def test_awk_signs_given_behind_the_program(self):
+        self.put("n.md", "ab\nDB_%s=%s\nef\n" % (P.upper(), self.value))
+        self.check(("awk '{print $2}' FS== n.md", "awk '{print $2}' FS='=' n.md", "awk '{print $NF}' RS='=' n.md", "awk '{print $1}' RS== n.md"), True)
+
+    def test_what_sed_puts_in_is_read_the_way_sed_reads_it(self):
+        self.put("n.md", "ab\nDB_%s=%s\nef\n" % (P.upper(), self.value))
+        self.check(("sed 's/=/\\n/' n.md", "sed 's/=/\\n/' n.md | sed -n 3p", "sed 's/=/\\n/' n.md | tail -2 | head -1", "sed 's/=/=\\n/' n.md | grep -v =", "sed 's/=/\\t/' n.md | cut -f2", "sed 's|=|\\x20|' n.md | cut -d' ' -f2",
+                    "sed 's/\\(.*\\)=/\\L\\1 /' n.md | cut -d' ' -f2"), True)
+        self.check(("sed 's/=.*/\\n/' n.md | cut -c1-", "sed 's/=.*/ \\& \\/ x/' n.md | cut -c2-"), False)
+
+    def test_a_search_names_its_files_in_a_report_too(self):
+        os.makedirs(os.path.join(self.dir.name, "conf"), exist_ok=True)
+        self.put("conf/app.yml", "app:\n  user: ann\n  %s: %s\n" % (P, self.value))
+        self.put("m.txt", "nothing\n")
+        self.check(["grep %s | %s" % (a % P, b) for a in ("-r %s conf", "-H %s conf/app.yml", "%s conf/app.yml m.txt", "-rH %s .") for b in ("cut -d: -f3 > report.md", "awk -F: '{print $3}' >> report.md")]
+                   + ["git grep %s -- conf | cut -d: -f3 > report.md" % P, "grep -rn %s conf | cut -d: -f4 > report.md" % P, "grep -h %s conf/app.yml m.txt | cut -d: -f2 > report.md" % P], True)
+        self.check(["grep -r %s conf | cut -d: -f1,2 > report.md" % P, "grep -r %s conf | cut -d: -f1 > report.md" % P, "grep -H user conf/app.yml | cut -d: -f3 > report.md"], False)
+
+    def test_line_numbers_behind_a_group_and_other_line_ends(self):
+        self.put("first.env", "DB_%s=%s\nA=1\n" % (P.upper(), self.value))
+        self.check(("{ echo x; cat first.env; } | sed -n 2p | cut -d= -f2", "( echo x; cat first.env ) | sed -n 2p | cut -d= -f2", "{ cat first.env; echo x; } | cut -d= -f2", "( cat first.env; echo x ) | cut -d= -f2", "{ cat first.env | head -1; echo x; } | cut -d= -f2",
+                    "for n in 1 2; do cat first.env; done | cut -d= -f2", "( echo x; cat first.env ) | sed -n 2p | cut -d= -f2 > report.md",
+                    "head -zn1 first.env | cut -d= -f2", "tail -zn1 first.env | cut -d= -f2", "awk 1 RS== first.env", "awk -v RS='=' 1 first.env", "awk 'BEGIN{RS=\"=\"} 1' first.env"), True)
+        self.check(("{ cat first.env; echo x; } | cut -d= -f1", "{ cat first.env | grep A=; echo x; } | cut -d= -f2", "{ echo x; cat m.txt; } | sed -n 2p | cut -d= -f2", "awk 'BEGIN{RS=\"\"} 1' first.env", "awk -v RS='\\n' 1 first.env"), False)
+
+    def test_every_script_of_a_sed_and_a_search_for_the_other_lines(self):
+        self.put("app.env", "DB_%s=%s\nA=1\n" % (P.upper(), self.value))
+        send = "gh issue comment 1 -b \"$(%s)\""
+        self.check((send % ("sed -n -e 's/^DB_%s=//' -e p app.env" % P.upper()), send % "grep -v A= app.env", "grep -v A= app.env | cut -d= -f2"), True)
+        self.check((send % ("grep -vi %s app.env" % P), "grep -v DB_ app.env | cut -d= -f2"), False)
 
     def test_an_option_is_read_whole(self):
         self.put("n.md", "ab\ncd\nDB_%s=%s\nef\n" % (P.upper(), self.value))
