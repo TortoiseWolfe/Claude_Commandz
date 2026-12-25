@@ -8561,6 +8561,18 @@ def _is_note_send(line, feeds, whole):
     return len(words) == 4 and _is_lane_send(words, line, whole)
 
 
+_NOTE_VAR_HEAD = re.compile(r"[ \t]*([a-z][a-z0-9_]*)=\$\(cat[ \t]+<<(?:'(\w+)'|\"(\w+)\")[ \t]*")
+_NOTE_POST_WORD = r"(?:[\w./~=:,@%+\-]+|\"[^\"$`\\\n]*\")"
+
+
+def _is_note_var_post(line, note_vars):
+    """True for `gh issue comment|create|edit` followed by plain words (no `--body...` option but the one below), then exactly one `--body "$NAME"` with NAME a variable kept
+    from a quoted heredoc (guard-328 item 4), more plain words, and at most `2>&1` and `| tail -1`. gh issue posts the text and prints a link; nothing here runs the text."""
+    m = re.fullmatch(r"[ \t]*gh[ \t]+issue[ \t]+(?:comment|create|edit)(?:[ \t]+(?!--body)" + _NOTE_POST_WORD + r")*[ \t]+--body[ \t]+\"\$([a-z][a-z0-9_]*)\""
+                     r"(?:[ \t]+(?!--body)" + _NOTE_POST_WORD + r")*(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*tail[ \t]+-1)?[ \t]*", line)
+    return bool(m) and m.group(1) in note_vars
+
+
 def _without_data_heredoc_bodies(cmd):
     """Hub item C, 14 Dec 2026: rule B read each line of a heredoc body as a command line, so a note appended with `cat >> hub-pending.md <<'EOF'` whose prose named a
     credential-bearing path and held a word that is also a reader's name (view, more, sort, join, paste, fold, source) was refused as a print of that file. The body of a
@@ -8590,9 +8602,31 @@ def _without_data_heredoc_bodies(cmd):
         lines = cmd.split("\n")
         kept = []
         feeds, starts_lane = [], False
+        note_vars = set()
         i = 0
         while i < len(lines):
             line = lines[i]
+            # guard-328 item 4, 21 Dec 2026 (hub case): `body=$(cat <<'EOF'` ... `EOF` then a lone `)`, kept in a lowercase variable that a later `gh issue comment|create|edit`
+            # line posts as its one `--body "$body"`. The quoted body is stored text, the substitution only runs cat on it, and the post prints at most a link. The text
+            # stands as the neutral line `body=data`; any other use of the name, a second assignment, or anything after the `)` reads the whole text, as before.
+            nv = _NOTE_VAR_HEAD.fullmatch(line)
+            if nv:
+                var, tag = nv.group(1), nv.group(2) or nv.group(3)
+                j = i + 1
+                while j < len(lines) and lines[j] != tag:
+                    if lines[j].startswith(tag):
+                        return cmd  # (inside `$( )` bash may end the body at `EOF)`; a line that only starts with the tag is not a body line this walk can vouch for)
+                    j += 1
+                if var in note_vars or j + 1 >= len(lines) or lines[j + 1] != ")":
+                    return cmd
+                note_vars.add(var)
+                kept.append(var + "=data")
+                i = j + 2
+                continue
+            if note_vars and _is_note_var_post(line, note_vars):
+                kept.append(line)
+                i += 1
+                continue
             if "<<" in line:
                 decls = re.findall(quoted, line)
                 rest = re.sub(quoted, " ", line)
@@ -8622,6 +8656,9 @@ def _without_data_heredoc_bodies(cmd):
                 starts_lane = True
             kept.append(line)
             i += 1
+        joined = "\n".join(kept)
+        if any(len(re.findall(r"\$\{?" + v + r"(?![\w])", joined)) > 1 for v in note_vars):
+            return cmd
         if starts_lane:
             for f in feeds:
                 for w in f.split()[1:]:
