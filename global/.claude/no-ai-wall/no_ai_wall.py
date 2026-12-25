@@ -632,11 +632,48 @@ def strip_heredocs(text):
     return "\n".join(out)
 
 
+_FD_TOUCHING = re.compile(r"(?<![^\s;&|(){}])(\d+|\{\w+\})(?=[<>])")  # a file number or {fd} that touches the operator after it (2>f), as against `shift 2 >f`
+
+
+def _unmarked(text):
+    """-> text with the tokenizer's marks removed, for words joined to be read again."""
+    return text.replace("\x00", "").replace("\x01", "")
+
+
+def _mark_quoted_operators(s):
+    """-> s with a \\x01 put after a quoted word made only of operator characters ('<', "|", \\> ), found by a left-to-right walk that follows the quotes as the shell does."""
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            out.append("'" + s[i + 1] + "\x01'" if s[i + 1] in _OPS else s[i:i + 2])
+            i += 2
+        elif c in "'\"":
+            j = i + 1
+            while j < len(s) and s[j] != c:
+                j += 2 if c == '"' and s[j] == "\\" else 1
+            if j >= len(s):
+                out.append(s[i:])
+                break
+            out.append(s[i:j] + "\x01" + c if j > i + 1 and not set(s[i + 1:j]) - set(_OPS) else s[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def tokens(text):
-    """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides)."""
-    lx = shlex.shlex(strip_heredocs(str(text)).replace("\\\n", ""), posix=True, punctuation_chars=_OPS)
+    """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides).
+    A quoted or escaped < or > comes back with a \\x01 after it, so it is a word and not an operator; a file number that touches its operator
+    comes back with a \\x00 after it (security review of PR 597)."""
+    raw = strip_heredocs(str(text).replace("\x00", "").replace("\x01", "")).replace("\\\n", "")  # (the markers are ours: text read again, such as eval's, never carries one in)
+    raw = _FD_TOUCHING.sub(lambda m: m.group(1) + "\x00", _mark_quoted_operators(raw))
+    lx = shlex.shlex(raw, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
-    return list(lx)
+    out = list(lx)
+    out = [w if re.fullmatch(r"(\d+|\{\w+\})\x00", w) and k + 1 < len(out) and _is_redirect(out[k + 1]) else w.replace("\x00", "") for k, w in enumerate(out)]
+    return [w.replace("\x01", "") if set(w) - set(_OPS) - {"\x01"} else w for w in out]  # (the mark stays only on a word that is nothing but operator characters: R\&D is the word R&D)
 
 
 def _is_op(tok):
@@ -645,6 +682,13 @@ def _is_op(tok):
 
 def _is_redirect(tok):
     return _is_op(tok) and ("<" in tok or ">" in tok) and not set(tok) - set("<>&")
+
+
+def _redirect_len(ws, k):
+    """-> how many words the redirect at ws[k] takes (operator and target, 2; with a file number or {fd} in front, 3), or 0 when ws[k] starts none."""
+    if _is_redirect(ws[k]):
+        return 2
+    return 3 if k + 1 < len(ws) and _is_redirect(ws[k + 1]) and re.fullmatch(r"(\d+|\{\w+\})\x00", ws[k]) else 0
 
 
 def simple_commands(toks):
@@ -721,10 +765,14 @@ def output_options(prog, args):
 
 
 _XARGS_VALUE = set("nPLsdEaJ")
-_XARGS_LONG = ("--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file")
+_XARGS_LONG = ("--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var")  # (--max-lines and --eof take a value only as =VALUE, so the next word is the command)
+_XARGS_OPTS = _XARGS_LONG + ("--max-lines", "--eof", "--replace", "--null", "--exit", "--interactive", "--no-run-if-empty", "--open-tty", "--show-limits", "--verbose", "--version", "--help")
 
 
 _POSITIONAL = frozenset("@*#")
+_SUBSHELL_AFTER = re.compile(r"(?<![|])[|](?![|])|(?<![&|>])&(?!&)")  # a lone | (a pipeline) or a lone & (a background job) after the command
+_EVAL_COMMAND_START = re.compile(r"(?:^|[;&|(\n]|&&|\|\|)\s*(?:(\$\(|`)|\$\{?[!A-Za-z_0-9@*#])")  # eval text where a command starts with a variable or a command substitution
+SETUP_PROGRAMS = {"ssh-agent", "pyenv", "rbenv", "nodenv", "direnv", "fnm", "starship", "zoxide", "dircolors", "brew", "mise", "asdf", "opam"}
 
 
 def _positional_lost(name, known):
@@ -756,8 +804,10 @@ def xargs_command(words):
             break
         if a.startswith("--"):
             name, eq, val = a.partition("=")
+            hits = [o for o in _XARGS_OPTS if o.startswith(name)]
+            name = name if name in _XARGS_OPTS or len(hits) != 1 else hits[0]  # (getopt_long takes an unambiguous prefix: --arg is --arg-file and takes the next word)
             if name == "--replace":
-                repl = val or "{}"
+                repl = _unmarked(val) or "{}"
             elif name in _XARGS_LONG and not eq and words:
                 words = words[1:]
         else:
@@ -767,7 +817,7 @@ def xargs_command(words):
                     if not val and ch != "i" and words:
                         val, words = words[0], words[1:]
                     if ch in "Ii":
-                        repl = val or "{}"
+                        repl = _unmarked(val) or "{}"
                     break
     return words, repl
 
@@ -780,9 +830,14 @@ class Shell:
         self.vars = {}
         self.funcs = {}  # function name -> the parts of its body, so a call reads the body again with the call's words as $1, $2 ... (issue 52)
         self.written = {}  # file made earlier in this command -> the text put in it, or None when it cannot be told (issue 52)
+        self.clause_seen = False  # an if, loop, case or brace group has been opened in this call: a set or shift after it may not run
+        self.maybe_lost = set()  # variables assigned where the assignment may not have run (in a clause) and was not kept: eval cannot trust what they hold
+        self.may_not_run = False  # the command being read follows && || | & or leads a pipeline or a background job: it may not run in this shell (issue 52)
+        self.feed = None  # the words of the command piped into the one being read, when there is one (issue 52)
 
     # -- words to paths --
     def word(self, w):
+        w = _unmarked(w)  # (a mark means "this & or ; was quoted": the name of a file or folder never carries it)
         if "`" in w:
             return None
         if w == "~" or w.startswith("~/"):
@@ -884,9 +939,31 @@ class Shell:
         """A call of a function defined earlier in this command: its body is read again with the call's words as $1, $2, $@ and $*."""
         vals = [self.word(a) for a in args]
         sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
-        sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
+        sub.vars, sub.funcs, sub.written, sub.maybe_lost = dict(self.vars), self.funcs, self.written, set(self.maybe_lost)
         sub.set_positionals(vals)
-        return sub.walk(self.funcs[name])
+        found = sub.walk(self.funcs[name])
+        self.maybe_lost |= sub.maybe_lost | {n for n, v in sub.vars.items() if self.vars.get(n, 0) != v}  # (what the body set stays set in the shell that called it: not trusted)
+        return found
+
+    def feeds_options(self):
+        """True when the command piped into xargs is an echo or printf whose words include one that starts with a dash: xargs adds those words to the
+        command it runs, where a program that reads options anywhere (sed's -e and -f) takes them as options. A find, ls or cat feeds file names."""
+        feed = self.feed
+        # Issue 52 (security review of PR 597): fails closed. Only a find that starts at a path (/, . or ~) and prints nothing it was not asked to (no -printf, -fprintf, -fprint,
+        # -exec, -execdir, -ok, -okdir) is known to feed file names. No feed at all (a redirect, a here-string, xargs -a), an echo, printf, cat, tee or ls, or any other program may feed an option.
+        rest = [a for a in (feed or [""])[1:] if not _is_redirect(a)]
+        # (a function named find, a changed PATH, a find by another path, or a variable, substitution or brace in a word may be anything)
+        if not feed or feed[0] not in ("find", "/usr/bin/find", "/bin/find") or "find" in self.funcs or self.path_changed() or any(re.search(r"[$`{]", a) for a in rest):
+            return True
+        starts = []
+        for a in rest:
+            if a.startswith("-") and a not in ("-H", "-L", "-P") or a in ("!", "(", ")"):
+                break
+            if not a.startswith("-"):
+                starts.append(a)
+        if not starts or not all(s[:1] in ("/", ".", "~") for s in starts):
+            return True
+        return any(a in ("-printf", "-fprintf", "-fprint", "-fprint0", "-exec", "-execdir", "-ok", "-okdir") for a in rest)
 
     def unknown_positionals(self):
         """After a command that moves the words in a way this reader does not follow: no positional word is trusted."""
@@ -940,28 +1017,49 @@ class Shell:
                 braces.append(start)  # a group's own ; lists end at its }, where the list that held it is back
             elif part[:1] == ["}"] and braces:
                 start = braces.pop()
+            before = parts[at - 1] if at and isinstance(parts[at - 1], str) else ""
+            after = parts[at + 1] if at + 1 < len(parts) and isinstance(parts[at + 1], str) else ""
+            # a command after && || | & may not run (or runs in a subshell); one that leads a pipeline or is followed by a lone & runs in a subshell
+            for w in part:  # a compound command (if, a loop, a case, a brace group) opened at the front of this one: from there to the end of the call a set or shift may not have run (issue 52; fails closed, no clause is ever counted closed)
+                if w in ("if", "while", "until", "for", "select", "case", "{"):
+                    self.clause_seen = True
+                elif not (w in KEYWORDS or _ASSIGN.match(w) or w in ("!", "time", "coproc")):
+                    break
+            self.may_not_run = bool(re.search(r"[&|]", before) or _SUBSHELL_AFTER.search(after)) or self.clause_seen or bool(braces)
+            self.feed = parts[at - 2] if before.strip() == "|" and at >= 2 and not isinstance(parts[at - 2], str) else None
             v = self.command(part)
             if v:
                 return v
         return None
 
     def command(self, words):
-        i, clause = 0, False
-        while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword
+        i, clause, lead = 0, False, []
+        while i < len(words):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword; a redirect (2>/dev/null, < f) may stand between these, and is moved behind the program
+            if (n := _redirect_len(words, i)) and i + n < len(words):
+                lead, i = lead + words[i:i + n], i + n
+                continue
+            if not (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):
+                break
             if words[i] in KEYWORDS:
                 clause = True
             else:
                 name, val = words[i].split("=", 1)
                 if not clause or self.risky(val):  # inside a clause it may never run, so only a value that names a protected or listed path is kept, as if it ran (security review of this change)
                     self.vars[name] = self.word(val)
+                if clause or self.may_not_run:
+                    self.maybe_lost.add(name)  # (kept or not, it may not have run: eval does not trust it)
             i += 1
-        words = words[i:]
+        words = words[i:] + lead
         bare = i == 0 and bool(words) and os.path.basename(words[0]) not in WRAPPERS  # no NAME=value or wrapper in front of the program
         via = None  # an xargs in front: its replace string ("" when it has none); what follows may be handed the words xargs reads
+        self.fed_options = False
         while words and os.path.basename(words[0]) in WRAPPERS:
             if os.path.basename(words[0]) == "xargs":
-                words, repl = xargs_command(words[1:])
+                rest, repl = xargs_command(words[1:])
+                own, words = words[1:len(words) - len(rest)], rest
                 via = repl or ""
+                # xargs' own -a or --arg-file reads its words from a file, and a redirect on the command replaces the pipe: the feed is then not the find (security review of PR 597)
+                self.fed_options = self.feeds_options() or any(re.match(r"-[^-]*a|--a", w) for w in own) or any(_is_redirect(w) and "<" in w for w in words)
                 continue
             words = words[1:]
             while words and (words[0].startswith("-") or _ASSIGN.match(words[0]) or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
@@ -970,7 +1068,11 @@ class Shell:
             return None
         prog = os.path.basename(self.word(words[0]) or words[0])
         args = words[1:]
-        plain = [a for a in args if not _is_redirect(a)]
+        plain, k = [], 0  # the operands: a redirect operator, its target and a file number in front of it (2>/dev/null) are not operands; the targets are judged apart from `args` (security review of PR 597)
+        while k < len(args):
+            n = _redirect_len(args, k)
+            plain += [] if n else [args[k]]
+            k += n or 1
         if prog in self.funcs and self.depth <= 3:  # a function defined earlier in this command: its body is read with these words as $1, $2 ...
             v = self.call(prog, plain)
             if v:
@@ -988,6 +1090,8 @@ class Shell:
             for a in plain:  # export, declare and the like: the same rule as a prefix assignment
                 if _ASSIGN.match(a) and self.risky(a.split("=", 1)[1]):
                     self.vars[a.split("=", 1)[0]] = self.word(a.split("=", 1)[1])
+                elif prog != "cd" and (m := re.match(r"[A-Za-z_]\w*", a)):
+                    self.maybe_lost.add(m.group(0))  # (also a for, read or select variable: its value is not known)
             return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
@@ -1007,13 +1111,21 @@ class Shell:
                 if _ASSIGN.match(a):
                     name, val = a.split("=", 1)
                     self.vars[name] = self.word(val)
+                if self.may_not_run and (m := re.match(r"[A-Za-z_]\w*", a)):
+                    self.maybe_lost.add(m.group(0))  # (after && || | &: the value is kept, as a prefix assignment keeps it, but eval does not trust it)
             return None
-        if prog in ("for", "read", "select"):
+        if prog in ("for", "read", "select", "mapfile", "readarray", "getopts"):
             for a in plain:
                 if re.fullmatch(r"[A-Za-z_]\w*", a):
                     self.vars[a] = None
             return None
-        if prog == "set":  # set [options] [--] A B: the words $1, $2 ... the commands after it read
+        if prog == "printf" and plain[:1] and plain[0].startswith("-v"):  # printf -v NAME or -vNAME [i]: NAME gets a value this reader does not compute
+            tgt = plain[0][2:] or (plain[1] if len(plain) > 1 else "")
+            self.vars[tgt.split("[")[0]] = None
+        if prog in ("set", "shift") and (clause or self.may_not_run):  # it may not have run, or ran in a subshell: the words after it are not trusted
+            if prog == "shift" or set_operands(plain) is not None:
+                self.unknown_positionals()
+        elif prog == "set":  # set [options] [--] A B: the words $1, $2 ... the commands after it read
             vals = set_operands(plain)
             if vals is not None:
                 self.set_positionals([self.word(a) for a in vals])
@@ -1087,16 +1199,18 @@ class Shell:
                     code = args[n + 1]
                     break
         elif prog == "eval":
-            code = " ".join(args)
+            code, lost = self.eval_text(args)
+            if lost and not self.locked:
+                return ("W8", "eval of a string built at run time", None)
         elif prog == "tmux" and any(a in ("send-keys", "send") for a in args):
             rest = args[args.index("send-keys" if "send-keys" in args else "send") + 1:]
             while rest and rest[0].startswith("-"):
                 rest = rest[2:] if rest[0] in ("-t", "-N") else rest[1:]
             sub = Shell(self.paths, None, self.locked, self.depth + 1)
-            return sub.scan(" ".join(a for a in rest if a not in ("Enter", "C-m")))
+            return sub.scan(_unmarked(" ".join(a for a in rest if a not in ("Enter", "C-m"))))
         if code is not None:
             sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
-            sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
+            sub.vars, sub.funcs, sub.written, sub.maybe_lost = dict(self.vars), self.funcs, self.written, set(self.maybe_lost)
             return sub.scan(code)
         flag = CODE_FLAGS.get(base)
         if flag and flag in args[:-1]:
@@ -1107,6 +1221,37 @@ class Shell:
                 if h:
                     return ("W4", found, h)
         return None
+
+    def path_changed(self):
+        """True when PATH was set here (or may have been): a program name can then be another program."""
+        return "PATH" in self.vars or "PATH" in self.maybe_lost
+
+    def eval_text(self, args):
+        """-> (the text eval reads, True when its command is not known): variables this reader knows are put in as the shell would. The command is not known
+        when a word that starts a command is a variable it lost or a command substitution (except a shell-setup program such as ssh-agent)."""
+        text = _unmarked(" ".join(args))
+
+        def sub(m):
+            name = m.group(1) or m.group(2)
+            if name == "HOME":
+                return home()
+            if name == "PWD" and self.cwd:
+                return self.cwd
+            val = self.vars.get(name)
+            if (val is None and name in self.vars) or name in self.maybe_lost:
+                known_lost.append(name)  # a variable this reader saw set to a value it could not compute (c=$(cat /tmp/p)): its words can be anything (security review of PR 597)
+            return val if val is not None else m.group(0)
+        known_lost = []
+        text = _unmarked(_VAR.sub(sub, text))  # (a positional word set from a quoted && carries a mark too)
+        lost = bool(known_lost) or bool(re.search(r"\$\{(?![A-Za-z_]\w*\}|\d+\}|[@*#]\})", text))  # (a ${c:-x} or ${!c} form this reader does not evaluate)
+        for m in re.finditer(r"\$\(|`", text):  # a command substitution anywhere in the text: its output is words eval reads, so only a setup program's is let through
+            # one bare program name from the list and its plain words: no path, no ; & | < > $ ( ) backtick or newline before the substitution ends
+            gen = re.match(r"(?:\$\(\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*\)|`\s*([\w-]+)((?:[ \t]+[\w=.:-]+)*)[ \t]*`)", text[m.start():])
+            name, words = (gen.group(1) or gen.group(3), (gen.group(2) or gen.group(4) or "").split()) if gen else (None, [])
+            # a shell function or a changed PATH can stand behind the name; these programs run another command when given one (ssh-agent CMD, mise x, direnv exec)
+            lost = lost or name not in SETUP_PROGRAMS or name in self.funcs or self.path_changed()
+            lost = lost or bool(set(words) & {"exec", "run", "x", "--"}) or (name == "ssh-agent" and any(w not in ("-s", "-c", "-k") for w in words))
+        return text, lost or any(not m.group(1) for m in _EVAL_COMMAND_START.finditer(text))  # (a word that starts a command and is a variable this reader lost)
 
     def docker(self, args):
         """W5: a bind mount source, or a build folder, that is listed or holds a listed folder. Docker runs outside the sandbox."""
@@ -1168,10 +1313,10 @@ class Shell:
         text = None
         if prog == "echo":
             flags = [d for d in data if d.startswith("-") and set(d[1:]) <= set("neE") and len(d) > 1]
-            text = " ".join(d for d in data if d not in flags)
+            text = _unmarked(" ".join(d for d in data if d not in flags))
             text = ansi_c(text) if any("e" in f for f in flags) else text
         elif prog == "printf" and data and "%" not in data[0]:
-            text = ansi_c(" ".join(data))
+            text = ansi_c(_unmarked(" ".join(data)))
         for name, append in made:
             if p := self.path(name):  # every text the file may hold: a write may sit in a clause, a function body or a failing path, so none replaces another
                 self.written.setdefault(p, []).append(None if text is None else text)
@@ -1185,8 +1330,8 @@ class Shell:
     def sed_script(self, plain, via=None):
         """Issue 52. W4 for an r or R file that is listed; W8 (until the kernel lock stands in) for a w or W file that is guarded, for an e command,
         and for a script read from stdin, which cannot be read here. A script file that exists is read like an inline script."""
-        texts, files = sed_scripts(plain)
-        if via is not None and not self.locked and (not texts and not files or "" in texts or "" in files or (via and any(via in t for t in texts + files))):
+        texts, files = sed_scripts([_unmarked(a) for a in plain])
+        if via is not None and not self.locked and (not texts and not files or "" in texts or "" in files or (via and any(via in t for t in texts + files)) or self.fed_options):
             return ("W8", "xargs sed", None)  # xargs hands sed its script (or its -f file) on the words it reads, which cannot be read here
         if not self.locked and any(_positional_lost(m.group(1) or m.group(2), self.vars) for t in texts + files for m in _VAR.finditer(t)):
             return ("W8", "sed script from a positional word this reader lost track of", None)  # set or shift moved the positional words in a way it does not follow
