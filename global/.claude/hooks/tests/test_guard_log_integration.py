@@ -60,6 +60,7 @@ class GuardLogIntegration(unittest.TestCase):
             "list-file-guard.py": "list-file-guard",
             "moment-lines.py": "moment-lines",
             "own-review-merge-guard.py": "own-review-merge-guard",
+            "question-search-guard.py": "question-search-guard",
             "report-time-guard.py": "report-time-guard",
             "secret-guard.py": "secret-guard",
             "sound-gate-guard.py": "sound-gate-guard",
