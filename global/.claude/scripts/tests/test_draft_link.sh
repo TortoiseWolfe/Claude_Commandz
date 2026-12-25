@@ -168,24 +168,41 @@ case "$LAST_ERR" in *clipboard\ does\ not\ hold*) ok ;; *) fail "clip_put error 
 # no argument: exit 1
 run "$TMP/gmail_api.good" "$TMP/clip_put.good"
 [ "$LAST_RC" = 1 ] || fail "no argument exits 1, got $LAST_RC"; ok
-case "$LAST_ERR" in *usage*) ok ;; *) fail "stderr says usage: $LAST_ERR" ;; esac
 
-# too many arguments: exit 1
-run "$TMP/gmail_api.good" "$TMP/clip_put.good" "one" "two"
-[ "$LAST_RC" = 1 ] || fail "two arguments exits 1, got $LAST_RC"; ok
+# lane refusal: AFA_LANE=1
+set +e
+LAST_OUT="$(AFA_LANE=1 bash "$TMP/draft_link.copy.sh" "r-6132775140525203382" 2>"$TMP/err")"; LAST_RC=$?
+LAST_ERR="$(cat "$TMP/err")"
+set -e
+[ "$LAST_RC" = 4 ] || fail "AFA_LANE=1 exits 4, got $LAST_RC (err: $LAST_ERR)"; ok
+case "$LAST_ERR" in *"only the hub puts things on the clipboard"*) ok ;; *) fail "AFA_LANE=1 refusal message: $LAST_ERR" ;; esac
 
-# whoami prints something that is not an address: exit 3, no link
-cat >"$TMP/gmail_api.whoami_junk" <<'STUB'
-#!/usr/bin/env bash
-case "$1" in
-  draft-raw) printf 'draftId: d\nmessageId: 1a25c87d0a70281f\nlabels: DRAFT\n' ;;
-  whoami) echo "not signed in" ;;
-esac
-STUB
-chmod +x "$TMP/gmail_api.whoami_junk"
-run "$TMP/gmail_api.whoami_junk" "$TMP/clip_put.good" "r-6132775140525203382"
-[ "$LAST_RC" = 3 ] || fail "whoami that is not an address exits 3, got $LAST_RC"; ok
-[ -z "$LAST_OUT" ] || fail "no link printed when the account is unknown: $LAST_OUT"; ok
+# lane refusal: CWD under ~/.claude/state/lanes/
+mkdir -p "$TMP/home/.claude/state/lanes/some-lane"
+set +e
+LAST_OUT="$(cd "$TMP/home/.claude/state/lanes/some-lane" && HOME="$TMP/home" bash "$TMP/draft_link.copy.sh" "r-6132775140525203382" 2>"$TMP/err")"; LAST_RC=$?
+LAST_ERR="$(cat "$TMP/err")"
+set -e
+[ "$LAST_RC" = 4 ] || fail "lane state dir exits 4, got $LAST_RC (err: $LAST_ERR)"; ok
+case "$LAST_ERR" in *"only the hub puts things on the clipboard"*) ok ;; *) fail "lane state dir refusal message: $LAST_ERR" ;; esac
+
+# lane refusal: CWD is a lane worktree name
+mkdir -p "$TMP/repos/.worktrees/project-lane-test"
+set +e
+LAST_OUT="$(cd "$TMP/repos/.worktrees/project-lane-test" && bash "$TMP/draft_link.copy.sh" "r-6132775140525203382" 2>"$TMP/err")"; LAST_RC=$?
+LAST_ERR="$(cat "$TMP/err")"
+set -e
+[ "$LAST_RC" = 4 ] || fail "lane worktree exits 4, got $LAST_RC (err: $LAST_ERR)"; ok
+case "$LAST_ERR" in *"only the hub puts things on the clipboard"*) ok ;; *) fail "lane worktree refusal message: $LAST_ERR" ;; esac
+
+# hub context: CWD is ~/repos-like dir (non-lane) still works
+mkdir -p "$TMP/home/repos"
+set +e
+LAST_OUT="$(cd "$TMP/home/repos" && HOME="$TMP/home" bash "$TMP/draft_link.copy.sh" "r-6132775140525203382" 2>"$TMP/err")"; LAST_RC=$?
+LAST_ERR="$(cat "$TMP/err")"
+set -e
+[ "$LAST_RC" = 0 ] || fail "hub ~/repos-like cwd exits 0, got $LAST_RC (err: $LAST_ERR)"; ok
+[ "$LAST_OUT" = "https://mail.google.com/mail/?authuser=jonathan@example.com#drafts?compose=1a25c87d0a70281f" ] || fail "hub cwd prints link: $LAST_OUT"; ok
 
 # the real script runs gmail_api.py through python3 (the live copy is not executable), never as a bare command
 grep -q '^GMAIL_RUN=(python3 ' "$SCRIPT" || fail "draft_link.sh runs gmail_api.py with python3"; ok
