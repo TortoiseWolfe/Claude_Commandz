@@ -98,6 +98,25 @@ def run(argv, cwd=None, timeout=60, input=None):
     return subprocess.run(argv, **kwargs)
 
 
+# gitleaks exits with this code only when it found something. Any other non-zero exit means the
+# scan itself failed, which still refuses but must not be reported as a secret (issue 635).
+LEAK_EXIT_CODE = 99
+
+
+def _gitleaks_refusal(args):
+    """Run one gitleaks scan; return why the lane is refused, or None when the scan ran and is clean."""
+    argv = ["gitleaks", *args, "--no-banner", "--redact", "--exit-code", str(LEAK_EXIT_CODE)]
+    try:
+        result = run(argv, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"gitleaks scan did not run ({type(exc).__name__})"
+    if result.returncode == LEAK_EXIT_CODE:
+        return "gitleaks found a possible secret"
+    if result.returncode != 0:
+        return f"gitleaks scan did not run (exit {result.returncode})"
+    return None
+
+
 def parse_remote(url):
     """Return (owner, repo) for a GitHub SSH or HTTPS remote URL, or None."""
     if not isinstance(url, str):
@@ -322,24 +341,13 @@ def _check_safety(real_dir, base_ref, hand_dir, ahead_count=0):
             return f"changed file larger than 5 MB: {rel}"
 
     if shutil.which("gitleaks"):
-        gl_r = run(["gitleaks", "dir", str(real_dir), "--no-banner", "--redact", "--no-git"], timeout=120)
-        if gl_r.returncode != 0:
-            return "gitleaks found a possible secret"
+        reason = _gitleaks_refusal(["dir", str(real_dir)])
+        if reason:
+            return reason
         if ahead_count > 0:
-            gl_git_r = run(
-                [
-                    "gitleaks",
-                    "git",
-                    str(real_dir),
-                    "--no-banner",
-                    "--redact",
-                    "--log-opts",
-                    f"{base_ref}..HEAD",
-                ],
-                timeout=120,
-            )
-            if gl_git_r.returncode != 0:
-                return "gitleaks found a possible secret"
+            reason = _gitleaks_refusal(["git", str(real_dir), "--log-opts", f"{base_ref}..HEAD"])
+            if reason:
+                return reason
     else:
         _log_append(hand_dir, "note", "gitleaks not installed")
     return None
