@@ -278,3 +278,102 @@ describe('recursive delete through PowerShell or cmd: a quoted word given to a t
     ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
   })
 })
+
+// 23 Dec 2026: `cat <files>; command -v clip.exe powershell.exe` was held as rm -rf through PowerShell. `command -v` and `-V` only print
+// where a word is; nothing is run. A shell that IS run beside one, or from what one printed, still holds.
+describe('command -v only looks a shell up', () => {
+  const kinds = (c: string) => classify(c).map(h => h.kind)
+
+  test('looking PowerShell or cmd up is not a delete', () => {
+    for (const c of [
+      'cat a.txt b.txt; command -v clip.exe powershell.exe',
+      'command -v clip.exe powershell.exe',
+      'command -v powershell.exe',
+      'command -V pwsh',
+      'command -pv cmd.exe powershell.exe',
+      'command -p -v clip.exe cmd.exe',
+      'timeout 5 command -v powershell.exe cmd.exe',
+      'command -v powershell.exe >/dev/null 2>&1 || echo none',
+      'command -v clip.exe powershell.exe | head -5',
+    ]) expect(kinds(c), c).toEqual([])
+  })
+
+  test('command without -v still runs the shell, and holds', () => {
+    for (const c of [
+      'command powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command -p cmd.exe /c rd /s /q $s',
+      'command -- powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command cmd.exe /c rd /s /q -v',
+      'command -v powershell.exe; powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe && cmd.exe /c rd /s /q $s',
+      'command -v powershell.exe | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe & powershell.exe -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe\ncmd.exe /c rd /s /q $s',
+      'command -v powershell.exe 2>&1 || cmd.exe /c rd /s /q $s',
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  // Before this change such a line was held only because the lookup itself read as a launch. It must stay held.
+  test('a shell run from what command -v printed holds as before', () => {
+    for (const c of [
+      '$(command -v powershell.exe) -Command "Remove-Item $s -Recurse"',
+      '"$(command -v powershell.exe)" -Command "Remove-Item $s -Recurse"',
+      '`command -v powershell.exe` -Command "Remove-Item $s -Recurse"',
+      'PS=$(command -v powershell.exe); "$PS" -Command "Remove-Item $s -Recurse"',
+      'bash -c "command -v powershell.exe; powershell.exe -Command \'Remove-Item $s -Recurse\'"',
+      'bash -c "command -v powershell.exe" | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      '(command -v powershell.exe) | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe | head -1 | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      '{ command -v powershell.exe; } | xargs -I{} {} -Command "Remove-Item $s -Recurse"',
+      // the splitter does not know comments, so a quote in one glues the next line onto the lookup
+      'command -v powershell.exe # don\'t\npowershell.exe -Command "Remove-Item $s -Recurse" #\'',
+      // `$_` is the last word of the command before, and a variable as the command word can be the shell just looked up
+      'command -v powershell.exe; $_ -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe; "${_}" -Command "Remove-Item $s -Recurse"',
+      'command -v powershell.exe && eval "$_ -c x"',
+      'command -v powershell.exe; $PS -Command "Remove-Item $s -Recurse"',
+      'read PS < <(command -v powershell.exe); "$PS" -Command "Remove-Item $s -Recurse"',
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  // Fresh reader, 23 Dec 2026: each of these really started a stand-in PowerShell with the delete, and the first draft let them run.
+  const del = '-Command "Remove-Item C:/work -Recurse -Force"'
+  const bare = '-Command Remove-Item C:/work -Recurse -Force'
+  const look = 'command -v powershell.exe'
+
+  test('a variable, function or alias beside a lookup still holds', () => {
+    for (const c of [
+      `PS=powershell.exe; ${look} && env "$PS" ${del}`,
+      `PS=powershell.exe; ${look} && timeout 60 "$PS" ${del}`,
+      `PS=powershell.exe; ${look} && nohup "$PS" ${del}`,
+      `PS=powershell.exe; ${look} && X=1 "$PS" ${del}`,
+      `PS=powershell.exe\n${look} || exit 1\ntimeout 60 "$PS" ${del}`,
+      `${look}; bash -c 'env "$0" "$@"' powershell.exe ${del}`,
+      `command() { env "\${@:2}"; }; ${look} ${bare}`,
+      `function command { shift; env "$@"; }\n${look} ${bare}`,
+      `shopt -s expand_aliases\nalias command='env -u'\n${look} ${bare}`,
+      `shopt -s expand_aliases\nalias command=env\n${look} ${bare}`,
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  // The exception is for lines made only of lookups and programs that run nothing, so a shell named in a way the check cannot read holds.
+  test('a shell named by a wildcard, braces, a backslash or find -exec still holds', () => {
+    for (const c of [
+      `${look} && /tmp/bin/powershell.ex? ${del}`,
+      `${look} && /tmp/bin/powershel*.exe ${del}`,
+      `${look} && timeout 60 /tmp/bin/p[o]wershell.exe ${del}`,
+      `${look}; powershell.{exe,} ${del}`,
+      `${look}; power\\shell.exe ${del}`,
+      `${look}; find . -maxdepth 0 -exec powershell.exe ${del} \\;`,
+      `${look}; cat a.txt; (/tmp/bin/powershell.ex? ${del})`,
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  test('a lookup beside plain reading commands is still let through', () => {
+    for (const c of [
+      'cat *.txt; command -v clip.exe powershell.exe',
+      'cd /tmp && ls -la | grep clip; command -v powershell.exe',
+      'uname -a; which clip.exe; command -v powershell.exe || echo none',
+    ]) expect(kinds(c), c).toEqual([])
+  })
+})
