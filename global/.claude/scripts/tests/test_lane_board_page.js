@@ -235,7 +235,7 @@ async function until(cond, what) {
   assert.fail("never happened: " + what);
 }
 
-async function openPage(lanes, next, extra, searchItems) {
+async function openPage(lanes, next, extra, searchItems, about) {
   const world = makeWorld();
   const doc = world.parse(HTML);
   const p = {files: {}, fetches: 0, reloads: 0, timer: null, doc, world, Event: world.Event, MouseEvent: world.MouseEvent};
@@ -245,7 +245,7 @@ async function openPage(lanes, next, extra, searchItems) {
     p.files = {
       "data/model.json": JSON.stringify(Object.assign({machine: "TEST", built_at: NOW, checked_at: NOW, lanes: l, cards: [], gauges: {}}, more || {})),
       "data/next.json": JSON.stringify({lanes: n || {}}),
-      "data/about.json": JSON.stringify({lanes: {}}),
+      "data/about.json": JSON.stringify(about || {lanes: {}}),
       "data/search.json": JSON.stringify(p.searchItems),
     };
   };
@@ -561,13 +561,17 @@ const intakeBlock = (over) => Object.assign({
     change: {from: 16, to: 12, delta: -4, since: NOW - 40000, midnight: true}},
   tickets_total: 12,
 }, over || {});
+// what lane_board_console.load() puts in gauges.console
+const consoleModel = over => Object.assign({ok: true, status_word: "ok", as_of: NOW - 3600, stale: false, state: "idle", today: 2.5, today_at: NOW - 60,
+  cap: 10, cap_at: NOW - 7200, percent: 25, day_began: "Thu 10 Dec, 7:00 PM ET", week: 17, report_at: NOW - 1200, credit: 41.2, credit_when: "as of today",
+  lanes: [], other: 0, spend_error: "", spend_checked_at: NOW - 1200}, over || {});
 const gaugeModel = (over, intakeOver) => ({
   intake: intakeBlock(intakeOver),
   gauges: Object.assign({
     week: {headline: reading("statusline", 12, 60, 1800), crosschecks: [reading("estimate", 11, 120, 5400)], disagree: false, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},
     spend: {hub_usd: 3, lanes: [{name: "lane-a", usd: 3}, {name: "lane-b", usd: 1}], total_usd: 7, ingested_at: NOW - 30, no_spend: false},
     harmonic_egg: {count: 23, as_of: NOW - 600, age_limit_s: 10800},
-    console: {ok: true, status_word: "ok", as_of: NOW - 3600, stale: false},
+    console: consoleModel(),
   }, over || {}),
   cards: [{id: 1, stack: "In progress"}, {id: 2, stack: "In progress"}, {id: 3, stack: "Next"}, {id: 4, stack: "Backlog"}],
 });
@@ -601,20 +605,58 @@ test("17. every number the old gauges showed is still shown", async () => {
   const deck = p.doc.querySelector('#sources [data-key="s:deck"]');
   assert(/^4Co-op Deckcards/.test(deck.textContent) && /2 in progress, 1 next, 1 backlog/.test(deck.textContent), deck.textContent);
   assert(/Co-op Deck: 4 cards, read 10 min ago, 2 in progress, 1 next, 1 backlog/.test(deck.getAttribute("aria-label")), deck.getAttribute("aria-label"));
-  assert(/OK/.test(textOf(p, "console-key")) && /checked 1 h ago/.test(textOf(p, "console-key")), textOf(p, "console-key"));
-  assert(/Console key: ok/.test(dialOf(p, "console-key").getAttribute("aria-label")));
+  const cons = textOf(p, "console-key");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="console-key"] .state').textContent, "idle");
+  assert(/idle/.test(cons) && /\$2\.50 of \$10\.00 cap today/.test(cons) && /worker key OK/.test(cons) && /checked 1 h ago/.test(cons), cons);
+  assert(/this week, report read 20 min ago\$17\.00/.test(cons) && /credit left, as of today\$41\.20/.test(cons), cons);
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="console-key"] svg .readout').textContent, "25%");
+  assert(/Console key: idle, 25 percent of the daily cap, .* worker key ok/.test(dialOf(p, "console-key").getAttribute("aria-label")),
+    dialOf(p, "console-key").getAttribute("aria-label"));
   assert.strictEqual(p.gaugeBig().length > 0, true, "the Working now bar is still there");
 });
 
 test("17b. the Console row names the worker probe's age and the spend check's own age, apart", async () => {
-  const p = await openPage([working("real-1")], {}, gaugeModel({console: {ok: true, status_word: "ok", as_of: NOW - 13 * 3600, stale: false,
-    text: "worker key OK \u00b7 spend: needs an Admin key (none saved) \u00b7 2 lanes on it now", spend_checked_at: NOW - 120}}));
+  const p = await openPage([working("real-1")], {}, gaugeModel({console: consoleModel({as_of: NOW - 13 * 3600,
+    spend_error: "needs an Admin key (none saved)", week: null, spend_checked_at: NOW - 120})}));
   const t = textOf(p, "console-key");
   assert(/spend: needs an Admin key \(none saved\)/.test(t), t);
   assert(/worker key checked 13 h ago/.test(t), "the probe's age is the probe's: " + t);
   assert(/spend checked 2 min ago/.test(t), "the spend check has its own age: " + t);
-  const old = await openPage([working("real-1")], {}, gaugeModel());
+  assert(/this weekunknown/.test(t), t);
+  const old = await openPage([working("real-1")], {}, gaugeModel({console: consoleModel({spend_checked_at: null})}));
   assert(!/spend checked/.test(textOf(old, "console-key")), "no spend age when the model has none: " + textOf(old, "console-key"));
+});
+
+const readout = p => p.doc.querySelector('#gauges [data-key="console-key"] svg .readout').textContent;
+const lit = p => dialOf(p, "console-key").getAttribute("class").split(" ").includes("lit");
+
+test("17c. the Console dial names each lane on the key with its job and cost, and says running or earlier", async () => {
+  const rows = [{name: "real-1", usd: 3.25, running: true}, {name: "gone-lane", usd: 1, running: false},
+    {name: "done-lane", usd: 0.75, running: false, job: "Read one failing build"}];
+  const p = await openPage([working("real-1")], {}, gaugeModel({console: consoleModel({state: "1 lane running", lanes: rows, other: 0.4})}),
+    undefined, {lanes: {"real-1": {for: "Fix the widget"}, "gone-lane": {for: "does not say"}}});
+  const t = textOf(p, "console-key");
+  assert(/1 lane running/.test(t), t);
+  assert(/running: real-1 · Fix the widget\$3\.25/.test(t), t);
+  assert(/earlier today: gone-lane · job not recorded\$1\.00/.test(t), t);
+  assert(/earlier today: done-lane · Read one failing build\$0\.75/.test(t), t);
+  assert(/not a lane\$0\.40/.test(t), t);
+});
+
+test("17d. the Console dial says no cap, over the cap, unknown and stale, and never an old percent", async () => {
+  const none = await openPage([], {}, gaugeModel({console: consoleModel({cap: null, cap_at: null, percent: null})}));
+  assert.strictEqual(readout(none), "no cap");
+  assert(/no cap set: nothing new starts on the key/.test(textOf(none, "console-key")), textOf(none, "console-key"));
+  const over = await openPage([], {}, gaugeModel({console: consoleModel({today: 12.5, percent: 125})}));
+  assert.strictEqual(readout(over), "125%");
+  assert(/AT OR OVER THE CAP/.test(textOf(over, "console-key")), textOf(over, "console-key"));
+  assert(over.doc.querySelector('#gauges [data-key="console-key"] .sub.warn'), "over the cap is a warning");
+  const unknown = await openPage([], {}, gaugeModel({console: consoleModel({today: null, percent: null, week: null})}));
+  assert.strictEqual(readout(unknown), "—");
+  assert(!lit(unknown) && /today's spend cannot be told/.test(textOf(unknown, "console-key")), textOf(unknown, "console-key"));
+  const stale = await openPage([], {}, gaugeModel({console: consoleModel({today_at: NOW - 3 * 3600})}));
+  assert.strictEqual(readout(stale), "—");
+  assert(!lit(stale) && /STALE: today's spend read 3 h ago/.test(textOf(stale, "console-key")), textOf(stale, "console-key"));
 });
 
 test("18. the Harmonic Egg count sits in the intake beside the Deck count, and says no reading or STALE when it should", async () => {
@@ -784,7 +826,8 @@ test("24. the arc is filled up to the needle and muted beyond it, and which side
   const hot = await openPage([working("real-1")], {}, gaugeModel({week: {headline: reading("statusline", 90, 60, 1800), crosschecks: [], days_left: 3, projected: 120}}));
   assert.strictEqual(dialOf(hot, "week-used").querySelector("path.fill").getAttribute("stroke"), "#b3261e", "past 85 the used part is red");
   assert(/heading for 120%/.test(textOf(hot, "week-used")));
-  assert(!dialOf(p, "console-key").querySelector('path[stroke-dasharray="0 85 15 100"]'), "only a percent dial has the red zone");
+  assert(!dialOf(p, "spent-today").querySelector('path[stroke-dasharray="0 85 15 100"]'), "only a percent dial has the red zone");
+  assert(dialOf(p, "console-key").querySelector('path[stroke-dasharray="0 85 15 100"]'), "the Console dial is a percent of the cap");
   assert.strictEqual(dialOf(p, "week-used").querySelector(".needle").getAttribute("data-angle"), String(-135 + 12 * 2.7), "the needle stands at the value");
 });
 
@@ -848,8 +891,7 @@ test("229. each dial's sub text explains what it measures and when it resets", a
   assert(/Resets at midnight daily/.test(spendSub), spendSub);
   // Console key
   const consoleSub = p.doc.querySelector('#gauges [data-key="console-key"] .sub').textContent;
-  assert(/Measures console API key health/.test(consoleSub), consoleSub);
-  assert(/Checked periodically/.test(consoleSub), consoleSub);
+  assert(/Measures today's spend on the Console API key against your daily cap/.test(consoleSub), consoleSub);
   // Engine dials - Claude model (keep low)
   const sonnetSub = p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] .sub').textContent;
   assert(/Measures share of lanes delegated in the last 7 days/.test(sonnetSub), sonnetSub);

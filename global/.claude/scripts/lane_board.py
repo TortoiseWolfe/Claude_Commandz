@@ -1142,7 +1142,8 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
             spend = {"hub_usd": hub_usd, "lanes": lanes, "total_usd": total_usd,
                      "ingested_at": ledger_age, "no_spend": no_spend,
                      "summary": [NO_SPEND] if no_spend else hd.spend_section(spend_data, top=5)[1]}
-    console = console_load.load(now_ts, gauge_cache, lane_rows, _console(state_dir() / "console-probe.log", now_ts), full=full)
+    console = console_load.load(now_ts, gauge_cache, lane_rows, _console(state_dir() / "console-probe.log", now_ts), full=full,
+                                h=str(home_dir()))
     return {
         "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
                  "reset_at": reset_at, "days_left": days_left,

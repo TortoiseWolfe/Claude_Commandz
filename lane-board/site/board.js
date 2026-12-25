@@ -631,13 +631,14 @@ function sweepNeedles() {
 }
 
 // A gauge card: the dial (or a bar), the plate (label), a line under it and, when asked, the key of what makes the dial up.
-// o: label, key, dial | bar, big (bar cards only: a dial's value is on the dial), sub, warn, items [[color, text, value]], wide.
+// o: label, key, dial | bar, big (bar cards only: a dial's value is on the dial), state (words that are not the dial's value), sub, warn, items [[color, text, value]], wide.
 function gauge(o) {
   const g = el("div", "gauge" + (o.wide ? " wide" : ""));
   g.dataset.key = o.key || o.label;
   const txt = el("div", "txt");
   txt.append(el("div", "label", o.label));
   if (o.big) txt.append(el("div", "big", o.big));
+  if (o.state) txt.append(el("div", "state", o.state));
   if (o.bar) txt.append(o.bar);
   if (o.sub) txt.append(el("div", "sub" + (o.warn ? " warn" : ""), o.sub));
   if (o.items && o.items.length) {
@@ -655,7 +656,7 @@ function gauge(o) {
   if (o.dial) { g.classList.add("dial"); g.append(o.dial); }
   g.append(txt);
   // the words a hover shows: the builder's own when it wrote some, else what the card already says
-  setTip(g, o.tip || [o.label, o.big, o.sub].concat((o.items || []).map(i => i[1] + ": " + i[2])).filter(Boolean).join("\n"));
+  setTip(g, o.tip || [o.label, o.big, o.state, o.sub].concat((o.items || []).map(i => i[1] + ": " + i[2])).filter(Boolean).join("\n"));
   return g;
 }
 
@@ -676,6 +677,66 @@ function arranged(list) {
     sec.append(head, ...mine.filter(e => e.act).concat(mine.filter(e => !e.act)).map(e => e.card));
     return sec;
   });
+}
+
+// The Console key: the needle is today's spend as a percent of the daily cap (Jonathan, 22 Dec: "a real dial"), the big words say who
+// is running on it ("idle" when nothing is), and every number in the list says how old it is. No cap: the dial says so and nothing
+// new starts on the key. Today's spend unknown, or read over an hour ago: the dial goes dark instead of showing an old percent.
+const TODAY_STALE_S = 3600;
+const CONSOLE_LANES = 8;       // lane rows shown; the rest are summed
+const QUIET = "#9ca3af";
+function cents(n) { return "$" + n.toFixed(2); }
+function jobOf(name, fromModel) {
+  const a = aboutData[name];
+  const job = a && a.for && a.for !== "does not say" ? String(a.for) : String(fromModel || "");
+  if (!job) return "job not recorded";
+  return job.length > 60 ? job.slice(0, 59).trimEnd() + "…" : job;
+}
+function consoleGauge(cons) {
+  const c = cons || {};
+  const num = v => typeof v === "number";
+  const read = (t, verb) => num(t) ? verb + " " + ageText(t) : "age unknown";
+  const old = num(c.today) && num(c.today_at) && Date.now() / 1000 - c.today_at > TODAY_STALE_S;
+  const known = num(c.today) && !old;
+  const cap = num(c.cap) ? c.cap : null;
+  const pct = known && cap ? 100 * c.today / cap : null;
+  const over = pct !== null && pct >= 100;
+  const probeOk = !!(c.ok && !c.stale);
+  const value = !cons || !known ? "—" : cap === null ? "no cap" : whole(pct) + "%";
+  const word = c.status_word || "check";
+  const probe = !cons ? "" : "worker key " + (probeOk ? "OK" : c.stale ? "STALE: " + word : "check failed: " + word)
+    + (c.as_of ? " · worker key checked " + ageText(c.as_of) : "");
+  const money = !cons ? "no reading"
+    : !known ? (old ? "STALE: today's spend " + read(c.today_at, "read") : "today's spend cannot be told")
+    : cap === null ? cents(c.today) + " today · no cap set: nothing new starts on the key"
+    : cents(c.today) + " of " + cents(cap) + " cap today" + (over ? " · AT OR OVER THE CAP: nothing new starts" : "");
+  const sub = [money, c.day_began ? "estimate, UTC day since " + c.day_began : "", probe,
+    c.spend_checked_at ? "spend checked " + ageText(c.spend_checked_at) : "", c.spend_error ? "spend: " + c.spend_error : ""]
+    .filter(Boolean).join(" · ") + " · Measures today's spend on the Console API key against your daily cap.";
+  const items = [];
+  if (cons) {
+    items.push([QUIET, "spent today, " + read(c.today_at, "read"), num(c.today) ? cents(c.today) : "unknown"]);
+    items.push([QUIET, "daily cap" + (cap === null ? "" : ", " + read(c.cap_at, "set")), cap === null ? "not set" : cents(cap)]);
+    items.push([QUIET, "this week" + (num(c.week) ? ", report " + read(c.report_at, "read") : ""), num(c.week) ? cents(c.week) : "unknown"]);
+    items.push([QUIET, "credit left" + (num(c.credit) ? ", " + c.credit_when : ""), num(c.credit) ? cents(c.credit) : "not read yet"]);
+    const rows = Array.isArray(c.lanes) ? c.lanes : [];
+    rows.slice(0, CONSOLE_LANES).forEach((r, i) => {
+      items.push([SPEND_PALETTE[i % SPEND_PALETTE.length], (r.running ? "running: " : "earlier today: ") + r.name + " · " + jobOf(r.name, r.job),
+                  num(r.usd) ? cents(r.usd) : "unknown"]);
+    });
+    const rest = rows.slice(CONSOLE_LANES);
+    if (rest.length) items.push([QUIET, rest.length + " more", rest.every(r => num(r.usd)) ? cents(rest.reduce((t, r) => t + r.usd, 0)) : "unknown"]);
+    if (num(c.other) && c.other >= 0.005) items.push([QUIET, "not a lane", cents(c.other)]);
+  }
+  const state = !cons ? "no reading" : c.state || "idle";
+  const label = "Console key: " + (!cons ? "no reading"
+    : state + ", " + (!known ? "today's spend " + (old ? "is stale" : "cannot be told")
+      : cap === null ? cents(c.today) + " today, no cap set"
+      : whole(pct) + " percent of the daily cap, " + cents(c.today) + " of " + cents(cap))
+    + ", worker key " + (probeOk ? "ok" : c.stale ? "check stale" : "check failed, " + word));
+  return entry(gauge({label: "Console key", key: "console-key", wide: true, state, sub, warn: !probeOk || !known || over, tip: c.tip, items,
+    dial: dial({label, value, small: value === "no cap", lit: known, stale: old, polarity: "low", zoned: cap !== null,
+                percent: pct, scale: cap === null ? null : ["0", "50", "100"]})}), !!cons && (!probeOk || !known || over));
 }
 
 function gauges(model, working, needs) {
@@ -744,21 +805,7 @@ function gauges(model, working, needs) {
                 scale: ["$0", dollars(spendMax / 2), dollars(spendMax)]}),
     items: [["#e5e7eb", "hub", dollars(hub)]].concat(top.map(t => [t[2], t[0], dollars(t[1])])).filter(r => r[2] !== "$0")}), false));
 
-  // Console key: lit and at zero when the last check passed, filled red to the end when it failed, dark when old or missing.
-  const cons = G.console || null;
-  const ok = !!(cons && cons.ok && !cons.stale);
-  const word = cons ? (cons.status_word || "check") : "";
-  // Two ages, two checks: the worker key's daily probe, and the spend check on the Admin key (its own checked_at).
-  const consAge = cons && cons.as_of ? "worker key checked " + ageText(cons.as_of) : "";
-  const spendAge = cons && cons.spend_checked_at ? "spend checked " + ageText(cons.spend_checked_at) : "";
-  const consState = !cons ? "no reading" : cons.stale ? "stale, " + word : ok ? "ok" : "failed, " + word;
-  const consLit = !!(cons && !cons.stale);
-  const consSub = !cons ? "no reading" : (cons.text ? cons.text + " · " : "") + consAge + (cons.stale ? " · STALE" : "") + (spendAge ? " · " + spendAge : "");
-  const consSubWithInfo = consSub + " · Measures console API key health. Checked periodically.";
-  list.push(entry(gauge({label: "Console key", key: "console-key", sub: consSubWithInfo, warn: !ok, tip: cons && cons.tip,
-    dial: dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""),
-                value: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), small: consLit && !ok, lit: consLit, stale: !!cons, polarity: "low",
-                percent: !consLit ? null : ok ? 0 : 100, color: BAD})}), !ok));
+  list.push(consoleGauge(G.console || null));
 
   for (const e of engineGauges(G.engines)) list.push(e);
   const nextJobs = model.intake && Array.isArray(model.intake.next_jobs) ? model.intake.next_jobs : [];
