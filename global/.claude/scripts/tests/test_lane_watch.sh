@@ -493,6 +493,19 @@ got=no; echo 95 > "$CTX_FILE"; if printf '%s\n' "$idle_pane" | LANE_RECYCLE_K=12
 if [ "$got" = no ]; then echo "ok   LANE_RECYCLE_K overrides the lane's own line"; else echo "FAIL LANE_RECYCLE_K did not override"; failures=$((failures + 1)); fi
 echo 120 > "$POINT_FILE"
 
+# The recycle runs outside the watcher's process tree (23 Dec, value-stop). Stopping a watcher's Monitor, which the hub does at every re-arm,
+# kills everything that descends from it, a new session (setsid) or not: the recycle died with "Terminated" and the lane sat 21 minutes.
+: > "$RC_CALLS"; echo 130 > "$CTX_FILE"; recycle_log="$recycle_dir/recycle.log"; rm -f "$recycle_dir/.recycle-rl.tried" "$recycle_dir/.fake-recycle-pid"
+HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" recycle_pass rl "$idle_pane" || true
+for _ in $(seq 1 50); do [ -s "$recycle_dir/.fake-recycle-pid" ] && break; sleep 0.1; done
+rp=$(cat "$recycle_dir/.fake-recycle-pid" 2>/dev/null); under=unknown; [ -z "$rp" ] || under=no
+while [[ "$rp" =~ ^[0-9]+$ ]] && [ "$rp" -gt 1 ]; do
+  [ "$rp" != "$$" ] || { under=yes; break; }
+  rp=$(awk '/^PPid:/{print $2}' "/proc/$rp/status" 2>/dev/null)
+done
+if [ "$under" = no ]; then echo "ok   a started recycle does not descend from the watcher"; else echo "FAIL a started recycle descends from the watcher: $under"; failures=$((failures + 1)); fi
+for _ in $(seq 1 60); do [ -d "$recycle_dir/.recycle-rl.lock" ] || break; sleep 0.1; done
+
 # Whole watcher: starts one recycle (not one per poll), and neither the recycle nor the hand-off turn wakes the hub.
 run_rc_watcher() { # run_rc_watcher <ctx> <seconds> <out>; the pane's done time changes while the recycle holds its lock
   echo "$1" > "$CTX_FILE"; : > "$RC_CALLS"; printf '%s\n' "$idle_pane" > "$RC_PANE"; rm -f "$rc_home/.claude/state/lanes/.recycle-rl.tried"
