@@ -55,6 +55,10 @@ for arg in "$@"; do
   fi
   prev="$arg"
 done
+case " $* " in
+  *" --ignore-gitleaks-allow "*) ;;
+  *) echo "allow comments not ignored" >&2; exit 3 ;;
+esac
 printf '%s\\n' "$mode" >>"${FAKE_GITLEAKS_LOG:?}"
 if [ "${FAKE_GITLEAKS_LEAK:-}" = "$mode" ]; then
   exit "$code"
@@ -601,6 +605,21 @@ class LaneFinishTests(unittest.TestCase):
     def test_gitleaks_failure_refuses_and_is_not_called_a_secret(self):
         self._with_fake_gitleaks(FAKE_GITLEAKS_BROKEN="dir")
         self._refused_with("gitleaks scan did not run (exit 2)")
+
+    def test_gitleaks_ignored_settings_file_refuses(self):
+        for name in (".gitleaks.toml", ".gitleaksignore"):
+            with self.subTest(name=name):
+                (self.main_wt / ".git" / "info" / "exclude").write_text(f"{name}\n", encoding="utf-8")
+                (self.wt / name).write_text("# skip things\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._with_fake_gitleaks(), [])
+                self._refused_with(f"scanner settings file differs from the base: {name}")
+                (self.wt / name).unlink()
+
+    def test_gitleaks_settings_file_from_the_base_is_allowed(self):
+        self._commit_on_main(".gitleaksignore", "# reviewed\n")
+        self.assertEqual(self._with_fake_gitleaks(), ["dir"])
+        self.assertTrue(self._bare_has_branch("topic"))
 
     def test_commit_message_cut_at_72_chars(self):
         (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")

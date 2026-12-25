@@ -103,9 +103,40 @@ def run(argv, cwd=None, timeout=60, input=None):
 LEAK_EXIT_CODE = 99
 
 
+# Files at the top of the scanned folder that can tell gitleaks to skip things.
+SCANNER_FILES = (".gitleaks.toml", ".gitleaksignore")
+
+
+def _scanner_file_refusal(real_dir, base_ref):
+    """The lane must not choose its own scanner settings. A settings file on disk has to be the one the
+    base (or the point the branch left it) holds; an ignored or untracked one never shows in git status."""
+    fork_r = run(["git", "-C", str(real_dir), "merge-base", base_ref, "HEAD"])
+    trusted = [base_ref]
+    if fork_r.returncode == 0 and fork_r.stdout.strip():
+        trusted.append(fork_r.stdout.strip())
+    for name in SCANNER_FILES:
+        path = real_dir / name
+        if not os.path.lexists(path):
+            continue
+        refusal = f"scanner settings file differs from the base: {name}"
+        if path.is_symlink() or not path.is_file():
+            return refusal
+        disk_r = run(["git", "-C", str(real_dir), "hash-object", "--", name])
+        if disk_r.returncode != 0:
+            return refusal
+        for ref in trusted:
+            base_r = run(["git", "-C", str(real_dir), "rev-parse", "--verify", "--quiet", f"{ref}:{name}"])
+            if base_r.returncode == 0 and base_r.stdout.strip() == disk_r.stdout.strip():
+                break
+        else:
+            return refusal
+    return None
+
+
 def _gitleaks_refusal(args):
     """Run one gitleaks scan; return why the lane is refused, or None when the scan ran and is clean."""
-    argv = ["gitleaks", *args, "--no-banner", "--redact", "--exit-code", str(LEAK_EXIT_CODE)]
+    argv = ["gitleaks", *args, "--no-banner", "--redact", "--ignore-gitleaks-allow"]
+    argv += ["--exit-code", str(LEAK_EXIT_CODE)]
     try:
         result = run(argv, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -341,11 +372,15 @@ def _check_safety(real_dir, base_ref, hand_dir, ahead_count=0):
             return f"changed file larger than 5 MB: {rel}"
 
     if shutil.which("gitleaks"):
-        reason = _gitleaks_refusal(["dir", str(real_dir)])
+        reason = _scanner_file_refusal(real_dir, base_ref)
+        if reason:
+            return reason
+        ignore_at = ["--gitleaks-ignore-path", str(real_dir)]
+        reason = _gitleaks_refusal(["dir", str(real_dir), *ignore_at])
         if reason:
             return reason
         if ahead_count > 0:
-            reason = _gitleaks_refusal(["git", str(real_dir), "--log-opts", f"{base_ref}..HEAD"])
+            reason = _gitleaks_refusal(["git", str(real_dir), "--log-opts", f"{base_ref}..HEAD", *ignore_at])
             if reason:
                 return reason
     else:
