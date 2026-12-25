@@ -40,6 +40,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]")
 # has it mid-line or after other words and must not be failed for it.
 SANDBOX_DEAD_RE = re.compile(r"^bwrap: setting up uid map\b", re.I)
 SANDBOX_DEAD_CODE = "70"
+WRAPPER_REFUSED = ("97", "98")   # lane_hide_secrets.sh: could not set up (97), a real secret value in the prompt or hand-off folder (98)
 
 
 def last_error_line(text):
@@ -102,6 +103,28 @@ def no_report_asked(report):
         return False
 
 
+def read_plain_file(path):
+    """The text of out.log, or "" when it is missing or is not a plain file with a single name. This helper runs OUTSIDE the lane's wrapper (issue 74),
+    and the engine can write the hand-off folder, so out.log may have been swapped for a link to a file the engine itself could not read; a link,
+    a pipe or a second hard link is treated as no output rather than followed."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return ""
+        with os.fdopen(fd, errors="replace") as f:
+            fd = -1
+            return f.read()
+    except OSError:
+        return ""
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def one_shot_note(outlog):
     return ("DONE one-shot exit 0, no report asked, items 1\n\n## Proof\n- %s (the engine's own output, ends with exit 0; "
             "written by lane_fail_report.py because the prompt said NO REPORT: read the answer there)\n" % os.path.abspath(outlog))
@@ -124,10 +147,7 @@ def main(argv):
     report, outlog, code, engine = argv[1:5]
     state = argv[5] if len(argv) > 5 else os.path.expanduser("~/.claude/state")
     workdir = argv[6] if len(argv) > 6 else os.getcwd()
-    try:
-        text = open(outlog, errors="replace").read()
-    except OSError:
-        text = ""
+    text = read_plain_file(outlog)
     engine_code = re.sub(r"\D", "", code) or "?"
     dead_line = ""
     if engine == "codex":
@@ -158,6 +178,10 @@ def main(argv):
                 note = "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines\n"
             elif why:
                 note = "FAILED exit %s | %s\n" % (num, why)
+            elif num in WRAPPER_REFUSED:
+                # Issue 74: lane_hide_secrets.sh exits 97 (could not set up) or 98 (a real secret value in the prompt or hand-off folder) before the engine
+                # runs, so there is no engine output; its own error line is the reason.
+                note = "FAILED exit %s | the engine never started: the secret wrapper refused it (%s)\n" % (num, last_error_line(text))
             else:
                 note = ("FAILED exit %s | %s\n" % (num, last_error_line(text))) if num != "0" else one_shot_note(outlog)
             fd = os.open(report, flags, 0o644)
@@ -175,7 +199,8 @@ def main(argv):
         try:
             d = os.path.join(state, "engine-out")
             os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, engine + ".until"), "w") as f:
+            fd = os.open(os.path.join(d, engine + ".until"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as f:
                 f.write("%d\n" % (time.time() + secs))
         except OSError:
             pass

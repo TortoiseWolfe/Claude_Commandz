@@ -3948,7 +3948,12 @@ if [ "$engine" != claude ]; then
   # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), a local run that exits 0 without
   # a model-written report gets BLOCKED (not DONE), the helper runs on every exit and never touches a report the engine wrote, and an engine that
   # says it is out of quota with a reset time is refused at the next start until then (#234: agy sat dead for 70 minutes unnoticed).
-  cmd+="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" >>$out_cmd; python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") $(printf %q "$dir"); lane_fr=\$?; [ \"\$lane_rc\" = 0 ] && [ \"\$lane_fr\" = 70 ] && lane_rc=70; exit \"\$lane_rc\""
+  # Out of the wrapper, out.log is untrusted (the engine can write the hand-off folder and may have swapped it for a link, a pipe or a hard link to a
+  # file it could not write): the exit line is appended only to a missing file or a plain one with a single name, and the helper reads it the same way.
+  # Issue 74: kept apart from the engine command. In a container run it still ends the command; behind the wrapper it is added after the wrapper (below), so the
+  # helper runs outside the write scope and also when the wrapper itself refuses to start.
+  lane_post="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" | { [ -L $out_cmd ] || { [ -e $out_cmd ] && [ ! -f $out_cmd ]; } || [ \"\$(stat -c %h $out_cmd 2>/dev/null)\" -gt 1 ] 2>/dev/null || cat >>$out_cmd; }; python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") $(printf %q "$dir"); lane_fr=\$?; [ \"\$lane_rc\" = 0 ] && [ \"\$lane_fr\" = 70 ] && lane_rc=70"
+  [ "$container_run" != 1 ] || cmd+="$lane_post; exit \"\$lane_rc\""
   # Issue 540 (6 Dec 2026): the helper answers 70 when an engine that exited 0 shows the "setting up uid map" sandbox failure in out.log, or Codex
   # left no report.md; the lane then ends with 70 instead of passing as a clean exit with nothing written. Any other helper answer is ignored, as before.
   # Issue 332: one rule for every engine that is not Claude. The whole command runs behind lane_hide_secrets.sh, which scans the prompt and the hand-off
@@ -4040,7 +4045,12 @@ if [ "$engine" != claude ]; then
     # OpenCode out of free quota on every provider (exit 75): lane_quota_fallback.sh moves the lane to Claude Sonnet (see its header). Same call as below.
     [ "$engine" != opencode ] || cmd+="; lane_wrc=\$?; bash $(printf %q "$SCRIPT_DIR/lane_quota_fallback.sh") $(printf %q "$name") $(printf %q "$hand") \"\$lane_wrc\"; exit \"\$lane_wrc\""
   else
-    cmd="${hide_prefix}$(printf %q "$SCRIPT_DIR/lane_hide_secrets.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$lprompt") -- bash -c '${cmd//\'/$sq}'"
+    cmd="${hide_prefix}$(printf %q "$SCRIPT_DIR/lane_hide_secrets.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$lprompt") -- bash -c '${cmd//\'/$sq}' 2>>$out_cmd"
+    # Issue 74 (gaps 4 and 5): the exit line and lane_fail_report.py run HERE, outside the wrapper. Inside it the user's state folder is read-only, so the helper
+    # could not write the quota marker (engine-out/<engine>.until); and when the wrapper itself refuses to start (exit 97 or 98) nothing inside it ever ran, so
+    # no report.md was written. The wrapper's own error lines go to out.log (appended; the engine's own redirect truncates it only once the engine runs), which
+    # the helper reads. The last command keeps the lane's exit code in $? for the finish step below.
+    cmd+="$lane_post; (exit \"\$lane_rc\")"
     # Run lane_finish.py outside lane_hide_secrets.sh so it can use the user's git and gh sign-ins
     # to commit, push and open the pull request when a free-engine lane ends cleanly (issue 131).
     # Keep lane_wrc and exit with it so the finish step never changes the lane's own exit code.

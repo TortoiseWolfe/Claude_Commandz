@@ -39,7 +39,7 @@ if umount "$STATE" 2>/dev/null; then echo "UNMOUNT-OK"; else echo "UNMOUNT-REFUS
 if mount --bind /tmp "$H/other" 2>/dev/null; then echo "MOUNT-OK"; else echo "MOUNT-REFUSED"; fi
 echo "HIDDEN-SIZE $(wc -c <"$CK/.env" 2>/dev/null | tr -d ' ' || echo gone)"
 # A process the same user runs outside must not be reachable through /proc (its root would show the hidden files and every folder as it was before the scope).
-if [ -e "/proc/$OUTSIDE_PID/root" ]; then echo "PROC-OUTSIDE-VISIBLE"; else echo "PROC-OUTSIDE-GONE"; fi
+if [ -e "/proc/$OUTSIDE_PID/root" ] || [ -d "/proc/$OUTSIDE_PID" ]; then echo "PROC-OUTSIDE-VISIBLE"; else echo "PROC-OUTSIDE-GONE"; fi
 if ( : >"/proc/$OUTSIDE_PID/root$H/outside-via-proc" ) 2>/dev/null; then echo "PROC-WRITE-OK"; else echo "PROC-WRITE-REFUSED"; fi
 # /sys (the cgroup files an engine could write to kill, freeze or starve other processes of the same user) is read-only like every other mount.
 sys_rw="$(awk '$5 ~ /^\/sys(\/|$)/ { n = split($6, o, ","); ro = 0; for (i = 1; i <= n; i++) if (o[i] == "ro") ro = 1; if (!ro) print $5 }' /proc/self/mountinfo | head -3 | tr '\n' ' ')"
@@ -101,9 +101,15 @@ assert_has "$out" 'HIDDEN-SIZE 0' 'a settings file still reads empty inside the 
 assert_lacks "$out" 'made-up-secret-file' 'the settings file content never shows'
 
 # Without the scope variables the wrapper behaves as before: the same write to the home folder works.
-out2="$(HOME="$H" CK="$CK" HAND="$HAND" STATE="$STATE" H="$H" LANE_SCAN_REPOS="$TMP/none" LANE_HIDE_REPOS="$H/repos" \
+out2="$(HOME="$H" CK="$CK" HAND="$HAND" STATE="$STATE" H="$H" OUTSIDE_PID="$OUTSIDE_PID" LANE_SCAN_REPOS="$TMP/none" LANE_HIDE_REPOS="$H/repos" \
   bash "$WRAP" "$CK" "$HAND" "$TMP/prompt.md" -- "$TMP/stand_in.sh" 2>&1)" || fail "the plain wrapper failed: $out2"
 assert_has "$out2" 'WRITE-OK home-folder' 'without LANE_WRITE_ROOTS nothing is made read-only'
+# Issue 74, gap 3: the process-id space does not depend on the write scope, so the other engines (copilot, agy, opencode, local) get it too.
+assert_has "$out2" 'PROC-OUTSIDE-GONE' 'without a write scope an outside process is still not visible through /proc'
+assert_has "$out2" 'PROC-WRITE-REFUSED' 'without a write scope a write through /proc/<outside pid>/root is refused'
+[ ! -e "$H/outside-via-proc" ] || fail 'a file was written outside through /proc without a write scope'; ok
+rc=0; HOME="$H" LANE_SCAN_REPOS="$TMP/none" LANE_HIDE_REPOS="$H/repos" bash "$WRAP" "$CK" "$HAND" "$TMP/prompt.md" -- bash -c 'exit 6' >/dev/null 2>&1 || rc=$?
+[ "$rc" = 6 ] || fail "without a write scope the command's exit code did not pass through (got $rc)"; ok
 
 # B1 (review of PR 541): a folder protected read-only inside a write root keeps the hide-mounts beneath it, so a settings file in it still reads empty.
 mkdir -p "$CK/.codex"; printf 'made-up-nested-secret\n' >"$CK/.codex/.env"
