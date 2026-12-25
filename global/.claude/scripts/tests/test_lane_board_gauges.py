@@ -140,6 +140,30 @@ class EggGaugeTests(unittest.TestCase):
         self.assertNotIn("raised_from", week["headline"])
         self.assertEqual(week["crosschecks"][1]["percent"], 55.0)
 
+    def test_a_mid_week_reset_keeps_the_floor_and_asks_for_a_fresh_reading(self):
+        # 25 Dec 2026: usage was reset early; the dial may not follow a lower gauge by itself
+        self.write_week(statusline=2.0, estimate=61.0, calibration={"pct": 32.0, "resets_at": self.now + 2 * 86400})
+        week = self.gauges()["week"]
+        self.assertEqual(week["headline"]["percent"], 32.0)
+        self.assertTrue(week["recalibrate"])
+        # once claude.ai has been read again the dial shows the reset
+        self.write_week(statusline=2.0, estimate=2.0, calibration={"pct": 2.0, "resets_at": self.now + 2 * 86400})
+        week = self.gauges(full=False)["week"]
+        self.assertEqual(week["headline"]["percent"], 2.0)
+        self.assertFalse(week["recalibrate"])
+
+    def test_an_old_gauge_under_a_newer_claude_ai_reading_is_still_raised_and_only_asks(self):
+        # 14 Dec 2026: 55% must never replace 72%
+        self.write_week(statusline=55.0, estimate=72.0, calibration={"pct": 72.0, "resets_at": self.now + 2 * 86400})
+        week = self.gauges()["week"]
+        self.assertEqual(week["headline"]["percent"], 72.0)
+        self.assertTrue(week["recalibrate"])
+
+    def test_no_fresh_reading_is_asked_for_a_small_gap_or_an_earlier_week(self):
+        for statusline, ends in ((25.0, 2 * 86400), (2.0, -86400)):
+            self.write_week(statusline=statusline, estimate=32.0, calibration={"pct": 32.0, "resets_at": self.now + ends})
+            self.assertFalse(self.gauges(cache={})["week"]["recalibrate"], (statusline, ends))
+
     def write_budget_reset(self, week_began_ago):
         """A model-free estimate whose own reset puts the start of the week `week_began_ago` seconds back."""
         from zoneinfo import ZoneInfo

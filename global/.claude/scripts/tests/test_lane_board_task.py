@@ -277,9 +277,53 @@ class TaskTest(unittest.TestCase):
         self.assertNotIn("insertAdjacentHTML", js)
 
 
+class Recalibrate(unittest.TestCase):
+    """A fake home with a fake usage reader: no real claude.ai reading is taken."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {"LANE_BOARD_HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.log = self.home / "calls.log"
+        scripts = self.home / "repos" / "hub" / "scripts"
+        scripts.mkdir(parents=True)
+        self.script = scripts / "usage_from_claude_code.py"
+        self.script.write_text("open(%r, 'a').write('read\\n')\nprint('calibrated 2.0%%')\n" % str(self.log))
+        (self.home / ".claude" / "state" / "lane-board").mkdir(parents=True)
+
+    def flag(self, value):
+        (self.home / ".claude" / "state" / "lane-board" / "model.json").write_text(
+            '{"gauges": {"week": {"recalibrate": %s}}}' % ("true" if value else "false"))
+
+    def reads(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            t._recalibrate()
+        return len(self.log.read_text().splitlines()) if self.log.exists() else 0
+
+    def test_one_fresh_reading_when_the_board_asks_and_not_again_for_ten_minutes(self):
+        self.flag(True)
+        self.assertEqual(self.reads(), 1)
+        self.assertEqual(self.reads(), 1)
+        stamp = self.home / ".claude" / "state" / "lane-board" / "recalibrate-at"
+        old = stamp.stat().st_mtime - t.CALIBRATE_EVERY - 1
+        os.utime(stamp, (old, old))
+        self.assertEqual(self.reads(), 2)
+
+    def test_nothing_is_read_when_not_asked_or_with_no_reader(self):
+        self.flag(False)
+        self.assertEqual(self.reads(), 0)
+        self.flag(True)
+        self.script.unlink()
+        self.assertEqual(self.reads(), 0)
+
+
 class FillerGate(unittest.TestCase):
     def _run(self, verdict):
         with mock.patch.object(t, "up", return_value=0), mock.patch.object(t, "refresh", return_value=0), \
+                mock.patch.object(t, "_recalibrate"), \
                 mock.patch.object(t.gh_room, "check", return_value=verdict), mock.patch.object(t, "_run_filler") as filler, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(t.run(), 0)
