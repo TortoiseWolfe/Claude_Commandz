@@ -786,6 +786,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
             record = dict(old_record)
 
         record["group"] = _aged_group(record, now_ts)
+        record["route"] = hd.one_line(lb.first_line(folder / "route.txt"), 220) if folder and (folder / "route.txt").is_file() else ""
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
         record["window"] = None if window_problem else name in windows
@@ -1268,7 +1269,9 @@ def _lane_row(row, cards_by_id=None):
     return (f'<article class="lane{warning}" id="{anchor}"><div><strong>{name}</strong> · {state} · {repo} · '
             f'{model} · {_esc(row.get("engine"))} · {context}{later}{card_text}</div>'
             f'<p>{report} <small>{_age(row.get("report_time"), "report")}</small> · '
-            f'{_esc(row.get("report_verdict"))}</p></article>')
+            f'{_esc(row.get("report_verdict"))}</p>'
+            + (f'<p class="route"><small>{_esc(row["route"])}</small></p>' if row.get("route") else "")
+            + '</article>')
 
 
 def _reading_markup(reading):
