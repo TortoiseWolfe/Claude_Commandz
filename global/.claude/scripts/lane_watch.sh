@@ -61,6 +61,8 @@
 #   - a post for Jonathan's chat has failed to land for 15 minutes (openclaw_dispatch.py queue check). Every poll also tries the
 #     outbox again in the background (queue pump), so a post that failed while Windows could not reach WSL lands once it can.
 #   - the WSL-to-Windows bridge cannot be healed or still fails its 10 s probe (wsl_bridge_watchdog.py runs from every poll and raises the alert)
+#   - stuck_watch.py (a Windows task outside every Claude session) found a stopped claude, a lane at a question or with no claude in its window, a quiet
+#     WORKING lane, or the hub itself at a prompt, and wrote its alert file ("stuck: <what>"; one wake per change of the file, 23 Dec 2026)
 #   - a grant or contest date needs the hub (check_deadlines: hub_digest.py --deadlines-check reads ~/repos/hub/deadlines.tsv; a row wakes the hub once per tier
 #     (7 days while nobody owns it, then 2 days, the day before, today, passed), once more when it is inside 48 hours and unowned, and every 30 minutes
 #     while a step of Jonathan's is under 3 hours away; "deadline: <id> <tier> due <when>: <owned|UNOWNED|NEEDS JONATHAN NOW>: <next step>")
@@ -123,7 +125,7 @@
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
-# recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
+# recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, stuck, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
 # client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
@@ -155,6 +157,7 @@ wake_code() {
     update-failed) echo update-failed ;; tier) echo tier ;;           green) echo green-pr ;;
     spend) echo spend ;;             hub-context) echo hub-context ;; unanswered) echo unanswered ;;
     bridge) echo bridge ;;           outbox) echo outbox ;;           undelivered) echo undelivered ;;
+    stuck) echo stuck ;;
     ask-open) echo ask-open ;;       ask-openclaw) echo ask-openclaw ;; budget) echo budget-reading ;;
     talk) echo client-talk ;;        note) echo note ;;               check) echo check-passed ;;
     heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       docker) echo docker ;;
@@ -197,6 +200,7 @@ wake_classify() {
     "hub context: "*) kind=hub-context ;;
     "unanswered: "*) kind=unanswered ;;
     "bridge: "*) kind=bridge ;;
+    "stuck: "*) kind=stuck ;;
     "outbox: "*) kind=outbox ;;
     "undelivered: "*) kind=undelivered ;;
     "ask: open receptionist"*) kind=ask-open ;;
@@ -1580,6 +1584,20 @@ bridge_alert() {
   cat "$bridge_state/alert"
 }
 
+# The outside-the-session stuck watcher (stuck_watch.py, a Windows scheduled task) writes one line to $stuck_state/alert whenever it tells Jonathan
+# about a stopped claude, a lane at a question, a window with no claude, a silent WORKING lane or the hub at a prompt. Same once-per-change rule as the bridge.
+stuck_state="${STUCK_WATCH_STATE:-$HOME/.claude/state/stuck-watch}"
+stuck_alert() {
+  local m
+  m=$(stat -c %Y "$stuck_state/alert" 2>/dev/null) || return 0
+  [ "$m" = "$(cat "$stuck_state/alert.seen" 2>/dev/null)" ] && return 0
+  printf '%s' "$m" > "$stuck_state/alert.seen" 2>/dev/null || true
+  # Line 1 is stuck_watch.py's own headline; every later line is a lane's screen text (scrubbed there, and data only): shown under the same "  screen: "
+  # prefix as a dialog wake, with control characters removed and the line count and width capped by wake_screen.
+  head -n 1 "$stuck_state/alert" | tr -d '\000-\010\013-\037\177' | cut -c1-300
+  tail -n +2 "$stuck_state/alert" | wake_screen | sed 's/^/  screen: /'
+}
+
 # The stamp the hub was last shown for a lane's report (see the header). seen_stamp_read <lane> prints it when the file is fresh, else nothing.
 seen_max_secs=${LANE_WATCH_SEEN_MAX_SECS:-1800}
 seen_stamp_read() {
@@ -1927,6 +1945,13 @@ check_bridge() {
   echo "bridge: $w"
   wake_exit
 }
+check_stuck() {
+  local w
+  w=$(stuck_alert)
+  [ -n "$w" ] || return 0
+  echo "stuck: $w"
+  wake_exit
+}
 # The weekly budget reading failed. usage_calibrate.js writes its outcome to usage-calibrate-status.json; the Windows task that runs it hides the
 # script's exit code (conhost --headless), so a Cloudflare check or a signed-out page used to leave the budget gauge stale with nothing to say so.
 # A failed outcome (ok:false) is named once per distinct failure, kept as a checksum mark in $recycle_dir, and the hub wakes. A later success
@@ -2071,6 +2096,7 @@ check_green_sweep() {
   wake_exit
 }
 check_bridge
+check_stuck
 check_calibrate
 check_deadlines
 check_docker
@@ -2097,6 +2123,7 @@ all_idle() {
 while :; do
   if hub_handed_off_since_start; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
   check_bridge
+  check_stuck
   check_calibrate
   check_deadlines
   check_docker

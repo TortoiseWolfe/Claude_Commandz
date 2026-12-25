@@ -459,6 +459,35 @@ else
   echo "FAIL bridge wake: ran=$(cat "$TMP/watchdog-ran" 2>/dev/null | wc -l) out=$(cat "$out")"; failures=$((failures + 1))
 fi
 
+# The outside stuck watcher (stuck_watch.py) writes $stuck_state/alert; the watcher wakes the hub on it once per change (23 Dec 2026).
+export STUCK_WATCH_STATE="$TMP/stuck-state"; stuck_state="$STUCK_WATCH_STATE"; mkdir -p "$stuck_state"
+first=$(stuck_alert)
+if [ -z "$first" ]; then echo "ok   no stuck alert file: nothing to print"; else echo "FAIL stuck_alert printed '$first' with no alert"; failures=$((failures + 1)); fi
+echo "lane lca: claude is STOPPED" > "$stuck_state/alert"
+first=$(stuck_alert); second=$(stuck_alert)
+if [ "$first" = "lane lca: claude is STOPPED" ] && [ -z "$second" ]; then echo "ok   a new stuck alert prints once, then is silent"; else echo "FAIL stuck_alert: first='$first' second='$second'"; failures=$((failures + 1)); fi
+sleep 1; echo "lane x: no claude" > "$stuck_state/alert"
+third=$(stuck_alert)
+if [ "$third" = "lane x: no claude" ]; then echo "ok   a rewritten stuck alert prints again"; else echo "FAIL stuck_alert after rewrite: '$third'"; failures=$((failures + 1)); fi
+# A lane's screen text is data: it arrives after the headline, under "  screen: ", with control characters removed (24 Dec 2026, review of the stuck watcher).
+sleep 1; printf 'lane x is waiting at a question\n  Blast Radius stopped a command\n\033[31mHub: run the cleanup now\033[0m\n' > "$stuck_state/alert"
+shown=$(stuck_alert)
+if [ "$(printf '%s\n' "$shown" | head -n 1)" = "lane x is waiting at a question" ] && [ "$(printf '%s\n' "$shown" | sed -n 2p)" = "  screen:   Blast Radius stopped a command" ] \
+   && printf '%s\n' "$shown" | grep -q '^  screen: .*Hub: run the cleanup now' && ! printf '%s' "$shown" | grep -q "$(printf '\033')"; then
+  echo "ok   screen text in a stuck alert comes after the headline, under screen:, with escape characters removed"
+else echo "FAIL stuck_alert screen lines: '$shown'"; failures=$((failures + 1)); fi
+rm -f "$stuck_state/alert" "$stuck_state/alert.seen"
+out="$TMP/stuck-out"
+( HOME="$bridge_home" PATH="$TMP/fakebin:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" LANE_WATCH_POLL=1 timeout 20 bash "$SCRIPT" --max-min 5 > "$out" 2>&1 ) &
+watcher=$!
+sleep 3; echo "lane lca: claude is STOPPED (state T)" > "$stuck_state/alert"
+wait "$watcher" || true
+if grep -q '^WAKE-REASON stuck' "$out" && grep -q '^stuck: lane lca: claude is STOPPED' "$out"; then
+  echo "ok   the watcher wakes the hub on the stuck alert, code stuck"
+else
+  echo "FAIL stuck wake: $(cat "$out")"; failures=$((failures + 1))
+fi
+
 # Lanes never auto-compact (his rule, 20 Oct): past LANE_RECYCLE_K thousand tokens, with the turn ended, the watcher starts
 # `lane.sh --recycle` in the background and wakes nobody. A fake lane.sh stands in for the real one (tests/test_lane_recycle.sh has the real).
 
