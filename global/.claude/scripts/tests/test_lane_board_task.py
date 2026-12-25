@@ -26,6 +26,7 @@ case "$1" in
   image) [ -f "$FAKE_IMAGE" ] || exit 1; [ -f "$FAKE_LABEL" ] && cat "$FAKE_LABEL"; exit 0 ;;
   build) for last; do :; done; : > "$FAKE_IMAGE"; echo "built-from-listing: $(ls "$last" | tr '\\n' ' ')" >> "$FAKE_LOG"; exit 0 ;;
   rm) rm -f "$FAKE_STATE"; exit 0 ;;
+  exec) [ -f "$FAKE_STOPPED-$2" ] && exit 1; [ -f "$FAKE_EMPTY-$2" ] || echo model.json; exit 0 ;;
   *) exit 0 ;;
 esac
 """
@@ -389,6 +390,58 @@ class TaskTest(unittest.TestCase):
         js = (SCRIPTS.parent.parent.parent / "lane-board" / "site" / "board.js").read_text()
         self.assertNotIn("innerHTML", js)
         self.assertNotIn("insertAdjacentHTML", js)
+
+
+class EmptyMountTest(unittest.TestCase):
+    """25 Dec 2026: containers started seconds after Linux saw empty folders, and the board answered data/model.json with 404."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        docker = self.home / "docker"
+        docker.write_text(FAKE_DOCKER)
+        docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
+        self.log = self.home / "calls.log"
+        (self.home / "state").write_text("true\n")
+        self.saved = dict(os.environ)
+        os.environ.update(LANE_BOARD_HOME=str(self.home), LANE_BOARD_DOCKER=str(docker), FAKE_LOG=str(self.log),
+                          FAKE_STATE=str(self.home / "state"), FAKE_IMAGE=str(self.home / "image"), FAKE_LABEL=str(self.home / "label"),
+                          FAKE_EMPTY=str(self.home / "empty"), FAKE_STOPPED=str(self.home / "stopped"))
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def restarts(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(t.up(), 0)
+        return [line.split()[1] for line in self.log.read_text().splitlines() if line.startswith("restart ")]
+
+    def linux_files(self):
+        for _name, _inside, source in t.page_servers():
+            source.mkdir(parents=True, exist_ok=True)
+            (source / "model.json").write_text("{}")
+
+    def test_a_page_server_that_sees_an_empty_folder_is_restarted(self):
+        self.linux_files()
+        (self.home / "empty-lane-board").write_text("")
+        (self.home / "empty-hub-pages").write_text("")
+        self.assertEqual(self.restarts(), ["lane-board", "hub-pages"])
+
+    def test_a_healthy_page_server_is_left_alone(self):
+        self.linux_files()
+        self.assertEqual(self.restarts(), [])
+
+    def test_an_empty_linux_folder_is_not_a_broken_mount(self):
+        (self.home / "empty-lane-board").write_text("")
+        self.assertEqual(self.restarts(), [])
+
+    def test_a_stopped_page_server_stays_stopped(self):
+        self.linux_files()
+        (self.home / "stopped-hub-pages").write_text("")
+        (self.home / "empty-hub-pages").write_text("")
+        self.assertEqual(self.restarts(), [])
 
 
 class FillerGate(unittest.TestCase):

@@ -9,7 +9,9 @@
                                         replaces the container first, so a merged page change reaches the address. When the engine does not
                                         answer and has not answered since Linux started, it asks Windows to open Docker Desktop (not elevated,
                                         through explorer.exe), at most 3 times, and never while the disk squeeze is at work or Docker Desktop is
-                                        already open. Once the engine has answered, a later closure is left alone until Linux starts again
+                                        already open. Once the engine has answered, a later closure is left alone until Linux starts again.
+                                        A running page server (lane-board, hub-pages) that sees an empty folder while Linux's has files is
+                                        restarted, which mounts the folder again
     lane_board_task.py refresh         run lane_board.py tick --full --keep-github, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
     lane_board_task.py install          register \\AFA\\LaneBoard (idempotent, schtasks /F); xml prints the task, registers nothing
@@ -274,7 +276,30 @@ def up():
         if rebuilt != 0:
             return rebuilt
         return 0                        # build replaced the container and started it
-    return _start()
+    started = _start()
+    remount_empty_folders()
+    return started
+
+
+def page_servers():
+    """The page servers on this machine: the container, the folder it serves inside, and the Linux folder that should be there."""
+    return ((CONTAINER, "/srv/data", web_dir()), ("hub-pages", "/usr/share/nginx/html", home() / ".claude" / "state" / "pages"))
+
+
+def remount_empty_folders():
+    """25 Dec 2026: after the disk squeeze Docker Desktop started these containers 11 seconds after Linux came back, before Linux's folders
+    were ready, so each served an empty folder (the board: data/model.json 404) until it was restarted. Restart one that sees nothing while
+    its Linux folder has files. A container that is stopped or not there is left alone."""
+    for name, inside, source in page_servers():
+        try:
+            if not any(source.iterdir()):
+                continue
+        except OSError:
+            continue
+        seen = docker("exec", name, "ls", "-A", inside, timeout=PROBE_TIMEOUT)
+        if seen.returncode == 0 and not seen.stdout.strip():
+            r = docker("restart", name)
+            print("lane_board_task: %s saw an empty folder; restarted it (exit %d)" % (name, r.returncode))
 
 
 def _start():
