@@ -1,0 +1,546 @@
+{
+  "about": "Cases for issue 663 and the refusals of 25 Dec: brackets, apostrophes and << in text that bash never reads as code. Every text is made up. Each value is one command, as a list of its lines.",
+  "allowed": {
+    "a python edit script and two files written in quoted heredocs": [
+      "set -e",
+      "python3 -I - <<'EOF'",
+      "def edit(path, pairs):",
+      "    text = open(path).read()",
+      "edit('render.py', [",
+      "    ('old', 'new'),",
+      "])",
+      "EOF",
+      "cat > pick.py <<'EOF'",
+      "first = next(i for i, row in enumerate(rows) if row)",
+      "EOF",
+      "git diff --stat"
+    ],
+    "the same script fed to bash inside docker run": [
+      "W=/srv/sample; timeout 180 docker run --rm -i --user $(id -u):$(id -g) -v $W:$W -w $W python:3.12 bash -s <<'OUTER'",
+      "python3 -I - <<'EOF'",
+      "edit('render.py', [('old', 'new')])",
+      "EOF",
+      "cat > pick.py <<'EOF'",
+      "first = next(iter(rows))",
+      "EOF",
+      "OUTER"
+    ],
+    "a small python test file written and run": [
+      "cat > /tmp/sample_test.py <<'EOF'",
+      "rows = [1, 2]",
+      "assert next(iter(rows)) == 1",
+      "print('a << b')",
+      "EOF",
+      "python3 /tmp/sample_test.py"
+    ],
+    "an issue comment built from a quoted heredoc, then a note added to a file": [
+      "gh issue comment 5 --repo owner/sample --body \"$(cat <<'EOF'",
+      "See [the plan](https://example.com/plan). Next step tomorrow.",
+      "EOF",
+      ")\" && cat >> notes.md <<'EOF'",
+      "- next: follow up",
+      "EOF"
+    ],
+    "an issue comment in double quotes, then a note": [
+      "gh issue comment 5 --body \"see [the plan], next week\" && cat >> notes.md <<'EOF'",
+      "- follow up",
+      "EOF"
+    ],
+    "an issue comment in single quotes, then a note": [
+      "gh issue comment 5 --body 'see [the plan], it says next week' && cat >> notes.md <<'EOF'",
+      "- follow up",
+      "EOF"
+    ],
+    "an issue comment read from a quoted heredoc, then a note": [
+      "gh issue comment 5 --body-file - <<'EOF'",
+      "See [the plan]. Next step tomorrow.",
+      "EOF",
+      "cat >> notes.md <<'EOF'",
+      "- follow up",
+      "EOF"
+    ],
+    "a bracket in a comment before a heredoc": [
+      "echo start  # see note [1], then next",
+      "cat <<'EOF'",
+      "next one",
+      "EOF"
+    ],
+    "a test command before a heredoc whose text holds brackets": [
+      "[ -f notes.md ] && cat >> notes.md <<'EOF'",
+      "see [the plan], next week",
+      "EOF",
+      "cat >> more.md <<'EOF'",
+      "done",
+      "EOF"
+    ],
+    "a continued line before a heredoc with brackets": [
+      "timeout 60 docker run --rm \\",
+      "  -w /app python:3.12 bash -s <<'EOF'",
+      "rows=[1]; cat <<X",
+      "next",
+      "X",
+      "EOF"
+    ],
+    "a python variable named source in a heredoc that edits a file": [
+      "python3 -I - <<'EOF'",
+      "source = [1]",
+      "first = next(iter(source))",
+      "EOF",
+      "cat > more.py <<'EOF'",
+      "rows = 2",
+      "EOF"
+    ],
+    "issue 663: an apostrophe in a comment after a docker command with substitutions": [
+      "docker run --rm --user $(id -u):$(id -g) -v \"$(pwd):/app\" -v \"${HOME}/x:/x\" node:22 npm ci  # don't use the host"
+    ],
+    "issue 663: an apostrophe in a comment after a continued docker command": [
+      "docker run --rm \\",
+      "  -w /app node:22 npm ci  # isn't on the host"
+    ],
+    "issue 663: an apostrophe in a comment after a test command": [
+      "[ -f package.json ] && docker compose exec app npm ci  # don't run this on the host"
+    ],
+    "issue 663: an apostrophe in a comment after a docker command": [
+      "docker compose exec app npm test  # don't run this on the host"
+    ],
+    "issue 663: an apostrophe in a comment line before a docker command": [
+      "# it's the container's job",
+      "docker run --rm node:22 npm ci"
+    ],
+    "issue 663: an apostrophe in a comment that names a watched word": [
+      "git status  # don't run npm test here"
+    ]
+  },
+  "refused": {
+    "next dev": ["next dev"],
+    "a shift in arithmetic after a message string with a bracket": [
+      "gh issue comment 5 --body 'see [x]' ; echo $((1<<Z))",
+      "npm ci",
+      "Z"
+    ],
+    "next dev with an apostrophe in its comment": ["next dev  # don't"],
+    "next dev after heredocs with brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "cat > b.py <<'EOF'",
+      "y = 2",
+      "EOF",
+      "next dev"
+    ],
+    "issue 42: a word joined across quotes": ["n$''pm test"],
+    "issue 42: joined across quotes, with an apostrophe in a comment after it": ["n$''pm test  # don't"],
+    "issue 42: joined across quotes, on the line after a comment with an apostrophe": [
+      "# don't look",
+      "n$''pm test"
+    ],
+    "issue 42: joined across quotes, after a heredoc with brackets": [
+      "cat <<'EOF'",
+      "see [x]",
+      "EOF",
+      "n$''pm test"
+    ],
+    "issue 42: a regular expression with a hash does not hide the word after it": [
+      "[[ x =~ (#) ]] || n$''pm test"
+    ],
+    "a plain host run on the line after a comment with an apostrophe": [
+      "ls  # don't",
+      "npm ci"
+    ],
+    "a host run between two comments with apostrophes": [
+      "ls  # don't",
+      "npm ci  # isn't it"
+    ],
+    "issue 43: a redirection after a wrapper word": ["sudo >/dev/null npm ci  # don't"],
+    "issue 43: a redirection between wrapper words": ["env 2>/dev/null timeout 5 npm ci"],
+    "a heredoc body fed to bash on the host": [
+      "bash <<'EOF'",
+      "npm ci",
+      "EOF"
+    ],
+    "a body fed to bash on the host, after brackets in an earlier heredoc": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "bash -s <<'EOF'",
+      "npm ci",
+      "EOF"
+    ],
+    "a body fed to bash on the host holds a shift in arithmetic": [
+      "bash <<'EOF'",
+      "echo $((1<<Z))",
+      "npm ci",
+      "Z",
+      "EOF"
+    ],
+    "a shift in arithmetic after a heredoc with brackets": [
+      "cat <<'EOF'",
+      "see [x]",
+      "EOF",
+      "echo $((1<<Z))",
+      "npm ci",
+      "Z"
+    ],
+    "a shift in arithmetic after a quoted bracket": [
+      "echo '[' \"[\" ; echo $((1<<2))",
+      "npm ci",
+      "2"
+    ],
+    "a subscript shift after a comment with a bracket": [
+      "ls  # [1]",
+      "a[1<<2]=5",
+      "npm ci",
+      "2]=5"
+    ],
+    "a backslash at the end of a heredoc body line does not move its closing row": [
+      "cat <<'EOF'",
+      "x\\",
+      "EOF",
+      "echo $((1<<Z))",
+      "npm ci",
+      "Z",
+      "EOF"
+    ],
+    "a comment mark after a continued line does not open a quote": [
+      "echo x \\",
+      "# it's",
+      "echo $((1<<Z))",
+      "npm ci",
+      "Z"
+    ],
+    "a hash after a substitution is not a comment": [
+      "echo $(date)#'",
+      "' ; echo $((1<<Z))",
+      "npm ci",
+      "Z"
+    ],
+    "an ANSI-C string is not read as a plain quoted string": [
+      "echo $'a\\'' $((1<<Z)) '",
+      "npm ci",
+      "Z"
+    ],
+    "a message heredoc handed to bash -c keeps the strict reading": [
+      "bash -c \"$(cat <<'EOF'",
+      "echo $[1<<2]",
+      "npm ci",
+      "2]",
+      "EOF",
+      ")\""
+    ],
+    "a comment after a blank and a continued line holds an apostrophe": [
+      "echo x \\",
+      "# it's",
+      "echo ' # ' $[",
+      "1<<Z]",
+      "npm ci",
+      "Z]"
+    ],
+    "an apostrophe in a comment after a continued line, then a host run": [
+      "ls \\",
+      "# it's",
+      "npm ci  # isn't"
+    ],
+    "a hash in a regular expression does not balance an open quote": [
+      "echo it\\'s; [[ x =~ (#) ]] || npm ci # '"
+    ],
+    "a hash after a blank in a regular expression group": [
+      "echo it\\'s; [[ x =~ ( #) ]] || npm ci # '"
+    ],
+    "a hash in arithmetic does not balance an open quote": [
+      "echo it\\'s; (( 1 #)) || npm ci # '"
+    ],
+    "a hash in an extended pattern does not balance an open quote": [
+      "echo it\\'s; ls @(#) || npm ci # '"
+    ],
+    "an alias written with a backslash": [
+      "\\alias q=\"echo '\"",
+      "q #' $[",
+      "1<<Z]",
+      "npm ci",
+      "Z]"
+    ],
+    "an alias written with an empty quoted pair": [
+      "al''ias q=\"echo '\"",
+      "q #' $[",
+      "1<<Z]",
+      "npm ci",
+      "Z]"
+    ],
+    "an alias made through eval": [
+      "eval \"alias q=\\\"echo '\\\"\"",
+      "q #' $[",
+      "1<<Z]",
+      "npm ci",
+      "Z]"
+    ],
+    "a sourced file may define an alias": [
+      ". ./names.sh",
+      "q #' $[",
+      "1<<Z]",
+      "npm ci",
+      "Z]"
+    ],
+    "a continued line inside double quotes hides a substitution": [
+      "git commit -m \"$\\",
+      "(echo $\\",
+      "[1<<Z]",
+      "npm ci",
+      "Z]",
+      ")\""
+    ],
+    "a body fed to bash on the host with apostrophes in its comment and text": [
+      "bash <<'EOF'",
+      "# don't run as root",
+      "npm ci",
+      "echo 'done'",
+      "EOF"
+    ],
+    "an apostrophe in a comment above a body fed to bash": [
+      "# don't use the cache",
+      "bash <<'EOF'",
+      "npm ci",
+      "echo 'done'",
+      "EOF"
+    ],
+    "a hash inside a parameter expansion is not a comment": [
+      "# don't keep trailing comments",
+      "v=${line%% #*}; npm run \"$v\"",
+      "echo \"it's done\""
+    ],
+    "a hash inside a default value is not a comment": [
+      "echo ${x:- #}; echo it\\'s; npm ci # don't"
+    ],
+    "apostrophes around a host run, one of them in a comment": [
+      "# don't",
+      "npm ci",
+      "echo 'done'"
+    ],
+    "apostrophes around a host run inside bash -c": [
+      "bash -c '# say \"why",
+      "npm ci",
+      "echo \"done\"'"
+    ],
+    "an apostrophe in a heredoc body does not turn a quoted hash into a comment": [
+      "cat <<'EOF'",
+      "don't",
+      "EOF",
+      "echo 'a # b'; npm ci"
+    ],
+    "a body fed to bash after a heredoc with brackets, between comments with apostrophes": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "# don't use the cache",
+      "bash <<'EOF'",
+      "npm ci",
+      "# that's all",
+      "EOF"
+    ],
+    "comments with apostrophes and a parameter expansion inside a body fed to bash": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "bash <<'EOF'",
+      "# don't use the cache",
+      "name=${f%.js}",
+      "npm ci",
+      "# that's all",
+      "EOF"
+    ],
+    "escaped apostrophes around a host run inside a body fed to bash": [
+      "bash <<'EOF'",
+      "echo it\\'s starting",
+      "npm ci",
+      "echo it\\'s done  # don't worry",
+      "EOF"
+    ],
+    "a hash inside a parameter expansion after two heredocs": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "cat > b.py <<'EOF'",
+      "y = 2",
+      "EOF",
+      "# don't keep trailing comments",
+      "v=${line%% #*}; npm run \"$v\"",
+      "# that's all"
+    ],
+    "a heredoc body handed to bash -c through a substitution, after a heredoc with brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "bash -c \"$(cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      ")\""
+    ],
+    "a heredoc body kept in a variable and run, after a heredoc with brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "run=$(cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      ")",
+      "bash -c \"$run\""
+    ],
+    "a heredoc body read by bash through a process substitution, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "bash <(cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      ")"
+    ],
+    "a heredoc body piped to bash from a brace group, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "{ cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      "} | bash"
+    ],
+    "a heredoc body piped to bash from an if block, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "if true; then cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      "fi | bash"
+    ],
+    "a pipe ending the heredoc line, the shell on a later line, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "cat <<'EOF' |",
+      "npm ci",
+      "EOF",
+      "bash"
+    ],
+    "a heredoc body redirected into a shell process substitution, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "cat <<'EOF' > >(bash)",
+      "npm ci",
+      "EOF"
+    ],
+    "a heredoc body teed into a shell, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "cat <<'EOF' | tee >(bash)",
+      "npm ci",
+      "EOF"
+    ],
+    "a heredoc body read into a variable and run, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "read -r -d '' run <<'EOF'",
+      "npm ci",
+      "EOF",
+      "bash -c \"$run\""
+    ],
+    "a docker line before a host shell that gets a heredoc, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "docker run --rm img true; { cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      "} | bash"
+    ],
+    "a -c string with escaped quotes and a comment holding a quote": [
+      "bash -c 'echo \\\"hi; npm ci; echo \"bye\"  # 5\" tall'"
+    ],
+    "a substitution with escaped quotes and a comment holding a quote": [
+      "x=$(echo \\\"hi; npm ci; echo \"bye\"  # 5\" tall",
+      ")"
+    ],
+    "a process substitution with escaped quotes and a comment holding a quote": [
+      "cat <(echo \\\"hi; npm ci; echo \"bye\"  # 5\" tall",
+      ")"
+    ],
+    "a heredoc body expanding a substitution with escaped quotes and a comment holding a quote": [
+      "cat <<EOF",
+      "$(echo \\\"hi; npm ci; echo \"bye\"  # 5\" tall",
+      ")",
+      "EOF"
+    ],
+    "heredoc lines run one by one through a variable, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "while read -r line; do $line; done <<'EOF'",
+      "npm ci",
+      "EOF"
+    ],
+    "a heredoc line read into a variable that is the command, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "read -r cmd <<'EOF'",
+      "npm ci",
+      "EOF",
+      "$cmd"
+    ],
+    "heredoc lines read into an array and run, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "mapfile -t cmds <<'EOF'",
+      "npm ci",
+      "EOF",
+      "for c in \"${cmds[@]}\"; do $c; done"
+    ],
+    "a heredoc line kept for a trap, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "read -r cmd <<'EOF'",
+      "npm ci",
+      "EOF",
+      "trap \"$cmd\" EXIT"
+    ],
+    "a substitution that is the command, reading a heredoc's file, after brackets": [
+      "cat > c.txt <<'EOF'",
+      "npm ci",
+      "EOF",
+      "x=[1]",
+      "cat > a.py <<'EOF'",
+      "y = [2]",
+      "EOF",
+      "$(cat c.txt)"
+    ],
+    "a substitution that is the command, after a heredoc with brackets": [
+      "cat > c.txt <<'EOF'",
+      "npm ci # [1]",
+      "EOF",
+      "cat > a.py <<'EOF'",
+      "y = 2",
+      "EOF",
+      "$(cat c.txt)"
+    ],
+    "a heredoc body piped to bash from a group, after brackets": [
+      "cat > a.py <<'EOF'",
+      "x = [1]",
+      "EOF",
+      "(cat <<'EOF'",
+      "npm ci",
+      "EOF",
+      ") | bash"
+    ],
+    "a row that could close the heredoc early inside a substitution": [
+      "git commit -m \"$(cat <<'EOF'",
+      "EOF)\"; echo $((1<<Z))",
+      "npm ci",
+      "Z",
+      "EOF",
+      ")\""
+    ]
+  }
+}
