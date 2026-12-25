@@ -3,6 +3,7 @@ a heal that fails or a probe that fails wakes the hub (alert file), and nothing 
 
 import fcntl
 import io
+import json
 import os
 import subprocess
 import sys
@@ -186,6 +187,20 @@ class Watchdog(unittest.TestCase):
             times.append(int(os.stat(path).st_mtime))  # what lane_watch.sh compares (stat -c %Y)
         self.assertEqual(times, [int(self.t), int(self.t) + 1, int(self.t) + 2])
         self.assertEqual([line.split()[-1] for line in self.alert().splitlines()], ["one", "two", "three"])
+
+    def capped(self, seconds_ago):
+        self.guard_files(age=30)
+        Path(wd.GUARD_STATE).write_text(json.dumps({"held": int(self.t) - seconds_ago}))
+        os.utime(wd.GUARD_STATE, (self.t - 30,) * 2)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+
+    def test_a_guard_at_its_ceiling_wakes_the_hub(self):
+        self.capped(60)
+        self.assertIn("hourly ceiling", self.alert())
+
+    def test_a_ceiling_reached_over_an_hour_ago_wakes_nobody(self):
+        self.capped(3601)
+        self.assertIsNone(self.alert())
 
     def test_a_guard_that_is_beating_wakes_nobody(self):
         self.guard_files(age=30)

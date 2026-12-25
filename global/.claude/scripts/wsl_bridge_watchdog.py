@@ -41,6 +41,7 @@ tests/tmpdirs.py gives every test folder) older than 24 hours, nothing else: oth
 """
 import argparse
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -514,6 +515,16 @@ def guard_quiet(t, read=read_file):
     return min(file_age(GUARD_STATE, t), file_age(GUARD_SCRIPT, t), uptime) >= GUARD_QUIET_S
 
 
+def guard_capped(t):
+    """True when the memory guard held a cache drop back at its hourly ceiling within the last hour."""
+    try:
+        with open(GUARD_STATE) as f:
+            held = json.load(f).get("held", 0)
+        return bool(held) and t - held < 3600
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.time, churn_of=None, statvfs=os.statvfs, tmp_dir=TMP_DIR, display=None, sleep=time.sleep):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--probe", action="store_true", help="run the bridge probe even when nothing needed healing")
@@ -538,6 +549,8 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
     check_disk(sd, t, args.dry_run, statvfs, tmp_dir)
     if not args.dry_run and guard_quiet(t, read):
         write_alert(sd, t, "the WSL memory guard (wsl_bridge_guard.py) is installed but has been quiet for 20 minutes: see /var/log/afa-bridge-guard.log and wsl-root-check.log", sent="guard-alert-sent")
+    if not args.dry_run and guard_capped(t):
+        write_alert(sd, t, "the WSL memory guard reached its hourly ceiling of cache drops and is only compacting, so big memory blocks can run out: see /var/log/afa-bridge-guard.log", sent="guard-cap-alert-sent")
     buddy = read("/proc/buddyinfo")
     before = big_blocks(buddy)
     meminfo_before = read("/proc/meminfo")

@@ -156,6 +156,25 @@ class Shortage(unittest.TestCase):
         self.play(m, guard.step, every=g.INTERVAL_S, seconds=3600)
         self.assertLessEqual(len(m.drops), 3600 // g.UNHELPFUL_GAP_S + 1)
 
+    def refilling(self, guard, m, seconds, start):
+        """Every look finds the cache full again and 200 blocks left, and every drop works: the critical, 20 s path."""
+        for second in range(start, start + seconds, g.INTERVAL_S):
+            m.t, m.blocks = 1_000_000.0 + second, 200
+            guard.step()
+
+    def test_drops_that_keep_working_on_a_refilling_cache_stop_at_the_hourly_ceiling(self):
+        m, lines = Machine(fall=0, compact_gain=0), []
+        guard = g.Guard(read=m.read, write=m.write, now=lambda: m.t, log=lines.append)
+        self.refilling(guard, m, 3600, 0)
+        self.assertEqual(len(m.drops), g.DROPS_PER_HOUR)  # without the ceiling: 180
+        self.assertEqual(len([x for x in lines if x.startswith("ceiling of 60")]), 1)
+        self.assertGreater(guard.held, 0)
+        self.assertEqual(len(m.compacts), 3600 // g.INTERVAL_S + g.DROPS_PER_HOUR)  # it went on compacting at every look
+        self.refilling(guard, m, 7200, 3600)
+        self.assertGreater(len(m.drops), g.DROPS_PER_HOUR)  # old drops age out, so it drops again
+        for first in m.drops:
+            self.assertLessEqual(len([x for x in m.drops if first <= x < first + 3600]), g.DROPS_PER_HOUR)
+
     def test_a_docker_start_that_zeroes_the_reserve_is_put_back_on_the_next_look(self):
         m = Machine(fall=0)
         key = wd.sysctl_path("vm.compaction_proactiveness")
@@ -188,6 +207,20 @@ class Loop(unittest.TestCase):
         g.loop(g.Guard(read=m.read, write=m.write, now=lambda: m.t), self.state, rounds=1, sleep=lambda s: None)
         beat = json.loads(Path(self.state).read_text())
         self.assertEqual((beat["blocks"], beat["pid"]), (START, os.getpid()))
+
+    def test_a_restart_does_not_start_the_hours_count_again(self):
+        m = Machine(blocks=200, fall=0, compact_gain=0)
+        Path(self.state).write_text(json.dumps({"drop_times": [int(m.t) - 60] * g.DROPS_PER_HOUR, "held": 0}))
+
+        def read(path):
+            return Path(path).read_text() if path == self.state else m.read(path)
+
+        with mock.patch.object(g.os, "geteuid", return_value=0), mock.patch.object(g.os, "umask"), \
+                mock.patch.object(g.Guard.__init__, "__defaults__", (read, m.write, None, lambda: m.t)):
+            g.main([], lock=self.lock, state=self.state, log_path=self.log, rounds=1, sleep=lambda s: None)
+        self.assertEqual(m.drops, [])
+        beat = json.loads(Path(self.state).read_text())
+        self.assertEqual((len(beat["drop_times"]), beat["held"]), (g.DROPS_PER_HOUR, int(m.t)))
 
     def test_a_changed_file_restarts_the_loop(self):
         m = Machine(fall=0)
