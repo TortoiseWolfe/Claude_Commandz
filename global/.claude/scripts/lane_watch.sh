@@ -1276,6 +1276,8 @@ green_pr_check() {
     mark="$recycle_dir/.green-$l-${repo//\//-}-$pr"
     [ -e "$mark" ] && continue
     green_last=$now
+    # skip this turn when GitHub's hourly requests are low or the release is going out (gh_room.py says 75; anything else goes on)
+    python3 "$_lw_dir/gh_room.py" check --quiet >/dev/null 2>&1; [ $? -eq 75 ] && continue
     [ "$(timeout 30 gh pr view "$pr" -R "$repo" --json state -q .state 2>/dev/null)" = OPEN ] || continue
     out=$(timeout 30 gh pr checks "$pr" -R "$repo" 2>/dev/null) || true
     [ -n "$out" ] || continue

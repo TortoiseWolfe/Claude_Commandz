@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guard_log  # noqa: E402
@@ -73,6 +74,24 @@ class GuardLog(unittest.TestCase):
         guard_log._redact_view = lambda: Broken
         self.addCleanup(setattr, guard_log, "_redact_view", original)
         self.assertEqual(guard_log.redact("some command text"), "<redaction-unavailable>")
+
+    def test_the_known_secret_walk_runs_once_per_process(self):
+        walks = []
+
+        class View:
+            def scrub(self, text):
+                return text
+
+            def known_needles(self, repos, secrets_dir, ignore):
+                walks.append(repos)
+                return []
+
+            def mask_known(self, text, needles):
+                return text
+
+        with mock.patch.object(guard_log, "_redact_view", return_value=View()):
+            self.assertEqual(["one", "two"], [guard_log.redact("one"), guard_log.redact("two")])
+        self.assertEqual(1, len(walks))
 
     def test_record_never_raises_on_unwritable_log(self):
         os.environ["GUARD_REFUSALS_LOG"] = self.tmp.name
