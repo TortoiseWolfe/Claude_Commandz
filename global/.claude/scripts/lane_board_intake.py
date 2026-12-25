@@ -19,11 +19,14 @@ CLI: lane_board_intake.py start-wake [--model FILE] [--state FILE] [--gap-min N]
      or is on an open line of Jonathan's list (workspace#234). A failed gh read is "unknown": the job is listed as before.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -1547,8 +1550,28 @@ BACKLOG_TEMPLATE_PATH = Path.home() / ".claude" / "state" / "lanes" / "backlog-t
 # Lane state directory
 LANES_STATE_DIR = Path.home() / ".claude" / "state" / "lanes"
 
+# The hub's list
+HUB_INBOX_PATH = Path.home() / ".claude" / "state" / "hub-inbox.md"
+
 # Lane script path
 LANE_SH_PATH = Path.home() / ".claude" / "scripts" / "lane.sh"
+
+# lane.sh's --dry-run walks git and every guard, and a real start makes a worktree: both took longer than the old 30 and 60 seconds (issue 642).
+LANE_CHECK_TIMEOUT = 180
+LANE_START_TIMEOUT = 300
+
+# The Windows drive and the owner's stated floor for starting anything (25 Dec 2026). A machine without the folder has no C: to check.
+DISK_PATH = Path("/mnt/c")
+DISK_FLOOR_BYTES = 25 * 1024 ** 3
+
+# How long a source stays claimed after a start was accepted (or its outcome is unknown): long enough for the board to show the new lane.
+CLAIM_SECONDS = 600
+
+# At most one "every start failed" line on the hub's list in this many seconds.
+HUB_LINE_SECONDS = 3600
+
+# A report whose first line starts like this is finished or waiting on somebody: that lane is never restarted.
+NO_RESTART_LINE1 = ("DONE", "QUEUE EMPTY", "BLOCKED", "STEP-FOR-JONATHAN", "PARKED")
 
 
 def _log_filler(message):
@@ -1673,24 +1696,47 @@ def _lanes_working_repos(lanes, rules):
     return working_sources
 
 
+def _backlog_name(source_key):
+    """The one lane name the filler gives a source's job; lane.sh refuses a second window of the same name."""
+    return "%s-backlog" % source_key
+
+
+def _backlog_lanes(source_key, lanes):
+    """This source's own backlog lanes, newest folder first. Other lanes (a mail lane, an old one-off) are other jobs."""
+    name = _backlog_name(source_key)
+    found = [l for l in lanes or [] if isinstance(l, dict) and l.get("name") == name]
+    return sorted(found, key=lambda l: str(l.get("folder", "")), reverse=True)
+
+
 def _find_restartable_lane(source_key, lanes):
-    """Find a lane for this source that exited with tickets left (has a folder but no window).
+    """The folder of this source's newest backlog lane when it stopped with work left: not running, not finished, not waiting on a person.
     Returns the lane folder name or None."""
-    for lane in lanes or []:
-        if not isinstance(lane, dict):
-            continue
-        folder = lane.get("folder", "")
-        group = lane.get("group", "")
-        # A lane that is not "working" but has a folder matching this source
-        # and has tickets (we infer from folder name pattern)
-        if group != "working" and folder:
-            # Check if folder matches this source
-            if source_key == "deck":
-                if "deck" in folder.lower() or "coop" in folder.lower():
-                    return folder
-            elif source_key in folder.lower():
-                return folder
+    for lane in _backlog_lanes(source_key, lanes)[:1]:
+        line1 = str(lane.get("report_line1") or "").lstrip("#*> ").upper()
+        if lane.get("live") or lane.get("group") in ("working", "waiting") or lane.get("state") in ("done", "working"):
+            return None
+        if line1.startswith(NO_RESTART_LINE1):
+            return None
+        return lane.get("folder") or None
     return None
+
+
+def _source_dir(source_key, rules):
+    """The checkout a source's lane works in. A repo is written owner/name in the rules; the folder under ~/repos is the name alone."""
+    if source_key == "deck":
+        return os.path.expanduser("~/repos/CD")
+    repo = _source_repo(source_key, rules)
+    return os.path.expanduser("~/repos/%s" % repo.split("/")[-1] if repo else "~/repos")
+
+
+def _source_engine(source_key, rules):
+    """Client and co-op jobs, and dated work that spans clients, start on Claude; only his own non-client repos go to the free engine."""
+    for src in rules.get("sources", []):
+        if src.get("key") == source_key:
+            if not src.get("client") and str(src.get("repo", "")).startswith("TortoiseWolfe/"):
+                return "opencode"
+            break
+    return "claude"
 
 
 def _make_backlog_prompt(source_key, tickets, rules, now_ts):
@@ -1706,16 +1752,9 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts):
     base_branch = "main"
     for src in rules.get("sources", []):
         if src.get("key") == source_key:
-            source_name = src.get("name", "")
-            repo = src.get("repo", "")
-            if repo:
-                source_dir = "~/repos/%s" % repo
+            source_name = src.get("repo") or src.get("name", "")   # the template hands {{repo}} to gh -R, so owner/name when there is one
             break
-    
-    # Special handling for deck
-    if source_key == "deck":
-        source_dir = "~/repos/CD"
-        base_branch = "main"
+    source_dir = _source_dir(source_key, rules)
     
     # Format ready tickets
     ready_tickets = [t for t in tickets if t.get("ready") and t.get("source") == source_key and not _is_skip_ticket(t, rules)]
@@ -1760,81 +1799,186 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts):
     return filled
 
 
-def _write_backlog_prompt(source_key, content, now_ts):
-    """Write the filled prompt to the lane state directory."""
-    date_str = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-    lane_dir = LANES_STATE_DIR / "%s-%s-backlog" % (date_str, source_key)
+def _write_backlog_prompt(source_key, content, now_ts, root=None):
+    """Write the filled prompt to the lane state directory. A folder where a lane already reported keeps its prompt.md."""
+    when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York"))
+    lane_dir = Path(root or LANES_STATE_DIR) / ("%s-%s" % (when.strftime("%Y-%m-%d"), _backlog_name(source_key)))
     try:
         lane_dir.mkdir(parents=True, exist_ok=True)
         prompt_file = lane_dir / "prompt.md"
+        if os.path.isfile(prompt_file) and os.path.isfile(lane_dir / "report.md"):
+            prompt_file = lane_dir / ("prompt-filler-%s.md" % when.strftime("%H%M%S"))
         prompt_file.write_text(content, encoding="utf-8")
         return str(lane_dir), str(prompt_file)
     except OSError:
         return None, None
 
 
-def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None):
-    """Start a lane using lane.sh. Returns (success, message)."""
-    # Determine engine
-    if engine is None:
-        # For his own repos, prefer opencode; else console headless with sonnet
-        repo = _source_repo(source_key, rules)
-        if repo and repo.startswith("TortoiseWolfe/"):
-            engine = "opencode"
-        else:
-            engine = "claude"  # Will be routed to console headless by lane.sh
-    
-    # Determine model
-    model = "sonnet"
-    
-    # Get source dir
-    source_dir = "~/repos"
-    for src in rules.get("sources", []):
-        if src.get("key") == source_key:
-            repo = src.get("repo", "")
-            if repo:
-                source_dir = "~/repos/%s" % repo
-            break
-    if source_key == "deck":
-        source_dir = "~/repos/CD"
-    
-    # Expand paths
-    source_dir = os.path.expanduser(source_dir)
-    lane_dir = os.path.expanduser(lane_dir)
-    prompt_file = os.path.expanduser(prompt_file)
-    
-    if restart:
-        cmd = [str(LANE_SH_PATH), "--restart", "--engine", engine, "--dry-run", os.path.basename(lane_dir)]
-    else:
-        cmd = [str(LANE_SH_PATH), "--engine", engine, "--dry-run", os.path.basename(lane_dir), source_dir, model, prompt_file]
-    
+def _first_line(text):
+    return next((l.strip() for l in (text or "").splitlines() if l.strip()), "no message")[:200]
+
+
+def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, dry_run=False):
+    """Ask lane.sh --dry-run, then start. Returns (True, message) started (or, on a dry run, accepted), (False, message) nothing
+    was started, or (None, message) when the real start gave no answer in time and the lane may be running."""
+    engine = engine or _source_engine(source_key, rules)
+    source_dir = _source_dir(source_key, rules)
+    if not os.path.isdir(source_dir):
+        return False, "no such folder: %s" % source_dir
+    base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine]
+    args = [_backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, errors="replace")
-        if result.returncode == 0:
-            # Actually run it (without --dry-run)
-            if restart:
-                cmd = [str(LANE_SH_PATH), "--restart", "--engine", engine, os.path.basename(lane_dir)]
-            else:
-                cmd = [str(LANE_SH_PATH), "--engine", engine, os.path.basename(lane_dir), source_dir, model, prompt_file]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, errors="replace")
-            if result.returncode == 0:
-                return True, "started"
-            else:
-                return False, "lane.sh failed: %s" % result.stderr.strip()[:200]
-        else:
-            return False, "lane.sh dry-run failed: %s" % result.stderr.strip()[:200]
-    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as e:
-        return False, "lane.sh error: %s" % str(e)[:200]
+        check = subprocess.run(base + ["--dry-run"] + args, capture_output=True, text=True, timeout=LANE_CHECK_TIMEOUT, errors="replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "engine %s: lane.sh --dry-run gave no answer: %s" % (engine, _first_line(str(e)))
+    if check.returncode != 0:
+        return False, "engine %s: lane.sh refused: %s" % (engine, _first_line(check.stderr))
+    if dry_run:
+        return True, "engine %s: lane.sh --dry-run accepts it" % engine
+    try:
+        # its own session: if this run is cut off, lane.sh still finishes the lane it is half way through making
+        result = subprocess.run(base + args, capture_output=True, text=True, timeout=LANE_START_TIMEOUT, errors="replace",
+                                start_new_session=True)
+    except subprocess.TimeoutExpired:
+        return None, "engine %s: lane.sh did not answer in %d s; it may be running" % (engine, LANE_START_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "engine %s: lane.sh error: %s" % (engine, _first_line(str(e)))
+    if result.returncode != 0:
+        return False, "engine %s: lane.sh failed: %s" % (engine, _first_line(result.stderr))
+    return True, "started on %s" % engine
+
+
+def _budget_hold(now_ts):
+    """The weekly budget check the waiting room uses (an unknown figure holds). Returns the reason to start nothing, or None."""
+    try:
+        import openclaw_dispatch as dispatch
+        return dispatch.budget_over(dispatch.LaneHost().week_budget(now=now_ts), now_ts, held=True)
+    except Exception as e:  # noqa: BLE001 - a check that cannot run holds, with its error on the log
+        return "the weekly budget check failed: %s" % _first_line(str(e))
+
+
+def _disk_hold():
+    """The reason to start nothing when C: is under the floor, or None."""
+    if not os.path.isdir(DISK_PATH):
+        return None
+    try:
+        free = shutil.disk_usage(DISK_PATH).free
+    except OSError as e:
+        _log_filler("NOTE: free space on %s unreadable: %s" % (DISK_PATH, e))
+        return None
+    if free < DISK_FLOOR_BYTES:
+        return "C: has %.1f GB free, under the %d GB floor" % (free / 1024 ** 3, DISK_FLOOR_BYTES // 1024 ** 3)
+    return None
+
+
+def _claims_path():
+    return FILLER_LOG_PATH.with_name("lane-filler-claims.json")
+
+
+def _claims(now_ts):
+    """{source: epoch} of the starts too recent for the board to be trusted to show them."""
+    try:
+        data = json.loads(_claims_path().read_text(encoding="utf-8"))
+        return {k: v for k, v in data.items() if 0 <= now_ts - v < CLAIM_SECONDS}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _claim(source_key, now_ts, release=False):
+    claims = _claims(now_ts)
+    if release:
+        claims.pop(source_key, None)
+    else:
+        claims[source_key] = now_ts
+    try:
+        _claims_path().parent.mkdir(parents=True, exist_ok=True)
+        _claims_path().write_text(json.dumps(claims), encoding="utf-8")
+    except OSError as e:
+        _log_filler("NOTE: the claim on %s was not saved: %s" % (source_key, e))
+
+
+def _tell_hub(failures, now_ts):
+    """One plain line on the hub's list when every start in a run failed, at most once an hour."""
+    stamp_path = FILLER_LOG_PATH.with_name("lane-filler-hub-line")
+    try:
+        if 0 <= now_ts - float(stamp_path.read_text(encoding="utf-8")) < HUB_LINE_SECONDS:
+            return
+    except (OSError, ValueError):
+        pass
+    when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M")
+    what = "; ".join("%s: %s" % (s, m) for s, _a, m in failures)
+    what = " ".join(what.split()).replace("|", "/")[:300]
+    line = ("- [ ] %s | Hub: the lane filler could not start any lane (%d of %d starts failed), so free slots stay empty: %s "
+            "(all reasons: ~/.claude/state/lane-filler.log) | lane-filler" % (when, len(failures), len(failures), what))
+    try:
+        import openclaw_dispatch as dispatch
+        dispatch.inbox_append(HUB_INBOX_PATH, line)
+        stamp_path.write_text(str(now_ts), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 - the log still has it
+        _log_filler("NOTE: the hub line was not written: %s" % _first_line(str(e)))
+
+
+@contextlib.contextmanager
+def _one_run():
+    """Yields True for the only filler run at work, False when another one holds the lock."""
+    if fcntl is None:
+        yield True
+        return
+    lock_path = FILLER_LOG_PATH.with_name("lane-filler.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
 
 
 def start_now(intake_block, rules, lanes, now_ts, dry_run=False, runner=None):
     """Start lanes for free slots using the filler logic.
-    
+
     Returns a list of (source_key, action, message) for each start attempt.
-    action is 'restart' or 'new'.
+    action is 'restart' or 'new'. A dry run asks lane.sh --dry-run and writes no lane folder.
     """
+    if dry_run:
+        return _start_now(intake_block, rules, lanes, now_ts, True, runner)
+    with _one_run() as alone:
+        if not alone:
+            _log_filler("SKIP: another filler run is working")
+            return [("filler-lock", "skip", "another filler run is working")]
+        return _start_now(intake_block, rules, lanes, now_ts, False, runner)
+
+
+def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch):
+    """Restart the source's stopped backlog lane, else start a new one. Returns (action, success, message) as _start_lane does."""
+    folder = _find_restartable_lane(source_key, lanes)
+    if folder:
+        lane_dir = os.path.join(str(LANES_STATE_DIR), folder)
+        prompt_file = os.path.join(lane_dir, "prompt.md")
+        if os.path.isfile(prompt_file):
+            success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules, dry_run=dry_run)
+            if success is not False:
+                return "restart", success, msg
+        else:
+            msg = "no prompt.md in %s" % folder
+        _log_filler("RESTART NOT POSSIBLE %s, starting a new lane: %s" % (source_key, msg))
+    source_dir = _source_dir(source_key, rules)
+    if not os.path.isdir(source_dir):
+        return "new", False, "no such folder: %s" % source_dir
+    content = _make_backlog_prompt(source_key, tickets, rules, now_ts)
+    if content is None:
+        return "new", False, "could not read backlog template"
+    lane_dir, prompt_file = _write_backlog_prompt(source_key, content, now_ts, root=scratch)
+    if lane_dir is None:
+        return "new", False, "could not write backlog prompt"
+    success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules, dry_run=dry_run)
+    return "new", success, msg
+
+
+def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
     results = []
-    
+
     # Check stop conditions
     # 1. Machine check
     machine = _this_machine()
@@ -1847,12 +1991,12 @@ def start_now(intake_block, rules, lanes, now_ts, dry_run=False, runner=None):
         if not has_local_source:
             _log_filler("SKIP: machine %s is not %s and no local sources" % (machine, TARGET_MACHINE))
             return [("machine-check", "skip", "machine %s is not %s" % (machine, TARGET_MACHINE))]
-    
+
     # 2. Filler off file
     if FILLER_OFF_PATH.exists():
         _log_filler("SKIP: filler-off file exists at %s" % FILLER_OFF_PATH)
         return [("filler-off", "skip", "filler-off file exists")]
-    
+
     # 3. Console spend ceiling
     ceiling = rules.get("console_day_ceiling_usd")
     if ceiling is not None:
@@ -1860,21 +2004,31 @@ def start_now(intake_block, rules, lanes, now_ts, dry_run=False, runner=None):
         if spend is not None and spend >= ceiling:
             _log_filler("SKIP: Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))
             return [("console-ceiling", "skip", "Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))]
-    
+
     # Calculate free slots
     slots = int(rules.get("lane_slots", 5))
     working = sum(1 for l in lanes if l.get("group") == "working")
     free_slots = max(0, slots - working)
-    
+
     if free_slots == 0:
         _log_filler("SKIP: no free slots (%d/%d working)" % (working, slots))
         return [("slots", "skip", "no free slots (%d/%d working)" % (working, slots))]
-    
+
+    # 4. The owner's C: floor, then the week's budget
+    reason = _disk_hold()
+    if reason:
+        _log_filler("SKIP: %s" % reason)
+        return [("disk", "skip", reason)]
+    reason = _budget_hold(now_ts)
+    if reason:
+        _log_filler("SKIP: %s" % reason)
+        return [("budget", "skip", reason)]
+
     _log_filler("START: %d free slots, %d working, %d total" % (free_slots, working, slots))
-    
+
     # Get working sources
     working_sources = _lanes_working_repos(lanes, rules)
-    
+
     # Build priority list of sources with ready tickets
     # First, collect all ready tickets by source
     tickets_by_source = {}
@@ -1887,7 +2041,7 @@ def start_now(intake_block, rules, lanes, now_ts, dry_run=False, runner=None):
         if source not in tickets_by_source:
             tickets_by_source[source] = []
         tickets_by_source[source].append(ticket)
-    
+
     # Build ordered source list: priority order first, then board order
     ordered_sources = []
     for key in REPO_PRIORITY_ORDER:
@@ -1897,61 +2051,52 @@ def start_now(intake_block, rules, lanes, now_ts, dry_run=False, runner=None):
     for source, tickets in tickets_by_source.items():
         if source not in ordered_sources and tickets:
             ordered_sources.append(source)
-    
+
     # For each free slot, pick the next source
     started_count = 0
-    for source_key in ordered_sources:
-        if started_count >= free_slots:
-            break
-        
-        # Skip if this source already has a working lane
-        if source_key in working_sources:
-            _log_filler("SKIP %s: already has a working lane" % source_key)
-            continue
-        
-        tickets = tickets_by_source.get(source_key, [])
-        if not tickets:
-            continue
-        
-        # Check if there's a restartable lane
-        restart_folder = _find_restartable_lane(source_key, lanes)
-        
-        if restart_folder:
-            # Restart the lane
-            lane_dir = os.path.join(str(LANES_STATE_DIR), restart_folder)
-            prompt_file = os.path.join(lane_dir, "prompt.md")
-            if not dry_run:
-                success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules)
-            else:
-                success, msg = True, "dry-run restart"
-            action = "restart"
-        else:
-            # Create new backlog lane
-            content = _make_backlog_prompt(source_key, tickets, rules, now_ts)
-            if content is None:
-                _log_filler("FAIL %s: could not read backlog template" % source_key)
-                results.append((source_key, "error", "could not read backlog template"))
+    attempts = []   # (source, action, message, success)
+    claimed = _claims(now_ts)
+    with tempfile.TemporaryDirectory(prefix="lane-filler-") as tmp:
+        for source_key in ordered_sources:
+            if started_count >= free_slots:
+                break
+
+            # Skip if this source already has a working lane
+            if source_key in working_sources:
+                _log_filler("SKIP %s: already has a working lane" % source_key)
                 continue
-            lane_dir, prompt_file = _write_backlog_prompt(source_key, content, now_ts)
-            if lane_dir is None:
-                _log_filler("FAIL %s: could not write backlog prompt" % source_key)
-                results.append((source_key, "error", "could not write backlog prompt"))
+            if any(l.get("live") for l in _backlog_lanes(source_key, lanes)):
+                _log_filler("SKIP %s: its backlog lane still has a window" % source_key)
                 continue
+            if source_key in claimed:
+                _log_filler("SKIP %s: a start was made in the last %d minutes" % (source_key, CLAIM_SECONDS // 60))
+                continue
+
+            tickets = tickets_by_source.get(source_key, [])
+            if not tickets:
+                continue
+
             if not dry_run:
-                success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules)
+                _claim(source_key, now_ts)    # before the start, so a run that is cut off cannot lead to a second one
+            try:
+                action, success, msg = _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, tmp if dry_run else None)
+            except Exception as e:  # noqa: BLE001 - one job's failure never blocks the next ready job
+                action, success, msg = "error", False, _first_line(repr(e))
+            attempts.append((source_key, action, msg, success))
+            results.append((source_key, action, msg))
+            if success is False:
+                _log_filler("FAIL %s (%s): %s" % (source_key, action, msg))
+                if not dry_run:
+                    _claim(source_key, now_ts, release=True)
             else:
-                success, msg = True, "dry-run new"
-            action = "new"
-        
-        if success:
-            _log_filler("STARTED %s (%s): %s" % (source_key, action, msg))
-            results.append((source_key, action, msg))
-            started_count += 1
-            working_sources.add(source_key)  # Mark as working for subsequent slots
-        else:
-            _log_filler("FAIL %s (%s): %s" % (source_key, action, msg))
-            results.append((source_key, action, msg))
-    
+                # None: the lane may be running, so it takes a slot and the claim stays
+                word = "UNKNOWN" if success is None else ("WOULD START" if dry_run else "STARTED")
+                _log_filler("%s %s (%s): %s" % (word, source_key, action, msg))
+                started_count += 1
+                working_sources.add(source_key)  # Mark as working for subsequent slots
+
+    if attempts and not dry_run and all(success is False for *_x, success in attempts):
+        _tell_hub([a[:3] for a in attempts], now_ts)
     return results
 
 
