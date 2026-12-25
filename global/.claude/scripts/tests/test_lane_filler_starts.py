@@ -246,6 +246,8 @@ def test_a_start_with_no_answer_takes_its_slot_and_is_not_repeated(world, monkey
     {"report_line1": "STEP-FOR-JONATHAN https://example.invalid"},
     {"report_line1": "DONE items 2", "group": "idle", "state": "done"},
     {"report_line1": "QUEUE EMPTY items 0"},
+    {"report_line1": "EMPTY 9:00 AM | done: 3"},
+    {"report_line1": "MERGED 9:00 AM"},
 ])
 def test_a_finished_or_waiting_lane_is_not_restarted(world, kw):
     results = world.run(["own-tool"], lanes=[world.old_lane("own-tool-backlog", **kw)])

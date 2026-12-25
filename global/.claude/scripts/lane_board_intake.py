@@ -32,6 +32,8 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from report_line import FINISHED  # the one list of the states that say a lane is finished
+
 try:
     import fcntl                         # not on Windows: there the state file alone gates the gap
 except ImportError:
@@ -1571,7 +1573,7 @@ CLAIM_SECONDS = 600
 HUB_LINE_SECONDS = 3600
 
 # A report whose first line starts like this is finished or waiting on somebody: that lane is never restarted.
-NO_RESTART_LINE1 = ("DONE", "QUEUE EMPTY", "BLOCKED", "STEP-FOR-JONATHAN", "PARKED")
+NO_RESTART_LINE1 = FINISHED + ("BLOCKED", "STEP-FOR-JONATHAN", "PARKED")
 
 
 def _log_filler(message):
