@@ -1233,8 +1233,8 @@ def _drops_the_names(words):
     if head in ("awk", "gawk", "mawk"):
         if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
             return True
-        ends = next((m for m in (re.match(r"RS=()(.*)", w, re.S) or re.search(r"\bRS\s*=\s*(?:\"([^\"]*)\"|(\S*))", w) for w in words[1:]) if m), None)
-        if ends and not re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", ends.group(1) or ends.group(2) or ""):
+        ends = [m.group(1) or m.group(2) or "" for w in words[1:] for m in ([re.match(r"(?:-v)?RS=()(.*)", w, re.S)] if re.match(r"(?:-v)?RS=", w) else re.finditer(r"\bRS\s*=\s*(?:\"([^\"]*)\"|(\S*))", w))]
+        if not all(re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", e) for e in ends):
             return True                 # a line ends at another sign: the name on one, the value on the next
         return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
     if head in ("sed", "perl"):
@@ -1385,8 +1385,37 @@ def _sed_given(words):
 
 
 QUIET = {"ls", "wc", "cd", "rm", "mkdir", "touch", "chmod", "stat", "test", "[", "true", "sleep", "echo", "printf", "export", "exit", "set", "for"}
-GIT_QUIET = re.compile(r"(?:-C \S+ |--no-pager )*(?:(?:add|rm|restore|checkout|switch|branch|fetch|pull|push|rev-parse|status|commit|log)(?!.* (?:-[a-zA-Z]*[pviePVU]|--(?:patch|verbose|interactive|edit|unified|word-diff|cc))\b)(?= |$)"
-                       r"|(?:diff|show|log)(?= .*--(?:stat|numstat|shortstat|name-only|name-status|quiet|check)\b)(?: (?:--(?:stat|numstat|shortstat|name-only|name-status|quiet|check|cached|staged|oneline)|--|-\d+|[^-\s]\S*))*$)")
+GIT_COUNTS = r"--(?:stat|numstat|shortstat|name-only|name-status|quiet)"
+GIT_QUIET = {                           # the options with which each of these prints nothing of a file
+    "add": r"-[Auf]+|--all", "rm": r"-[rfq]+|--cached", "restore": r"--staged|-q", "checkout": r"-[qbB]|--detach", "switch": r"-[qcC]|--detach",
+    "branch": r"-[arDdmM]|--show-current", "fetch": r"-q|--all|--prune", "pull": r"-q|--ff-only|--rebase", "push": r"-[uq]|--set-upstream", "rev-parse": r"--[a-z-]+",
+    "status": r"-[sb]+|--short|--porcelain|--branch", "commit": r"-[aqsmF]+|--amend|--no-edit|--allow-empty",
+    "log": GIT_COUNTS + r"|--oneline|-n?\d+|-n", "diff": GIT_COUNTS + r"|--cached|--staged", "show": GIT_COUNTS + r"|--oneline"}
+
+
+def _git_quiet(words):
+    """This git command is known to print nothing of what stands in a file."""
+    k = 1
+    while words[k:k + 1] in (["-C"], ["--no-pager"]):
+        k += 2 if words[k] == "-C" else 1
+    sub, rest = "".join(words[k:k + 1]), words[k + 1:]
+    options = [w for w in rest if w.startswith("-") and w != "--"]
+    return sub in GIT_QUIET and all(re.fullmatch(GIT_QUIET[sub], w) for w in options) and (sub not in ("diff", "show") or any(re.fullmatch(GIT_COUNTS, w) for w in options))
+
+
+def _without_env_file(words):
+    """docker compose reads its --env-file and, with these commands, prints nothing of it: the words without it. Any other command keeps all its words."""
+    k = 1 if os.path.basename(words[0]) == "docker-compose" else 2 if [os.path.basename(words[0])] + words[1:2] == ["docker", "compose"] else 0
+    kept = words[:k]
+    while k and k < len(words):
+        w = words[k]
+        if not w.startswith("-"):
+            return kept + words[k:] if w in ("up", "down", "build", "pull", "ps", "restart", "stop", "start") else words
+        two = w in ("-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory", "--ansi", "--progress", "--parallel")
+        if not re.match(r"--env-file(?:=|$)", w):
+            kept += words[k:k + 1 + two]
+        k += 1 + two
+    return words
 
 
 def _read_again(path, later):
@@ -1398,13 +1427,14 @@ def _read_again(path, later):
     name = os.path.basename(path)
     fits = lambda w: w == name or re.search(r"[$`\x01]|\{[^{}]*(?:,|\.\.)", w) or re.search(r"[*?\[]", w) and fnmatch.fnmatch(name, w)
     for seg in later:
-        text = re.sub(r"--env-file[= ]\s*\S+", "", seg.text) if re.search(r"\bdocker(?:-| )compose\b.*\s(?:up|down|build|pull|ps|restart|stop|start)\b", seg.text, re.S) else seg.text       # it reads that file and prints nothing
-        words = list(itertools.dropwhile(lambda w: re.match(r"\w+=", w), _words(_ungrouped(text))))
+        words = list(itertools.dropwhile(lambda w: re.match(r"\w+=", w), _words(_ungrouped(seg.text))))
+        kept = _without_env_file(_unwrapped(words)) if words else words
+        text, words = (seg.text, words) if kept == _unwrapped(words) else (" ".join(kept), kept)
         head = os.path.basename(words[0]) if words else ""
         if not words or head in QUIET and not re.search(r"<", text) or _in_place(words):
             continue
         if head == "git":
-            if not GIT_QUIET.match(" ".join(words[1:])):
+            if not _git_quiet(words):
                 return True
         elif re.fullmatch(r"python[\d.]*", head) and (words[1:3] in (["-m", "unittest"], ["-m", "pytest"]) or len(words) > 1 and not words[1].startswith("-") and not any(name in w or fits(os.path.basename(w)) for w in words[2:])):
             continue                    # it runs the file
