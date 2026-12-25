@@ -235,6 +235,22 @@ if (($(age "$TALK_LAST") >= TALK_EVERY - 15)); then
   talk_rc=0
   timeout 200 python3 "$S/channel_watch.py" >>"$LOG" 2>&1 || talk_rc=$?
   echo "$(ts) client talk: watcher exit $talk_rc" >>"$LOG"
+  # 24 Dec 2026: the watcher timed out on every run for three days and only this log said so. Three failures in a row
+  # queue one hub-inbox line, and one more each day while it stays broken.
+  TALK_FAILS=$STATE/muse-poll-talk-fails
+  TALK_TOLD=$STATE/muse-poll-talk-told.day
+  if ((talk_rc == 0)); then
+    rm -f "$TALK_FAILS"
+  else
+    fails=$(cat "$TALK_FAILS" 2>/dev/null)
+    [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+    fails=$((10#$fails + 1))
+    echo "$fails" >"$TALK_FAILS"
+    if ((fails >= 3)) && [[ "$(cat "$TALK_TOLD" 2>/dev/null)" != "$(date +%F)" ]]; then
+      "$S/muse_poll_record.sh" inbox "Hub: the co-op Talk watcher has failed $fails times in a row (last exit $talk_rc), so new co-op chat is not reaching this board. The reason is in ~/.claude/state/muse-poll.log" >>"$LOG" 2>&1 &&
+        date +%F >"$TALK_TOLD"
+    fi
+  fi
 fi
 
 # 27-28 Oct on the second machine: Gmail answered "Resource has been exhausted (quota)".
