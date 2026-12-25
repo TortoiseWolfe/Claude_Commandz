@@ -38,6 +38,38 @@ exit 1
 """
 
 
+# Behaves like gitleaks 8.24.3 where it matters here: "dir" knows no --no-git, and a finding exits
+# with the code given to --exit-code.
+FAKE_GITLEAKS = """#!/usr/bin/env bash
+set -eu
+mode="$1"
+code=1
+prev=""
+for arg in "$@"; do
+  if [ "$mode" = "dir" ] && [ "$arg" = "--no-git" ]; then
+    echo "Error: unknown flag: --no-git" >&2
+    exit 1
+  fi
+  if [ "$prev" = "--exit-code" ]; then
+    code="$arg"
+  fi
+  prev="$arg"
+done
+case " $* " in
+  *" --ignore-gitleaks-allow "*) ;;
+  *) echo "allow comments not ignored" >&2; exit 3 ;;
+esac
+printf '%s\\n' "$mode" >>"${FAKE_GITLEAKS_LOG:?}"
+if [ "${FAKE_GITLEAKS_LEAK:-}" = "$mode" ]; then
+  exit "$code"
+fi
+if [ "${FAKE_GITLEAKS_BROKEN:-}" = "$mode" ]; then
+  exit 2
+fi
+exit 0
+"""
+
+
 class ParseRemoteTests(unittest.TestCase):
     def test_parse_remote_variants(self):
         self.assertEqual(
@@ -542,6 +574,51 @@ class LaneFinishTests(unittest.TestCase):
         (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
         r = self._run_finish()
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self._bare_has_branch("topic"))
+
+    def _with_fake_gitleaks(self, commit_ahead=False, **env):
+        fake = self.bin / "gitleaks"
+        fake.write_text(FAKE_GITLEAKS, encoding="utf-8")
+        fake.chmod(0o755)
+        log = self.root / "gitleaks.log"
+        (self.wt / "feature.txt").write_text("new feature\n", encoding="utf-8")
+        if commit_ahead:
+            self._git(self.wt, "add", "-A")
+            self._git(self.wt, "commit", "-q", "-m", "ahead of main")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        r = self._run_finish(extra_env={"FAKE_GITLEAKS_LOG": str(log), **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return log.read_text(encoding="utf-8").split() if log.exists() else []
+
+    def test_gitleaks_clean_scans_publish(self):
+        self.assertEqual(self._with_fake_gitleaks(commit_ahead=True), ["dir", "git"])
+        self.assertTrue(self._bare_has_branch("topic"))
+
+    def test_gitleaks_finding_in_folder_refuses(self):
+        self._with_fake_gitleaks(FAKE_GITLEAKS_LEAK="dir")
+        self._refused_with("gitleaks found a possible secret")
+
+    def test_gitleaks_finding_in_commits_refuses(self):
+        self._with_fake_gitleaks(commit_ahead=True, FAKE_GITLEAKS_LEAK="git")
+        self._refused_with("gitleaks found a possible secret")
+
+    def test_gitleaks_failure_refuses_and_is_not_called_a_secret(self):
+        self._with_fake_gitleaks(FAKE_GITLEAKS_BROKEN="dir")
+        self._refused_with("gitleaks scan did not run (exit 2)")
+
+    def test_gitleaks_ignored_settings_file_refuses(self):
+        for name in (".gitleaks.toml", ".gitleaksignore"):
+            with self.subTest(name=name):
+                (self.main_wt / ".git" / "info" / "exclude").write_text(f"{name}\n", encoding="utf-8")
+                (self.wt / name).write_text("# skip things\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._with_fake_gitleaks(), [])
+                self._refused_with(f"scanner settings file differs from the base: {name}")
+                (self.wt / name).unlink()
+
+    def test_gitleaks_settings_file_from_the_base_is_allowed(self):
+        self._commit_on_main(".gitleaksignore", "# reviewed\n")
+        self.assertEqual(self._with_fake_gitleaks(), ["dir"])
         self.assertTrue(self._bare_has_branch("topic"))
 
     def test_commit_message_cut_at_72_chars(self):
