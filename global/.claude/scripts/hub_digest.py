@@ -272,6 +272,17 @@ def green_prs_section(now, **kw):
     return lines
 
 
+def went_in_alone_lines(now, state_dir=None):
+    """Jonathan's daily line (25 Dec): what went into the locked Claude_Commandz main with no person looking, or "nothing today"."""
+    try:
+        spec = importlib.util.spec_from_file_location("narrow_lock", str(Path(__file__).resolve().parent / "narrow_lock.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return ["- " + scrub(module.daily_line(now.date(), state_dir))]
+    except Exception as exc:  # a digest must still be written; the line then says it could not be read
+        return ["- Went in alone: could not be read (%s)" % type(exc).__name__]
+
+
 # ---------------------------------------------------------------------------------------------
 # Scrubbing: nothing key-, token- or reset-link-shaped goes onto the page
 # ---------------------------------------------------------------------------------------------
@@ -2535,7 +2546,7 @@ def main(argv=None):
         blocked = _bl.blocked_section(a.lanes_dir, now.timestamp())
     green_prs = None
     if not a.roadmap_file:
-        green_prs = green_prs_section(now)
+        green_prs = green_prs_section(now) + went_in_alone_lines(now)
     secs = build_sections(deadlines=deadlines, blocked=blocked, roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
                           git_log=git_log, tidy_text=tidy, budget=budget, now=now, report_hours=a.report_hours,
                           open_questions_text=open_questions_text, open_questions_error=open_questions_error, spend=spend, internship=internship, hours=hours, mail=mail, machine=machine, unanswered=unanswered,
