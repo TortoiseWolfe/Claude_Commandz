@@ -1355,16 +1355,22 @@ def _in_place(words):
         and not any(re.match(r"-[nEruszb]*f|--f", w) for w in words[1:]) and all(_only_changes(w) for w in _sed_given(words))
 
 
+_AT = r"(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n])*/I?)"
+SAFE_SED = re.compile(r"(?:[\s;{}]*(?:%s(?:,(?:\+\d+|%s))?\s*!?)?[\s{]*(?:s(?P<d>[^\w\s\\])(?:\\.|(?!(?P=d))[^\\])*(?P=d)(?:\\.|(?!(?P=d))[^\\])*(?P=d)[gpIiMm\d]*|[dDpPqgGhHxnN=])\s*(?=[;}]|\n|$))*[\s;}]*" % (_AT, _AT), re.S)
+
+
 def _only_changes(script):
-    """No w and no e, as a command or behind an s: they write to another file or run a command."""
-    one = re.compile(SED.pattern.replace(r"\b", r"(?<![A-Za-z_])", 1) + r"(?P<how>\w*)", re.S)               # 39s/a/b/
-    return not any(set(m.group("how")) & set("ewW") for m in one.finditer(script)) and not re.search(r"[ewW]", re.sub(r"/(?:\\.|[^/\\])*/", "", one.sub("", script)))
+    """Every command of this sed is one that neither writes to another file nor runs anything (w, e). What is not known is not one of them."""
+    return bool(SAFE_SED.fullmatch(script))
 
 
 def _sed_given(words):
     """The words of a sed that hold its script."""
     given = [words[i + 1] for i, w in enumerate(words[:-1]) if re.fullmatch(r"-[A-Za-z]*e|--expression", w)] + [w.split("=", 1)[1] for w in words if w.startswith("--expression=")]
     return given or [w for w in words[1:] if not w.startswith("-")][:1]
+
+
+RUNS_CODE = re.compile(r"python[\d.]*|node|ruby|php")
 
 
 def _read_again(path, later):
@@ -1377,16 +1383,18 @@ def _read_again(path, later):
     for seg in later:
         words = _words(_ungrouped(seg.text))
         if words and os.path.basename(words[0]) in WRAPS:
-            words = words[next((i for i, w in enumerate(words) if i and os.path.basename(w) in shows | {"git", "cp", "mv"}), 0):]
+            words = words[next((i for i, w in enumerate(words) if i and (os.path.basename(w) in shows | {"git", "cp", "mv", "ln"} or RUNS_CODE.fullmatch(os.path.basename(w)))), 0):]
         head, named = os.path.basename(words[0]) if words else "", any(x in seg.text for x in names)
         if head in ("cp", "mv", "ln") and named:
-            names.add(os.path.basename(words[-1]))
+            names |= {os.path.basename(w) for w in words[1:] if w[0:1] not in ("-", "") and os.path.basename(w) not in ("", ".", "..")}
         elif head in shows and not _in_place(words):
             if named or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in _operands(words)):
                 return True
         elif head == "git" and {"diff", "show"} & set(words) and not any(re.match(r"--(?:stat|name|quiet|check|numstat|shortstat)", w) for w in words):
             return True
-        elif named and re.fullmatch(r"python[\d.]*|node|ruby|php", head) and any(re.fullmatch(r"-[A-Za-z]*[cerp]", w) for w in words):
+        elif head == "git" and {"diff", "show"} & set(words) and any(re.match(r"-[a-z]*[pu]|-U|-W|--(?:patch|unified|function|word-diff|color-words)", w) for w in words):
+            return True                 # --stat -p
+        elif named and RUNS_CODE.fullmatch(head) and any(re.fullmatch(r"-[A-Za-z]*[cerp]", w) for w in words):
             return True
     return False
 
