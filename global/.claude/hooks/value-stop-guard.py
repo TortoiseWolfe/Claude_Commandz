@@ -1233,7 +1233,7 @@ def _drops_the_names(words):
     if head in ("awk", "gawk", "mawk"):
         if re.search(r"\$\d+\s*=(?!=)|\bg?sub\s*\(", line):
             return True
-        ends = re.search(r"\bRS(?:=|\s+=\s*)(?:\"([^\"]*)\"|(\S*))", line)
+        ends = next((m for m in (re.match(r"RS=()(.*)", w, re.S) or re.search(r"\bRS\s*=\s*(?:\"([^\"]*)\"|(\S*))", w) for w in words[1:]) if m), None)
         if ends and not re.fullmatch(r"(?:\\r\??)?(?:\\n)*\+?|\\0", ends.group(1) or ends.group(2) or ""):
             return True                 # a line ends at another sign: the name on one, the value on the next
         return bool(re.search(r"print[^;}]*\$(?:[2-9]|\(?NF)|substr\(", line) and not re.search(r"print[^;}$]*\$[01]\b(?!\s*,\s*\d)", line))        # $1 first: the name stands in front
@@ -1385,29 +1385,30 @@ def _sed_given(words):
 
 
 QUIET = {"ls", "wc", "cd", "rm", "mkdir", "touch", "chmod", "stat", "test", "[", "true", "sleep", "echo", "printf", "export", "exit", "set", "for"}
-SUMMARY = re.compile(r"--(?:stat|numstat|shortstat|name-only|name-status|quiet|check|cached|staged|oneline|no-pager)|-q|-C|-\d+|--")
+GIT_QUIET = re.compile(r"(?:-C \S+ |--no-pager )*(?:(?:add|rm|restore|checkout|switch|branch|fetch|pull|push|rev-parse|status|commit|log)(?!.* (?:-[a-zA-Z]*[pviePVU]|--(?:patch|verbose|interactive|edit|unified|word-diff|cc))\b)(?= |$)"
+                       r"|(?:diff|show|log)(?= .*--(?:stat|numstat|shortstat|name-only|name-status|quiet|check)\b)(?: (?:--(?:stat|numstat|shortstat|name-only|name-status|quiet|check|cached|staged|oneline)|--|-\d+|[^-\s]\S*))*$)")
 
 
 def _read_again(path, later):
     """One of these commands may print the file at path: it names it, or a folder, a wildcard that fits it or a variable that may hold its name. Only a few
-    are known not to print; running the file is one of them."""
+    are known not to print."""
     import fnmatch
+    import itertools
     import settings_names as sn
     name = os.path.basename(path)
     fits = lambda w: w == name or re.search(r"[$`\x01]|\{[^{}]*(?:,|\.\.)", w) or re.search(r"[*?\[]", w) and fnmatch.fnmatch(name, w)
     for seg in later:
-        text = seg.text if re.search(r"\sconfig\b", seg.text) else re.sub(r"--env-file[= ]\s*\S+", "", seg.text)         # docker reads it and prints nothing
-        words = [w for w in _words(_ungrouped(text)) if not re.match(r"\w+=", w)]
+        text = re.sub(r"--env-file[= ]\s*\S+", "", seg.text) if re.search(r"\bdocker(?:-| )compose\b.*\s(?:up|down|build|pull|ps|restart|stop|start)\b", seg.text, re.S) else seg.text       # it reads that file and prints nothing
+        words = list(itertools.dropwhile(lambda w: re.match(r"\w+=", w), _words(_ungrouped(text))))
         head = os.path.basename(words[0]) if words else ""
-        if not words or head in QUIET or _in_place(words):
+        if not words or head in QUIET and not re.search(r"<", text) or _in_place(words):
             continue
         if head == "git":
-            if {"diff", "show", "log", "stash", "grep", "blame", "cat-file"} & set(words) and not ({"diff", "show", "log"} & set(words) and any(re.match("--(?:stat|name|numstat|shortstat|quiet|check|oneline)", w) for w in words)
-                                                                                                  and all(SUMMARY.fullmatch(w) for w in words[1:] if w.startswith("-"))) and not ("log" in words and not any(w.startswith("-") for w in words)):
+            if not GIT_QUIET.match(" ".join(words[1:])):
                 return True
-        elif re.fullmatch(r"python[\d.]*|bash|sh|node", head) and len(words) > 1 and (not words[1].startswith("-") or words[1] == "-m"):
-            continue
-        elif name in text or head in ("xargs", "parallel") or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words[1:]):
+        elif re.fullmatch(r"python[\d.]*", head) and (words[1:3] in (["-m", "unittest"], ["-m", "pytest"]) or len(words) > 1 and not words[1].startswith("-") and not any(name in w or fits(os.path.basename(w)) for w in words[2:])):
+            continue                    # it runs the file
+        elif name in text or head in ("xargs", "parallel") or head in sn._GREP_ARGS and sn._recursive(head, words) or any(fits(os.path.basename(w)) for w in words):
             return True
     return False
 
