@@ -236,11 +236,26 @@ def _collect_changed_paths(real_dir, base_ref):
     return result, None
 
 
-def _find_unsafe_git_config_key(stdout_text):
+def _only_the_commit_check(real_dir, scope):
+    """True when every include.path at this scope of the repo's config is the commit check's own settings file, which
+    install_commit_check.py writes into each own repo, and that file still says nothing but where its hooks are."""
+    home = os.path.realpath(os.environ.get("COMMIT_CHECK_HOME") or os.path.expanduser("~/.local/share/commit-check"))
+    own = os.path.join(home, "override.gitconfig")
+    got = run(["git", "-C", str(real_dir), "config", "-z", scope, "--no-includes", "--get-all", "include.path"])
+    values = got.stdout.split("\0")[:-1]
+    if got.returncode != 0 or not values or any(v != own for v in values):
+        return False
+    if os.path.islink(own) or not os.path.isfile(own):
+        return False
+    says = run(["git", "-C", home, "config", "-z", "--no-includes", "--file", own, "--list"])
+    return says.returncode == 0 and says.stdout == "core.hookspath\n" + os.path.join(home, "hooks") + "\0"
+
+
+def _find_unsafe_git_config_key(stdout_text, allowed=()):
     for line in (stdout_text or "").splitlines():
         raw_key = line.split("=", 1)[0] if "=" in line else line
         key = raw_key.strip().lower()
-        if not key:
+        if not key or key in allowed:
             continue
         for pat in UNSAFE_GIT_CONFIG_PATTERNS:
             if fnmatch.fnmatchcase(key, pat):
@@ -252,13 +267,16 @@ def _check_repo_git_config(real_dir, git_dir, common_dir):
     local_r = run(["git", "-C", str(real_dir), "config", "--local", "--list"])
     if local_r.returncode != 0:
         return f"could not read repo-local git config: {_last_line(local_r)}"
-    bad_key = _find_unsafe_git_config_key(local_r.stdout)
+    allowed = ("include.path",) if _only_the_commit_check(real_dir, "--local") else ()
+    bad_key = _find_unsafe_git_config_key(local_r.stdout, allowed)
     if bad_key:
         return f"unsafe git setting in the repo's own config: {bad_key}"
 
     wt_r = run(["git", "-C", str(real_dir), "config", "--worktree", "--list"])
     if wt_r.returncode == 0:
-        bad_wt_key = _find_unsafe_git_config_key(wt_r.stdout)
+        # in a repo with one checkout this scope is the local file again, so the same one value passes here
+        allowed = ("include.path",) if _only_the_commit_check(real_dir, "--worktree") else ()
+        bad_wt_key = _find_unsafe_git_config_key(wt_r.stdout, allowed)
         if bad_wt_key:
             return f"unsafe git setting in the repo's own config: {bad_wt_key}"
     elif os.path.lexists(str(common_dir / "config.worktree")) or os.path.lexists(str(git_dir / "config.worktree")):

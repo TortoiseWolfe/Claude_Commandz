@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -463,6 +464,49 @@ class LaneFinishTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0)
                 self._refused_with("unsafe git setting in the repo's own config:")
                 self._git(self.wt, "config", "--unset-all", key)
+
+    def test_only_the_commit_checks_own_include_is_accepted(self):
+        check = self.home / ".local" / "share" / "commit-check"
+        check.mkdir(parents=True)
+        ours = check.resolve() / "override.gitconfig"
+        good = '[core]\n\thooksPath = "%s"\n' % (check.resolve() / "hooks")          # listed only if includes were followed
+        ours.write_text(good, encoding="utf-8")
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        for values in (("/tmp/evil",), (str(ours), "/tmp/evil"), ("/tmp/evil", str(ours))):
+            with self.subTest(values=values):
+                for value in values:
+                    self._git(self.wt, "config", "--add", "include.path", value)
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._run_finish().returncode, 0)
+                self._refused_with("unsafe git setting in the repo's own config: include.path")
+                self._git(self.wt, "config", "--unset-all", "include.path")
+        self._git(self.wt, "config", "include.path", str(ours))
+        for text in (good + "\tfsmonitor = /tmp/evil\n", "[core]\n\thooksPath = /tmp/evil\n", ""):
+            with self.subTest(text=text):
+                ours.write_text(text, encoding="utf-8")
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._run_finish().returncode, 0)
+                self._refused_with("unsafe git setting in the repo's own config: include.path")
+        ours.write_text(good, encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        self.assertEqual(self._run_finish().returncode, 0)
+        self.assertTrue(self._bare_has_branch("topic"), (self.hand / "report.md").read_text(encoding="utf-8"))
+
+    def test_the_one_checkout_case_reads_the_same_file_twice(self):
+        lone = self.home / "lone"
+        subprocess.run(["git", "init", "-q", str(lone)], check=True)
+        ours = os.path.join(os.path.realpath(self.home), "check", "override.gitconfig")
+        os.makedirs(os.path.dirname(ours))
+        with open(ours, "w", encoding="utf-8") as fh:
+            fh.write('[core]\n\thooksPath = "%s"\n' % os.path.join(os.path.dirname(ours), "hooks"))
+        self._git(lone, "config", "include.path", ours)
+        with mock.patch.dict(os.environ, {"COMMIT_CHECK_HOME": os.path.dirname(ours), "HOME": str(self.home)}):
+            self.assertIsNone(lane_finish._check_repo_git_config(lone, lone / ".git", lone / ".git"))
+            self._git(lone, "config", "--add", "include.path", "/tmp/evil")
+            self.assertIn("include.path", lane_finish._check_repo_git_config(lone, lone / ".git", lone / ".git"))
 
     def test_benign_repo_local_git_setting_allowed(self):
         self._git(self.wt, "config", "user.name", "Lane Tester")

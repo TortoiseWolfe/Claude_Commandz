@@ -202,6 +202,56 @@ Flags: `--home` (default `~/.claude`), `--source`. Exit 0 = PASS, 1 = FAIL after
 is mirrored in `global/dotfiles/` and checked by `test_settings_hooks.py`. Tests:
 `python3 -m pytest global/.claude/scripts/tests/test_install_docker_first_guard.py`.
 
+### No password or key in a commit or a push (a person runs this, never a session)
+
+A check that runs at `git commit` and again at `git push` in your own repos (accounts TortoiseWolfe and TurtleWolfe, and
+repos with no hosted remote). It stops:
+
+- what gitleaks knows by its shape (cloud keys, private keys, tokens);
+- any value this machine already holds in an env file under `~/repos`, compared by fingerprint;
+- a value written straight after a name like PASSWORD, SECRET, TOKEN or KEY in compose, env, yaml, json and config files,
+  placeholder words included (a `${VARIABLE}` or an empty value passes);
+- a password written into a web or database address, in any file;
+- a `.env` file with values in it.
+
+A refusal names the file, line and kind, never the value. If the check cannot run, nothing is committed or pushed.
+
+```bash
+python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py install   # safe to run again
+python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py undo      # the off switch
+python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py status    # LIVE ON n of n own repos
+```
+
+It needs a `gitleaks` program on `PATH` or in `~/.local/bin`. One run of `install` points git's global `core.hooksPath`
+at the check; each repo's own hooks still run after it. Each of our repos also gets an include line at the end of its
+`.git/config`, so a hook setting it has or gains later (husky) cannot switch the check off; a new clone gets the line at its
+first checkout or commit. A lane's push from inside `lane_hide_secrets.sh` runs the same check outside the
+sandbox. Inside the sandbox the env files are hidden, so there the comparison with known values waits for the push.
+
+**A false alarm** is excused by one reviewed line, printed with the refusal, added to the repo's `.gitleaksignore` and
+staged. It covers that one finding in that file only (the line, or the whole of a multi-line key or `.env` file), and stops
+counting when any of it changes. An entry gitleaks itself wrote there (`file:rule:line`, with or without the commit in
+front) keeps working.
+
+What it does not cover:
+
+- `--no-verify` skips every git hook, so GitHub's push protection is the check on the server side;
+- commits made under another account or inside a container, until they are pushed from here;
+- a commented-out setting (a line starting `#` or `;`) is not judged by its name;
+- items of a list under a secret name (`API_KEYS:` then `- word`) are not judged by that name;
+- a commit message, and commits made by `cherry-pick`, `rebase` or `git am`, are first read at push;
+- git skips a hook that is deleted or no longer executable, and a `core.hooksPath` in a worktree's own config
+  (`extensions.worktreeConfig`) beats the include line;
+- a repo made with `git init` that gets its own hook setting before its first commit: run `install` again (`status` shows
+  it as NOT LIVE);
+- a repo's own `push-to-checkout` or `proc-receive` hook stops running while the check is on.
+
+A tool that writes its hooks into git's hook folder (graphify, git lfs, pre-commit) finds ours there, so run its install
+with care. Each commit reads the env files under `~/repos`, which takes some seconds.
+
+Tests: `tests/test_git_secret_hook.py` (a stand-in gitleaks); the proof with the real program and made-up values in a
+throwaway home is `python3 global/.claude/scripts/tests/prove_commit_check.py`.
+
 ### Installing the no-AI wall (a person runs this, never a session)
 
 The wall's five files (the guard, its module, its shell helper, the resolver `secret_resolve.py` and the cleanup command below) live in `~/.claude/no-ai-wall/`, a folder sessions cannot change, except by running the cleanup command below, which only moves strays out. One command installs them from a named
