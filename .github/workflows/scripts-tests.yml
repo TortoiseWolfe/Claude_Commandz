@@ -235,6 +235,13 @@ jobs:
           # The result of a matrix job is "success" only when every one of its slices succeeded.
           echo "shell parts: $PARTS_RESULT"
           if [ "$PARTS_RESULT" != "success" ]; then echo "::error::the shell test parts ended as $PARTS_RESULT, not success"; exit 1; fi
+      - name: the accessibility job passed
+        env:
+          A11Y_RESULT: ${{ needs.a11y.result }}
+        run: |
+          # This job needs a11y, and always() lets it run when a11y failed; so it must read the result itself, or a red a11y job would not turn this required check red.
+          echo "accessibility job: $A11Y_RESULT"
+          if [ "$A11Y_RESULT" != "success" ]; then echo "::error::the accessibility job ended as $A11Y_RESULT, not success"; exit 1; fi
       - name: node tests (skipped tests fail the job)
         working-directory: global/.claude/scripts
         run: |
