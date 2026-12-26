@@ -867,6 +867,9 @@ GMAIL_ENV_INJECT = re.compile(r"(?<![\w-])(?:PYTHON\w*|LD_\w+|BASH_ENV|GIT_\w+)=
 GMAIL_GLOB = re.compile(r"[*?\[{]")
 GLOB_BUDGET = 3.0  # seconds of the hook's life that the optional glob walks (a relative word tried from / and every parent) may use, in all
 _GLOB_END = []
+WALK_BUDGET = 4.0  # seconds one run of the hook may spend looking at every match of absolute glob words; out of time is a refusal
+GLOB_MATCH_MAX = 100000  # and so is one such word with more matches than this
+_WALK_SPENT, _WALKED = [], set()  # the seconds used so far, and the words already looked at in full
 
 
 GLOB_DIR_LIMIT = 20000
@@ -2288,7 +2291,7 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         up = os.path.dirname(up)
         bases.add(up)
 
-    def glob_inside(cand, cap_hit=True, below=False, limit=500):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
+    def glob_inside(cand, cap_hit=True, below=False):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
         n = 0                                          # and so are too many matches unless cap_hit is False (then the first 500 are checked, the rest left alone)
         if not cap_hit and time.monotonic() > _glob_deadline():  # the walk from / and its ancestors for a word like s/^a: */p stats every top-level folder: a hook that outlives its time limit is worse than a guess the exact-parts check has already made
             return False
@@ -2298,8 +2301,23 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             n += 1
             if m is None or inside(m, below):
                 return True
-            if n > limit:
+            if n > 500:
                 return cap_hit
+        return False
+
+    def any_match_inside(cand):  # every match of an absolute glob word is looked at (a symlink into the folder is followed); what cannot be looked at in full is refused
+        key = (folder, strict, cand)
+        if key in _WALKED:
+            return False
+        began = time.monotonic()
+        left = WALK_BUDGET - sum(_WALK_SPENT)
+        try:
+            for n, m in enumerate(bash_glob(os.path.expanduser(gmail_norm(cand))), 1):
+                if m is None or inside(m) or n > GLOB_MATCH_MAX or time.monotonic() - began > left:
+                    return True
+        finally:
+            _WALK_SPENT.append(time.monotonic() - began)
+        _WALKED.add(key)
         return False
 
     def absolute_glob_reaches(cand):  # issue 308: the word's every brace form, written out (~, ~user, ../), its leading literal parts resolved through any symlink, matched from /
@@ -2511,8 +2529,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                 if GMAIL_GLOB.search(cand):
                     if cand.startswith(("/", "~")):
                         # 4 Dec 2026, coop-mine: a glob of the lane notes (a year-month folder, then *.md) matches 788 real files, and more than 500 matches was a refusal.
-                        # Every match is still looked at (a symlink into the folder is followed), up to 5000 of them; a glob with more than that is still refused
-                        if glob_inside(cand, limit=5000):
+                        # 26 Dec 2026, slot-starts: the session records passed 22,000, so a fixed count was a refusal again. Every match is looked at within a time budget
+                        if any_match_inside(cand):
                             return True
                     else:
                         # hub case, 29 Nov 2026 (the hub's lane.sh --send message, refused only when the hook ran in ~/repos): a relative glob such as */node_modules/*
