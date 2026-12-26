@@ -561,10 +561,10 @@ class OneYes(Base):
     def code(self, entry):
         return dq.yes_code(SID + "-0000-4000-8000-000000000000", entry["uuid"], entry["message"]["content"])
 
-    def judged(self, entries, number=1, quote=None, code=None, folder="hub", lines=None):
+    def judged(self, entries, number=1, quote=None, code=None, folder="hub", lines=None, when="26 Dec 2026 3:00 PM"):
         self.session(entries, folder)
-        line = 'DECISION (Jonathan, 26 Dec 2026 3:01 PM, hub terminal, session %s, one yes %s line %d): "%s"' % (
-            SID, code or self.code(entries[0]), number, quote if quote is not None else (lines or self.LINES)[number - 1])
+        line = 'DECISION (Jonathan, %s, hub terminal, session %s, one yes %s line %d): "%s"' % (
+            when, SID, code or self.code(entries[0]), number, quote if quote is not None else (lines or self.LINES)[number - 1])
         return [p[2] for p in dq.check_text(line, dq.Context(None))]
 
     def with_yes(self, words="YES %s", first=None, **kw):
@@ -609,7 +609,7 @@ class OneYes(Base):
 
     def test_the_next_day_in_eastern_time_is_refused(self):
         late = self.pasted_list(stamp="2026-12-27T04:55:00Z")  # 11:55 PM Eastern on the 26th
-        self.assertEqual(self.judged(self.with_yes(first=late, stamp="2026-12-27T04:59:00Z")), [])
+        self.assertEqual(self.judged(self.with_yes(first=late, stamp="2026-12-27T04:59:00Z"), when="26 Dec 2026 11:59 PM"), [])
         self.assertEqual(self.judged(self.with_yes(first=late, stamp="2026-12-27T05:01:00Z")), ["one-yes"])
 
     def test_only_the_whole_line_unchanged_counts(self):
@@ -647,6 +647,26 @@ class OneYes(Base):
         self.assertEqual(self.judged(self.with_yes(first=self.pasted_list(["x" * 201])), lines=["x" * 201]), ["one-yes"])
         ten = ["watch thing %d" % i for i in range(10)]
         self.assertEqual(self.judged(self.with_yes(first=self.pasted_list(ten)), number=10, lines=ten), [])
+
+    def test_a_record_with_another_date_or_time_than_his_yes_is_refused(self):
+        for when in ("27 Dec 2026 3:00 PM", "3 Jan 2027 3:00 PM", "26 Dec 2026 3:01 PM", "26 Dec 2026 3:00 AM"):
+            self.assertEqual(self.judged(self.with_yes(), when=when), ["one-yes"], when)
+
+    def test_only_plain_characters_can_be_approved(self):
+        # Latin letters that look like ASCII ones, a fullwidth letter and a combining mark would hide a word from the list
+        for line in ("\u0261uard the thing", "de\u026Cete the files", "\uff44elete the files", "de\u0301lete the files",
+                     "d\u0131sable it", "pay \u00a35"):
+            self.assertTrue(dq.list_problem([line]), ascii(line))
+        self.assertIsNone(dq.list_problem(["merge the \u2018invented\u2019 change \u2014 \u201ctonight\u201d \u2013 then\u2026"]))
+
+    def test_a_listed_word_is_found_inside_a_name_and_the_publishing_verbs_are_listed(self):
+        for line in ("run delete_user tonight", "run the user_delete job", "call removeAll", "call userDelete", "read API_KEY",
+                     "print the apiKey", "change the APIKey", "merge the pre_commit_hook change", "set key2", "set the apikey",
+                     "ship it tonight", "launch the site", "transfer the domain", "push the branch", "run the migration",
+                     "make it go-live", "discard the old files", "nuke the folder", "prune the branches", "reset the history"):
+            self.assertFalse(dq.coverable(line), line)
+        for line in ("merge the invented change tonight", "watch the monkey_patch test", "start the invented watch"):
+            self.assertTrue(dq.coverable(line), line)
 
     def test_outside_his_hub_session_or_off_nx01_nothing_is_listed(self):
         self.assertEqual(self.judged(self.with_yes(), folder="proj2"), ["one-yes"])

@@ -29,8 +29,9 @@ approved line is recorded as a one-yes, never as typed words:
     DECISION (Jonathan, 26 Dec 2026 4:10 PM, hub terminal, session 1a2b3c4d, one yes 7f3a92ab line 2): "the exact line 2"
 
 The checker makes the code again from the record and finds his yes. Refused: a paste or a yes outside his hub session on NX-01, a yes
-inside pasted text, an accepted suggestion, a card, or typed on a later day (Eastern); anything but the whole numbered line; a list of
-more than 10 lines, a line over 200 characters, hidden or look-alike characters; and a line that names deleting, spending, rotating a
+inside pasted text, an accepted suggestion, a card, or typed on a later day (Eastern); anything but the whole numbered line; a record
+whose date and time are not those of his yes; a list of more than 10 lines, a line over 200 characters, any character but plain ASCII,
+curly quotes, dashes and an ellipsis (another letter can look like an ASCII one and hide a word); and a line that names deleting, spending, rotating a
 key, sending or publishing, or changing a guard (it needs his own typed sentence; a word list finds these, so it cannot know what a
 line that names none of them will do).
 
@@ -67,7 +68,6 @@ import json
 import os
 import re
 import sys
-import unicodedata
 from pathlib import Path
 
 MIN_QUOTE_CHARS = 12
@@ -371,23 +371,19 @@ MAX_LIST_LINES, MAX_LINE_CHARS = 10, 200
 OWN_SENTENCE_RE = re.compile(
     r"\b(?:delet\w*|remov\w*|purg\w*|wip(?:e|es|ed|ing)|destroy\w*|eras\w*|shred\w*|drop(?:s|ped|ping)?|truncat\w*|trash\w*|overwr\w*|force\w*|rm|"
     r"spend\w*|spent|pay|pays|paid|paying|payments?|buy\w*|bought|purchas\w*|charg\w*|top[- ]?up|subscri\w*|upgrad\w*|money|invoic\w*|refund\w*|"
-    r"rotat\w*|revok\w*|keys?|tokens?|secrets?|passwords?|credentials?|"
-    r"send\w*|sent|e-?mail\w*|mail\w*|repl(?:y|ies|ied)|post(?:s|ed|ing)?|publish\w*|public|releas\w*|deploy\w*|announc\w*|shar(?:e|es|ed|ing)|go(?:es)? live|prod|production|"
+    r"rotat\w*|revok\w*|keys?|apikeys?|tokens?|secrets?|passwords?|credentials?|"
+    r"send\w*|sent|e-?mail\w*|mail\w*|repl(?:y|ies|ied)|post(?:s|ed|ing)?|publish\w*|public|releas\w*|deploy\w*|announc\w*|shar(?:e|es|ed|ing)|go(?:es|ing)?[- ]?live|prod|production|"
+    r"ship\w*|launch\w*|transfer\w*|push\w*|migrat\w*|discard\w*|reset\w*|nuk(?:e|es|ed|ing)|prun(?:e|es|ed|ing)|"
     r"guards?|hooks?|wall|deny|denial|gates?|lock\w*|unlock\w*|permissions?|settings|rules?|protection\w*)\b|\$\s?[0-9]", re.I)
-INVISIBLE_LETTERS = "\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0"
+# the only characters an approved line may hold beside printable ASCII: curly quotes, en and em dash, ellipsis
+PLAIN_PUNCTUATION = "\u2018\u2019\u201c\u201d\u2013\u2014\u2026"
+# where a name holds a word the list cannot see on its own: delete_user, userDelete, APIKey, key2
+NAME_BREAK_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_0-9]+")
 
 
 def has_hidden(text):
-    """True for a character he would not see, one that changes direction, or a letter from another alphabet that looks Latin."""
-    for ch in text:
-        cat = unicodedata.category(ch)
-        if cat[0] == "C" or (cat[0] == "Z" and ch != " ") or ch in INVISIBLE_LETTERS:
-            return True
-        if 0xFE00 <= ord(ch) <= 0xFE0F or 0xE0100 <= ord(ch) <= 0xE01EF:
-            return True
-        if cat[0] == "L" and not unicodedata.name(ch, "").startswith("LATIN"):
-            return True
-    return False
+    """True for a character that is hidden, changes direction, or could pass for an ASCII letter."""
+    return any(not (" " <= ch <= "~" or ch in PLAIN_PUNCTUATION) for ch in text)
 
 
 def approve_lines(text):
@@ -408,13 +404,13 @@ def list_problem(lines):
         if len(line) > MAX_LINE_CHARS:
             return "line %d is over %d characters" % (n, MAX_LINE_CHARS)
         if has_hidden(line):
-            return "line %d holds hidden, direction-changing or look-alike characters" % n
+            return "line %d holds hidden, direction-changing or look-alike characters (plain ASCII only)" % n
     return None
 
 
 def coverable(line):
     """True when one typed yes may cover the line."""
-    return bool(line) and not OWN_SENTENCE_RE.search(line)
+    return bool(line) and not any(OWN_SENTENCE_RE.search(x) for x in (line, NAME_BREAK_RE.sub(" ", line)))
 
 
 def yes_code(session, uuid, text):
@@ -488,6 +484,8 @@ def judge_one_yes(quote, meta, code, number):
         why = "line %d names deleting, spending, a key, sending, publishing or a guard: it needs his own typed sentence" % number
     elif number not in one["approved"]:
         why = "he has not typed YES %s for line %d on the day it was pasted" % (code, number)
+    elif [p.strip() for p in meta.split(",")][1:2] != ["%s %s" % one["approved"][number]]:
+        why = "the date and time are not those of his yes, %s %s Eastern" % one["approved"][number]
     else:
         return "TRACED", ""
     return "one-yes", why + ". Run: python3 ~/.claude/scripts/decision_quotes.py yes-records, or write PICK (not approved)."
