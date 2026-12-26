@@ -24,6 +24,8 @@ PASSWORD = "Vq7r" + "Tm2x" + "Lp9s" + "Kd4w"
     f"grep -c '^{NAME}rk_live_' {FILE}",
     f"grep -c '^{NAME}sk_test_' {FILE}",
     f"grep -q \"^{NAME}.\\?pk_live_\" {FILE}",
+    f"grep -c '^{NAME}\"\\?sk_test_' {FILE}",
+    f"grep -c '^{NAME}rk_live_' {FILE}; echo done",
     f"python3 - <<'E'\nblock = \"grep -o '^{NAME}.\\\\?rk_live_' {FILE}\"\nE",  # the runbook text that was refused
 ])
 def test_a_search_for_a_key_prefix_holds_no_key(cmd):
@@ -42,6 +44,14 @@ def test_a_search_for_a_key_prefix_holds_no_key(cmd):
     f"{NAME}rk_live_",  # not a search: no ^ before the name
     f"grep -c '^{NAME}rk_live_' {FILE}; DB_PASSWORD={PASSWORD}",
     f"echo 'x^{NAME}rk_live_{TAIL}'",
+    # security review of c8d70a94: bash joins what is glued to the closing quote into the same word
+    f"grep '^{NAME}rk_live_'{TAIL} {FILE}",
+    f"grep '^{NAME}rk_live_'\"{TAIL}\" {FILE}",
+    f"grep '^{NAME}rk_live_''{TAIL}' {FILE}",
+    f"grep '^{NAME}rk_live_|{TAIL}' {FILE}",
+    f"grep '^{NAME}rk_live_'\\\n{TAIL} {FILE}",
+    f"grep \"^{NAME}rk_live_\"$'{TAIL}' {FILE}",
+    f"echo x^{NAME}rk_live_",
 ])
 def test_a_made_up_password_or_key_is_still_refused(cmd):
     assert sg.find_secret(cmd) is not None

@@ -53,8 +53,16 @@ URL_ID = re.compile(r"\d{7,10}(?![A-Za-z0-9_-])")
 # to where the address ends, so whatever follows in the link (#..., &token=...) is still read.
 URL_ACCOUNT = re.compile(r"(?:\d{1,2}|[\w.+-]+(?:@|%40)(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})(?=$|[#/\\\]>}`,])")
 # A search for a line that starts with a key's prefix ('^NAME=.\?rk_live_'): after ^NAME=, only the optional one-character quote pattern (.\? or "\?, its backslash
-# doubled inside program text) and the public prefix of a Stripe key. Nothing may follow the prefix, so no part of a key fits.
-KEY_PREFIX_SEARCH = re.compile(r"""(?:[."]\\{1,2}\?)?(?:sk|rk|pk)_(?:live|test)_""")
+# doubled inside program text) and the public prefix of a Stripe key. The quote that opened the pattern must close it right after the prefix and end the word
+# (bash joins anything glued on into the same word), so no part of a key fits.
+KEY_PREFIX_SEARCH = re.compile(r"""(?:\.\\{1,2}\?)?(?:sk|rk|pk)_(?:live|test)_""")
+
+
+def _key_prefix_search(cmd, m):
+    """True when the NAME=value match m is the whole of a quoted search pattern '^NAME=<prefix>' (see KEY_PREFIX_SEARCH)."""
+    quote = cmd[m.start() - 2:m.start() - 1] if m.start() > 1 and cmd[m.start() - 1] == "^" else ""
+    return (quote in ("'", '"') and KEY_PREFIX_SEARCH.fullmatch(m.group("val")) is not None
+            and re.match(quote + r"(?=$|[\s;&|)])", cmd[m.end():]) is not None)
 PLACEHOLDER = re.compile(r"placeholder|example|dummy|changeme|redacted|xxx+|^<.*>$|your[-_]", re.I)
 
 SENSITIVE = [
@@ -795,7 +803,7 @@ def find_secret(cmd):
             if account:
                 pos = m.start("val") + account.end()
                 continue
-        if m.start() and cmd[m.start() - 1] == "^" and KEY_PREFIX_SEARCH.fullmatch(val):
+        if _key_prefix_search(cmd, m):
             continue
         if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val) and not _jq_interpolation(cmd, m):
             return "literal value assigned to %s" % m.group("name").lstrip("-")[:40]
