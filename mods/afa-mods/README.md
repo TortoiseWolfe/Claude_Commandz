@@ -108,6 +108,9 @@ without one of them runs the shell and holds as before. The lookup is let throug
 `cd`, `echo`, `false`, `grep`, `head`, `ls`, `pwd`, `tail`, `true`, `type`, `uname`, `wc` or `which`, none of which runs another program. So a
 shell named by a wildcard, braces, a backslash or `find -exec` beside a lookup holds as before. So does a line with any `$`, a function or alias, a
 backtick, `<(`, or a redirect to a file. And the lookup itself must be plain words: a quote or a `#` comment in it holds.
+A Python heredoc piped into the installed secret masker (`| python3 -I ~/.claude/scripts/secret_scrubber.py --filter`) is text, like one piped
+into `head` (26 Dec: the Python variable `cmd` was held as a delete through cmd.exe). Another path, no `--filter`, or a shell further down the
+pipe keeps the body read as commands.
 An `rm -rf` inside `docker run` or `docker compose run` is read through the container's `-v`, `--volume` and `--mount`
 flags (`src/lib.ts`, `mapRmTargets`). A path under a Docker volume (a named one, an anonymous one, tmpfs) is not a
 host deletion and is not held; the volume's own data is outside this check, so an `rm` of a volume that holds a database

@@ -377,3 +377,37 @@ describe('command -v only looks a shell up', () => {
     ]) expect(kinds(c), c).toEqual([])
   })
 })
+
+// 26 Dec: a Python heredoc piped into our own output masker was held as a delete, because the Python variable `cmd` was read as cmd.exe.
+describe('a Python heredoc piped into the secret masker', () => {
+  const kinds = (c: string) => classify(c).map(h => h.kind)
+  const body = 'import json\ncmd = r["input"].get("command") or json.dumps(r["input"])\nprint(cmd[:600])\nEOF'
+  const mask = 'python3 -I /home/x/.claude/scripts/secret_scrubber.py --filter'
+  const heredoc = (tail: string, lead = 'cd /home/x/cases && python3 -I -') => `${lead} <<'EOF' ${tail}\n${body}`
+
+  test('is let through: the body is Python and the masker only reads its output', () => {
+    for (const c of [
+      heredoc(`| ${mask}`),
+      heredoc(`2>&1 | ${mask} | head -20`),
+      heredoc('| python3 ~/.claude/scripts/secret_scrubber.py --filter'),
+    ]) expect(kinds(c), c).toEqual([])
+  })
+
+  test('is still held when anything after it could run the text', () => {
+    for (const c of [
+      heredoc(`| ${mask} | bash`),
+      heredoc('| python3 -I /tmp/secret_scrubber.py --filter'),
+      heredoc('| python3 -I ./.claude/scripts/secret_scrubber.py --filter'),
+      heredoc('| python3 -I /home/x/.claude/scripts/secret_scrubber.py'),
+      heredoc('| python3 -I /home/../.claude/scripts/secret_scrubber.py --filter'),
+      heredoc(`| ${mask}`, 'bash'),
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+
+  test('a real delete beside it is still held', () => {
+    for (const c of [
+      `${heredoc(`| ${mask}`)}\nrm -rf /home/x/project`,
+      `${heredoc(`| ${mask}`)}\ncmd.exe /c rd /s /q $s`,
+    ]) expect(kinds(c), c).toEqual(['rm -rf'])
+  })
+})
