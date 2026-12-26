@@ -5,6 +5,7 @@ Every case runs the hook as a subprocess with a temporary HOME, so no real file 
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -99,7 +100,15 @@ class TestEditTools:
         assert_blocked(call(home, tool, **path_input(tool, str(link / name))))
 
 
-MERGE_SCRIPTS = ("lane_merge.py", "merge_gate.py", "sound_yes.py")
+MERGE_SCRIPTS = ("lane_merge.py", "merge_gate.py", "sound_yes.py", "narrow_lock.py")
+
+
+def test_every_module_lane_merge_loads_is_protected():
+    """lane_merge.py runs unasked, so whatever it loads from its own folder is as sensitive as it is."""
+    source = (Path(__file__).resolve().parents[2] / "scripts" / "lane_merge.py").read_text(encoding="utf-8")
+    loaded = re.findall(r'_load_beside\("(\w+)"\)', source)
+    assert "narrow_lock" in loaded
+    assert {name + ".py" for name in loaded} <= set(MERGE_SCRIPTS)
 
 
 @pytest.fixture()

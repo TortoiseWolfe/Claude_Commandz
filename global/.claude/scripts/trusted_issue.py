@@ -32,6 +32,17 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!, $cursor: String
     }
   }
 }""" % {"who": WHO}
+LIST_QUERY = """query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(states: OPEN, first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title lastEditedAt author %(who)s editor %(who)s
+        timelineItems(itemTypes: [RENAMED_TITLE_EVENT], last: 1) { nodes { ... on RenamedTitleEvent { actor %(who)s } } }
+      }
+    }
+  }
+}""" % {"who": WHO}
 
 
 class Held(Exception):
@@ -86,6 +97,44 @@ def _pages(repo, number):
     raise Unreadable("issue %d has too many comments to read" % number)
 
 
+def _held_why(repo, issue, known):
+    """Why the issue's own text is not from the project, or "" when its author, last editor and last renamer all are."""
+    if not on_project(repo, issue["author"], known):
+        return "opened by someone who is not on the project"
+    if issue["lastEditedAt"] and not on_project(repo, issue["editor"], known):
+        return "its text was last edited by someone who is not on the project"
+    renames = issue["timelineItems"]["nodes"]
+    if renames and not on_project(repo, renames[-1]["actor"], known):
+        return "its title was last changed by someone who is not on the project"
+    return ""
+
+
+def open_from_project(repo, known=None):
+    """-> (passed {number: title}, held {number: why}) over every open issue, by the same rule as read(). Raises Unreadable."""
+    known = {} if known is None else known
+    owner_name = REPO.match(repo)
+    if not owner_name:
+        raise Unreadable("not an owner/name: %s" % repo)
+    passed, held, cursor = {}, {}, None
+    for _ in range(MAX_PAGES):
+        args = ["api", "graphql", "-f", "query=" + LIST_QUERY, "-f", "owner=" + owner_name.group(1), "-f", "name=" + owner_name.group(2)]
+        out = _gh(args + (["-f", "cursor=" + cursor] if cursor else []))
+        try:
+            issues = json.loads(out)["data"]["repository"]["issues"]
+            for issue in issues["nodes"]:
+                why = _held_why(repo, issue, known)
+                if why:
+                    held[int(issue["number"])] = why
+                else:
+                    passed[int(issue["number"])] = str(issue["title"])
+            more, cursor = issues["pageInfo"]["hasNextPage"], issues["pageInfo"]["endCursor"]
+        except (ValueError, KeyError, TypeError, IndexError):
+            raise Unreadable("GitHub's answer for the open issues was not a list of issues") from None
+        if not more:
+            return passed, held
+    raise Unreadable("too many open issues to read")
+
+
 def read(repo, number, known=None):
     """-> {title, state, body, comments: [(login, body)], left_out} of text from people on the project. Raises Held or Unreadable."""
     known = {} if known is None else known
@@ -93,13 +142,9 @@ def read(repo, number, known=None):
     for issue in _pages(repo, number):
         try:
             if out is None:
-                if not on_project(repo, issue["author"], known):
-                    raise Held("opened by someone who is not on the project")
-                if issue["lastEditedAt"] and not on_project(repo, issue["editor"], known):
-                    raise Held("its text was last edited by someone who is not on the project")
-                renames = issue["timelineItems"]["nodes"]
-                if renames and not on_project(repo, renames[-1]["actor"], known):
-                    raise Held("its title was last changed by someone who is not on the project")
+                why = _held_why(repo, issue, known)
+                if why:
+                    raise Held(why)
                 out = {"title": issue["title"], "state": issue["state"], "body": issue["body"] or "", "comments": [], "left_out": 0}
             for c in issue["comments"]["nodes"]:
                 if on_project(repo, c["author"], known) and (not c["lastEditedAt"] or on_project(repo, c["editor"], known)):

@@ -1336,6 +1336,66 @@ def ready_set(intake_block, fills, machine=None):
     return sorted(_job_line(t) for t in tickets)
 
 
+TRUST_CACHE_AGE = 600          # seconds the answer to "who wrote the open issues" is reused by start-list and start-wake
+
+
+def project_people_only(intake_block, rules, cache_path, now_ts):
+    """The intake block as the hub may be shown it (start-list, start-wake): a ready ticket of a GitHub source stays only when its issue is
+    open and its text is from people on the project (trusted_issue.py), under the title GitHub has now. A repo that cannot be read gives no
+    job. Held issues are named by number only on stderr: nothing an outsider wrote is printed. start-now asks for itself (_trusted_ready)."""
+    if int(intake_block.get("slots", 0)) <= int(intake_block.get("working", 0)):
+        return dict(intake_block, tickets=[], next_jobs=[])          # no free slot, so no job is named and GitHub is not asked
+    try:
+        cache = json.loads(Path(cache_path).read_text(encoding="utf-8"))
+        if not isinstance(cache, dict):
+            cache = {}
+    except (OSError, ValueError):
+        cache = {}
+    tickets = [t for t in intake_block.get("tickets", []) if isinstance(t, dict) and t.get("ready")]
+    known, kept, fresh = {}, [], False
+    listed = {s.get("key") for s in rules.get("sources", [])}
+    answers = {}                     # repo -> (passed, held) keyed by the number as text, or None when it could not be read
+    for t in tickets:
+        repo = _source_repo(t.get("source", ""), rules)
+        if not repo:
+            if t.get("source") in listed:
+                kept.append(t)       # a listed source without a repo (the Deck, dated work) holds no text from GitHub
+            else:                    # an unreadable rule file lists no source, so nothing passes unchecked
+                print("lane_board_intake: HELD a job of %r: the rules do not list that source" % str(t.get("source", "")), file=sys.stderr)
+            continue
+        number = str(t.get("ref", "")).lstrip("#")
+        if repo not in answers:
+            entry = cache.get(repo)
+            wanted = {str(x.get("ref", "")).lstrip("#") for x in tickets if _source_repo(x.get("source", ""), rules) == repo}
+            try:
+                usable = 0 <= now_ts - entry["at"] < TRUST_CACHE_AGE and wanted <= set(entry["passed"]) | set(entry["held"])
+                answers[repo] = (dict(entry["passed"]), dict(entry["held"])) if usable else None
+            except (KeyError, TypeError, ValueError):
+                answers[repo] = None
+            if answers[repo] is None:
+                try:
+                    passed, held = trusted_issue.open_from_project(repo, known)
+                except trusted_issue.Unreadable as e:
+                    print("lane_board_intake: HELD every %s job: could not check who wrote the issues (%s)" % (repo, _first_line(str(e))), file=sys.stderr)
+                else:
+                    answers[repo] = ({str(n): v for n, v in passed.items()}, {str(n): v for n, v in held.items()})
+                    cache[repo] = {"at": now_ts, "passed": answers[repo][0], "held": answers[repo][1]}
+                    fresh = True
+        if answers[repo] is None:
+            continue
+        passed, held = answers[repo]
+        if number in passed:
+            kept.append(dict(t, title=_hd().plain_title(str(passed[number]), TITLE_KEPT)))
+        elif number in held:
+            print("lane_board_intake: HELD %s #%d: %s" % (repo, int(number), held[number]), file=sys.stderr)
+    if fresh:
+        with contextlib.suppress(OSError):
+            Path(cache_path).write_text(json.dumps(cache), encoding="utf-8")
+    block = dict(intake_block, tickets=kept)
+    block.pop("next_jobs", None)      # written by the board before anyone was checked; rebuilt from the tickets that passed
+    return block
+
+
 def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_age_min=30, machine=None):
     """The one "filler: ..." line for the hub when a free lane slot has a ready P0 to P2 job with no lane on it; None when there is nothing new to say.
     The jobs are start_list(), cut to the flags the rules say fill slots. The same set of ready jobs is named once (the key is the whole ready set, not the slot-cut list, so a card that a person is
@@ -2228,6 +2288,8 @@ def main(argv=None):
     if not isinstance(intake_block, dict):
         print("lane_board_intake: model has no intake", file=sys.stderr)
         return 1
+    if args.command != "start-now":
+        intake_block = project_people_only(intake_block, load_rules(), Path(args.model).with_name("start-list-trust.json"), time.time())
     if args.command == "start-wake":
         line = start_wake(intake_block, args.state, args.now if args.now is not None else time.time(), model.get("built_at"), args.gap_min, args.max_age_min)
         if line:

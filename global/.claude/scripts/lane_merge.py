@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lane merge: the one narrow merge a lane may run. Checks everything, squash-merges one pull request, writes the roll-up line. No model.
+"""Lane merge: the one narrow merge a lane may run. Checks everything, squash-merges one pull request, writes the roll-up line.
 
   python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO            check everything, then squash-merge, then write the roll-up line
   python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO --check    check everything and print the verdict; merge nothing, write nothing
@@ -20,6 +20,9 @@ It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   5. the diff touches a database migration or a deploy step, or anything under .github/ (a change to the CI itself can make
   its own checks pass); old names count too, so a renamed or deleted file is seen, 6. the branch moved while it was checked,
   7. gh itself will not merge (branch protection that needs a review ends here).
+On Claude_Commandz, whether main reads locked or not, narrow_lock.py adds two gates after these (a sorter that lets through only tested
+scripts, boards, reports, docs, tests and new guards, and a separate model reviewer that must pass the diff) and records what went in
+alone; when main is locked it takes the lock off for the one merge and puts it back. So on that one repo this file does call a model.
 The merge is pinned to the commit that was checked (--match-head-commit), so what was checked is what merges.
 The two lists are private files, one pattern per line (OWNER/REPO or OWNER/*, any letter case, # starts a comment):
 merge-repos.txt names the repos we merge in, and everything else is refused; own-review-repos.txt names repos that keep
@@ -35,6 +38,7 @@ Fixed in the file, never read from the environment: the gh program (gh on the PA
 this file as a module and set those four names. MERGE_GATE_NOW pins only the time printed in the roll-up line.
 """
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import json
@@ -58,6 +62,7 @@ def _load_beside(name):
 
 
 merge_gate = _load_beside("merge_gate")
+narrow_lock = _load_beside("narrow_lock")
 
 LOCK_DIR = "/usr/local/lib/afa-merge"
 RUN_FORM = "python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO"
@@ -924,6 +929,7 @@ def check_diff(number, repo):
     hit = patch_rule(patch)
     if hit:
         refuse("%s (file %s, rule: added line with %s: %r)" % (where, hit[0], hit[1], hit[2]))
+    return patch
 
 
 # ---- the whole run -------------------------------------------------------------------------------------------------------
@@ -967,6 +973,10 @@ def run(number, repo, check_only):
     if not REPO_RX.match(repo):
         refuse("-R must look like OWNER/REPO")
     check_repo(repo)
+    state_dir = os.path.expanduser(STATE_DIR)
+    # narrow_lock.py's gates hold for its repo whatever the lock reads; the lock itself only decides whether a window is opened.
+    gated = narrow_lock.applies(repo)
+    locked = gated and narrow_lock.locked_now(gh, repo, state_dir)
     pr, why = read_pr(number, repo)
     if pr is None:
         refuse("could not read the pull request (%s)" % why[:200])
@@ -976,8 +986,12 @@ def run(number, repo, check_only):
         refuse("the checks are not green (%s); wait or fix, then try again" % line)
     check_fresh(pr, repo)
     jobs, unreadable, quiet = check_logs(repo, pr)
-    check_diff(number, repo)
+    patch = check_diff(number, repo)
     head = pr["headRefOid"]
+    if gated:
+        if pr.get("baseRefName") != "main":
+            refuse("this pull request does not merge into main; the hub decides this one")
+        passed, files = narrow_lock.gate(gh, repo, number, head, patch)
     # The diff was read after the checks. Read the pull request once more: if its head moved in between, the diff that was
     # read may belong to a commit whose checks were never looked at.
     again, why = read_pr(number, repo)
@@ -986,22 +1000,46 @@ def run(number, repo, check_only):
     if again.get("headRefOid") != head:
         refuse("the branch moved while it was being checked (head was %s, now %s); wait for the new checks, then try again"
                % (head[:8], (again.get("headRefOid") or "unknown")[:8]))
+    if again.get("baseRefName") != pr.get("baseRefName"):
+        refuse("the base branch was changed while the pull request was being checked; run it again")
+    if gated:
+        # the review takes minutes: what it was shown must still be what is there, and the checks still green
+        if check_diff(number, repo) != patch or narrow_lock.pr_files(gh, repo, number) != files:
+            refuse("the diff or the file list changed while it was being reviewed; run it again")
+        if merge_gate.verdict(again)[0] != "GREEN":
+            refuse("the checks stopped being green while it was being reviewed; wait, then try again")
     text, detail, nr = facts(repo, pr, c, jobs, unreadable, quiet)
+    if gated:
+        detail += "; went in alone, separate reviewer passed: %s" % passed
     if check_only:
         print("WOULD MERGE %s head %s on green (%s%s)" % (text, head[:8], detail, nr))
         return 0
-    rc, out, err = gh(["pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch", "--match-head-commit", head], 180)
-    if rc != 0:
-        refuse("gh would not merge: %s" % (err.strip() or out.strip() or "no message"))
+    merge = ["pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch", "--match-head-commit", head]
+    url = pr.get("url") or "https://github.com/%s/pull/%s" % (repo, number)
+    day = datetime.date.today()
+    with narrow_lock.window(gh, repo, state_dir) if locked else contextlib.nullcontext():
+        if gated:
+            narrow_lock.record(state_dir, url, pr.get("title"), "trying", day)
+        rc, out, err = gh(merge, 180)
+    refused = "gh would not merge: %s" % (err.strip() or out.strip() or "no message")
+    if rc != 0 and not gated:
+        refuse(refused)
+    # Read the pull request whatever gh returned: an error can follow a merge that happened.
     after, why = read_pr(number, repo)
     oid = ((after or {}).get("mergeCommit") or {}).get("oid") or ""
-    if not after or (after.get("state") or "").upper() != "MERGED" or not oid:
+    merged = bool(after) and (after.get("state") or "").upper() == "MERGED" and bool(oid)
+    if gated and merged:
+        narrow_lock.record(state_dir, url, pr.get("title"), "in", day)
+    elif gated and after and rc not in (0, 127):   # 127: gh timed out or did not run, so GitHub may still be merging
+        narrow_lock.record(state_dir, url, pr.get("title"), "out", day)
+    if rc != 0 and not merged:
+        refuse(refused)
+    if not merged:
         print("MERGE NOT CONFIRMED: gh said the merge went through but the pull request does not show MERGED with a merge commit; "
               "look at it by hand. The roll-up line was not written.")
         return 1
     note = "- %s %s squash-merged %s on green (%s; lane_merge.py)." % (
         merge_gate.clock(), text, oid[:8], detail)
-    state_dir = os.path.expanduser(STATE_DIR)
     os.makedirs(state_dir, exist_ok=True)
     path = os.path.join(state_dir, "merge-rollup-%s.md" % datetime.date.today().isoformat())
     with open(path, "a", encoding="utf-8") as f:
@@ -1020,7 +1058,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         return run(a.pr, a.repo, a.check)
-    except Refused as e:
+    except (Refused, narrow_lock.Stop) as e:
         print("REFUSED: %s" % e)
         return 1
 
