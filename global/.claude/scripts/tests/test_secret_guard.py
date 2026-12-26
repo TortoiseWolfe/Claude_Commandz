@@ -8788,7 +8788,8 @@ class RuleGDotenvSource(_TempHome):
 
 class RuleGManyMatches(_TempHome):
     """coop-mine, 4 Dec 2026: a glob of the lane notes (an absolute year-month folder, then *.md) matches 788 real files, and more than 500 matches was a refusal.
-    Every match is still looked at up to 5000; a symlink into the token folder among them, or a glob with more than 5000, is still refused."""
+    Every match is looked at; a symlink into the token folder among them is still refused. 26 Dec 2026: the session records passed 22,000, so the limit of 5000
+    matches became a time budget and 100,000 matches (tests in hooks/tests/test_secret_guard_many_records.py)."""
 
     def test_a_glob_of_788_plain_notes_passes(self):
         self.allowed("cat ~/.claude/state/lanes/*/*.md")
@@ -8798,9 +8799,15 @@ class RuleGManyMatches(_TempHome):
         os.symlink(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), os.path.join(self.notes, "zz.md"))
         self.blocked("cat ~/.claude/state/lanes/*/*.md", "G")
 
-    def test_a_glob_with_more_than_5000_matches_is_still_refused(self):
+    def test_more_than_5000_plain_matches_pass(self):
         for i in range(self.NOTES, 5100):
             open(os.path.join(self.notes, "n%d.md" % i), "w").close()
+        self.allowed("cat ~/.claude/state/lanes/*/*.md")
+
+    def test_a_symlink_among_more_than_5000_matches_is_still_refused(self):
+        for i in range(self.NOTES, 5100):
+            open(os.path.join(self.notes, "n%d.md" % i), "w").close()
+        os.symlink(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), os.path.join(self.notes, "zz.md"))
         self.blocked("cat ~/.claude/state/lanes/*/*.md", "G")
 
 
