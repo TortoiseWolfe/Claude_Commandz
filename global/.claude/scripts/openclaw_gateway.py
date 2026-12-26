@@ -98,6 +98,20 @@ def argv(inner, user="openclaw", tty=False, distro_only=False, via_shell=False):
     return ["wsl.exe", "-d", GATEWAY_DISTRO, "-u", user, "--" if via_shell else "-e"] + inner
 
 
+EXEC_LIMIT_ENV = "OPENCLAW_EXEC_LIMIT"
+EXEC_LIMIT = 1800
+
+
+def limited(cmd, tty=False):
+    """A backstop time limit on an `exec` from a shell, so a docker or wsl call that never answers cannot wait forever (issue 713). Callers that
+    need a shorter limit wrap the python call in their own `timeout -k`. --foreground keeps the call in the caller's process group, so the
+    caller's limit still reaches it. A terminal window (tty) is a person's session and has no limit."""
+    if tty:
+        return cmd
+    secs = os.environ.get(EXEC_LIMIT_ENV, "")
+    return ["timeout", "--foreground", "-k", "5", secs if secs.isdigit() and int(secs) > 0 else str(EXEC_LIMIT)] + cmd
+
+
 def why_failed(r):
     """One short line on why a call failed: its stderr and stdout (wsl.exe prints its own errors in UTF-16, and some on stdout), NULs
     and carriage returns removed. Never empty: a log line with nothing after stderr= is what hid the 5 Nov failure."""
@@ -139,7 +153,7 @@ def _main(args):
         if not rest or rest[0] != "--" or len(rest) < 2:
             print("openclaw_gateway.py exec [-u USER] [-t] [--wsl] -- cmd args...", file=sys.stderr)
             return 2
-        cmd = argv(rest[1:], user=user, tty=tty, distro_only=wsl)
+        cmd = limited(argv(rest[1:], user=user, tty=tty, distro_only=wsl), tty=tty)
         os.execvp(cmd[0], cmd)
     print("unknown command: %s" % args[0], file=sys.stderr)
     return 2

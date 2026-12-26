@@ -94,7 +94,7 @@ lane_windows() {  # the lanes' tmux windows that are lanes (have an index row) a
 }
 
 # ---- Windows queries (one PowerShell call each; empty when PowerShell is not reachable) ----
-ps_run() { timeout 90 "$POWERSHELL" -NoProfile -NonInteractive -Command "$1" 2>/dev/null | tr -d '\r'; }
+ps_run() { timeout -k 5 90 "$POWERSHELL" -NoProfile -NonInteractive -Command "$1" 2>/dev/null 8>&- 9>&- | tr -d '\r'; }
 
 battery_line() {  # BATT=<status>|<charge percent>|<name>, or nothing when the machine has no battery
   ps_run '$b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1; if ($b) { "BATT=$($b.BatteryStatus)|$($b.EstimatedChargeRemaining)|$($b.Name)" }' | grep '^BATT=' | head -1
@@ -114,7 +114,7 @@ battery_check() {
       local w
       for w in $(lane_windows); do
         if [ "$dry" = 1 ]; then echo "would send $w: write handoff.md now"
-        else "$LANE_SH" --send "$w" "Power is on battery. Finish only the step in hand and write handoff.md now." >>"$STATE/fleet-up.log" 2>&1 \
+        else timeout -k 5 60 "$LANE_SH" --send "$w" "Power is on battery. Finish only the step in hand and write handoff.md now." >>"$STATE/fleet-up.log" 2>&1 8>&- 9>&- \
           && log_ups "sent hand-off request to $w" || log_ups "could not reach $w"; fi
       done
       if [ -r "$CONF/pause-dirs" ]; then
@@ -140,6 +140,47 @@ battery_check() {
   fi
 }
 
+# Claude_Commandz issue 184 (25 Nov 2026): this script runs from a Windows task with no SSH_AUTH_SOCK, so it must find an unlocked agent itself: a socket in
+# $SSH_AGENT_SCAN_DIR (default /tmp) matching ssh-*/agent.*, owned by this user, that answers ssh-add -l with a key; the first is exported. Same function as
+# ssh_agent_ok in lane.sh. With none, the dead lanes are written to $STATE/fleet-up.pending and every later full run retries them (quietly, with no new record) until an agent is unlocked.
+ssh_agent_ok() {
+  command -v ssh-add >/dev/null 2>&1 || return 1
+  if [ -n "${SSH_AUTH_SOCK:-}" ] && timeout -k 2 10 ssh-add -l >/dev/null 2>&1 8>&- 9>&-; then return 0; fi
+  local s d
+  for s in "${SSH_AGENT_SCAN_DIR:-/tmp}"/ssh-*/agent.*; do
+    d=${s%/*}   # only a real, user-owned folder nobody else can write to, and a real socket in it (no symlink, nothing planted in /tmp)
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -S "$s" ] && [ ! -L "$s" ] && [ -O "$s" ] || continue
+    [ $(( 8#$(stat -c %a "$d" 2>/dev/null || echo 777) & 8#022 )) -eq 0 ] || continue
+    if SSH_AUTH_SOCK="$s" timeout -k 2 10 ssh-add -l >/dev/null 2>&1 8>&- 9>&-; then export SSH_AUTH_SOCK="$s"; return 0; fi
+  done
+  return 1
+}
+
+inbox_add() {  # <text>: one line in this machine's inbox
+  local line inbox
+  line=$(printf -- '- [ ] %s | %s' "$(date -d "@$now" '+%F %H:%M')" "${1:0:400}")
+  if [ "$machine" = NX-01 ]; then inbox="$STATE/hub-inbox.md"; else inbox="$STATE/peer-inbox.md"; fi
+  if [ "$dry" = 1 ]; then echo "would add to $inbox: $line"; return 0; fi
+  ( flock -w 30 7 && printf '%s\n' "$line" >>"$inbox" ) 7>>"$STATE/hub-inbox.lock"
+}
+
+# Issue 713 (26 Dec 2026): lanes parked for a later run stayed parked for over an hour after the key was unlocked, because the full run had stopped
+# running. The every-minute heartbeat notes when it first saw parked lanes with an unlocked agent, and 20 minutes later writes one inbox line.
+# state/fleet-up.unlocked: line 1 that time, line 2 "told" once the line is written. Removed when nothing is parked or no agent is unlocked.
+parked_check() {
+  local mark="$STATE/fleet-up.unlocked" have l t left="" since="" told=""
+  if [ -s "$STATE/fleet-up.pending" ]; then
+    have=" $(lane_windows | tr '\n' ' ')"
+    while IFS=$'\t' read -r l t; do [ -n "$l" ] && [[ "$have" != *" $l "* ]] && left+="$l "; done <"$STATE/fleet-up.pending"
+  fi
+  if [ -z "$left" ] || ! ssh_agent_ok; then rm -f "$mark"; return 0; fi
+  [ -r "$mark" ] && { read -r since; read -r told; } <"$mark"
+  [[ "$since" =~ ^[0-9]+$ ]] || { since=$now; told=""; printf '%s\n' "$since" | atomic_write "$mark"; }
+  [ -z "$told" ] && ((now - since >= 1200)) || return 0
+  inbox_add "Fleet: lanes still not restarted $(( (now - since) / 60 )) minutes after an ssh key was unlocked on $machine: ${left% }. The restart run is not getting to them; check the AFA FleetUp task and ~/.claude/state/fleet-up.log"
+  printf '%s\ntold\n' "$since" | atomic_write "$mark"
+}
+
 # ---- heartbeat (every minute) ----
 if [ "$mode" = battery ]; then battery_check; exit 0; fi
 if [ "$mode" = heartbeat ]; then
@@ -153,9 +194,10 @@ if [ "$mode" = heartbeat ]; then
   if "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then lane_windows | atomic_write "$LANES/live.tsv"; fi
   # Free the worktree locks lane.sh put on lanes that have no window any more (a running lane's worktree stays locked against `git worktree remove`).
   if compgen -G "$HOME/repos/*/.git/worktrees/*/locked" >/dev/null && [ -x "$LANE_SH" ]; then
-    timeout 30 bash "$LANE_SH" --unlock-gone >/dev/null 2>&1 8>&- 9>&- || true
+    timeout -k 5 30 bash "$LANE_SH" --unlock-gone >/dev/null 2>&1 8>&- 9>&- || true
   fi
   [ -e "$STATE/battery.present" ] && battery_check
+  parked_check
   exit 0
 fi
 
@@ -236,7 +278,7 @@ if [ -r "$CONF/peers" ]; then
   while read -r pname ptarget _; do
     case "$pname" in ''|'#'*) continue ;; esac
     [ "$pname" = "$machine" ] && continue
-    pe=$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=5 "$ptarget" 'head -1 .claude/state/heartbeat' 2>/dev/null | tr -d '\r')
+    pe=$(timeout -k 5 15 ssh -o BatchMode=yes -o ConnectTimeout=5 "$ptarget" 'head -1 .claude/state/heartbeat' 2>/dev/null 8>&- 9>&- | tr -d '\r')
     if [[ "$pe" =~ ^[0-9]+$ ]]; then
       if ((now - pe > 600)); then peer_state="silent since $(pretty "$pe")"; else peer_state="alive"; fi
     else peer_state="not reachable"; fi
@@ -249,22 +291,6 @@ if [ -r "$CONF/peers" ]; then
   done <"$CONF/peers"
 fi
 
-# Claude_Commandz issue 184 (25 Nov 2026): this script runs from a Windows task with no SSH_AUTH_SOCK, so it must find an unlocked agent itself: a socket in
-# $SSH_AGENT_SCAN_DIR (default /tmp) matching ssh-*/agent.*, owned by this user, that answers ssh-add -l with a key; the first is exported. Same function as
-# ssh_agent_ok in lane.sh. With none, the dead lanes are written to $STATE/fleet-up.pending and every later full run retries them (quietly, with no new record) until an agent is unlocked.
-ssh_agent_ok() {
-  command -v ssh-add >/dev/null 2>&1 || return 1
-  if [ -n "${SSH_AUTH_SOCK:-}" ] && ssh-add -l >/dev/null 2>&1; then return 0; fi
-  local s d
-  for s in "${SSH_AGENT_SCAN_DIR:-/tmp}"/ssh-*/agent.*; do
-    d=${s%/*}   # only a real, user-owned folder nobody else can write to, and a real socket in it (no symlink, nothing planted in /tmp)
-    [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -S "$s" ] && [ ! -L "$s" ] && [ -O "$s" ] || continue
-    [ $(( 8#$(stat -c %a "$d" 2>/dev/null || echo 777) & 8#022 )) -eq 0 ] || continue
-    if SSH_AUTH_SOCK="$s" ssh-add -l >/dev/null 2>&1; then export SSH_AUTH_SOCK="$s"; return 0; fi
-  done
-  return 1
-}
-
 incident=0
 { [ -n "$down_epoch" ] || [ "$booted" = 1 ] || [ "$lanes_gone" = 1 ]; } && incident=1
 pending_file="$STATE/fleet-up.pending"
@@ -274,14 +300,6 @@ remember() {   # keep what the next run compares against
   [ -n "$boot_iso" ] && printf '%s' "$boot_iso" >"$STATE/fleet-up.boot"
   printf '%s\n' "$now" >"$STATE/fleet-up.seen"   # the last full run; a heartbeat.gap older than this was already looked at
   if "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then lane_windows | atomic_write "$LANES/live.tsv"; fi
-}
-
-inbox_add() {  # <text>: one line in this machine's inbox
-  local line inbox
-  line=$(printf -- '- [ ] %s | %s' "$(date -d "@$now" '+%F %H:%M')" "${1:0:400}")
-  if [ "$machine" = NX-01 ]; then inbox="$STATE/hub-inbox.md"; else inbox="$STATE/peer-inbox.md"; fi
-  if [ "$dry" = 1 ]; then echo "would add to $inbox: $line"; return 0; fi
-  ( flock -w 30 7 && printf '%s\n' "$line" >>"$inbox" ) 7>>"$STATE/hub-inbox.lock"
 }
 
 # Claude_Commandz issue 344 (30 Nov 2026): the 12:00 PM run was killed by its 150-second limit part way through the lane restarts, and because the record and
@@ -413,7 +431,7 @@ scratch_move_aside() {  # <path found by scratch_not_ours>: rename the lane fold
 }
 
 restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off is fresh
-  local name=$1 row dir model billing eff conn recyc rep ent pmcp adirs hand args out ad hm rm_
+  local name=$1 row dir model billing eff conn recyc rep ent pmcp adirs hand args ad hm rm_
   row=$(awk -F'\t' -v n="$name" '$2==n{r=$0} END{if(r)print r}' "$LANES/index.tsv" 2>/dev/null)
   [ -n "$row" ] || { skip_back "lane $name: not restarted, no index row"; return; }
   IFS=$'\t' read -r _ _ dir model billing _ rep _ _ eff conn recyc ent pmcp adirs <<<"$row"
@@ -455,13 +473,23 @@ restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off 
     for ad in "${adl[@]}"; do [ -d "$ad" ] && args+=(--add-dir "$ad"); done
   fi
   if [ "$dry" = 1 ]; then echo "would run: $LANE_SH ${args[*]} $name $dir $model $note"; rm -f "$note"; return; fi
-  if out=$("$LANE_SH" "${args[@]}" "$name" "$dir" "$model" "$note" 2>&1 8>&- 9>&-); then
+  if timeout --foreground -k 10 "$LANE_LIMIT" "$LANE_SH" "${args[@]}" "$name" "$dir" "$model" "$note" >"$note.out" 2>&1 8>&- 9>&-; then
     note_back "lane $name restarted fresh from its hand-off (model $model)"
+    [ -e "$slow_file" ] && { grep -vxF -- "$name" "$slow_file" >"$slow_file.tmp"; mv -f "$slow_file.tmp" "$slow_file"; }
   else
-    skip_back "lane $name: lane.sh refused: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
+    case $? in
+      124|137)
+        if grep -qxF -- "$name" "$slow_file" 2>/dev/null; then
+          skip_back "lane $name: not restarted, lane.sh did not finish within $LANE_LIMIT s twice and was stopped; start it by hand"
+        else
+          printf '%s\n' "$name" >>"$slow_file"; again+=("$name")
+          skip_back "lane $name: not restarted, lane.sh did not finish within $LANE_LIMIT s and was stopped; one more try on the next run"
+        fi ;;
+      *) skip_back "lane $name: lane.sh refused: $(tail -1 "$note.out" | cut -c1-160)" ;;
+    esac
   fi
-  printf '%s\n' "$out" >>"$LOGF"
-  rm -f "$note"
+  cat "$note.out" >>"$LOGF"
+  rm -f "$note" "$note.out"
 }
 
 dead=(); parked=0
@@ -500,8 +528,13 @@ if [ "$dry" != 1 ]; then
   }
   trap cut_short TERM INT HUP
 fi
+# One lane start has its own limit, below the run's budget, so a start that hangs cannot keep the lanes behind it waiting run after run.
+LANE_LIMIT=${FLEET_LANE_LIMIT:-120}
+again=()                              # lanes whose start timed out once: kept for one more run
+slow_file="$STATE/fleet-up.slow"      # their names, so the second timeout gives up
 pend_write() {  # <lane>...: the lanes still to start (the file is gone when none are left)
   [ "$dry" = 1 ] && return 0
+  set -- "$@" ${again[@]+"${again[@]}"}
   if [ "$#" -eq 0 ]; then rm -f "$pending_file"; return 0; fi
   local x; for x in "$@"; do printf '%s\t%s\n' "$x" "${pstop[$x]:-$stop_epoch}"; done | atomic_write "$pending_file"
 }
@@ -538,7 +571,8 @@ fi
 # boot before Docker Desktop has mounted the host folders, and the container crash-loops on an empty bind mount while `docker inspect` still says
 # Running (stream-push-run, 29 Nov 2026: 144 restarts, called "already running"). A container counts as up only when it has been Running for over a
 # minute, its RestartCount has not climbed since the last run (state/fleet-up.restartcounts), and no bind mount is empty inside it while the host
-# folder has files. container_health prints "ok", "absent" (no such container), "down" (not Running) or "bad: <why>".
+# folder has files. container_health prints "ok", "absent" (no such container), "down" (not Running), "noanswer" (docker did not answer within its
+# limit: nothing is removed or started on a guess) or "bad: <why>".
 CONTAINER_MIN_UP=${FLEET_CONTAINER_MIN_UP:-60}
 restartcounts="$STATE/fleet-up.restartcounts"
 saved_restarts() { awk -F'\t' -v n="$1" '$1==n{print $2}' "$restartcounts" 2>/dev/null | tail -1; }
@@ -548,7 +582,8 @@ save_restarts() {  # <name> <count>: keep one line a container
 }
 container_health() {  # <container>
   local c=$1 info running started count was se up mounts src dst first
-  info=$(timeout 20 docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}' "$c" 2>/dev/null) || { echo absent; return; }
+  info=$(timeout -k 5 20 docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}' "$c" 2>/dev/null 8>&- 9>&-)
+  case $? in 0) ;; 124|137) echo "noanswer"; return ;; *) echo absent; return ;; esac
   IFS='|' read -r running started count <<<"$info"
   count=${count:-0}; was=$(saved_restarts "$c"); save_restarts "$c" "$count"
   [ "$running" = true ] || { echo down; return; }
@@ -556,22 +591,28 @@ container_health() {  # <container>
   up=$((now - se))
   if [ "$up" -le "$CONTAINER_MIN_UP" ]; then echo "bad: up only ${up}s (needs over ${CONTAINER_MIN_UP}s), restart count $count"; return; fi
   if [ -n "$was" ] && [ "$count" -gt "$was" ] 2>/dev/null; then echo "bad: restart count climbed from $was to $count since the last run"; return; fi
-  mounts=$(timeout 20 docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
+  mounts=$(timeout -k 5 20 docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null 8>&- 9>&-)
+  case $? in 124|137) echo "noanswer"; return ;; esac
   while IFS='|' read -r src dst; do
     [ -n "$src" ] && [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null | head -1)" ] || continue
-    first=$(timeout 20 docker exec "$c" ls -A "$dst" 2>/dev/null | head -1)
+    first=$(timeout -k 5 20 docker exec "$c" ls -A "$dst" 2>/dev/null 8>&- 9>&-)
+    case $? in 124|137) echo "noanswer"; return ;; esac
     if [ -z "$first" ]; then echo "bad: bind mount $src is empty inside the container at $dst (the host folder has files)"; return; fi
   done <<<"$mounts"
   echo ok
 }
 
+SERVICE_CHECK_LIMIT=${FLEET_SERVICE_CHECK_LIMIT:-60}
+SERVICE_LIMIT=${FLEET_SERVICE_LIMIT:-300}
+# The commands are passed in AFA_CMD, not on the command line: a check that looks for a process with pgrep -f must not find the limit around it.
 if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder, check command, start command, [container name or -], [recreate command]
   while IFS=$'\t' read -r sname senabled sdir scheck sstart scont srecreate; do
     case "$sname" in ''|'#'*) continue ;; esac
     sdir=${sdir/#\~/$HOME}
     chealth=""
     if [ -n "${scont:-}" ] && [ "$scont" != - ]; then chealth=$(container_health "$scont"); fi
-    if [ -n "$scheck" ] && (cd "$sdir" 2>/dev/null && bash -c "$scheck" >/dev/null 2>&1 8>&- 9>&-); then
+    if [ "$chealth" = noanswer ]; then note_back "service $sname: docker did not answer about container $scont; left alone this run"; continue; fi
+    if [ -n "$scheck" ] && (cd "$sdir" 2>/dev/null && AFA_CMD="$scheck" timeout -k 5 "$SERVICE_CHECK_LIMIT" bash -c 'eval "$AFA_CMD"' >/dev/null 2>&1 8>&- 9>&-); then
       case "$chealth" in
         bad:*) ;;   # the check passed but the container is crash-looping or has an empty mount: treat it as down
         *) note_back "service $sname: already running"; continue ;;
@@ -585,13 +626,13 @@ if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder,
         note_back "service $sname: container $scont is ${chealth%%:*} and services.tsv has no recreate command (column 7); left alone, because docker start would reuse its mounts"; continue
       fi
       if [ "$dry" = 1 ]; then echo "would remove container $scont and recreate service $sname in $sdir: $srecreate"; continue; fi
-      [ "$chealth" = absent ] || timeout 60 docker rm -f "$scont" >>"$LOGF" 2>&1 8>&- 9>&-
+      [ "$chealth" = absent ] || timeout -k 5 60 docker rm -f "$scont" >>"$LOGF" 2>&1 8>&- 9>&-
       save_restarts "$scont" 0
-      if (cd "$sdir" 2>&1 && bash -c "$srecreate") >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname: container $scont recreated"; else note_back "service $sname: recreate command failed (see fleet-up.log)"; fi
+      if (cd "$sdir" 2>&1 && AFA_CMD="$srecreate" timeout -k 10 "$SERVICE_LIMIT" bash -c 'eval "$AFA_CMD"') >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname: container $scont recreated"; else note_back "service $sname: recreate command failed (see fleet-up.log)"; fi
       continue
     fi
     if [ "$dry" = 1 ]; then echo "would start service $sname in $sdir: $sstart"; continue; fi
-    if (cd "$sdir" 2>&1 && bash -c "$sstart") >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname started"; else note_back "service $sname: start command failed (see fleet-up.log)"; fi
+    if (cd "$sdir" 2>&1 && AFA_CMD="$sstart" timeout -k 10 "$SERVICE_LIMIT" bash -c 'eval "$AFA_CMD"') >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname started"; else note_back "service $sname: start command failed (see fleet-up.log)"; fi
   done <"$CONF/services.tsv"
 fi
 
