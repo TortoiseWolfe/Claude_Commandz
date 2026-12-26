@@ -1325,6 +1325,13 @@ class CannotStartYet(unittest.TestCase):
             self.assertEqual(out["next_jobs"], [], name)
             self.assertEqual(li.ready_set(out, li.FILLS_DEFAULT), [], name)
 
+    def test_a_secret_in_the_words_it_waits_for_never_reaches_the_board(self):
+        made_up = "gh" + "p_" + "a1B2" * 9          # put together here, so no token-shaped text sits in the file
+        _, t = self.one("A client: rotate the thing", "Waits for the new value %s to be checked." % made_up)
+        self.assertFalse(t["ready"])
+        self.assertIn("[redacted]", t["held_why"])
+        self.assertNotIn(made_up[:12], json.dumps(t))
+
     def test_work_that_can_start_now_stays_ready(self):
         for name, step in (("A client: write the report", "Write it up and open the pull request"),
                            ("Restart lanes held for the budget, then sort the blocked ones", "one restarted (checks running), another waits on 228"),

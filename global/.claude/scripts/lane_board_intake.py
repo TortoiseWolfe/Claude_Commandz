@@ -1267,7 +1267,7 @@ def cannot_start(row, now_ts):
     for part in re.split(r"(?<=[.;])\s+", step):
         m = WAITS_ON_RX.search(part) or AFTER_EVENT_RX.search(part)
         if m:
-            event = " ".join(m.group(1).split())[:120]
+            event = _hd().plain_title(m.group(1), 120)     # scrubbed whole, then cut: the words go on the board
             return event, "waiting on: " + event
     return "", ""
 
