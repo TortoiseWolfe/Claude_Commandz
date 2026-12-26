@@ -71,8 +71,14 @@ class Classify(unittest.TestCase):
         self.assertEqual(kind, "other:500")
         self.assertIn("HTTP 500 overloaded", line)
 
-    def test_a_credit_balance_400_is_not_the_usage_limit(self):
-        self.assertEqual(w.classify(1, "HTTP 400 Your credit balance is too low")[0], "other:400")
+    def test_a_used_up_credit_balance_is_named_no_credit(self):
+        kind, line = w.classify(1, "HTTP 400 Your credit balance is too low to access the Anthropic API.")
+        self.assertEqual(kind, "no-credit")
+        self.assertTrue(line.startswith("Job: [console-probe] Console prepaid credit is used up"))
+        self.assertNotIn(" | ", line)
+
+    def test_another_400_is_still_other(self):
+        self.assertEqual(w.classify(1, "HTTP 400 max_tokens: field required")[0], "other:400")
 
     def test_no_key_and_no_answer(self):
         self.assertEqual(w.classify(2, "no Console key: set it")[0], "other:nokey")

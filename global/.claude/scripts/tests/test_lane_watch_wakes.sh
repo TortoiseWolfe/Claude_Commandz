@@ -391,7 +391,7 @@ else echo "FAIL lane_dir_of mail: $rf_got"; failures=$((failures + 1)); fi
 # A recycle lock older than LANE_WATCH_LOCK_MAX_MIN (default 30) minutes is dead: its recycle was killed. lane.sh already treats it so; the
 # watcher used to test only that the folder existed and skipped that lane's checks for good. A dead lock is named once, never removed.
 lk_lock="$rl_dir/.recycle-rl.lock"
-lk_clean() { rmdir "$lk_lock" 2>/dev/null || true; rm -f "$rl_dir/.stalelock-rl"; rl_reset; }
+lk_clean() { rmdir "$lk_lock" 2>/dev/null || true; rm -f "$rl_dir/.stalelock-rl" "$rl_dir/.slowlock-rl"; rl_reset; }
 lk_watch() { # lk_watch <out> [env...]: one pass over rl with the fake tmux, lane under its line
   local o=$1; shift
   echo 50 > "$CTX_FILE"
@@ -431,6 +431,34 @@ else echo "FAIL leftover mark: $(cat "$TMP/lk-out8")"; failures=$((failures + 1)
 lk_clean; mkdir "$lk_lock"; touch -d '31 minutes ago' "$lk_lock"; stat -c %Y "$lk_lock" | tr -d '\n' > "$rl_dir/.stalelock-rl"; lk_watch "$TMP/lk-out9"
 if [ -f "$rl_dir/.stalelock-rl" ] && [ -d "$lk_lock" ] && ! grep -q 'stale recycle lock' "$TMP/lk-out9"; then echo "ok   a mark beside a dead lock stays, and the lock is not named again"
 else echo "FAIL mark beside dead lock: $(cat "$TMP/lk-out9")"; failures=$((failures + 1)); fi
+lk_clean
+
+# A lock that is not dead but has been held longer than LANE_WATCH_SLOW_SECS (default 120; 0 = off) means a lane is standing still behind a
+# recycle or an update. It wakes the hub once per lock, naming the lane; a dead lock gets only the stale line.
+lk_clean; mkdir "$lk_lock"; touch -d '150 seconds ago' "$lk_lock"
+lk_watch "$TMP/sl-out1"; lk_watch "$TMP/sl-out2"
+if grep -qE "^slow recycle lock: rl \(its recycle or update lock has been held [0-9]+ s, over the 120 s limit; the lane waits until it ends; $rl_dir/recycle\.log may say why\)$" "$TMP/sl-out1" \
+   && grep -q '^WAKE-REASON slow-lock$' "$TMP/sl-out1" && ! grep -q '^slow recycle lock' "$TMP/sl-out2" && [ -d "$lk_lock" ]; then
+  echo "ok   a lock held over 120 s is named once, not again by a re-armed watcher, and is left in place"
+else echo "FAIL slow lock naming: first=$(cat "$TMP/sl-out1") second=$(cat "$TMP/sl-out2")"; failures=$((failures + 1)); fi
+lk_clean; mkdir "$lk_lock"; touch -d '60 seconds ago' "$lk_lock"; lk_watch "$TMP/sl-out3"
+if ! grep -q '^slow recycle lock' "$TMP/sl-out3"; then echo "ok   a lock held 60 s is not slow"
+else echo "FAIL lock 60 s: $(cat "$TMP/sl-out3")"; failures=$((failures + 1)); fi
+lk_clean; mkdir "$lk_lock"; touch -d '10 minutes ago' "$lk_lock"; lk_watch "$TMP/sl-out4" LANE_WATCH_SLOW_SECS=0
+if ! grep -q '^slow recycle lock' "$TMP/sl-out4"; then echo "ok   LANE_WATCH_SLOW_SECS=0 turns the slow-lock wake off"
+else echo "FAIL slow lock off: $(cat "$TMP/sl-out4")"; failures=$((failures + 1)); fi
+lk_clean; mkdir "$lk_lock"; touch -d '150 seconds ago' "$lk_lock"; lk_watch "$TMP/sl-out5" LANE_WATCH_SLOW_SECS=abc
+if grep -q '^slow recycle lock: rl ' "$TMP/sl-out5"; then echo "ok   LANE_WATCH_SLOW_SECS=abc behaves as 120"
+else echo "FAIL slow limit abc: $(cat "$TMP/sl-out5")"; failures=$((failures + 1)); fi
+lk_clean; mkdir "$lk_lock"; touch -d '31 minutes ago' "$lk_lock"; lk_watch "$TMP/sl-out6"
+if grep -q '^stale recycle lock: rl ' "$TMP/sl-out6" && ! grep -q '^slow recycle lock' "$TMP/sl-out6"; then echo "ok   a dead lock gets the stale line and no slow line"
+else echo "FAIL dead lock and slow: $(cat "$TMP/sl-out6")"; failures=$((failures + 1)); fi
+lk_clean; printf '%s' 12345 > "$rl_dir/.slowlock-rl"; lk_watch "$TMP/sl-out7"
+if [ ! -e "$rl_dir/.slowlock-rl" ] && ! grep -q '^slow recycle lock' "$TMP/sl-out7"; then echo "ok   a slow-lock mark with no lock is gone after one watcher pass"
+else echo "FAIL leftover slow mark: $(cat "$TMP/sl-out7")"; failures=$((failures + 1)); fi
+lk_clean; mkdir "$lk_lock"; touch -d '150 seconds ago' "$lk_lock"; printf '%s' 12345 > "$rl_dir/.slowlock-rl"; lk_watch "$TMP/sl-out8"
+if grep -q '^slow recycle lock: rl ' "$TMP/sl-out8"; then echo "ok   a later slow lock is named again"
+else echo "FAIL later slow lock: $(cat "$TMP/sl-out8")"; failures=$((failures + 1)); fi
 lk_clean
 
 # --max-min must be a whole number of minutes: anything else is refused on standard error with exit 2 before the watcher watches anything.
@@ -743,6 +771,7 @@ wc_check "idle: e has been idle 20 min and its report line 1 is not QUEUE EMPTY 
 wc_check "handoff: lane f wrote handoff.md at 1:00 PM" "handoff-orphan f"; wc_check "step without URL: g (line 1)" "step-no-link g"
 wc_check "done without proof: h (x)" "done-no-proof h"; wc_check "stamp ahead: i wrote 1:00 PM" "stamp-ahead i"
 wc_check "stale recycle lock: j (its lock)" "stale-lock j"; wc_check "context unknown: k (its)" "context-unknown k"
+wc_check "slow recycle lock: j (its lock)" "slow-lock j"
 wc_check "thrash: lane l was recycled 3 times" "recycle-thrash l"; wc_check "recycle failed: m: no handoff" "recycle-failed m"
 wc_check "update failed: n: x" "update-failed n"; wc_check "tier: lane o is on opus" "tier o"
 wc_check "green: p's pull request 5 in r has" "green-pr p"; wc_check "spend: lane q has cost" "spend q"; wc_check "spend: the hub has cost" "spend hub"
