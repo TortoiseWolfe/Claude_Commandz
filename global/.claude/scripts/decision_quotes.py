@@ -412,8 +412,8 @@ def list_problem(lines):
 
 def coverable(line):
     """True when one typed yes may cover the line."""
-    copies = (line, re.sub(r"[_0-9]+", " ", line), NAME_BREAK_RE.sub(" ", line),  # capitals kept, then names split
-              re.sub(r"(?<=[A-Z]{2})(?=[a-z])", " ", line))  # DBdrop
+    apart = re.sub(r"(?<=[A-Z]{2})(?=[a-z])", " ", line)  # DBdrop; then each split on both, so DBdropTable is found
+    copies = [x for base in (line, apart) for x in (base, re.sub(r"[_0-9]+", " ", base), NAME_BREAK_RE.sub(" ", base))]
     return bool(line) and not any(OWN_SENTENCE_RE.search(re.sub(r"[ \-\u2013\u2014]+", " ", x)) for x in copies)
 
 
