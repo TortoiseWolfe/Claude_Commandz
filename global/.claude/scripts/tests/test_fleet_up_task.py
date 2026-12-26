@@ -43,6 +43,16 @@ def test_task_xml():
     assert "<Password>" not in t.xml_text("PC\\me", INSTALLED)
 
 
+def test_dialog_watch_task_xml():
+    root = parsed(t.dialog_xml_text("PC\\me", "/home/someone/.claude/scripts/dialog_watch.sh"))
+    find = lambda p: root.findtext(p, namespaces=NS)
+    assert find(".//t:URI") == t.DIALOG_TASK
+    assert find(".//t:TimeTrigger/t:Repetition/t:Interval") == "PT2M"
+    assert find(".//t:ExecutionTimeLimit") == "PT2M"
+    assert find(".//t:DisallowStartIfOnBatteries") == "false"
+    assert 'bash -lc "timeout -k 10 110 /home/someone/.claude/scripts/dialog_watch.sh"' in find(".//t:Exec/t:Arguments")
+
+
 def test_with_limit_adds_or_replaces_only_the_limit():
     added = t.with_limit(STATUS_XML)
     assert added.replace("\n    <ExecutionTimeLimit>PT14M</ExecutionTimeLimit>", "") == STATUS_XML
@@ -102,7 +112,8 @@ def run_install(tmp, win, script=None):
 def test_install_registers_both_and_keeps_the_old_xml(nx01):
     win = Windows(nx01)
     assert run_install(nx01, win) == 0
-    assert set(win.registered) == {t.TASK, t.STATUS_TASK}
+    assert set(win.registered) == {t.TASK, t.DIALOG_TASK, t.STATUS_TASK}
+    assert "dialog_watch.sh" in win.registered[t.DIALOG_TASK]
     assert "PT14M" in win.registered[t.STATUS_TASK]
     saved = nx01 / "state" / "task-backup" / "OpenClawStatus-20261226-120000.xml"
     assert saved.read_bytes().decode("utf-16").strip() == STATUS_XML.strip()
@@ -111,7 +122,7 @@ def test_install_registers_both_and_keeps_the_old_xml(nx01):
 def test_install_again_leaves_the_status_task_alone(nx01):
     win = Windows(nx01, status_xml=t.with_limit(STATUS_XML))
     assert run_install(nx01, win) == 0
-    assert set(win.registered) == {t.TASK}
+    assert set(win.registered) == {t.TASK, t.DIALOG_TASK}
     assert not (nx01 / "state").exists()
 
 

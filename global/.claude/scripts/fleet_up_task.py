@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Give the lane restart a Windows task of its own, \\AFA\\FleetUp, and put a run limit on \\AFA\\OpenClawStatus (issue 713, NX-01).
-Use when: installing or repairing the scheduled lane restart on NX-01.
+"""Give the lane restart a Windows task of its own, \\AFA\\FleetUp, put a run limit on \\AFA\\OpenClawStatus (issue 713), and give the
+waiting-box watch its own task, \\AFA\\DialogWatch (NX-01).
+Use when: installing or repairing the scheduled lane restart or the waiting-box watch on NX-01.
 
 On 26 Dec 2026 one docker call in openclaw_status_refresh.sh hung. That script is the only thing that ran fleet-up.sh on NX-01, its task
 had no run limit and Windows starts no second copy of a running task, so no lane came back after an outage until someone acted by hand.
 
     fleet_up_task.py install    register \\AFA\\FleetUp (every 5 minutes and at sign-in, on battery too, stopped after 12 minutes) and add a
                                 14 minute limit to \\AFA\\OpenClawStatus, changing nothing else in it. The old XML of that task is kept in
-                                ~/.claude/state/task-backup/. Safe to run again. Starts nothing itself.
+                                ~/.claude/state/task-backup/. Also register \\AFA\\DialogWatch (every 2 minutes, dialog_watch.sh, stopped
+                                after 2 minutes). Safe to run again. Starts nothing itself.
     fleet_up_task.py xml        print the FleetUp task XML, register nothing
 
-Undo: schtasks.exe /Delete /TN \\AFA\\FleetUp /F, and schtasks.exe /Create /TN \\AFA\\OpenClawStatus /XML <the saved file> /F.
+Undo: schtasks.exe /Delete /TN \\AFA\\FleetUp /F, the same for \\AFA\\DialogWatch, and schtasks.exe /Create /TN \\AFA\\OpenClawStatus /XML <the saved file> /F.
 """
 import datetime
 import re
@@ -25,6 +27,8 @@ STATUS_TASK = "\\AFA\\OpenClawStatus"
 SCRIPT = HERE / "fleet-up.sh"
 STATUS_LIMIT = "PT14M"  # under the task's 15 minute interval, so the next start is never refused
 LINUX_LIMIT = 600       # seconds; the run is ended inside Linux too, because stopping wsl.exe need not stop what it started
+DIALOG_TASK = "\\AFA\\DialogWatch"
+DIALOG_LINUX_LIMIT = 110
 
 XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -41,7 +45,7 @@ XML = """<?xml version="1.0" encoding="UTF-16"?>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <ExecutionTimeLimit>PT12M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>%(run_limit)s</ExecutionTimeLimit>
     <StartWhenAvailable>true</StartWhenAvailable>
   </Settings>
   <Triggers>
@@ -52,7 +56,7 @@ XML = """<?xml version="1.0" encoding="UTF-16"?>
     <TimeTrigger>
       <StartBoundary>2026-12-26T00:02:00</StartBoundary>
       <Repetition>
-        <Interval>PT5M</Interval>
+        <Interval>%(every)s</Interval>
       </Repetition>
     </TimeTrigger>
   </Triggers>
@@ -67,7 +71,12 @@ XML = """<?xml version="1.0" encoding="UTF-16"?>
 
 
 def xml_text(who="NX-01\\JonPo", script=SCRIPT):
-    return XML % {"task": TASK, "who": escape(who), "limit": LINUX_LIMIT, "script": escape(str(script))}
+    return XML % {"task": TASK, "who": escape(who), "limit": LINUX_LIMIT, "script": escape(str(script)), "every": "PT5M", "run_limit": "PT12M"}
+
+
+def dialog_xml_text(who="NX-01\\JonPo", script=SCRIPT.with_name("dialog_watch.sh")):
+    return XML % {"task": DIALOG_TASK, "who": escape(who), "limit": DIALOG_LINUX_LIMIT, "script": escape(str(script)),
+                  "every": "PT2M", "run_limit": "PT2M"}
 
 
 def with_limit(xml, limit=STATUS_LIMIT):
@@ -126,6 +135,10 @@ def install(script=SCRIPT, run=_out, state=None, now=None):
     if rc:
         return rc
     print("registered %s" % TASK)
+    rc = _register(DIALOG_TASK, dialog_xml_text(who, Path(script).with_name("dialog_watch.sh")), tmpd, run)
+    if rc:
+        return rc
+    print("registered %s" % DIALOG_TASK)
     old = run(["schtasks.exe", "/Query", "/TN", STATUS_TASK, "/XML"])
     if old.returncode:
         print("fleet_up_task: cannot read %s, its limit is not set: %s" % (STATUS_TASK, decode(old.stderr).strip()), file=sys.stderr)
