@@ -25,6 +25,7 @@ if os.environ.get("LANE_BOARD_HOME"):
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import blocked_lanes as bl  # noqa: E402  (the one rule for what counts as a blocked lane)
 import gh_room  # noqa: E402
 import hub_digest as hd  # noqa: E402
 import lane_board_console as console_load  # noqa: E402
@@ -158,7 +159,7 @@ def _line1_word(line):
     return lb.line1_reading(line or "")[0]
 
 
-BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
+BLOCKED_DAYS = 7   # the page's own limit (board.js FAILED_DAYS): an older failure is history, not a request. A BLOCKED line 1 counts at every age (blocked_lanes.blocked_state)
 DEAD_RUN_DAYS = 7  # a headless run that died (exit code, error or a FAILED line 1) is a failure to look at for this long, then history
 
 
@@ -237,26 +238,6 @@ def _window_folder(window, table):
         if f"/{WORKTREES}/" in cwd + "/":
             return _short_folder(cwd)
     return _short_folder(window["path"]) if window.get("path") else ""
-
-
-def _blocked_without_window(by_name, windows, now_ts):
-    """Names of lanes with no tmux window and no headless log whose report.md line 1 starts BLOCKED and was written in the
-    last BLOCKED_DAYS days. Jonathan, 11 Dec 2026: a blocked lane with no window still shows, as a dim light. Only a lane that
-    is not already listed is looked at, and the file's age is read before its text, so the many old lanes cost one stat each."""
-    found = set()
-    for name, row in by_name.items():
-        if name in windows or _headless(row):
-            continue
-        report = row.get("report") or ""
-        if report in ("", "-"):
-            continue
-        try:
-            age = now_ts - Path(report).stat().st_mtime
-        except (OSError, ValueError):
-            continue
-        if age <= BLOCKED_DAYS * 86400 and _line1_word(lb.first_line(report)) == "BLOCKED":
-            found.add(name)
-    return found
 
 
 def _group(state, line1_word, waits_on, report_verdict, asks=None):
@@ -570,7 +551,7 @@ def _unknown_lane(name, folder, now):
 # ---------------------------------------------------------------- the headline counts, kept over time (12 Dec 2026, board-unstick)
 # Jonathan, 12 Dec: "I still want to see the total and to know it's going down". The page counts Blocked itself (board.js classify); this reads the same
 # rows the same way for the cases that make up the count, writes one row to history.tsv when a count changes, and hands the page yesterday's number and a
-# 14-day line. A BLOCKED report older than BLOCKED_DAYS is not in the Blocked count, but it is not hidden: it is counted as "older".
+# 14-day line. A BLOCKED report counts at every age (blocked_lanes.blocked_state), so "older" reads 0; the column stays so old history rows still read.
 HISTORY_KEEP_DAYS = 60
 HISTORY_LINE_DAYS = 14
 HISTORY_FIELDS = ("blocked", "older", "waiting", "failed", "parked")
@@ -592,31 +573,30 @@ def _next_data(path):
 
 
 def headline_counts(lanes, now_ts, nxt=None):
-    """{blocked, older, waiting, failed, parked}: the board's headline numbers, read from the lane rows the way board.js places them. blocked is a BLOCKED
-    report (or a failed lane with a window) within BLOCKED_DAYS; older is a BLOCKED report past it; waiting is a lane waiting on Jonathan within READY_DAYS;
-    parked is a PARKED line 1, which is a pause and never part of blocked; failed is every lane in the failed group, as the headline says."""
+    """{blocked, older, waiting, failed, parked}: the board's headline numbers, read from the lane rows the way board.js places them. blocked is
+    blocked_lanes.blocked_state at every age, so it is the figure the digest and blocked_lanes.py print; older stays 0 (kept for the history file);
+    waiting is a lane waiting on Jonathan within READY_DAYS; parked is a PARKED line 1 or a blocked lane parked or dropped, never part of blocked;
+    failed is every lane in the failed group, as the headline says."""
     counts = dict.fromkeys(HISTORY_FIELDS, 0)
     nxt = nxt or {}
     for row in lanes:
         word = lbn.first_word(row.get("report_line1"))  # the first capital word, the way board.js firstWord reads it; it knows PARKED, which lane_brief's state list does not
-        age = _age_days(row, now_ts)
+        ended = (nxt.get(row.get("name")) or {}).get("ended")
         if row.get("group") == "failed":
             counts["failed"] += 1
-        if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or (row.get("group") == "working" and word != "BLOCKED") or (word == "WORKING" and row.get("live")):
+        state = bl.row_state(row, now_ts) if "blocked" in row or not ended else ""
+        if state:
+            counts[state] += 1
+            continue
+        if word in ("CLOSED", "BLOCKED") or ended or row.get("group") == "working" or (word == "WORKING" and row.get("live")):
             continue
         if word == "PARKED":
             counts["parked"] += 1
-        elif word in ("DONE", "SUPERSEDED"):
+        elif word in ("DONE", "SUPERSEDED") or row.get("group") == "failed":
             continue
-        elif word == "BLOCKED":
-            counts["blocked" if age <= BLOCKED_DAYS else "older"] += 1
-        elif not row.get("report_line1") and row.get("state") != "stopped":
-            continue
-        elif row.get("group") == "failed":
-            if row.get("engine") not in lb.HEADLESS_ENGINES and row.get("state") not in ("stopped", "no window") and age <= BLOCKED_DAYS:
-                counts["blocked"] += 1
-        elif row.get("group") == "waiting" and age <= READY_DAYS:
-            counts["blocked" if (nxt.get(row.get("name")) or {}).get("who") == "the hub" else "waiting"] += 1
+        elif row.get("group") == "waiting" and _age_days(row, now_ts) <= READY_DAYS and (row.get("report_line1") or row.get("state") == "stopped"):
+            if (nxt.get(row.get("name")) or {}).get("who") != "the hub":
+                counts["waiting"] += 1
     return counts
 
 
@@ -697,7 +677,9 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
     names = {n for n in windows if not (_headless(by_name.get(n) or {}) and not _row_folder(by_name.get(n), n, root))}
     # a headless run whose lane folder the hub has archived has no log left to read, so it would read "working" for ever: it is history
     names.update(name for name, row in by_name.items() if _headless(row) and _row_folder(row, name, root))
-    names.update(_blocked_without_window(by_name, windows, now_ts))
+    # every blocked or parked lane, at any age and with or without a window: the same list the digest and blocked_lanes.py read
+    states = {r["name"]: r["state"] for r in bl.lane_rows(root, now_ts)}
+    names.update(states)
     table = _proc_table()
     previous = {} if full else (cache.get("lanes") if isinstance(cache.get("lanes"), dict) else {})
     current = {}
@@ -797,6 +779,8 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         current[name] = {"fp": state_fp, "card_fp": card_fp, "row_hash": row_hash,
                          "recycle": {"row": row_hash, "k": record.get("recycle_k")}, "record": record}
         results.append(record)
+    for record in results:
+        record["blocked"] = states.get(record.get("name"), "")   # set every time, never from the cache: a park date passes on its own
     cache["lanes"] = current
     results.sort(key=lambda r: (GROUP_ORDER.get(r.get("group"), 3), -(r.get("report_time") or 0), r.get("name", "")))
     return results
@@ -1518,6 +1502,10 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         remote = (machines.read_remote(now_ts, cache, problems, runner=gh_runner or remote_runner, full=gh_full) if read_remote
                   else machines.no_reading())
         lanes = machines.merge_lanes(local_lanes, remote, here)
+        for row in lanes:
+            row["blocked"] = bl.row_state(row, now_ts)
+        tower = remote["lanes"] if remote["state"] in ("fresh", "stale") else None
+        three = bl.figures([(r["name"], r.get("blocked", "")) for r in local_lanes], tower, now_ts, here)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes, gh_full=gh_full, gh_runner=gh_runner)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
@@ -1529,7 +1517,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         history = record_history(target / "history.tsv", counts, now_ts)
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
+                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "blocked": three, "needs": collect_needs(lanes),
                  "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):

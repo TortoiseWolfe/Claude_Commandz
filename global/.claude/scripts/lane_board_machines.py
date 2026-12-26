@@ -58,12 +58,17 @@ def compact_lane(row):
     out["context_warning"] = bool(row.get("context_warning"))
     cards = row.get("cards")
     out["cards"] = sorted({int(c) for c in cards if isinstance(c, int) and not isinstance(c, bool)})[:20] if isinstance(cards, list) else []
+    if "blocked" in row:   # blocked_lanes.blocked_state, answered where the report is; a list without it is read from its line 1
+        out["blocked"] = row["blocked"] if row["blocked"] in ("blocked", "parked") else ""
     return out
 
 
 def export_lanes(lanes, machine, now_ts):
-    """This machine's lane rows as the text of a lane list (compact JSON, newest report first)."""
-    rows = [compact_lane(r) for r in lanes if isinstance(r, dict) and r.get("name")][:MAX_LANES]
+    """This machine's lane rows as the text of a lane list (compact JSON): blocked and parked lanes first, so the MAX_LANES cut never drops one, then
+    newest report first."""
+    named = sorted((r for r in lanes if isinstance(r, dict) and r.get("name")),
+                   key=lambda r: (r.get("blocked") not in ("blocked", "parked"), -(_num(r.get("report_time")) or 0)))
+    rows = [compact_lane(r) for r in named][:MAX_LANES]
     return json.dumps({"schema": SCHEMA, "machine": _clean(machine, 40), "built_at": float(now_ts), "lanes": rows},
                       ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
 
@@ -90,7 +95,7 @@ def validate_lane_file(text):
         raise LaneListError("the lane list has no build time or no lanes")
     if len(data["lanes"]) > MAX_LANES:
         raise LaneListError(f"the lane list has more than {MAX_LANES} lanes")
-    allowed = set(STR_KEYS) | set(NUM_KEYS) | {"later_date_flag", "context_warning", "cards"}
+    allowed = set(STR_KEYS) | set(NUM_KEYS) | {"later_date_flag", "context_warning", "cards", "blocked"}
     rows = []
     for n, row in enumerate(data["lanes"], start=1):
         if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"].strip():

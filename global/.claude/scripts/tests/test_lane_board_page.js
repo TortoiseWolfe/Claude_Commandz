@@ -1259,9 +1259,25 @@ test("34. a BLOCKED lane with no window shows a dim lamp, not a flashing one; a 
   const t = q.doc.querySelectorAll(".tile").find(x => x.dataset.key === "busy-1");
   assert(t.querySelector(".lamp-lit"), "the lamp follows line 1: a busy lane with BLOCKED on line 1 is Blocked and flashes");
   assert(q.tile("#b-blocked", "busy-1"), "it sits under Blocked, not Working (issue 227)");
-  // older than a week is history, not a request
+  // a blocked lane counts at every age; a parked or dropped one (the builder's answer) does not
   const old = await openPage([blocked("ancient", 9 * 86400)]);
-  assert(!old.doc.querySelectorAll(".tile").some(x => x.querySelector(".lamp")), "no lamp on a BLOCKED line over 7 days old");
+  assert(old.tile("#b-blocked", "ancient").querySelector(".lamp"), "a 9 day old BLOCKED line is still Blocked");
+  const parked = await openPage([Object.assign(blocked("shelved", 600), {blocked: "parked"}), Object.assign(blocked("stuck", 600), {blocked: "blocked"})]);
+  assert.strictEqual(parked.count("blocked"), 1, "parked is not in the Blocked number");
+  assert.strictEqual(parked.count("parked"), 1, "it is listed as parked");
+});
+
+test("the Blocked card says NX-01, the tower and the total, and a failed or hub lane beside them is not counted", async () => {
+  const rows = [Object.assign(blocked("mine", 600), {blocked: "blocked", machine: "NX-01"}),
+                Object.assign(blocked("theirs", 30 * 86400), {blocked: "blocked", machine: "NCC-74656"}),
+                Object.assign(lane("fell-over", "failed", "FAILED | it broke", 600), {blocked: ""})];
+  const p = await openPage(rows, {}, {blocked: {nx01: 1, tower: 1, total: 2}});
+  assert.strictEqual(p.count("blocked"), 2);
+  const words = p.doc.querySelector('#counts [data-key="c:blocked"]').textContent;
+  assert(/NX-01 1 · tower 1/.test(words), words);
+  assert(/plus 1 failed or waiting on the hub/.test(p.doc.querySelector("#h-blocked").textContent), "the uncounted tile is named");
+  const unread = await openPage([rows[0]], {}, {blocked: {nx01: 1, tower: null, total: 1}});
+  assert(/NX-01 1 · tower not read/.test(unread.doc.querySelector('#counts [data-key="c:blocked"]').textContent));
 });
 
 test("35. client and co-op lanes sort first among the blocked ones, and the header counts them", async () => {
@@ -1362,17 +1378,17 @@ test("41. a heartbeat-only tower says so and never reads as zero lanes; one mach
   assert.strictEqual(none.doc.getElementById("machines").hidden, true, "an old model without machines: no strip");
 });
 
-test("17. the Blocked card says its total, yesterday, the change and the older ones, with a line; PARKED stays out of the count", async () => {
+test("17. the Blocked card says its total, yesterday and the change, with a line; PARKED stays out of the count", async () => {
   const day = 86400;
   const trend = {blocked: {now: 2, yesterday: 4, since: NOW - 2 * day, exact: true, delta: -2, line: [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 2]},
                  waiting: {now: 0, yesterday: 0, since: NOW - 2 * day, exact: true, delta: 0, line: [0, 0, 0]}};
   const p = await openPage([blocked("alpha", 3600), blocked("beta", 7200), lane("old", "failed", "BLOCKED | stuck since last month", 20 * day),
                             lane("sleeper", "idle", "PARKED until Wed 16 Dec | Takes it: the hub", 3600)], {}, {trend});
-  assert.strictEqual(p.count("blocked"), 2, "PARKED and the old block are not in the Blocked number");
+  assert.strictEqual(p.count("blocked"), 3, "the old block is counted; PARKED is not");
   const card = p.doc.querySelector('#counts [data-key="c:blocked"]');
   const words = card.querySelector(".trend").textContent;
-  assert(/Blocked 2, yesterday 4, down 2/.test(words), words);
-  assert(/plus 1 older/.test(words), words);
+  assert(/Blocked 3, yesterday 4, down 1/.test(words), words);
+  assert(!/older/.test(words), words);
   assert(card.querySelector(".spark polyline"), "the 14-day line is drawn");
   assert(/ready/.test(p.doc.querySelector('#counts [data-key="c:ready"]').textContent), "the other card still draws");
   const flat = await openPage([blocked("alpha", 3600)], {}, {trend: {blocked: {now: 1, yesterday: 1, since: NOW - 2 * day, exact: true, delta: 0, line: [1, 1]}}});

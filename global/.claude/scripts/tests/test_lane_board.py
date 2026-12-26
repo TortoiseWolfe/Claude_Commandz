@@ -548,7 +548,7 @@ class LaneBoardTests(unittest.TestCase):
         self.assertEqual((rows["nowin-blocked"]["state"], rows["nowin-blocked"]["group"]), ("no window", "failed"))
         self.assertTrue(rows["nowin-blocked"]["report_line1"].startswith("BLOCKED"))
         self.assertNotIn("nowin-done", rows, "a finished lane with no window is history, not on the board")
-        self.assertNotIn("nowin-old", rows, "a BLOCKED line over 7 days old is history")
+        self.assertEqual(rows["nowin-old"]["blocked"], "blocked", "a BLOCKED line counts at every age")
 
     def test_a_headless_run_whose_folder_the_hub_archived_is_off_the_board(self):
         # 11 Dec 2026: six archived runs (no folder, no log) read "working" for ever and sat under Working

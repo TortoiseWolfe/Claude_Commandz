@@ -11,7 +11,7 @@ const REFRESH_MS = 60 * 1000;       // the page re-reads its data every minute (
 const FETCH_TIMEOUT_MS = 15 * 1000; // one read that gets no answer is given up after this
 const LINE_MAX = 110;
 const DAY = 86400;
-const BLOCKED_DAYS = 7;   // a blocked report older than this is history, not a request
+const FAILED_DAYS = 7;    // a failed lane older than this is history, not a request. A blocked lane counts at every age
 const READY_DAYS = 3;     // so is a "ready for him" older than this
 const RED_DAYS = 3;       // blocked longer than this goes red at the top
 const DONE_SHOW_DAYS = 2; // done lanes older than this fold into a count
@@ -121,6 +121,13 @@ function wakeOf(row) {
   return {text, passed};
 }
 
+// The builder's answer (blocked_lanes.blocked_state, the one rule the digest and blocked_lanes.py use): "blocked", "parked" or "".
+// A model built before it carried the answer is read from line 1.
+function blockedState(row) {
+  if (row.blocked !== undefined) return row.blocked;
+  return firstWord(row.report_line1) === "BLOCKED" && !(nextData[row.name] && nextData[row.name].ended) ? "blocked" : "";
+}
+
 // The group the board already computed decides; the report word and its age settle the rest.
 // Returns [state, why] where why says (for idle) what put it there.
 function classify(row) {
@@ -129,26 +136,24 @@ function classify(row) {
   // Jonathan closed it (report line 1 starts CLOSED), or a dead try was relaunched under another name: ended wins over everything,
   // including working and blocked
   if (word === "CLOSED") return ["idle", "closed: its report line 1 starts CLOSED"];
+  // a blocked lane is Blocked at every age, even while its window is busy (13 Dec 2026, issue 227: a card sat under Working and read BLOCKED)
+  const state = blockedState(row);
+  if (state === "blocked") return ["blocked", ""];
+  if (state === "parked") return ["parked", ""];
   const ended = nextData[row.name] && nextData[row.name].ended;
   if (ended) return ["idle", "ended: " + ended];
-  // a BLOCKED line 1 is Blocked even while the lane's window is busy (13 Dec 2026, issue 227: a card sat under Working and read BLOCKED)
-  if (word === "BLOCKED") {
-    return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
-  }
+  if (word === "BLOCKED") return ["idle", "its report says blocked, but it is not counted as blocked"];
   if (row.group === "working") return ["working", ""];
   // Jonathan, 11 Dec 2026, "piling up 23 as blocked isn't progressed": a card sits where the first word of its report line 1 puts it,
   // and only BLOCKED is Blocked (and flashes). WORKING counts when a process of the lane is alive in any worktree (the builder sets live).
   if (word === "WORKING" && row.live) return ["working", ""];
   if (word === "PARKED") return ["parked", ""];
   if (isDoneWord(word)) return ["done", ""];
-  if (word === "BLOCKED") {
-    return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
-  }
   if (!row.report_line1 && row.state !== "stopped") return ["idle", "no report line: it never wrote one"];
   if (row.group === "failed") {
     // a one-shot run (or a lane with no process left) that failed is a past run; a failed lane with a live window still needs a look
     if (!reusable(row)) return ["past", (word === "FAILED" ? "failed: " : "stopped without a finishing line: ") + (row.state || "no window")];
-    return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
+    return age <= FAILED_DAYS ? ["blocked", ""] : ["idle", "failed more than " + FAILED_DAYS + " days ago"];
   }
   if (row.group === "waiting") {
     if (age > READY_DAYS) return ["idle", "ready for him more than " + READY_DAYS + " days ago"];
@@ -165,7 +170,7 @@ function classify(row) {
 
 // ---- the check-engine light ----
 // Jonathan, 11 Dec 2026: "if something is blocked on the board it should be flashing like a check engine light". A lane whose report.md
-// line 1 starts BLOCKED (and is not closed, ended or older than BLOCKED_DAYS) shows a lamp on its card and is counted in the header.
+// line 1 starts BLOCKED (and is not closed, ended or parked) shows a lamp on its card and is counted in the header.
 // The lamp flashes (about 0.8 a second, under the WCAG 2.3.1 limit of 3) while the lane has a live window; with no window nobody can
 // act on it from there, so it is a dim lamp that says so. Under prefers-reduced-motion the lit lamp is steady red.
 const CLIENT_LANE = /^(coop|cd|he|harmonic|eduity)(-|$)/i;
@@ -1163,13 +1168,17 @@ function render(model) {
 
   renderEngine([...by.blocked.map(([r]) => [r, "blocked"]), ...by.working.map(([r]) => [r, "working"]), ...by.ready.map(([r]) => [r, "ready"])]);
   const out = model.intake && model.intake.out && Array.isArray(model.intake.out.kinds) ? model.intake.out : null;
-  const olderBlocked = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && firstWord(r.report_line1) === "BLOCKED").length;
-  const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
+  // the Blocked section also holds failed lanes and lanes waiting on the hub; only the blocked ones are in the count
+  const counted = by.blocked.filter(([r]) => blockedState(r) === "blocked");
+  const uncounted = by.blocked.length - counted.length;
+  const three = model.blocked;
+  const split = three ? "NX-01 " + (three.nx01 === null ? "not read" : three.nx01) + " · tower " + (three.tower === null ? "not read" : three.tower) + " · " : "";
+  const redRows = counted.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
   reconcile(document.getElementById("counts"), [
-    countCard("blocked", by.blocked.length,
-      redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0,
-      trendFor(model, "blocked", "Blocked", by.blocked.length, olderBlocked)),
+    countCard("blocked", counted.length,
+      split + (redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days"), redRows.length > 0,
+      trendFor(model, "blocked", "Blocked", counted.length, 0)),
     countCard("ready", by.ready.length, "ready for Jonathan", false, trendFor(model, "waiting", "Waiting on you", by.ready.length, 0)),
     countCard("working", by.working.length, "working"),
     out ? countCard("done", out.week_total, "jobs finished in 7 days (" + out.today_total + " today) · " + by.done.length + " lanes done" + (out.partial ? " · some kinds still learning" : ""))
@@ -1211,7 +1220,8 @@ function render(model) {
 
   // Blocked: a dependency list. Lanes are grouped by what blocks them; the group that would free the most lanes is first
   // (then the one with the oldest lane), so the first row is where to start. Oldest lane first inside a group.
-  const bb = section("blocked", by.blocked.length, "start with the first group · each group says how many lanes it frees · older than " + BLOCKED_DAYS + " days moves to Idle");
+  const bb = section("blocked", counted.length, "start with the first group · each group says how many lanes it frees" +
+    (uncounted ? " · plus " + uncounted + " failed or waiting on the hub, shown here, not counted" : ""));
   const groups = new Map();
   for (const [row] of by.blocked) {
     const why = nextFor(row).blocker || BLOCKER_UNKNOWN;
@@ -1234,12 +1244,12 @@ function render(model) {
     g.append(h, grid);
     blockedGroups.push(g);
   });
-  // blocked or failed longer than the limit with no next action anywhere in the report: only Jonathan's word closes a lane
-  const closeOut = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && /^unknown/.test(nextFor(r).next));
+  // failed longer than the limit with no next action anywhere in the report: only Jonathan's word closes a lane
+  const closeOut = by.idle.filter(([r, why]) => /^failed more than/.test(why) && /^unknown/.test(nextFor(r).next));
   if (closeOut.length) {
     const g = keyed(el("div", "group"), "g:close-out candidates");
     const h = el("h3");
-    h.append(el("b", null, "Close-out candidates"), document.createTextNode(" · " + closeOut.length + " blocked over " + BLOCKED_DAYS + " days, no next action in the report · each stays open until Jonathan says close it"));
+    h.append(el("b", null, "Close-out candidates"), document.createTextNode(" · " + closeOut.length + " failed over " + FAILED_DAYS + " days, no next action in the report · each stays open until Jonathan says close it"));
     const chips = el("div", "chips");
     for (const [row, why] of closeOut) {
       const c = chipLane(row, why);
