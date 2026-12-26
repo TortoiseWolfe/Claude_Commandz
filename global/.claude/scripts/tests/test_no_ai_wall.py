@@ -890,6 +890,8 @@ class FindGroups(Fixture):
             "( %s )" % read,
             "eval \\( %s \\)" % read,  # eval reads the literal brackets as a real subshell
             "find repos \\( -name a \\) ; %s" % read,
+            "echo \\\\\n( %s )" % read,  # security review: an escaped backslash ends the line, so the bracket after it opens a real subshell
+            "echo \\\\\\\\\n( %s )" % read,
             "find repos \\( -name a \\) -print0 | xargs -0 %s" % read,
             "find %s \\( -name '*.txt' \\) -exec cat {} +" % self.LISTED,  # the split let this one through
         ):

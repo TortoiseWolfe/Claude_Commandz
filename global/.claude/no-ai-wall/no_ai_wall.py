@@ -642,7 +642,8 @@ class _Word(str):
 
 def tokens(text):
     """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides)."""
-    text = _WORD_PAREN.sub(lambda m: "\ue000" if m.group(1) == "(" else "\ue001", strip_heredocs(str(text)).replace("\\\n", ""))
+    text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", strip_heredocs(str(text)))  # a continuation only after an even run of backslashes: \\ then a newline ends the line
+    text = _WORD_PAREN.sub(lambda m: "\ue000" if m.group(1) == "(" else "\ue001", text)
     lx = shlex.shlex(text, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
     mark = {"\ue000": "(", "\ue001": ")"}  # inside a longer word (a quoted program) the backslash form comes back, to be read again
