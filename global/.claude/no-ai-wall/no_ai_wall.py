@@ -618,15 +618,26 @@ class Unknown(Exception):
     pass
 
 
-def strip_heredocs(text):
-    """Heredoc bodies are data: their lines are dropped before the command is read, never scanned."""
-    out, waiting = [], []
-    for line in text.split("\n"):
+_COMMENT = re.compile(r"(?<![^ \t;&|()<>])#")
+
+
+def strip_heredocs(text, comments=False):
+    """Heredoc bodies are data: their lines are dropped before the command is read, never scanned. As bash does, a continued line
+    is joined before it is searched for <<. comments: a backslash does not continue a comment."""
+    out, waiting, head = [], [], ""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
         if waiting:
             word, dash = waiting[0]
             if (line.lstrip("\t") if dash else line) == word:
                 waiting.pop(0)
             continue
+        line, head = head + line, ""
+        if i + 1 < len(lines) and (len(line) - len(line.rstrip("\\"))) % 2:  # odd only: \\ then a newline ends the line
+            line = line[:-1]
+            if not (comments and _COMMENT.search(line)):
+                head = line
+                continue
         out.append(line)
         waiting.extend((m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(line))
     return "\n".join(out)
@@ -642,7 +653,17 @@ class _Word(str):
 
 def tokens(text):
     """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides)."""
-    text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", strip_heredocs(str(text)))  # a continuation only after an even run of backslashes: \\ then a newline ends the line
+    joined, commented = strip_heredocs(str(text)), strip_heredocs(str(text), comments=True)
+    toks = _words(joined)
+    if commented != joined:  # a # before a continuation is a comment or a quoted #: read it both ways, and either one can refuse
+        try:
+            toks += ["\n"] + _words(commented)
+        except ValueError:
+            pass
+    return toks
+
+
+def _words(text):
     text = _WORD_PAREN.sub(lambda m: "\ue000" if m.group(1) == "(" else "\ue001", text)
     lx = shlex.shlex(text, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
