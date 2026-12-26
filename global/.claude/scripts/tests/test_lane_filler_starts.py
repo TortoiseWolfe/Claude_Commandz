@@ -54,6 +54,12 @@ except OSError:
     refuse = {}
 if name in refuse.get("all", []) or ("--restart" in flags and name in refuse.get("restart", [])):
     die("refusing " + name)
+try:
+    windows = json.load(open(os.path.join(here, "windows.json")))
+except OSError:
+    windows = []
+if "--dry-run" not in flags and name in windows:          # as lane.sh does: only a real start looks at the windows
+    die("a window named %s already exists in lanes" % name)
 """
 
 
@@ -121,6 +127,8 @@ class World:
         monkeypatch.setattr(intake, "HUB_INBOX_PATH", self.inbox, raising=False)
         monkeypatch.setattr(intake, "DISK_PATH", self.root / "disk", raising=False)
         monkeypatch.setattr(intake, "_this_machine", lambda: intake.TARGET_MACHINE)
+        self.windows = set()
+        monkeypatch.setattr(intake, "_open_windows", lambda: set(self.windows), raising=False)
         self.monkeypatch = monkeypatch
         self.github = FakeGitHub()
         monkeypatch.setattr(trusted_issue, "RUN", self.github)
@@ -130,6 +138,23 @@ class World:
         self.budget = {"projected": 1.0, "used": 1.0, "reset": None, "stale": False, "calibrated_at": None}
         monkeypatch.setattr(dispatch.LaneHost, "week_budget", lambda _self, *a, **k: dict(self.budget))
         self.now = time.time()
+
+    def open_window(self, name):
+        self.windows.add(name)
+        (self.bin / "windows.json").write_text(json.dumps(sorted(self.windows)))
+
+    def ends(self, name, line1, more="", group="idle", window=True):
+        """The lane the filler started reports, and its window stays open. Returns the board's row for it."""
+        folder = next(d for d in self.lanes_dir.iterdir() if d.name[11:] == name)
+        (folder / "report.md").write_text("%s\n%s" % (line1, more))
+        if window:
+            self.open_window(name)
+        return {"name": name, "folder": folder.name, "group": group, "state": "idle", "live": False, "window": window,
+                "report_line1": line1}
+
+    def prompt_of(self, name):
+        call = next(c for c in self.calls(real_only=True) if c[-4] == name)
+        return Path(call[-1]).read_text()
 
     def refuse(self, **kw):
         (self.bin / "refuse.json").write_text(json.dumps(kw))
@@ -241,10 +266,10 @@ def test_lane_sh_and_the_board_task_get_time_to_finish(world, monkeypatch):
 def test_a_start_that_blows_up_does_not_block_the_next_job(world, monkeypatch):
     real = intake._make_backlog_prompt
 
-    def boom(source, *a):
+    def boom(source, *a, **kw):
         if source == "own-tool":
             raise ValueError("broken source")
-        return real(source, *a)
+        return real(source, *a, **kw)
 
     monkeypatch.setattr(intake, "_make_backlog_prompt", boom)
     results = world.run(["own-tool", "other-tool"])
@@ -527,3 +552,96 @@ def test_the_lane_is_denied_the_raw_github_reads(world, restart):
     assert {"Bash(gh*issue*view*)", "Bash(gh*issue*list*)", "Bash(gh*api*)", "WebFetch(domain:github.com)"} <= denied
     assert not [r for r in denied if " " in r or "," in r]          # lane.sh refuses those
     assert ("--restart" in call) == restart
+
+
+# ---------------------------------------------------------------- a second round (ticket 710)
+
+FIRST, SECOND = ticket("own-tool", ref="#1"), ticket("own-tool", ref="#2")
+LATER = intake.CLAIM_SECONDS + 60
+
+
+def first_round(world, tickets=(FIRST,)):
+    world.run(["own-tool"], tickets=list(tickets))
+    assert world.started() == ["own-tool-backlog"]
+
+
+@pytest.mark.parametrize("line1", ["DONE items 1", "QUEUE EMPTY | items 1", "BLOCKED: needs a word from the hub",
+                                   "STEP-FOR-JONATHAN https://example.invalid", "PARKED until Monday"])
+def test_a_finished_lanes_open_window_does_not_block_the_next_job(world, line1):
+    first_round(world)
+    lane = world.ends("own-tool-backlog", line1)
+    results = world.run(["own-tool"], lanes=[lane], tickets=[FIRST, SECOND], now=world.now + LATER)
+    assert world.started() == ["own-tool-backlog", "own-tool-backlog-r2"], results
+    given = world.prompt_of("own-tool-backlog-r2")
+    assert "job #2)" in given and "job #1)" not in given
+    assert world.windows == {"own-tool-backlog"}                     # nobody's window was closed
+
+
+@pytest.mark.parametrize("line1", ["", "WORKING on the first job", "Waiting for the checks"])
+def test_an_open_window_without_an_end_still_holds_its_source(world, line1):
+    first_round(world)
+    lane = world.ends("own-tool-backlog", line1)
+    world.run(["own-tool"], lanes=[lane], tickets=[FIRST, SECOND], now=world.now + LATER)
+    assert world.started() == ["own-tool-backlog"]
+
+
+def test_a_window_the_board_does_not_know_yet_holds_its_source(world):
+    world.open_window("own-tool-backlog-r2")
+    world.run(["own-tool"])
+    assert world.started() == []
+
+
+def test_the_job_list_runs_out_instead_of_repeating(world):
+    first_round(world)
+    lane = world.ends("own-tool-backlog", "QUEUE EMPTY | items 1")
+    world.run(["own-tool"], lanes=[lane], tickets=[FIRST], now=world.now + LATER)
+    assert world.started() == ["own-tool-backlog"]
+
+
+def test_a_closed_windows_finished_jobs_are_not_handed_out_again(world):
+    first_round(world)
+    lane = world.ends("own-tool-backlog", "DONE items 1", window=False)
+    world.run(["own-tool"], lanes=[lane], tickets=[FIRST], now=world.now + LATER)
+    assert world.started() == ["own-tool-backlog"]
+
+
+def test_a_job_the_lane_did_not_start_comes_back(world):
+    first_round(world, (FIRST, SECOND))
+    assert "Not started:" in world.prompt_of("own-tool-backlog")
+    lane = world.ends("own-tool-backlog", "BLOCKED: the first job needs the hub", more="\n- Not started: `#2`.\n")
+    world.run(["own-tool"], lanes=[lane], tickets=[FIRST, SECOND], now=world.now + LATER)
+    given = world.prompt_of("own-tool-backlog-r2")
+    assert "job #2)" in given and "job #1)" not in given
+
+
+def test_a_job_still_ready_after_the_hold_is_handed_out_again(world):
+    first_round(world)
+    lane = world.ends("own-tool-backlog", "DONE items 1")
+    old = world.now - intake.HANDED_HOLD_SECONDS - 60
+    os.utime(world.lanes_dir / lane["folder"] / "report.md", (old, old))
+    world.run(["own-tool"], lanes=[lane], tickets=[FIRST], now=world.now + LATER)
+    assert world.started() == ["own-tool-backlog", "own-tool-backlog-r2"]
+
+
+def test_a_third_round_takes_the_next_name(world):
+    first_round(world)
+    one = world.ends("own-tool-backlog", "DONE items 1")
+    world.run(["own-tool"], lanes=[one], tickets=[FIRST, SECOND], now=world.now + LATER)
+    two = world.ends("own-tool-backlog-r2", "DONE items 1")
+    third = ticket("own-tool", ref="#3")
+    world.run(["own-tool"], lanes=[one, two], tickets=[FIRST, SECOND, third], now=world.now + 2 * LATER)
+    assert world.started()[-1] == "own-tool-backlog-r3"
+    given = world.prompt_of("own-tool-backlog-r3")
+    assert "job #3)" in given and "job #1)" not in given and "job #2)" not in given
+
+
+def test_a_round_number_is_not_read_as_an_issue_number(world):
+    lane = {"name": "own-tool-backlog-r2", "folder": "", "repo": "own-tool", "report_line1": ""}
+    assert intake.lane_issue_numbers(lane, "TortoiseWolfe/own-tool", world.lanes_dir) == set()
+
+
+def test_a_stopped_later_round_is_restarted_under_its_own_name(world):
+    lane = world.old_lane("own-tool-backlog-r2")
+    results = world.run(["own-tool"], lanes=[lane])
+    assert [r[1] for r in results] == ["restart"], results
+    assert world.started() == ["own-tool-backlog-r2"]

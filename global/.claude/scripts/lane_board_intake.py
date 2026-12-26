@@ -1564,6 +1564,9 @@ LANE_CHECK_TIMEOUT = 180
 LANE_START_TIMEOUT = 300
 
 # The Windows drive and the owner's floor (25 Dec 2026): under it only client jobs start. A machine without the folder has no C: to check.
+# A job given to a lane that then ended is not given out again for this long, unless the lane said it did not start it.
+HANDED_HOLD_SECONDS = 7 * 24 * 3600
+NOT_STARTED_LINE = re.compile(r"^\W*not started\W*:(.*)$", re.I | re.M)
 DISK_PATH = Path("/mnt/c")
 DISK_FLOOR_BYTES = 25 * 1024 ** 3
 
@@ -1726,26 +1729,108 @@ def _is_client_ticket(ticket, rules):
     return ticket.get("flag") in ("P1", "P2", "P3") or _is_client_source(ticket.get("source", ""), rules)
 
 
-def _backlog_name(source_key):
-    """The one lane name the filler gives a source's job; lane.sh refuses a second window of the same name."""
-    return "%s-backlog" % source_key
+def _backlog_name(source_key, turn=1):
+    """The lane name of a source's job. A later round gets -r2, -r3 (the r keeps the digit from being read as an issue number)."""
+    name = "%s-backlog" % source_key
+    return name if turn == 1 else "%s-r%d" % (name, turn)
+
+
+def _backlog_round(source_key, name):
+    """Which round of this source's job a lane name is, or 0 for any other name."""
+    found = re.fullmatch(r"%s(?:-r(\d+))?" % re.escape(_backlog_name(source_key)), str(name or ""))
+    return int(found.group(1) or 1) if found else 0
 
 
 def _backlog_lanes(source_key, lanes):
-    """This source's own backlog lanes, newest folder first. Other lanes (a mail lane, an old one-off) are other jobs."""
-    name = _backlog_name(source_key)
-    found = [l for l in lanes or [] if isinstance(l, dict) and l.get("name") == name]
-    return sorted(found, key=lambda l: str(l.get("folder", "")), reverse=True)
+    """This source's own backlog lanes, newest first. Other lanes (a mail lane, an old one-off) are other jobs."""
+    found = [l for l in lanes or [] if isinstance(l, dict) and _backlog_round(source_key, l.get("name"))]
+    return sorted(found, key=lambda l: (str(l.get("folder", ""))[:10], _backlog_round(source_key, l.get("name"))), reverse=True)
+
+
+def _open_windows():
+    """The names of the lane windows tmux has open. Empty when tmux cannot say; lane.sh still refuses to open a name twice."""
+    try:
+        import lane_board
+        return set(lane_board._windows()[0])
+    except Exception as e:  # noqa: BLE001 - the board's own rows still count
+        _log_filler("NOTE: the open windows could not be listed: %s" % _first_line(repr(e)))
+        return set()
+
+
+def _report_text(folder):
+    try:
+        return (Path(LANES_STATE_DIR) / str(folder) / "report.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _ended(line1):
+    return str(line1 or "").lstrip("#*> ").upper().startswith(NO_RESTART_LINE1)
+
+
+def _window_hold(source_key, lanes, open_names):
+    """The name of the open window that still holds this source, or None. A window whose lane has ended and is at rest holds
+    nothing: it is left open for a person to close, and the next job starts beside it under a new name."""
+    rows = _backlog_lanes(source_key, lanes)
+    names = {n for n in open_names if _backlog_round(source_key, n)}
+    names |= {l["name"] for l in rows if l.get("window") or l.get("live")}
+    for name in sorted(names):
+        row = next((l for l in rows if l.get("name") == name), None)
+        if row is None or row.get("live") or "working" in (row.get("group"), row.get("state")):
+            return name
+        report = _report_text(row.get("folder")) if row.get("folder") else ""
+        if not _ended(_first_line(report) if report.strip() else row.get("report_line1")):
+            return name
+    return None
+
+
+def _free_name(source_key, lanes, open_names, now_ts):
+    """The first of this source's names with no open window and no lane that already reported today."""
+    day = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    shown = {l.get("name") for l in _backlog_lanes(source_key, lanes) if l.get("window")}
+    turn = 1
+    while True:
+        name = _backlog_name(source_key, turn)
+        if name not in open_names and name not in shown and not (Path(LANES_STATE_DIR) / ("%s-%s" % (day, name)) / "report.md").is_file():
+            return name
+        turn += 1
+
+
+def _job_id(ticket):
+    return str(ticket.get("id") or ticket.get("ref") or "")
+
+
+def _handed_out(source_key, now_ts):
+    """The jobs given to a lane of this source that ended within the hold, less the ones it reported as not started."""
+    held, returned = set(), set()
+    try:
+        folders = sorted(Path(LANES_STATE_DIR).iterdir())
+    except OSError:
+        return held
+    for folder in folders:
+        if not _backlog_round(source_key, folder.name[11:]):
+            continue
+        try:
+            jobs = json.loads((folder / "handed.json").read_text(encoding="utf-8"))["jobs"]
+            recent = now_ts - (folder / "report.md").stat().st_mtime < HANDED_HOLD_SECONDS
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        report = _report_text(folder.name)
+        if not recent or not _ended(_first_line(report)):
+            continue
+        held.update(str(j) for j in jobs)
+        for line in NOT_STARTED_LINE.findall(report):
+            returned.update(word.strip("`*.;()[]") for word in re.split(r"[,\s]+", line))
+    return held - returned
 
 
 def _find_restartable_lane(source_key, lanes):
     """The folder of this source's newest backlog lane when it stopped with work left: not running, not finished, not waiting on a person.
     Returns the lane folder name or None."""
     for lane in _backlog_lanes(source_key, lanes)[:1]:
-        line1 = str(lane.get("report_line1") or "").lstrip("#*> ").upper()
         if lane.get("live") or lane.get("group") in ("working", "waiting") or lane.get("state") in ("done", "working"):
             return None
-        if line1.startswith(NO_RESTART_LINE1):
+        if _ended(lane.get("report_line1")):
             return None
         return lane.get("folder") or None
     return None
@@ -1810,10 +1895,13 @@ def _github_rule(ready_text):
         "",
         "Ready work, in order:",
         ready_text,
+        "",
+        "When you end, name the jobs above that you did not start, by job ID, on one line of report.md: `Not started: <ids>`.",
+        "A job you do not name there is not given to another lane for %d days." % (HANDED_HOLD_SECONDS // 86400),
         "", ""])
 
 
-def _make_backlog_prompt(source_key, tickets, rules, now_ts):
+def _make_backlog_prompt(source_key, tickets, rules, now_ts, name=None):
     """Fill the backlog template with the given tickets for a source."""
     try:
         template = BACKLOG_TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -1834,7 +1922,7 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts):
     ready_tickets = _ready_for(source_key, tickets, rules)
     ready_lines = []
     for t in ready_tickets[:10]:  # Limit to first 10
-        ready_lines.append("- %s: %s" % (t.get("ref", ""), t.get("title", "")))
+        ready_lines.append("- %s: %s (job %s)" % (t.get("ref", ""), t.get("title", ""), _job_id(t)))
     ready_text = "\n".join(ready_lines) if ready_lines else "(none)"
     
     # Kind note
@@ -1859,7 +1947,7 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts):
     
     # Lane name
     date_str = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-    lane = "%s-%s-backlog" % (date_str, source_key)
+    lane = "%s-%s" % (date_str, name or _backlog_name(source_key))
     
     # Fill template
     filled = template.replace("{{lane}}", lane)
@@ -1876,10 +1964,10 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts):
     return head + "\n\n" + _github_rule(ready_text) + rest
 
 
-def _write_backlog_prompt(source_key, content, now_ts, root=None):
+def _write_backlog_prompt(source_key, content, now_ts, root=None, name=None):
     """Write the filled prompt to the lane state directory. A folder where a lane already reported keeps its prompt.md."""
     when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York"))
-    lane_dir = Path(root or LANES_STATE_DIR) / ("%s-%s" % (when.strftime("%Y-%m-%d"), _backlog_name(source_key)))
+    lane_dir = Path(root or LANES_STATE_DIR) / ("%s-%s" % (when.strftime("%Y-%m-%d"), name or _backlog_name(source_key)))
     try:
         lane_dir.mkdir(parents=True, exist_ok=True)
         prompt_file = lane_dir / "prompt.md"
@@ -1895,7 +1983,7 @@ def _first_line(text):
     return next((l.strip() for l in (text or "").splitlines() if l.strip()), "no message")[:200]
 
 
-def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, dry_run=False):
+def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, dry_run=False, name=None):
     """Ask lane.sh --dry-run, then start. Returns (True, message) started (or, on a dry run, accepted), (False, message) nothing
     was started, or (None, message) when the real start gave no answer in time and the lane may be running."""
     engine = engine or _source_engine(source_key, rules)
@@ -1905,7 +1993,7 @@ def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, 
     base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine]
     for rule in GITHUB_READS_OFF:
         base += ["--deny", rule]
-    args = [_backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
+    args = [name or _backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
     try:
         check = subprocess.run(base + ["--dry-run"] + args, capture_output=True, text=True, timeout=LANE_CHECK_TIMEOUT, errors="replace")
     except (OSError, subprocess.SubprocessError) as e:
@@ -2044,7 +2132,8 @@ def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch, fre
         lane_dir = os.path.join(str(LANES_STATE_DIR), folder)
         prompt_file = os.path.join(lane_dir, "prompt.md")
         if _has_github_rule(prompt_file):
-            success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules, dry_run=dry_run)
+            success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules, dry_run=dry_run,
+                                       name=folder[11:])
             if success is not False:
                 return "restart", success, msg
         else:
@@ -2053,13 +2142,20 @@ def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch, fre
     source_dir = _source_dir(source_key, rules)
     if not os.path.isdir(source_dir):
         return "new", False, "no such folder: %s" % source_dir
-    content = _make_backlog_prompt(source_key, tickets, rules, now_ts)
+    name = _free_name(source_key, lanes, _open_windows(), now_ts)
+    content = _make_backlog_prompt(source_key, tickets, rules, now_ts, name=name)
     if content is None:
         return "new", False, "could not read backlog template"
-    lane_dir, prompt_file = _write_backlog_prompt(source_key, content, now_ts, root=scratch)
+    lane_dir, prompt_file = _write_backlog_prompt(source_key, content, now_ts, root=scratch, name=name)
     if lane_dir is None:
         return "new", False, "could not write backlog prompt"
-    success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules, dry_run=dry_run)
+    if not dry_run:
+        jobs = [_job_id(t) for t in _ready_for(source_key, tickets, rules)[:10]]
+        try:
+            (Path(lane_dir) / "handed.json").write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        except OSError as e:
+            _log_filler("NOTE: the jobs given to %s were not saved: %s" % (name, e))
+    success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules, dry_run=dry_run, name=name)
     return "new", success, msg
 
 
@@ -2145,6 +2241,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
     attempts = []   # (source, action, message, success)
     claimed = _claims(now_ts)
     known = {}          # who is on which project, asked once per run
+    open_names = _open_windows()
     with tempfile.TemporaryDirectory(prefix="lane-filler-") as tmp:
         for source_key in ordered_sources:
             if started_count >= free_slots:
@@ -2154,8 +2251,9 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             if source_key in working_sources:
                 _log_filler("SKIP %s: already has a working lane" % source_key)
                 continue
-            if any(l.get("live") for l in _backlog_lanes(source_key, lanes)):
-                _log_filler("SKIP %s: its backlog lane still has a window" % source_key)
+            holder = _window_hold(source_key, lanes, open_names)
+            if holder:
+                _log_filler("SKIP %s: the window of %s is open and its lane has not ended" % (source_key, holder))
                 continue
             if source_key in claimed:
                 _log_filler("SKIP %s: a start was made in the last %d minutes" % (source_key, CLAIM_SECONDS // 60))
@@ -2163,6 +2261,11 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
 
             tickets = tickets_by_source.get(source_key, [])
             if not tickets:
+                continue
+            handed = _handed_out(source_key, now_ts)
+            tickets = [t for t in tickets if _job_id(t) not in handed]
+            if not tickets:
+                _log_filler("SKIP %s: every ready job was already given to a lane that ended" % source_key)
                 continue
 
             tickets, unread = _trusted_ready(source_key, tickets, rules, known)
