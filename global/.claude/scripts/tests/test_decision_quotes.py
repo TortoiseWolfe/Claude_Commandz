@@ -668,6 +668,15 @@ class OneYes(Base):
         for line in ("merge the invented change tonight", "watch the monkey_patch test", "start the invented watch"):
             self.assertTrue(dq.coverable(line), line)
 
+    def test_a_prefix_odd_capitals_or_wide_spacing_do_not_hide_a_listed_word(self):
+        for line in ("redeploy the site", "resend the draft", "republish the page", "unpublish the page", "fix the DBdelete job",
+                     "run user_deLete", "autodelete old ones", "make it go  live", "make it go - live", "top  up the account",
+                     "reship it", "repost the note", "repay the loan", "clear the safeguard"):
+            self.assertFalse(dq.coverable(line), line)
+        for line in ("investigate the delegate list", "check the clock on the block", "note the monkey and the relationship",
+                     "restart the invented lane"):
+            self.assertTrue(dq.coverable(line), line)
+
     def test_outside_his_hub_session_or_off_nx01_nothing_is_listed(self):
         self.assertEqual(self.judged(self.with_yes(), folder="proj2"), ["one-yes"])
         (self.home / ".claude" / "projects" / "proj2" / (SID + "-0000-4000-8000-000000000000.jsonl")).unlink()

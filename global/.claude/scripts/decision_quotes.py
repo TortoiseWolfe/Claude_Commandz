@@ -369,12 +369,14 @@ YES_RE = re.compile(r"yes[ \t]+([0-9a-f]{8})((?:[ \t]+[0-9]{1,2})*)", re.I)
 MAX_LIST_LINES, MAX_LINE_CHARS = 10, 200
 # a line that names one of these needs his own typed sentence: delete, spend, rotate a key, send or publish, change a guard
 OWN_SENTENCE_RE = re.compile(
-    r"\b(?:delet\w*|remov\w*|purg\w*|wip(?:e|es|ed|ing)|destroy\w*|eras\w*|shred\w*|drop(?:s|ped|ping)?|truncat\w*|trash\w*|overwr\w*|force\w*|rm|"
-    r"spend\w*|spent|pay|pays|paid|paying|payments?|buy\w*|bought|purchas\w*|charg\w*|top[- ]?up|subscri\w*|upgrad\w*|money|invoic\w*|refund\w*|"
-    r"rotat\w*|revok\w*|keys?|apikeys?|tokens?|secrets?|passwords?|credentials?|"
-    r"send\w*|sent|e-?mail\w*|mail\w*|repl(?:y|ies|ied)|post(?:s|ed|ing)?|publish\w*|public|releas\w*|deploy\w*|announc\w*|shar(?:e|es|ed|ing)|go(?:es|ing)?[- ]?live|prod|production|"
-    r"ship\w*|launch\w*|transfer\w*|push\w*|migrat\w*|discard\w*|reset\w*|nuk(?:e|es|ed|ing)|prun(?:e|es|ed|ing)|"
-    r"guards?|hooks?|wall|deny|denial|gates?|lock\w*|unlock\w*|permissions?|settings|rules?|protection\w*)\b|\$\s?[0-9]", re.I)
+    # these count anywhere in a word: redeploy, resend, DBdelete, safeguard
+    r"delet|remov|purg|destroy|shred|truncat|trash|overwr|purchas|charg|subscri|refund|invoic|rotat|revok|token|secret|password|"
+    r"credential|send|publish|releas|deploy|announc|launch|transfer|migrat|discard|guard|hook|unlock|permission|"
+    # these are inside too many other words (investigate, clock, monkey), so they count as a word of their own
+    r"\b(?:wip(?:e|es|ed|ing)|eras\w*|drop(?:s|ped|ping)?|force\w*|rm|reset\w*|nuk(?:e|es|ed|ing)|prun(?:e|es|ed|ing)|"
+    r"spend\w*|spent|(?:re)?(?:pay(?:s|ing|ments?)?|paid)|buy\w*|bought|top[- ]?up|upgrad\w*|money|"
+    r"keys?|apikeys?|sent|e-?mail\w*|mail\w*|repl(?:y|ies|ied)|(?:re)?post(?:s|ed|ing)?|public|shar(?:e|es|ed|ing)|go(?:es|ing)?[- ]?live|"
+    r"prod|production|(?:re)?ship\w*|push\w*|wall|deny|denial|gates?|lock\w*|settings|rules?|protection\w*)\b|\$\s?[0-9]", re.I)
 # the only characters an approved line may hold beside printable ASCII: curly quotes, en and em dash, ellipsis
 PLAIN_PUNCTUATION = "\u2018\u2019\u201c\u201d\u2013\u2014\u2026"
 # where a name holds a word the list cannot see on its own: delete_user, userDelete, APIKey, key2
@@ -410,7 +412,8 @@ def list_problem(lines):
 
 def coverable(line):
     """True when one typed yes may cover the line."""
-    return bool(line) and not any(OWN_SENTENCE_RE.search(x) for x in (line, NAME_BREAK_RE.sub(" ", line)))
+    copies = (line, re.sub(r"[_0-9]+", " ", line), NAME_BREAK_RE.sub(" ", line))  # capitals kept, then names split
+    return bool(line) and not any(OWN_SENTENCE_RE.search(re.sub(r"[ -]+", " ", x)) for x in copies)
 
 
 def yes_code(session, uuid, text):
