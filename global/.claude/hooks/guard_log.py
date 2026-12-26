@@ -30,6 +30,17 @@ def _redact_view():
     return module
 
 
+_NEEDLES = {}
+
+
+def _known_needles(module, repos, secrets_dir, ignore):
+    """module.known_needles, once per process: it reads every env file under `repos`, which takes many seconds."""
+    key = (repos, secrets_dir, ignore)
+    if key not in _NEEDLES:
+        _NEEDLES[key] = module.known_needles(repos, secrets_dir, ignore)
+    return _NEEDLES[key]
+
+
 def redact(text):
     """Apply redact_view's shape/name rules and this machine's known-secret pass."""
     text = str(text or "")
@@ -46,7 +57,7 @@ def redact(text):
         secrets_dir = os.environ.get("KNOWN_SECRETS_DIR") or str(Path.home() / ".config/afa/secrets")
         ignore = os.environ.get("REDACT_VIEW_IGNORE") or str(Path.home() / ".config/known-secrets/ignore.txt")
         try:
-            needles = module.known_needles(repos, secrets_dir, ignore)
+            needles = _known_needles(module, repos, secrets_dir, ignore)
             text = module.mask_known(text, needles)
         except Exception:
             return "<redaction-unavailable>"

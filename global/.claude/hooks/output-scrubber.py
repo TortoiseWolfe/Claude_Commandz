@@ -6,8 +6,8 @@ Use when: registering the one PostToolUse output rewriter (secret masking first,
 stdin:  {"tool_name": ..., "tool_response": ..., "cwd": ...}
 stdout: {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": <same shape, strings scrubbed>}}
         printed only when something was masked; otherwise nothing at all (exit 0), so ordinary output passes untouched.
-Tier 1 (known values, token shapes, key blocks, URL passwords, auth headers) runs for every tool. Tier 2 (secret-named
-fields) runs for Bash, Grep, WebFetch, WebSearch and mcp__* tools, not for Read/Edit/Write/NotebookEdit.
+Both tiers run for every tool, Read, Edit, Write and NotebookEdit included (Jonathan, 23 Dec 2026: a password never reaches a
+lane's screen): known values, token shapes, key blocks, URL passwords, auth headers, and the value of any secret-named field.
 Then coop-scrubber.py's own main() runs on the result (it decides by its own test whether the folder is a co-op folder).
 Two PostToolUse rewriters in parallel would race, so register this hook and leave coop-scrubber.py out of settings.
 Fails closed: any exception or an 8 second alarm replaces every string of the result with a withheld notice.
@@ -36,7 +36,6 @@ SCRIPTS = [os.path.join(HERE, "..", "scripts"), os.path.join(os.path.expanduser(
 for _p in reversed(SCRIPTS):
     sys.path.insert(0, _p)
 
-TIER1_ONLY = {"Read", "Edit", "Write", "NotebookEdit"}
 ALARM_SECONDS = 8
 
 
@@ -63,7 +62,7 @@ def emit(new, context=None):
     out = {"hookEventName": "PostToolUse", "updatedToolOutput": new}
     if context:
         out["additionalContext"] = context
-    json.dump({"hookSpecificOutput": out}, sys.stdout)
+    sys.stdout.write(json.dumps({"hookSpecificOutput": out}))        # written whole or not at all
 
 
 def log(tool, count, note=""):
@@ -141,11 +140,19 @@ def emit_context(event, text):
 def failed_call(payload, tool):
     """PostToolUseFailure: updatedToolOutput is ignored there, so a secret in a failed call's output cannot be masked.
     Scan every string except tool_input; on a hit write a count-only alert line and tell the model (additionalContext)."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
         rest = {k: v for k, v in payload.items() if k != "tool_input"}
-        _, count = ss.scrub_obj(rest, 1 if tool in TIER1_ONLY else 2)
-    except (Exception, Timeout):
+        _, count = ss.scrub_obj(rest, 2)
+        signal.alarm(0)
+    except (Exception, Timeout) as exc:       # not checked is not the same as clean: say so
+        signal.alarm(0)
+        alert(payload, tool, 0, "failed-call-not-checked " + type(exc).__name__)
+        emit_context("PostToolUseFailure",
+                     "Security notice: the output of this failed %s command could not be checked for passwords, keys or tokens (%s). "
+                     "Do not repeat it, quote it or write it anywhere." % (tool, type(exc).__name__))
         return 0
     if not count:
         return 0
@@ -200,14 +207,15 @@ def main():
         if "tool_response" not in payload:
             return 0
         response = payload["tool_response"]
-    except Exception:
+    except Exception as exc:      # input that cannot be read: nothing to rewrite, so say it instead of staying silent
+        sys.stderr.write("output scrubber: could not read this result (%s)\n" % type(exc).__name__)
+        emit("[withheld: the output scrubber could not read this result]")
         return 0
     signal.signal(signal.SIGALRM, _alarm)
     signal.alarm(ALARM_SECONDS)
     try:
         import secret_scrubber as ss
-        tier = 1 if tool in TIER1_ONLY else 2
-        new, count = ss.scrub_obj(response, tier)
+        new, count = ss.scrub_obj(response, 2)
         after_coop = coop_step(payload, new)
         signal.alarm(0)
         final = after_coop if after_coop is not None else new
@@ -222,7 +230,10 @@ def main():
         signal.alarm(0)
         sys.stderr.write("output scrubber: failed (%s), so this result is withheld\n" % type(exc).__name__)
         log(tool, 0, "failed " + type(exc).__name__)
-        emit(withhold(response))
+        try:
+            emit(withhold(response))
+        except Exception:         # nested too deep to walk: the whole result goes
+            emit("[withheld: the output scrubber failed on this result]")
     return 0
 
 

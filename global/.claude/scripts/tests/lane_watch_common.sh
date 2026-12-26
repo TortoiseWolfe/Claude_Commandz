@@ -80,7 +80,7 @@ case "$1" in
   --recycle-point) cat "${POINT_FILE:-/dev/null}" ;;
   --send) printf '%s\t%s\n' "$2" "$3" >> "${SEND_LOG:-/dev/null}"; exit "${FAKE_SEND_EXIT:-0}" ;;
   --recycle)
-    echo "$2" >> "$RC_CALLS"; mkdir "$lanes/.recycle-$2.lock"; sleep 3
+    echo "$$" > "$lanes/.fake-recycle-pid"; echo "$2" >> "$RC_CALLS"; mkdir "$lanes/.recycle-$2.lock"; sleep 3
     [ -e "$RC_FAIL" ] && printf '2026-10-21T10:00:00-04:00\t%s\tFAILED\tno new handoff.md in 600s; the lane was NOT cleared\n' "$2" >> "$lanes/recycle.log"
     rmdir "$lanes/.recycle-$2.lock" ;;
 esac

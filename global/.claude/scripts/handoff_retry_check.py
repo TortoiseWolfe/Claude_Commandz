@@ -3,10 +3,10 @@
 
 A refusal from a guard, hook or wall is a stop: the lane writes BLOCKED with the refusal's exact words on report.md line 1 and leaves the action
 alone. On 29 Nov a hand-off said "if it refuses a command, rerun as simple separate commands"; the next session followed it and reshaped a
-command the wall had refused. lane.sh --recycle runs this on the new handoff.md and asks the lane, once, to take such a line out.
+command the wall had refused. lane.sh --recycle runs this on the new handoff.md and marks such a line "do not follow".
 
 Usage: handoff_retry_check.py <handoff.md>
-  prints one "N: <line>" per matching line and exits 1; prints nothing and exits 0 when the hand-off is clean; exit 2 on a usage error.
+  prints one "N: <line>" per matching line ("N-M: <line>" for one wrapped over several) and exits 1; prints nothing and exits 0 when the hand-off is clean; exit 2 on a usage error.
   A missing or unreadable file is clean (nothing to flag).
 
 A line matches when it speaks of a refusal AND names another way past it (reshape, rephrase, split into separate commands, work around, bypass,
@@ -36,23 +36,23 @@ NEGATED = re.compile(r"\b(?:do not|don'?t|dont|never|must not|mustn'?t|should no
 
 
 def units(text):
-    """-> [(first line number, text)]: a hand-off is hard-wrapped at about 140 columns, so a refusal on one line and the way past it on the next belong
+    """-> [(first line number, last line number, text)]: a hand-off is hard-wrapped at about 140 columns, so a refusal on one line and the way past it on the next belong
     together. A unit starts at a blank line, a heading, a list item or a "Label: " line and runs over the lines that follow it."""
     out = []
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             out.append(None)
-        elif out and out[-1] is not None and not out[-1][1].startswith("#") and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#|[A-Z][A-Za-z ]{0,20}:\s)", line):
-            out[-1] = (out[-1][0], out[-1][1] + " " + line.strip())
+        elif out and out[-1] is not None and not out[-1][2].startswith("#") and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#|[A-Z][A-Za-z ]{0,20}:\s)", line):
+            out[-1] = (out[-1][0], n, out[-1][2] + " " + line.strip())
         else:
-            out.append((n, line.strip()))
+            out.append((n, n, line.strip()))
     return [u for u in out if u]
 
 
-def retry_lines(text):
-    """-> [(line number, text)] of the lines that tell the next session to retry a refused action another way."""
+def retry_spans(text):
+    """-> [(first line, last line, text)] of the instructions that tell the next session to retry a refused action another way."""
     found = []
-    for n, unit in units(text):
+    for first, last, unit in units(text):
         refusals = list(REFUSAL.finditer(unit))
         if not refusals:
             continue
@@ -60,9 +60,14 @@ def retry_lines(text):
             # the "do not" has to sit between the refusal and the way ("it is not allowed, split it" is not negated)
             before = [r.end() for r in refusals if r.end() <= m.start()]
             if not NEGATED.search(unit[(before[-1] if before else 0) : m.start()]):
-                found.append((n, unit))
+                found.append((first, last, unit))
                 break
     return found
+
+
+def retry_lines(text):
+    """-> [(first line number, text)] of the same instructions."""
+    return [(first, unit) for first, _, unit in retry_spans(text)]
 
 
 def main(argv):
@@ -73,9 +78,9 @@ def main(argv):
         text = Path(argv[1]).read_text(errors="replace")
     except OSError:
         return 0
-    found = retry_lines(text)
-    for n, line in found:
-        print("%d: %s" % (n, line[:200]))
+    found = retry_spans(text)
+    for first, last, line in found:
+        print("%s: %s" % (first if first == last else "%d-%d" % (first, last), line[:200]))
     return 1 if found else 0
 
 
