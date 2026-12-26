@@ -325,4 +325,34 @@ CASES=$((CASES + 1))
 [ "$(ls "$TMP/bad" 2>/dev/null | wc -l)" = 0 ] || fail "a late failure is not recorded: $(ls "$TMP/bad")"
 unset OPENCODE_BAD_MODEL_DIR
 
+# 29. LANE_DENY_FILE (lane.sh --deny): the rules reach OpenCode's permission config; web tools are denied whole.
+rm -rf -- "$TMP/bad" "$TMP/quota"
+printf 'Bash(gh*api*)\nBash(ssh:*)\nWebFetch(domain:github.com)\n' >"$TMP/deny.txt"
+LANE_DENY_FILE="$TMP/deny.txt" run "$GEMINI|ok"
+CASES=$((CASES + 1))
+[ "$STATUS" = 0 ] || fail "a fenced run works, got $STATUS: $OUT"
+python3 -I - "$HAND/opencode.json" <<'PYEOF' || fail "the deny rules are not in the lane config"
+import json, sys
+perm = json.load(open(sys.argv[1]))["permission"]
+assert perm["bash"]["gh*api*"] == "deny" and perm["bash"]["ssh *"] == "deny", perm["bash"]
+assert list(perm["bash"])[0] == "*", "the allow-all rule must come first"
+assert perm["webfetch"] == "deny" and perm["websearch"] == "deny", perm
+PYEOF
+
+# 30. a rules file that cannot be read, a rule OpenCode cannot hold, or a checkout config with its own permissions: no model is started.
+for bad in missing rule config; do
+  printf 'Bash(gh*api*)\n' >"$TMP/deny.txt"; rm -f -- "$REPO/opencode.json"
+  case "$bad" in
+    missing) rm -f -- "$TMP/deny.txt" ;;
+    rule) printf 'mcp__github\n' >>"$TMP/deny.txt" ;;
+    config) printf '{"permission":{"*":"allow"}}\n' >"$REPO/opencode.json" ;;
+  esac
+  LANE_DENY_FILE="$TMP/deny.txt" run "$GEMINI|ok"
+  CASES=$((CASES + 1))
+  [ "$STATUS" = 1 ] || fail "$bad: a fence that cannot be held stops the run, got $STATUS: $OUT"
+  contains "$OUT" "cannot hold this lane's deny rules" "$bad: says why"
+  [ -s "$STUB_CALLS" ] && fail "$bad: no model may be called: $(cat "$STUB_CALLS")"
+done
+rm -f -- "$REPO/opencode.json"
+
 echo "ok: $CASES cases"

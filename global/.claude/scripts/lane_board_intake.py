@@ -1577,7 +1577,7 @@ HUB_LINE_SECONDS = 3600
 NO_RESTART_LINE1 = FINISHED + ("BLOCKED", "STEP-FOR-JONATHAN", "PARKED")
 
 # Only people on the project start or steer a filler lane (his rule, 25 Dec 2026). A lane reads an issue through trusted_issue.py and
-# is denied the ordinary ways of reading GitHub text. lane.sh takes these rules for Claude lanes only, so every filler lane is Claude.
+# is denied the ordinary ways of reading GitHub text. lane.sh can hold these rules on Claude and OpenCode lanes only.
 # The rules match the command as typed: they are a fence around normal work, not a sandbox.
 GITHUB_READS_OFF = ("Bash(gh*issue*view*)", "Bash(gh*issue*list*)", "Bash(gh*issue*status*)", "Bash(gh*api*)", "Bash(gh*search*)",
                     "Bash(gh*pr*view*)", "Bash(gh*pr*list*)", "Bash(gh*pr*status*)", "Bash(gh*pr*diff*)", "Bash(*curl*github*)",
@@ -1760,8 +1760,18 @@ def _source_dir(source_key, rules):
 
 
 def _source_engine(source_key, rules):
-    """Claude for every job: client and co-op work must be, and only a Claude lane can be denied the raw GitHub reads."""
+    """The engine asked first. Claude: client and co-op work must be. lane.sh refuses it for his own repos (see _start_tries)."""
     return "claude"
+
+
+# How lane.sh --dry-run words its refusal of a Claude lane in one of his own repos.
+OWN_REPO_REFUSAL = "his own-repo code lanes start on"
+
+
+def _start_tries(first):
+    """(engine, extra lane.sh arguments), in the order to ask. After an own-repo refusal: agy is left out (it runs no commands, and this
+    job reads its issues and opens its pull request with them), then OpenCode, then Claude with the reason lane.sh accepts."""
+    return [(first, []), ("opencode", []), ("claude", ["--claude-because", "needs gh"])]
 
 
 def _ready_for(source_key, tickets, rules):
@@ -1898,20 +1908,30 @@ def _first_line(text):
 def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, dry_run=False):
     """Ask lane.sh --dry-run, then start. Returns (True, message) started (or, on a dry run, accepted), (False, message) nothing
     was started, or (None, message) when the real start gave no answer in time and the lane may be running."""
-    engine = engine or _source_engine(source_key, rules)
+    asked = engine
     source_dir = _source_dir(source_key, rules)
     if not os.path.isdir(source_dir):
         return False, "no such folder: %s" % source_dir
-    base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine]
-    for rule in GITHUB_READS_OFF:
-        base += ["--deny", rule]
     args = [_backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
-    try:
-        check = subprocess.run(base + ["--dry-run"] + args, capture_output=True, text=True, timeout=LANE_CHECK_TIMEOUT, errors="replace")
-    except (OSError, subprocess.SubprocessError) as e:
-        return False, "engine %s: lane.sh --dry-run gave no answer: %s" % (engine, _first_line(str(e)))
+    refused = []
+    for engine, extra in _start_tries(asked or _source_engine(source_key, rules)):
+        base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine] + extra
+        for rule in GITHUB_READS_OFF:
+            base += ["--deny", rule]
+        try:
+            check = subprocess.run(base + ["--dry-run"] + args, capture_output=True, text=True, timeout=LANE_CHECK_TIMEOUT,
+                                   errors="replace")
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, "engine %s: lane.sh --dry-run gave no answer: %s" % (engine, _first_line(str(e)))
+        if check.returncode == 0:
+            break
+        refused.append("engine %s: lane.sh refused: %s" % (engine, _first_line(check.stderr)))
+        if asked or (len(refused) == 1 and OWN_REPO_REFUSAL not in check.stderr):
+            break
     if check.returncode != 0:
-        return False, "engine %s: lane.sh refused: %s" % (engine, _first_line(check.stderr))
+        return False, "; ".join(refused)
+    if refused and not dry_run:
+        _log_filler("%s: his own repo, agy runs no commands so it was not asked; starting on %s after %s" % (source_key, engine, "; ".join(refused)))
     if dry_run:
         return True, "engine %s: lane.sh --dry-run accepts it" % engine
     try:

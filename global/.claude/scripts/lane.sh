@@ -700,7 +700,8 @@ if [ -n "$skills_keep_opt" ]; then
 fi
 if [ "${#deny_opt[@]}" -gt 0 ]; then
   case "$mode" in start|resume) ;; *) echo "--deny only applies when starting or resuming a lane" >&2; exit 1 ;; esac
-  [ "$engine" = claude ] || { echo "--deny only applies to Claude lanes (it feeds --disallowedTools), not $engine" >&2; exit 1; }
+  [ "$engine" = claude ] || [ "$engine" = opencode ] \
+    || { echo "--deny only applies to Claude lanes (--disallowedTools) and OpenCode lanes (its permission config), not $engine" >&2; exit 1; }
   for _dn in "${deny_opt[@]}"; do
     [[ "$_dn" =~ ^[A-Za-z][A-Za-z0-9_]*(\([^[:space:],]+\))?$ ]] \
       || { echo "--deny needs a Claude Code permission rule with no spaces or commas, like Bash(ssh:*) or Bash(*deck_write*), got: $_dn" >&2; exit 1; }
@@ -3791,6 +3792,23 @@ if [ -n "$prev_row" ]; then
   [ "$hand" = "$prev_dir" ] && { prev_rk="$(cut -f12 <<<"$prev_row")"; prev_ad="$(cut -f15 <<<"$prev_row")"; prev_rd="$(cut -f16 <<<"$prev_row")"; prev_pm="$(cut -f14 <<<"$prev_row")"; }
 fi
 console_autoroute "$name" "$prompt" "$prev_row"
+# A lane started with --deny keeps its rules in .deny/<folder>.txt. Claude (--disallowedTools) and OpenCode (its permission config) can hold
+# them; a restart on any other engine would drop the fence, so it is refused. OpenCode holds Bash, WebFetch and WebSearch rules, nothing else,
+# and not inside lane_container.sh (the rules file is not mounted there).
+deny_file="$HOME/.claude/state/lanes/.deny/$(basename "$hand").txt"; fenced=0
+if [ "${#deny_opt[@]}" -gt 0 ] || [ -s "$deny_file" ]; then fenced=1; fi
+if [ "$fenced" = 1 ] && [ "$engine" != claude ]; then
+  [ "$engine" = opencode ] || { echo "refusing engine $engine for $name: this lane has --deny rules, and only a Claude or OpenCode lane can keep them" >&2; exit 1; }
+  [ "$container_run" != 1 ] || { echo "refusing engine opencode for $name: --deny rules are not carried into the client-repo container" >&2; exit 1; }
+  while IFS= read -r _dn; do
+    case "$_dn" in
+      '') ;;
+      *[\"\\]*) echo "refusing engine opencode for $name: OpenCode cannot be given the rule $_dn" >&2; exit 1 ;;
+      'Bash('?*')'|WebFetch|'WebFetch('*')'|WebSearch|'WebSearch('*')') ;;
+      *) echo "refusing engine opencode for $name: OpenCode cannot hold the rule $_dn (only Bash, WebFetch and WebSearch rules)" >&2; exit 1 ;;
+    esac
+  done < <(printf '%s\n' ${deny_opt[@]+"${deny_opt[@]}"}; [ ! -s "$deny_file" ] || cat -- "$deny_file")
+fi
 rd_start=-
 if [ "$engine" = local ]; then
   rd_start="$(rd_merge "${prev_rd:--}" ${read_dirs_new[@]+"${read_dirs_new[@]}"})"
@@ -3956,7 +3974,9 @@ if [ "$engine" != claude ]; then
     if ! is_claude_model "$model"; then cmd+=" -m $(printf %q "$model")"; fi
     cmd+=" \"$prompt_cmd\" >$out_cmd 2>&1"
   elif [ "$engine" = opencode ]; then
-    cmd="cd $(printf %q "$dir") && $(printf %q "$SCRIPT_DIR/opencode_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(opencode_model "$model")") $(printf %q "$lprompt")"
+    oc_fence=
+    if [ "$fenced" = 1 ]; then deny_rules "$hand" write >/dev/null; oc_fence="LANE_DENY_FILE=$(printf %q "$deny_file") "; fi
+    cmd="cd $(printf %q "$dir") && ${oc_fence}$(printf %q "$SCRIPT_DIR/opencode_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(opencode_model "$model")") $(printf %q "$lprompt")"
     cmd+=" >$out_cmd 2>&1"
   elif [ "$engine" = local ]; then
     local_read_env="LOCAL_LANE_READ_DIRS=$(printf %q "${rd_start#-}") LOCAL_LANE_READ_DIRS_CHECKED=$(printf %q "$rd_vouch") "

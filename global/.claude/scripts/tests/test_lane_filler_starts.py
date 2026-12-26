@@ -31,14 +31,14 @@ i = 0
 while i < len(argv):
     if argv[i] == "--engine":
         engine = argv[i + 1]; i += 2
-    elif argv[i] == "--deny":
+    elif argv[i] in ("--deny", "--claude-because"):
         flags.add(argv[i]); i += 2
     elif argv[i].startswith("--"):
         flags.add(argv[i]); i += 1
     else:
         rest.append(argv[i]); i += 1
-if engine != "claude" and "--deny" in flags:
-    print("--deny only applies to Claude lanes", file=sys.stderr); sys.exit(1)
+if engine not in ("claude", "opencode") and "--deny" in flags:
+    print("--deny only applies to Claude lanes and OpenCode lanes", file=sys.stderr); sys.exit(1)
 def die(msg):
     print(msg, file=sys.stderr); sys.exit(1)
 if len(rest) != 4:
@@ -54,6 +54,10 @@ except OSError:
     refuse = {}
 if name in refuse.get("all", []) or ("--restart" in flags and name in refuse.get("restart", [])):
     die("refusing " + name)
+if engine == "claude" and name in refuse.get("own", []) and "--claude-because" not in flags:
+    die("refusing a Claude lane for " + name + " in " + folder + ": his own-repo code lanes start on agy (his rule). Use:")
+if engine == "opencode" and name in refuse.get("opencode", []):
+    die("refusing engine opencode: it said it is out of quota")
 """
 
 
@@ -385,8 +389,39 @@ def test_five_slots_stays_the_cap(world):
 def test_client_and_coop_jobs_never_start_on_a_free_engine(world):
     world.run(["client-site", "deck", "own-tool"])
     engines = {c[-4]: engine_of(c) for c in world.calls(real_only=True)}
-    # own-tool too: only a Claude lane can be denied the raw GitHub reads
+    # nothing here is refused as his own repo by lane.sh, so every job is on the engine asked first
     assert engines == {"client-site-backlog": "claude", "deck-backlog": "claude", "own-tool-backlog": "claude"}
+
+
+def fence_of(call):
+    return {call[i + 1] for i, a in enumerate(call) if a == "--deny"}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_his_own_repo_starts_on_opencode_with_the_same_fence(world, restart):
+    world.refuse(own=["own-tool-backlog"])
+    results = world.run(["own-tool", "client-site"], lanes=[world.old_lane("own-tool-backlog")] if restart else [])
+    calls = {c[-4]: c for c in world.calls(real_only=True)}
+    assert engine_of(calls["own-tool-backlog"]) == "opencode", results
+    assert engine_of(calls["client-site-backlog"]) == "claude"
+    assert fence_of(calls["own-tool-backlog"]) == fence_of(calls["client-site-backlog"]) == set(intake.GITHUB_READS_OFF)
+    assert ("--restart" in calls["own-tool-backlog"]) == restart
+    assert "agy" not in {engine_of(c) for c in world.calls()}       # agy runs no commands: it could not do the job
+    assert "--claude-because" not in calls["own-tool-backlog"]
+
+
+def test_his_own_repo_goes_to_claude_with_a_reason_when_opencode_refuses(world):
+    world.refuse(own=["own-tool-backlog"], opencode=["own-tool-backlog"])
+    world.run(["own-tool"])
+    (call,) = world.calls(real_only=True)
+    assert engine_of(call) == "claude" and call[call.index("--claude-because") + 1] == "needs gh"
+    assert fence_of(call) == set(intake.GITHUB_READS_OFF)
+
+
+def test_another_refusal_is_not_taken_to_another_engine(world):
+    world.refuse(all=["own-tool-backlog"])
+    world.run(["own-tool"])
+    assert [engine_of(c) for c in world.calls()] == ["claude"]
 
 
 # ---------------------------------------------------------------- the hub line and the dry run

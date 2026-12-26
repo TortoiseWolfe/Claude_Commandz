@@ -85,14 +85,37 @@ repo_name="$(basename -- "$dir")"
 # OTHER worktrees, and a rule built from the worktree's own name (<repo>--<topic>--*) matches none of them (issue 285).
 _common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || _common=""
 [ "$(basename -- "$_common")" = .git ] && repo_name="$(basename -- "$(dirname -- "$_common")")"
+# lane.sh --deny (the lane filler's GitHub-read fence, his rule 25 Dec 2026): LANE_DENY_FILE names a file of Claude permission rules, one per
+# line. Bash(x) becomes a denied bash pattern; any WebFetch or WebSearch rule denies both tools whole. A rule that cannot be carried over, a
+# file that cannot be read, or a checkout config that sets its own permissions (it outranks OPENCODE_CONFIG) stops the run before any model.
+no_fence() { echo "opencode: cannot hold this lane's deny rules ($1); not starting" >&2; exit 1; }
+deny_bash=""; deny_web=""
+if [ -n "${LANE_DENY_FILE:-}" ]; then
+  [ -r "$LANE_DENY_FILE" ] && [ -s "$LANE_DENY_FILE" ] || no_fence "cannot read $LANE_DENY_FILE"
+  while IFS= read -r rule || [ -n "$rule" ]; do
+    case "$rule" in
+      '') ;;
+      *[\"\\]*) no_fence "rule $rule" ;;
+      'Bash('?*')')
+        pat="${rule#Bash(}"; pat="${pat%)}"
+        case "$pat" in *':*') pat="${pat%:\*} *" ;; esac
+        deny_bash+=",\"$pat\":\"deny\"" ;;
+      WebFetch|'WebFetch('*')'|WebSearch|'WebSearch('*')') deny_web=' "webfetch":"deny","websearch":"deny",' ;;
+      *) no_fence "rule $rule" ;;
+    esac
+  done <"$LANE_DENY_FILE"
+  for f in "$dir"/opencode.json "$dir"/opencode.jsonc "$dir"/.opencode/opencode.json "$dir"/.opencode/opencode.jsonc; do
+    [ ! -e "$f" ] || ! grep -q '"permission' "$f" || no_fence "$f sets its own permissions"
+  done
+fi
 mkdir -p -- "$hand"
 conf="$hand/opencode.json"
 cat >"$conf" <<JSON
 {"\$schema":"https://opencode.ai/config.json","autoupdate":false,"share":"disabled",
- "permission":{"*":"allow",
+ "permission":{"*":"allow",${deny_web}
   "read":{"*":"allow","*.env":"deny","*.env.*":"deny","*api-key*":"deny","*.pem":"deny","*.netrc":"deny","*id_rsa*":"deny","*id_ed25519*":"deny"},
   "edit":{"*":"allow","*.gitconfig":"deny","*/.git/config":"deny","*/.git/hooks/*":"deny","*.env":"deny","*.env.*":"deny","*api-key*":"deny","*.pem":"deny","*.netrc":"deny","*id_rsa*":"deny","*id_ed25519*":"deny"},
-  "bash":{"*":"allow","*.env*":"deny","*api-key*":"deny","*.pem*":"deny","*id_rsa*":"deny","*id_ed25519*":"deny","*git*push*--force*":"deny","*git*push*--mirror*":"deny","*git*push*--all*":"deny","*git*push*+*":"deny","*API_KEY*":"deny","*git*push* -f*":"deny","*git*push* main":"deny","*git*push* main *":"deny","*git*push*:main":"deny","*git*push*:main *":"deny","*git*push* master":"deny","*git*push* master *":"deny","*git*push*:master":"deny","*git*push*:master *":"deny","*git*push*refs/heads/main*":"deny","*git*push*refs/heads/master*":"deny","*install_scripts.py*":"deny","printenv*":"deny","env":"deny","env *":"deny","*/proc/*/environ*":"deny","export -p*":"deny","*git*config*":"deny","*git* -c *":"deny","*git* -c*=*":"deny","*--config-env*":"deny","*.gitconfig*":"deny","*.git/config*":"deny","*.git/hooks*":"deny","*core.hooksPath*":"deny","*GIT_CONFIG*":"deny"},
+  "bash":{"*":"allow","*.env*":"deny","*api-key*":"deny","*.pem*":"deny","*id_rsa*":"deny","*id_ed25519*":"deny","*git*push*--force*":"deny","*git*push*--mirror*":"deny","*git*push*--all*":"deny","*git*push*+*":"deny","*API_KEY*":"deny","*git*push* -f*":"deny","*git*push* main":"deny","*git*push* main *":"deny","*git*push*:main":"deny","*git*push*:main *":"deny","*git*push* master":"deny","*git*push* master *":"deny","*git*push*:master":"deny","*git*push*:master *":"deny","*git*push*refs/heads/main*":"deny","*git*push*refs/heads/master*":"deny","*install_scripts.py*":"deny","printenv*":"deny","env":"deny","env *":"deny","*/proc/*/environ*":"deny","export -p*":"deny","*git*config*":"deny","*git* -c *":"deny","*git* -c*=*":"deny","*--config-env*":"deny","*.gitconfig*":"deny","*.git/config*":"deny","*.git/hooks*":"deny","*core.hooksPath*":"deny","*GIT_CONFIG*":"deny"${deny_bash}},
   "external_directory":{"*":"deny","$hand/**":"allow","$dir/**":"allow","$HOME/repos/.worktrees/$repo_name--*/**":"allow","$HOME/repos/.worktrees/$repo_name-wf-*/**":"allow"}}}
 JSON
 export OPENCODE_CONFIG="$conf"
