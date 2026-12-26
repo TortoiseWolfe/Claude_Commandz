@@ -4,6 +4,7 @@ Use when: you change how rule G of secret-guard reads a file pattern with many m
 inside $( ); it now looks at every match within a time budget. The home folder, the records and the token here are all made up.
 """
 import importlib.util
+import time
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,23 @@ def test_reading_the_token_is_still_refused(cmd, home):
 def test_what_cannot_be_checked_in_full_is_still_refused(name, value, home, monkeypatch):
     monkeypatch.setattr(sg, name, value, raising=False)
     assert use(SEARCHES[0], home) == "folder"
+
+
+def test_a_walk_that_ends_past_its_budget_is_refused(home, monkeypatch):
+    def slow_and_empty(pattern):  # a tree that takes long to walk and matches nothing
+        time.sleep(0.2)
+        yield from ()
+
+    monkeypatch.setattr(sg, "bash_glob", slow_and_empty)
+    monkeypatch.setattr(sg, "WALK_BUDGET", 0.05)
+    assert use(SEARCHES[0], home) == "folder"
+
+
+def test_the_full_walk_takes_no_time_from_the_optional_walks(home):
+    sg._GLOB_END[:] = [100.0]
+    assert use(SEARCHES[0], home) is None
+    assert sg._GLOB_END[0] > 100.0
+    sg._GLOB_END.clear()
 
 
 def test_a_made_up_password_beside_the_search_is_still_refused(home):

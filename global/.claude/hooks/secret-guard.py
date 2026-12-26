@@ -872,7 +872,7 @@ GMAIL_ENV_INJECT = re.compile(r"(?<![\w-])(?:PYTHON\w*|LD_\w+|BASH_ENV|GIT_\w+)=
 GMAIL_GLOB = re.compile(r"[*?\[{]")
 GLOB_BUDGET = 3.0  # seconds of the hook's life that the optional glob walks (a relative word tried from / and every parent) may use, in all
 _GLOB_END = []
-WALK_BUDGET = 4.0  # seconds one run of the hook may spend looking at every match of absolute glob words; out of time is a refusal
+WALK_BUDGET = 3.0  # seconds one run of the hook may spend looking at every match of absolute glob words; out of time is a refusal
 GLOB_MATCH_MAX = 100000  # and so is one such word with more matches than this
 _WALK_SPENT, _WALKED = [], set()  # the seconds used so far, and the words already looked at in full
 
@@ -2316,12 +2316,19 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             return False
         began = time.monotonic()
         left = WALK_BUDGET - sum(_WALK_SPENT)
+        if left <= 0:
+            return True
         try:
             for n, m in enumerate(bash_glob(os.path.expanduser(gmail_norm(cand))), 1):
                 if m is None or inside(m) or n > GLOB_MATCH_MAX or time.monotonic() - began > left:
                     return True
         finally:
-            _WALK_SPENT.append(time.monotonic() - began)
+            spent = time.monotonic() - began
+            _WALK_SPENT.append(spent)
+            if _GLOB_END:  # this walk takes nothing from the optional walks' time (GLOB_BUDGET), or they would give up and let a command through
+                _GLOB_END[0] += spent
+        if spent > left:  # ran past the budget after the last match: not looked at in the time the hook has
+            return True
         _WALKED.add(key)
         return False
 
