@@ -1353,11 +1353,15 @@ def project_people_only(intake_block, rules, cache_path, now_ts):
         cache = {}
     tickets = [t for t in intake_block.get("tickets", []) if isinstance(t, dict) and t.get("ready")]
     known, kept, fresh = {}, [], False
+    listed = {s.get("key") for s in rules.get("sources", [])}
     answers = {}                     # repo -> (passed, held) keyed by the number as text, or None when it could not be read
     for t in tickets:
         repo = _source_repo(t.get("source", ""), rules)
         if not repo:
-            kept.append(t)           # a source without a repo (the Deck, dated work) holds no text from GitHub
+            if t.get("source") in listed:
+                kept.append(t)       # a listed source without a repo (the Deck, dated work) holds no text from GitHub
+            else:                    # an unreadable rule file lists no source, so nothing passes unchecked
+                print("lane_board_intake: HELD a job of %r: the rules do not list that source" % str(t.get("source", "")), file=sys.stderr)
             continue
         number = str(t.get("ref", "")).lstrip("#")
         if repo not in answers:

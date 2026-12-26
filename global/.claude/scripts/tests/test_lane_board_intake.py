@@ -152,6 +152,13 @@ class StartListIsProjectPeopleOnly(unittest.TestCase):
         self.assertNotIn("#11", self.run_it(block=block)[0])
         self.assertEqual(self.gh.lists, [self.repo, self.other, self.other])
 
+    def test_a_source_the_rules_do_not_list_is_never_passed_unchecked(self):
+        with mock.patch.object(li, "load_rules", lambda *a, **k: {"sources": []}):      # what the built-in defaults hold
+            out, err = self.run_it()
+        self.assertEqual(out, "")
+        self.assertIn("the rules do not list that source", err)
+        self.assertNotIn("stranger", out + err)
+
     def test_with_no_free_slot_nothing_is_named_and_github_is_not_asked(self):
         self.assertEqual(self.run_it(block=dict(self.block, working=10))[0], "")
         self.assertEqual(self.gh.lists, [])
