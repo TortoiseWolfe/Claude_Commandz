@@ -122,8 +122,8 @@ under "$checkout" "$hand" && die "refusing: the checkout is inside the lane fold
 
 command -v docker >/dev/null 2>&1 || die "docker is not installed" 96
 if [ "$dry" != 1 ]; then
-  timeout 10 docker info >/dev/null 2>&1 || die "the Docker engine did not answer in 10 seconds" 96
-  timeout 20 docker image inspect "$IMAGE" >/dev/null 2>&1 || die "the image $IMAGE is not built on this machine; run: lane_container.sh --build" 96
+  timeout -k 5 10 docker info >/dev/null 2>&1 || die "the Docker engine did not answer in 10 seconds" 96
+  timeout -k 5 20 docker image inspect "$IMAGE" >/dev/null 2>&1 || die "the image $IMAGE is not built on this machine; run: lane_container.sh --build" 96
 fi
 
 uid="$(id -u)"; gid="$(id -g)"
@@ -271,7 +271,7 @@ if [ ${#scans[@]} -gt 0 ]; then
   rm -f "$scan_out" "$scan_err"
 fi
 
-cleanup() { timeout 20 docker rm -f "$name" >/dev/null 2>&1 || true; }
+cleanup() { timeout -k 5 20 docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap 'cleanup; exit 143' TERM INT HUP
 timeout --foreground -k 30 "${LANE_CONTAINER_TIMEOUT:-21600}" docker "${args[@]}" </dev/null
 rc=$?

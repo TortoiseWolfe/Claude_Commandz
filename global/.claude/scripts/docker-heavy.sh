@@ -102,7 +102,7 @@ ticket_of() {
 outside_heavy() {
   local min="${DOCKER_HEAVY_OUTSIDE_MB:-2048}" ign="${DOCKER_HEAVY_OUTSIDE_IGNORE-ollama}" rows
   [[ "$min" =~ ^[0-9]+$ ]] && [ "$min" -gt 0 ] || return 0
-  rows=$(timeout 10 docker ps --format '{{.Names}}	{{.Label "docker-heavy"}}' 2>/dev/null) || return 0
+  rows=$(timeout -k 5 10 docker ps --format '{{.Names}}	{{.Label "docker-heavy"}}' 2>/dev/null) || return 0
   timeout 20 docker stats --no-stream --format '{{.Name}}	{{.MemUsage}}' 2>/dev/null | awk -F'\t' -v min="$min" -v ign="$ign" -v rows="$rows" '
     BEGIN { n = split(rows, r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, "\t"); if (f[2] != "") tagged[f[1]] = 1 } }
     { split($2, u, " / "); v = u[1]; num = v + 0; unit = v; sub(/^[0-9.]+/, "", unit)

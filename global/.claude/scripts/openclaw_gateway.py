@@ -23,6 +23,7 @@ the tower's front desk has no workspace that reads the hub's MEMORY.md blocks or
 the container, where it would run as root.
 """
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -98,6 +99,38 @@ def argv(inner, user="openclaw", tty=False, distro_only=False, via_shell=False):
     return ["wsl.exe", "-d", GATEWAY_DISTRO, "-u", user, "--" if via_shell else "-e"] + inner
 
 
+EXEC_LIMIT_ENV = "OPENCLAW_EXEC_LIMIT"
+EXEC_LIMIT = 1800
+
+
+def run_limited(cmd):
+    """Run an `exec` from a shell with a backstop time limit, so a docker or wsl call that never answers cannot wait forever (issue 713).
+    The call is killed when the limit passes, and also when a caller's own `timeout` asks this process to stop. This is not done with a
+    second `timeout` in front of the call: the one on Ubuntu 26.04 (uutils) is then killed by the outer limit without its child, which
+    stays behind and holds the caller's captured output open."""
+    text = os.environ.get(EXEC_LIMIT_ENV, "")
+    secs = int(text) if text.isdigit() and int(text) > 0 else EXEC_LIMIT
+    child = []
+
+    def stop(signum, frame):
+        for c in child:
+            c.kill()
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, stop)
+    child.append(subprocess.Popen(cmd))
+    try:
+        rc = child[0].wait(timeout=secs)
+    except subprocess.TimeoutExpired:
+        child[0].kill()
+        child[0].wait()
+        print("openclaw_gateway.py exec: no answer after %d s, stopped" % secs, file=sys.stderr)
+        return 124
+    return rc if rc >= 0 else 128 - rc
+
+
 def why_failed(r):
     """One short line on why a call failed: its stderr and stdout (wsl.exe prints its own errors in UTF-16, and some on stdout), NULs
     and carriage returns removed. Never empty: a log line with nothing after stderr= is what hid the 5 Nov failure."""
@@ -140,7 +173,9 @@ def _main(args):
             print("openclaw_gateway.py exec [-u USER] [-t] [--wsl] -- cmd args...", file=sys.stderr)
             return 2
         cmd = argv(rest[1:], user=user, tty=tty, distro_only=wsl)
-        os.execvp(cmd[0], cmd)
+        if tty:  # a terminal window is a person's session: no limit, and the call takes over this process
+            os.execvp(cmd[0], cmd)
+        return run_limited(cmd)
     print("unknown command: %s" % args[0], file=sys.stderr)
     return 2
 

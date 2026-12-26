@@ -1139,7 +1139,7 @@ memhold_check() {
   need=$(printf '%s\n' "$first" | command grep -oiE '[0-9]+(\.[0-9]+)?( *(to|-|or) *(about |around |~)?[0-9]+(\.[0-9]+)?)? *GB' | command grep -oE '[0-9]+(\.[0-9]+)?' | sort -n | head -1)
   key=$(printf '%s' "$first" | sed -E 's/ [0-9]{1,2}:[0-9]{2}( [AP]M)? \|/ |/' | cksum | cut -d' ' -f1)  # line 1's text without its time stamp
   [ "$(cut -d' ' -f1 "$mark" 2>/dev/null)" != "$key" ] || return 0  # one unchanged line 1 is nudged once, not once per reply
-  list=$(timeout 20 bash -c "${LANE_WATCH_HEAVY_LIST:-$_lw_dir/docker-heavy.sh --list}" 2>/dev/null) || return 0
+  list=$(timeout -k 5 20 bash -c "${LANE_WATCH_HEAVY_LIST:-$_lw_dir/docker-heavy.sh --list}" 2>/dev/null) || return 0
   printf '%s\n' "$list" | command grep -q '^heavy slot: free' || return 0
   printf '%s\n' "$list" | command grep '^waiting:' | command grep -q 'heavy slot' && return 0
   kb=$(sed -nE 's/^MemAvailable:[[:space:]]*([0-9]+) kB.*/\1/p' "${LANE_WATCH_MEMINFO:-/proc/meminfo}" 2>/dev/null | head -1)
@@ -2025,7 +2025,7 @@ check_memory() {
   mkdir -p "$recycle_dir" 2>/dev/null; : > "$mark"
   stats_cmd=${LANE_WATCH_DOCKER_STATS:-}   # (the default holds braces, so it is set apart: a } inside ${..:-..} would end the expansion)
   [ -n "$stats_cmd" ] || stats_cmd="docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'"
-  top=$(timeout 10 bash -c "$stats_cmd" 2>/dev/null | awk '
+  top=$(timeout -k 5 10 bash -c "$stats_cmd" 2>/dev/null | awk '
     { v = $2; u = v; gsub(/[0-9.]+/, "", u); sub(/[A-Za-z]+$/, "", v); m = v + 0
       if (u ~ /^GiB|^GB/) m *= 1024; else if (u ~ /^KiB|^kB|^KB/) m /= 1024; else if (u !~ /^MiB|^MB/) m = 0
       printf "%d %s\n", m, $1 }' | sort -rn | head -3 | awk '{ printf "%s%s %d MB", (NR > 1 ? ", " : ""), $2, $1 }') || top=""
