@@ -3,6 +3,7 @@ OpenClawStatus task gets a 14 minute limit and nothing else about it changes (is
 import datetime
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -79,12 +80,18 @@ class Windows:
 
 
 @pytest.fixture
-def nx01(tmp_path, monkeypatch):
-    home = tmp_path / "home"
+def scratch():
+    with tempfile.TemporaryDirectory() as d:   # not pytest's tmp_path: it stays in the temp folder, which test_no_tmp_leak.py refuses
+        yield Path(d)
+
+
+@pytest.fixture
+def nx01(scratch, monkeypatch):
+    home = scratch / "home"
     (home / ".config" / "afa").mkdir(parents=True)
     (home / ".config" / "afa" / "machine").write_text("NX-01\n")
     monkeypatch.setattr(t.Path, "home", classmethod(lambda cls: home))
-    return tmp_path
+    return scratch
 
 
 def run_install(tmp, win, script=None):

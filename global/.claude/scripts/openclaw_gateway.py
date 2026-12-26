@@ -23,6 +23,7 @@ the tower's front desk has no workspace that reads the hub's MEMORY.md blocks or
 the container, where it would run as root.
 """
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -102,14 +103,32 @@ EXEC_LIMIT_ENV = "OPENCLAW_EXEC_LIMIT"
 EXEC_LIMIT = 1800
 
 
-def limited(cmd, tty=False):
-    """A backstop time limit on an `exec` from a shell, so a docker or wsl call that never answers cannot wait forever (issue 713). Callers that
-    need a shorter limit wrap the python call in their own `timeout -k`. --foreground keeps the call in the caller's process group, so the
-    caller's limit still reaches it. A terminal window (tty) is a person's session and has no limit."""
-    if tty:
-        return cmd
-    secs = os.environ.get(EXEC_LIMIT_ENV, "")
-    return ["timeout", "--foreground", "-k", "5", secs if secs.isdigit() and int(secs) > 0 else str(EXEC_LIMIT)] + cmd
+def run_limited(cmd):
+    """Run an `exec` from a shell with a backstop time limit, so a docker or wsl call that never answers cannot wait forever (issue 713).
+    The call is killed when the limit passes, and also when a caller's own `timeout` asks this process to stop. This is not done with a
+    second `timeout` in front of the call: the one on Ubuntu 26.04 (uutils) is then killed by the outer limit without its child, which
+    stays behind and holds the caller's captured output open."""
+    text = os.environ.get(EXEC_LIMIT_ENV, "")
+    secs = int(text) if text.isdigit() and int(text) > 0 else EXEC_LIMIT
+    child = []
+
+    def stop(signum, frame):
+        for c in child:
+            c.kill()
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, stop)
+    child.append(subprocess.Popen(cmd))
+    try:
+        rc = child[0].wait(timeout=secs)
+    except subprocess.TimeoutExpired:
+        child[0].kill()
+        child[0].wait()
+        print("openclaw_gateway.py exec: no answer after %d s, stopped" % secs, file=sys.stderr)
+        return 124
+    return rc if rc >= 0 else 128 - rc
 
 
 def why_failed(r):
@@ -153,8 +172,10 @@ def _main(args):
         if not rest or rest[0] != "--" or len(rest) < 2:
             print("openclaw_gateway.py exec [-u USER] [-t] [--wsl] -- cmd args...", file=sys.stderr)
             return 2
-        cmd = limited(argv(rest[1:], user=user, tty=tty, distro_only=wsl), tty=tty)
-        os.execvp(cmd[0], cmd)
+        cmd = argv(rest[1:], user=user, tty=tty, distro_only=wsl)
+        if tty:  # a terminal window is a person's session: no limit, and the call takes over this process
+            os.execvp(cmd[0], cmd)
+        return run_limited(cmd)
     print("unknown command: %s" % args[0], file=sys.stderr)
     return 2
 

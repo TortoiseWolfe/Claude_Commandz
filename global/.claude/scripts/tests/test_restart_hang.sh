@@ -97,17 +97,27 @@ addlane() {  # <name>: a lane that was live before the outage, with a fresh hand
 }
 # A run gets 90 real seconds. 137 or 124 means it never ended by itself.
 fleet() { HOME="$H" PATH="$H/bin:$PATH" POWERSHELL="$H/bin/powershell" TMUX_BIN="$H/bin/tmux" LANE_SH="$H/bin/lane.sh" \
-  AFA_OC_GATEWAY=docker OPENCLAW_EXEC_LIMIT=120 SSH_AUTH_SOCK="$H/agent" /usr/bin/timeout -s KILL 90 "$@" >>"$H/run.log" 2>&1 </dev/null; }
+  AFA_OC_GATEWAY=docker OPENCLAW_EXEC_LIMIT="${EXEC_LIMIT:-60}" SSH_AUTH_SOCK="$H/agent" /usr/bin/timeout -s KILL 90 "$@" >>"$H/run.log" 2>&1 </dev/null; }
 restarts() { grep -c -- "--restart.* $1 " "$H/lane.log"; }
 settle() { sleep 3; }   # time for the one-second kill after a limit, on a loaded machine
+LIB="$(cd "$(dirname "$0")/.." && pwd -P)"
+why() {  # <label> <status> <seconds>: what a failed run left, so a runner's log says where it stuck
+  echo "--- $1: status $2 after $3 s; docker was asked:"; cat "$H/docker.log" 2>/dev/null
+  echo "--- the run's own output:"; tail -n 25 "$H/run.log" 2>/dev/null
+  echo "--- processes of this test (through the redacting helper):"
+  bash "$LIB/ps_redacted.sh" ps -eo pid,ppid,pgid,etimes,args 2>&1 | grep -F -e "$T" -e 'sleep 1000' -e 'timeout ' | cut -c1-200
+}
 
 # 1. The whole 15-minute refresh with a docker that never answers, and one service that keeps a container.
 setup
 addlane 2026-12-26-alpha
 addlane 2026-12-26-beta
 printf 'box\t1\t%s\tfalse\techo started >>%s\tbox-1\techo recreated >>%s\n' "$H/work" "$H/service.log" "$H/service.log" >"$H/.config/afa/services.tsv"
+start=$SECONDS
 fleet bash "$S/openclaw_status_refresh.sh"; rc=$?
+took=$((SECONDS - start))
 settle
+[ $rc -ne 137 ] && [ $rc -ne 124 ] && [ "$(hung_alive)" = 0 ] || why "first refresh" "$rc" "$took"
 check "the refresh run ends by itself" '[ $rc -ne 137 ] && [ $rc -ne 124 ]'
 check "docker was really asked (the fake one was on the path)" '[ -s "$H/docker.log" ]'
 check "no hung docker call is left behind" '[ "$(hung_alive)" = 0 ]'
@@ -116,8 +126,11 @@ check "a container docker will not answer about is left alone" '[ ! -e "$H/servi
 check "the record says why it was left alone" 'cat "$STATE"/recovery/*.md | grep -q "docker did not answer about container box-1"'
 reap
 : >"$CALLS"
+start=$SECONDS
 fleet bash "$S/openclaw_status_refresh.sh"; rc=$?
+took=$((SECONDS - start))
 settle
+[ "$(hung_alive)" = 0 ] || why "second refresh" "$rc" "$took"
 check "the next run is not turned away" '[ $rc -ne 137 ] && grep -qx hub_digest.py "$CALLS"'
 check "and it leaves no hung docker call either" '[ "$(hung_alive)" = 0 ]'
 reap
@@ -152,11 +165,19 @@ check "a pgrep -f check for a job that is not running starts the job" 'grep -qx 
 # 4. A shell exec into the gateway has a limit of its own.
 setup
 start=$SECONDS
-fleet python3 "$S/openclaw_gateway.py" exec -- true
-took=$((SECONDS - start))   # its own status is 137 when the kill was needed, so the time tells whether the 90 s guard of this test ended it
+EXEC_LIMIT=4 fleet python3 "$S/openclaw_gateway.py" exec -- true
+took=$((SECONDS - start))   # the time tells whether the gateway's own limit ended it (old copies: the 90 s guard of this test did)
 settle
 check "a gateway exec that never answers ends by itself (took ${took} s)" '[ "$took" -lt 60 ]'
 check "and leaves nothing behind" '[ "$(hung_alive)" = 0 ]'
+reap
+# The caller's limit on a captured exec, as the refresh uses it: the stuck call must not outlive it and hold the capture open.
+start=$SECONDS
+fleet bash -c 'out=$(timeout -k 5 30 python3 "$1" exec -- true)' _ "$S/openclaw_gateway.py"
+took=$((SECONDS - start))
+settle
+check "a caller's limit on a gateway exec ends it (took ${took} s)" '[ "$took" -lt 30 ]'
+check "and leaves no stuck call behind" '[ "$(hung_alive)" = 0 ]'
 reap
 
 # 5. Lanes parked for a later run, with the key unlocked, are named in the inbox after 20 minutes: once.
