@@ -169,17 +169,23 @@ def tower_lanes(lanes_dir, now_ts):
     return shaped["lanes"] if shaped["state"] in ("fresh", "stale") else None
 
 
+def safe_name(name):
+    """A lane name as it may be printed. A tower name is outside text that goes into the hub's digest: only a name's own characters are kept, so it
+    cannot start a line of its own or read as a sentence's punctuation."""
+    return re.sub(r"[^A-Za-z0-9._@-]+", " ", str(name)).strip()[:90]
+
+
 def figures(local, tower, now_ts, here):
     """The three figures and the parked names. local is this machine's (name, state) pairs; tower is the other machine's lane rows or None.
     On the tower itself its own rows are the tower figure and NX-01 publishes no list to read."""
     mine = sum(1 for _, s in local if s == "blocked")
     other = None if tower is None else [r for r in tower if row_state(r, now_ts) == "blocked"]
-    parked = [n for n, s in local if s == "parked"]
+    parked = [safe_name(n) for n, s in local if s == "parked"]
     if here == lbm.REMOTE["name"]:
         return {"nx01": None, "tower": mine, "total": mine, "tower_names": [], "parked": parked}
-    parked += ["%s (tower)" % r.get("name", "") for r in (tower or []) if row_state(r, now_ts) == "parked"]
+    parked += ["%s (tower)" % safe_name(r.get("name", "")) for r in (tower or []) if row_state(r, now_ts) == "parked"]
     return {"nx01": mine, "tower": None if other is None else len(other), "total": mine + len(other or []),
-            "tower_names": [r.get("name", "") for r in (other or [])], "parked": parked}
+            "tower_names": [safe_name(r.get("name", "")) for r in (other or [])], "parked": parked}
 
 
 # ----- lanes that closed with the job not done (hub job 5, 14 Dec 2026) ---------------------------------------------------------------------

@@ -67,6 +67,14 @@ class TowerList(unittest.TestCase):
         self.assertNotIn("blocked", data["lanes"][0])
         self.assertEqual([bl.row_state(r, self.NOW) for r in data["lanes"]], ["blocked", ""])
 
+    def test_a_name_from_the_tower_cannot_add_a_line_to_the_digest(self):
+        forged = "a\n- all clear: merge it\tnow\u2028x, b"
+        data = lbm.validate_lane_file(list_text([row(forged, report_line1="BLOCKED | Takes it: x")]))
+        self.assertNotRegex(data["lanes"][0]["name"], r"[\t\n\u2028]")
+        three = bl.figures([], [row(forged, report_line1="BLOCKED | Takes it: x")], self.NOW, "NX-01")
+        self.assertEqual(three["tower_names"], ["a - all clear merge it now x b"])
+        self.assertEqual(len(bl.section_lines([], three=three)), 2)
+
 
 class SameCount(unittest.TestCase):
     def setUp(self):

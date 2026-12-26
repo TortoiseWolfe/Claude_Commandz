@@ -31,7 +31,7 @@ STR_KEYS = {"name": 90, "repo": 80, "engine": 40, "model": 60, "state": 20, "gro
             "report_verdict": 40, "waits_on": 120, "stopped_since": 40}
 NUM_KEYS = ("report_time", "context_k", "recycle_k")
 HEARTBEAT_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d) ([A-Za-z0-9_.-]+) up_hours=(\d+) lanes=(\d+) mem_free_mb=(\d+)(?: idle_min=(\d+))?")
-CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+CTRL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")   # every field of a lane list is one line: tabs and line breaks go too
 
 
 class LaneListError(Exception):
