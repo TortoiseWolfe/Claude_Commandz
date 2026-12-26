@@ -915,6 +915,9 @@ class FindGroups(Fixture):
             "cd repos/hub; echo # \\\ncat coop/meetings/2026-12-01.txt",  # the second reading starts in the folder the first started in
             "bash -c 'echo ok # x \\\n%s'" % read,  # single quotes keep the backslash for the inner shell
             "echo \"a\n' b\" # \\\n%s" % read,  # an apostrophe inside double quotes opens nothing
+            "echo \\$'\\' # \\\n%s" % read,  # an escaped dollar opens a plain quote, which the next quote closes
+            "echo $$'\\' # \\\n%s" % read,  # so does the second dollar of $$
+            "bash -c 'echo # \\\ngrep -e \" # x\" \\\n%s/2026-12-01.txt'" % self.LISTED,  # the inner shell reads the quoted script itself
         ):
             with self.subTest(cmd):
                 self.assertIn(self.rule("Bash", H, dict(command=cmd)), ("W4", "W7"))

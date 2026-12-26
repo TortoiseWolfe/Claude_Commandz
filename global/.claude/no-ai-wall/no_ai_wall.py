@@ -620,11 +620,11 @@ class Unknown(Exception):
 
 def _shell_state(piece, quote, start):
     """Where the shell is after this piece of a line: (the open quote or None, at the start of a word, inside a comment)."""
-    i = 0
+    i, dollar = 0, False  # dollar: the last character was a $ that a quote after it belongs to
     while i < len(piece):
         c = piece[i]
         if c == "\\" and quote != "'":
-            i, start = i + 2, False
+            i, start, dollar = i + 2, False, False
             continue
         if quote:
             quote = None if c == quote[-1] else quote
@@ -633,8 +633,9 @@ def _shell_state(piece, quote, start):
             return None, True, True
         else:
             if c in "'\"":
-                quote = "$'" if c == "'" and piece[i - 1:i] == "$" else c
+                quote = "$'" if c == "'" and dollar else c
             start = c in " \t;&|()<>"
+        dollar = c == "$" and not dollar
         i += 1
     return quote, start, False
 
@@ -654,7 +655,8 @@ def strip_heredocs(text, comments=False):
         comment = False
         if comments:
             quote, start, comment = _shell_state(line[:-1] if more else line, quote, start)
-            comment = comment or bool(quote and quote[-1] == "'" and "#" in head + line)  # a shell run on the quoted text would end a comment here
+            if quote and quote[-1] == "'" and "#" in head + line:  # a shell run on the quoted text reads it for itself: leave it as written
+                more = False
         line, head = head + line, ""
         if more:
             line = line[:-1]
