@@ -76,6 +76,17 @@ lane --deny 'rm -rf' bad "$WORK" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 1 ] || fail "a bare command is not a rule"; ok
 lane --engine codex --deny 'Bash(ssh:*)' bad "$WORK" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only applies to Claude lanes" "other engines refuse --deny"
+lane --deny 'mcp__deck' --engine opencode --allow-client mc "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "cannot hold the rule" "a rule OpenCode cannot hold is refused"
+lane --engine codex --allow-client --restart dk "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only a Claude or OpenCode lane can keep them" "a fenced lane is not restarted without its fence"
+lane --dry-run --engine opencode --allow-client --deny 'Bash(gh*api*)' oc "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "opencode takes --deny ($LAST_OUT)"; ok
+has "$LAST_OUT" "LANE_DENY_FILE=$LANES/.deny/$DAY-oc.txt" "the opencode command names the rules file"
+[ ! -e "$LANES/.deny/$DAY-oc.txt" ] || fail "a dry run writes no deny file for opencode"; ok
+lane --engine opencode --allow-client --deny 'Bash(gh*api*)' oc "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "an opencode start with --deny works ($LAST_OUT)"; ok
+[ "$(cat "$LANES/.deny/$DAY-oc.txt")" = 'Bash(gh*api*)' ] || fail "an opencode start writes the rules file"; ok
 lane --deny 'Bash(ssh:*)' --status
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only applies when starting or resuming" "--deny with --status is refused"
 

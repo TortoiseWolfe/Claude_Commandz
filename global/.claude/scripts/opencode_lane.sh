@@ -85,17 +85,83 @@ repo_name="$(basename -- "$dir")"
 # OTHER worktrees, and a rule built from the worktree's own name (<repo>--<topic>--*) matches none of them (issue 285).
 _common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || _common=""
 [ "$(basename -- "$_common")" = .git ] && repo_name="$(basename -- "$(dirname -- "$_common")")"
+# lane.sh --deny (the lane filler's GitHub-read fence, his rule 25 Dec 2026): LANE_DENY_FILE names a file of Claude permission rules, one per
+# line. Bash(x) becomes a denied bash pattern (also after a prefix such as VAR=1 or timeout, and by full path); any WebFetch or WebSearch rule
+# denies both tools whole. A rule that cannot be carried over, a file that cannot be read, or project config in the checkout (it outranks
+# OPENCODE_CONFIG) stops the run before any model.
+no_fence() { echo "opencode: cannot hold this lane's deny rules ($1); not starting" >&2; exit 1; }
+deny_bash=""; deny_web=""; deny_edit=""
+if [ -n "${LANE_DENY_FILE:-}" ]; then
+  [ -r "$LANE_DENY_FILE" ] && [ -s "$LANE_DENY_FILE" ] || no_fence "cannot read $LANE_DENY_FILE"
+  while IFS= read -r rule || [ -n "$rule" ]; do
+    case "$rule" in
+      '') ;;
+      *[\"\\]*) no_fence "rule $rule" ;;
+      'Bash('?*')')
+        pat="${rule#Bash(}"; pat="${pat%)}"
+        case "$pat" in *':*') pat="${pat%:\*} *" ;; esac
+        deny_bash+=",\"$pat\":\"deny\""
+        [[ "$pat" == '*'* ]] || deny_bash+=",\"* $pat\":\"deny\",\"*/$pat\":\"deny\"" ;;
+      WebFetch|'WebFetch('*')'|WebSearch|'WebSearch('*')') deny_web=' "webfetch":"deny","websearch":"deny",' ;;
+      *) no_fence "rule $rule" ;;
+    esac
+  done <"$LANE_DENY_FILE"
+  # The rules file says whether a restart is fenced: this lane may not touch it.
+  deny_bash+=',"*.deny/*":"deny"'; deny_edit=',"*.deny/*":"deny"'
+fi
+# A fenced lane takes no config but the fence. None may sit in the checkout or in ~/.opencode, and its user config folder is made empty before
+# every model, so no config, agent, tool, plugin or provider file of any name is loaded. git and gh keep their own settings through links.
+# This holds the fence against ordinary work; a lane that sets out to get round it still has a shell.
+real_config="${XDG_CONFIG_HOME:-$HOME/.config}"
+fence_sources() {
+  local d top f
+  d="$(cd -- "$dir" && pwd -P)" || no_fence "cannot enter $dir"
+  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || top="$d"
+  while :; do
+    for f in "$d/opencode.json" "$d/opencode.jsonc" "$d/.opencode"; do
+      [ ! -e "$f" ] || no_fence "$f is project config"
+    done
+    [ "$d" != "$top" ] && [ "$d" != / ] || break
+    d="$(dirname -- "$d")"
+  done
+  [ -z "$(ls -A -- "$HOME/.opencode" 2>/dev/null | grep -vx bin)" ] || no_fence "$HOME/.opencode holds config"
+}
+fence_fresh() {  # before every model start of a fenced lane
+  local f
+  fence_sources
+  export XDG_CONFIG_HOME="$hand/opencode-config"
+  rm -rf -- "$XDG_CONFIG_HOME" && mkdir -- "$XDG_CONFIG_HOME" || no_fence "cannot make an empty config folder"
+  for f in git gh; do
+    [ ! -e "$real_config/$f" ] || ln -s -- "$real_config/$f" "$XDG_CONFIG_HOME/$f" || no_fence "cannot link the $f settings"
+  done
+  # A sign-in file can name a server to load config from; this lane's keys come through the environment.
+  for f in "$data_home/opencode/auth.json" "$data_home/opencode/mcp-auth.json"; do
+    rm -f -- "$f" 2>/dev/null; [ ! -e "$f" ] || no_fence "cannot remove $f"
+  done
+}
+[ -z "${LANE_DENY_FILE:-}" ] || fence_sources
 mkdir -p -- "$hand"
 conf="$hand/opencode.json"
-cat >"$conf" <<JSON
+conf_json="$(cat <<JSON
 {"\$schema":"https://opencode.ai/config.json","autoupdate":false,"share":"disabled",
- "permission":{"*":"allow",
+ "permission":{"*":"allow",${deny_web}
   "read":{"*":"allow","*.env":"deny","*.env.*":"deny","*api-key*":"deny","*.pem":"deny","*.netrc":"deny","*id_rsa*":"deny","*id_ed25519*":"deny"},
-  "edit":{"*":"allow","*.gitconfig":"deny","*/.git/config":"deny","*/.git/hooks/*":"deny","*.env":"deny","*.env.*":"deny","*api-key*":"deny","*.pem":"deny","*.netrc":"deny","*id_rsa*":"deny","*id_ed25519*":"deny"},
-  "bash":{"*":"allow","*.env*":"deny","*api-key*":"deny","*.pem*":"deny","*id_rsa*":"deny","*id_ed25519*":"deny","*git*push*--force*":"deny","*git*push*--mirror*":"deny","*git*push*--all*":"deny","*git*push*+*":"deny","*API_KEY*":"deny","*git*push* -f*":"deny","*git*push* main":"deny","*git*push* main *":"deny","*git*push*:main":"deny","*git*push*:main *":"deny","*git*push* master":"deny","*git*push* master *":"deny","*git*push*:master":"deny","*git*push*:master *":"deny","*git*push*refs/heads/main*":"deny","*git*push*refs/heads/master*":"deny","*install_scripts.py*":"deny","printenv*":"deny","env":"deny","env *":"deny","*/proc/*/environ*":"deny","export -p*":"deny","*git*config*":"deny","*git* -c *":"deny","*git* -c*=*":"deny","*--config-env*":"deny","*.gitconfig*":"deny","*.git/config*":"deny","*.git/hooks*":"deny","*core.hooksPath*":"deny","*GIT_CONFIG*":"deny"},
+  "edit":{"*":"allow","*.gitconfig":"deny","*/.git/config":"deny","*/.git/hooks/*":"deny","*.env":"deny","*.env.*":"deny","*api-key*":"deny","*.pem":"deny","*.netrc":"deny","*id_rsa*":"deny","*id_ed25519*":"deny"${deny_edit}},
+  "bash":{"*":"allow","*.env*":"deny","*api-key*":"deny","*.pem*":"deny","*id_rsa*":"deny","*id_ed25519*":"deny","*git*push*--force*":"deny","*git*push*--mirror*":"deny","*git*push*--all*":"deny","*git*push*+*":"deny","*API_KEY*":"deny","*git*push* -f*":"deny","*git*push* main":"deny","*git*push* main *":"deny","*git*push*:main":"deny","*git*push*:main *":"deny","*git*push* master":"deny","*git*push* master *":"deny","*git*push*:master":"deny","*git*push*:master *":"deny","*git*push*refs/heads/main*":"deny","*git*push*refs/heads/master*":"deny","*install_scripts.py*":"deny","printenv*":"deny","env":"deny","env *":"deny","*/proc/*/environ*":"deny","export -p*":"deny","*git*config*":"deny","*git* -c *":"deny","*git* -c*=*":"deny","*--config-env*":"deny","*.gitconfig*":"deny","*.git/config*":"deny","*.git/hooks*":"deny","*core.hooksPath*":"deny","*GIT_CONFIG*":"deny"${deny_bash}},
   "external_directory":{"*":"deny","$hand/**":"allow","$dir/**":"allow","$HOME/repos/.worktrees/$repo_name--*/**":"allow","$HOME/repos/.worktrees/$repo_name-wf-*/**":"allow"}}}
 JSON
-export OPENCODE_CONFIG="$conf"
+)"
+# Whatever sits at that path is removed, never written through or read back: the fence is only ever what this run built.
+rm -f -- "$conf" 2>/dev/null
+printf '%s\n' "$conf_json" >"$conf" || { echo "opencode: cannot write $conf; not starting" >&2; exit 1; }
+# A fenced lane gets the config inline only, from memory: the file above sits in the lane's own folder, so it is not loaded at all, and
+# project config is switched off. Nothing written mid-run can loosen the fence on a retry.
+if [ -n "${LANE_DENY_FILE:-}" ]; then
+  unset OPENCODE_CONFIG OPENCODE_CONFIG_DIR
+  export OPENCODE_CONFIG_CONTENT="$conf_json" OPENCODE_DISABLE_PROJECT_CONFIG=1
+else
+  export OPENCODE_CONFIG="$conf"
+fi
 
 # Every lane gets its own OpenCode data folder (database, log, tool output, snapshots) inside its hand-off folder. 13 Dec 2026: four lanes died within
 # five seconds of each other with "Failed to execute statement ... SQLiteError: database is locked" (OpenCode's own log, ref err_d89f5fcd). They all
@@ -223,6 +289,7 @@ for m in "${models[@]}"; do
   fi
   retries=0
   while :; do
+    [ -z "${LANE_DENY_FILE:-}" ] || fence_fresh
     echo "opencode: model $m"
     : >"$log"
     # In the background so a loop on a rate-limit error (OpenCode retries and compacts forever) is caught while it runs, not after the time limit.
