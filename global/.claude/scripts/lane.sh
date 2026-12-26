@@ -531,7 +531,10 @@ engine_present() {  # <engine>
   engine_found_dir=
   case ",${AFA_ENGINES_AVAILABLE:-}," in *,"*",*|*,"$1",*) return 0 ;; esac
   command -v "$1" >/dev/null 2>&1 && return 0
-  if command -v timeout >/dev/null 2>&1 && [ -n "$(timeout 5 bash -lic 'command -v "$1"' _ "$1" 2>/dev/null </dev/null)" ]; then return 0; fi
+  # setsid: an interactive shell started by a scheduled task (wsl.exe leaves it a terminal it is not in front of) stops itself and never
+  # answers, and it ignores the plain stop a `timeout` sends, hence -k (26 Dec 2026: the filler's dry run hung on this for 180 s every time).
+  local alone=; command -v setsid >/dev/null 2>&1 && alone=setsid
+  if command -v timeout >/dev/null 2>&1 && [ -n "$(timeout -k 2 5 ${alone:+setsid -w} bash -lic 'command -v "$1"' _ "$1" 2>/dev/null </dev/null)" ]; then return 0; fi
   local d
   for d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.opencode/bin" "$HOME/.bun/bin" /usr/local/bin; do
     [ -x "$d/$1" ] && [ -f "$d/$1" ] && { engine_found_dir="$d"; return 0; }
