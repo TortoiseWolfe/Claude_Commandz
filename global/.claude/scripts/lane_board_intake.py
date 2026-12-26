@@ -2214,7 +2214,8 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             if source_key in working_sources:
                 _log_filler("SKIP %s: already has a working lane" % source_key)
                 continue
-            if any(l.get("live") for l in _backlog_lanes(source_key, lanes)):
+            # `live` is only a lane at work; a blocked or idle one keeps its window too, and lane.sh refuses a second window of that name.
+            if any(l.get("live") or l.get("window") for l in _backlog_lanes(source_key, lanes)):
                 _log_filler("SKIP %s: its backlog lane still has a window" % source_key)
                 continue
             if source_key in claimed:

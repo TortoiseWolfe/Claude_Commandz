@@ -308,6 +308,25 @@ def test_machine_check_with_local_source():
     assert "local-repo" in sources_started
 
 
+@pytest.mark.parametrize("window,starts", [(True, False), (False, True)])
+def test_a_backlog_lane_that_still_has_its_window_is_not_started_again(window, starts):
+    """26 Dec 2026: a blocked lane is not `live` but keeps its window, and every run tried a second window of that name and failed."""
+    intake_block = make_fake_model()["intake"]
+    rules = {
+        "lane_slots": 10,
+        "fills_slots": ["P0", "P1", "P2", "P4"],
+        "sources": [{"key": "scripthammer", "name": "ScriptHammer", "client": False, "repo": "TortoiseWolfe/ScriptHammer", "machine": "nx-01"}],
+        "console_day_ceiling_usd": 100,
+    }
+    lanes = [{"name": intake._backlog_name("scripthammer"), "folder": "2026-12-26-x", "live": False, "window": window, "group": "failed"}]
+    with patch.object(intake, '_console_spend_today', return_value=0.0):
+        with patch.object(intake, '_this_machine', return_value='nx-01'):
+            with patch.object(Path, 'exists', return_value=False):
+                with patch.object(intake, '_try_source', return_value=("new", True, "started")) as start:
+                    intake.start_now(intake_block, rules, lanes, time.time(), dry_run=True)
+    assert [c.args[0] for c in start.call_args_list].count("scripthammer") == (1 if starts else 0)
+
+
 def test_skip_rules():
     """Test skip rules: mail, connector, production, decision, skip orgs."""
     model = make_fake_model()
