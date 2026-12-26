@@ -1406,8 +1406,9 @@ def engine_installed(e):
     if "*" in listed or e in listed or shutil.which(e):
         return True
     try:
-        r = subprocess.run(["timeout", "5", "bash", "-lic", 'command -v "$1"', "_", e], stdout=subprocess.PIPE, text=True,
-                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        alone = ["setsid", "-w"] if shutil.which("setsid") else []   # why: see engine_present() in lane.sh
+        r = subprocess.run(["timeout", "-k", "2", "5"] + alone + ["bash", "-lic", 'command -v "$1"', "_", e], stdout=subprocess.PIPE,
+                           text=True, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         if r.stdout.strip():
             return True
     except (OSError, subprocess.SubprocessError):
