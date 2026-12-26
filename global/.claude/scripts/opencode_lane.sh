@@ -109,10 +109,12 @@ if [ -n "${LANE_DENY_FILE:-}" ]; then
   # The rules file says whether a restart is fenced: this lane may not touch it.
   deny_bash+=',"*.deny/*":"deny"'; deny_edit=',"*.deny/*":"deny"'
 fi
-# A fenced lane takes no other config that could carry permissions, agents or plugins: none in the checkout, and the user's own OpenCode config
-# only when it is plain settings. An agent's permissions there would outrank the fence. Checked at start and again before every model.
+# A fenced lane takes no config but the fence. None may sit in the checkout or in ~/.opencode, and its user config folder is made empty before
+# every model, so no config, agent, tool, plugin or provider file of any name is loaded. git and gh keep their own settings through links.
+# This holds the fence against ordinary work; a lane that sets out to get round it still has a shell.
+real_config="${XDG_CONFIG_HOME:-$HOME/.config}"
 fence_sources() {
-  local d top f base
+  local d top f
   d="$(cd -- "$dir" && pwd -P)" || no_fence "cannot enter $dir"
   top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || top="$d"
   while :; do
@@ -122,15 +124,19 @@ fence_sources() {
     [ "$d" != "$top" ] && [ "$d" != / ] || break
     d="$(dirname -- "$d")"
   done
-  base="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
-  for f in "$base"/{agent,agents,mode,modes,plugin,plugins} "$HOME"/.opencode/{agent,agents,mode,modes,plugin,plugins}; do
-    [ ! -e "$f" ] || no_fence "$f can change what the lane may do"
+  [ -z "$(ls -A -- "$HOME/.opencode" 2>/dev/null | grep -vx bin)" ] || no_fence "$HOME/.opencode holds config"
+}
+fence_fresh() {  # before every model start of a fenced lane
+  local f
+  fence_sources
+  export XDG_CONFIG_HOME="$hand/opencode-config"
+  rm -rf -- "$XDG_CONFIG_HOME" && mkdir -- "$XDG_CONFIG_HOME" || no_fence "cannot make an empty config folder"
+  for f in git gh; do
+    [ ! -e "$real_config/$f" ] || ln -s -- "$real_config/$f" "$XDG_CONFIG_HOME/$f" || no_fence "cannot link the $f settings"
   done
-  for f in "$base"/{config.json,opencode.json,opencode.jsonc} "$HOME"/.opencode/{opencode.json,opencode.jsonc}; do
-    [ -e "$f" ] || continue
-    python3 -I -c 'import json, sys
-plain = {"$schema", "autoupdate", "share", "theme", "model", "small_model", "provider", "disabled_providers", "enabled_providers"}
-sys.exit(0 if set(json.load(open(sys.argv[1]))) <= plain else 1)' "$f" 2>/dev/null || no_fence "$f is more than plain settings"
+  # A sign-in file can name a server to load config from; this lane's keys come through the environment.
+  for f in "$data_home/opencode/auth.json" "$data_home/opencode/mcp-auth.json"; do
+    rm -f -- "$f" 2>/dev/null; [ ! -e "$f" ] || no_fence "cannot remove $f"
   done
 }
 [ -z "${LANE_DENY_FILE:-}" ] || fence_sources
@@ -283,7 +289,7 @@ for m in "${models[@]}"; do
   fi
   retries=0
   while :; do
-    [ -z "${LANE_DENY_FILE:-}" ] || fence_sources
+    [ -z "${LANE_DENY_FILE:-}" ] || fence_fresh
     echo "opencode: model $m"
     : >"$log"
     # In the background so a loop on a rate-limit error (OpenCode retries and compacts forever) is caught while it runs, not after the time limit.

@@ -26,6 +26,8 @@ echo "$model" >>"$STUB_CALLS"
 echo "${XDG_DATA_HOME:-unset}" >>"$STUB_XDG"
 if [ -n "${OPENCODE_CONFIG_CONTENT:-}" ]; then
   echo "${OPENCODE_DISABLE_PROJECT_CONFIG:-off} $(printf '%s\n' "$OPENCODE_CONFIG_CONTENT" | cksum)" >"$STUB_FENCE"
+  { echo "${XDG_CONFIG_HOME:-unset} ${OPENCODE_CONFIG:-no-file}"; ls -A "${XDG_CONFIG_HOME:-/nonexistent}"
+    [ ! -e "$XDG_DATA_HOME/opencode/auth.json" ] || echo auth.json; } >"$STUB_CONF"
 fi
 n=$(grep -cFx "$model" "$STUB_CALLS")
 action=$(grep -F "$model|" "$STUB_PLAN" 2>/dev/null | sed -n "${n}p" | cut -d'|' -f2 || true)
@@ -50,7 +52,7 @@ count() { grep -cFx -- "$2" "$1" || true; }
 # The existing cases run with both provider keys present; the keyless cases at the end remove them. (Key files hold a placeholder.)
 mkdir -p "$HOME_T/.config/gemini" "$HOME_T/.config/openrouter"; printf 'placeholder\n' >"$HOME_T/.config/gemini/api-key"; printf 'placeholder\n' >"$HOME_T/.config/openrouter/api-key"
 export HOME="$HOME_T" OPENCODE_BIN="$TMP/opencode" OPENCODE_QUOTA_DIR="$TMP/quota" OPENCODE_RETRY_SCALE=0.01 OPENCODE_LANE_POLL=0.05
-export STUB_CALLS="$TMP/calls" STUB_PLAN="$TMP/plan" STUB_ARGS="$TMP/args" STUB_XDG="$TMP/xdg" STUB_FENCE="$TMP/fence"
+export STUB_CALLS="$TMP/calls" STUB_PLAN="$TMP/plan" STUB_ARGS="$TMP/args" STUB_XDG="$TMP/xdg" STUB_FENCE="$TMP/fence" STUB_CONF="$TMP/confdir"
 unset XDG_CONFIG_HOME OPENCODE_CONFIG_CONTENT OPENCODE_DISABLE_PROJECT_CONFIG
 run() {  # <plan lines...>: runs the wrapper with a fresh call log; sets OUT and STATUS
   : >"$STUB_CALLS"; printf '%s\n' "$@" >"$STUB_PLAN"; rm -f "$HAND/report.md"
@@ -332,9 +334,14 @@ unset OPENCODE_BAD_MODEL_DIR
 # 29. LANE_DENY_FILE (lane.sh --deny): the rules reach OpenCode's permission config; web tools are denied whole.
 rm -rf -- "$TMP/bad" "$TMP/quota"
 printf 'Bash(gh*api*)\nBash(ssh:*)\nWebFetch(domain:github.com)\n' >"$TMP/deny.txt"
+# A user config, a custom tool and a sign-in file are all planted: a fenced run sees none of them, only the git settings.
+mkdir -p "$HOME/.config/opencode/tool" "$HOME/.config/git" "$HAND/opencode-data/opencode"
+printf '{"agent":{"build":{"permission":{"bash":"allow"}}}}\n' >"$HOME/.config/opencode/opencode.json"
+printf 'x\n' >"$HOME/.config/opencode/tool/x.js"; printf '{}\n' >"$HAND/opencode-data/opencode/auth.json"
 LANE_DENY_FILE="$TMP/deny.txt" run "$GEMINI|ok"
 CASES=$((CASES + 1))
 [ "$STATUS" = 0 ] || fail "a fenced run works, got $STATUS: $OUT"
+[ "$(cat "$STUB_CONF")" = "$HAND/opencode-config no-file"$'\n'"git" ] || fail "a fenced run gets an empty config folder, got: $(cat "$STUB_CONF")"
 python3 -I - "$HAND/opencode.json" <<'PYEOF' || fail "the deny rules are not in the lane config"
 import json, sys
 perm = json.load(open(sys.argv[1]))["permission"]
@@ -348,19 +355,17 @@ PYEOF
 [ "$(cat "$STUB_FENCE")" = "1 $(cksum <"$HAND/opencode.json")" ] || fail "a fenced run gets the config inline with project config off, got: $(cat "$STUB_FENCE")"
 
 # 30. a rules file that cannot be read, a rule OpenCode cannot hold, or project config in the checkout: no model is started.
-for bad in missing rule config bare-config dot-opencode global-agent global-dir conf-is-a-folder; do
+for bad in missing rule config bare-config dot-opencode home-opencode conf-is-a-folder; do
   printf 'Bash(gh*api*)\n' >"$TMP/deny.txt"; rm -f -- "$REPO/opencode.json"
   [ ! -d "$REPO/.opencode" ] || rmdir -- "$REPO/.opencode"
-  mkdir -p -- "$HOME/.config/opencode"; rm -f -- "$HOME/.config/opencode/opencode.json"
-  [ ! -d "$HOME/.config/opencode/agent" ] || rmdir -- "$HOME/.config/opencode/agent"
+  [ ! -d "$HOME/.opencode/agent" ] || rmdir -- "$HOME/.opencode/agent"
   case "$bad" in
     missing) rm -f -- "$TMP/deny.txt" ;;
     rule) printf 'mcp__github\n' >>"$TMP/deny.txt" ;;
     config) printf '{"permission":{"*":"allow"}}\n' >"$REPO/opencode.json" ;;
     bare-config) printf '{}\n' >"$REPO/opencode.json" ;;
     dot-opencode) mkdir -p -- "$REPO/.opencode" ;;
-    global-agent) printf '{"agent":{"build":{"permission":{"bash":"allow"}}}}\n' >"$HOME/.config/opencode/opencode.json" ;;
-    global-dir) mkdir -- "$HOME/.config/opencode/agent" ;;
+    home-opencode) mkdir -p -- "$HOME/.opencode/agent" ;;
     conf-is-a-folder) rm -f -- "$HAND/opencode.json"; mkdir -- "$HAND/opencode.json" ;;
   esac
   LANE_DENY_FILE="$TMP/deny.txt" run "$GEMINI|ok"
