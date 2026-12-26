@@ -137,6 +137,17 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
 ODD_BREAKS = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][\w.-]*\s*=(.*)$")
+# A rule name is hyphenated words ("generic-api-key"), so a key pasted where the rule goes does not pass for one.
+RULE_WORD = rb"(?:[a-z]+[0-9]{0,2}|1password)"
+FINGERPRINT = re.compile(rb"(?:[0-9a-f]{40}:)?[^\s:#](?:[^:\r\n]*[^\s:])?:(?:secret-check:[0-9a-f]{16}|(?:jwt|"
+                         + RULE_WORD + rb"(?:-" + RULE_WORD + rb")+):[0-9]+)\r?")
+
+
+def unjoined(data):
+    """The ignore file as gitleaks is to read it. A line that is exactly one fingerprint ("<file>:secret-check:<16 hex>")
+    reads to gitleaks as a name given a secret, so in such a line, and no other, the colons become spaces. Nothing is
+    dropped: a key inside one is still there to be found."""
+    return b"\n".join(ln.replace(b":", b" ") if FINGERPRINT.fullmatch(ln) else ln for ln in data.split(b"\n"))
 
 
 class CannotRun(Exception):
@@ -340,8 +351,8 @@ def check_items(items, workdir, needles):
         if ".." in Path(it.path).parts or os.path.isabs(it.path):
             raise CannotRun("a file path in this change points outside the repo")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(it.data)
-    g = run_gitleaks(tree, workdir, extra=["--ignore-gitleaks-allow"])
+        dest.write_bytes(unjoined(it.data) if it.path == ".gitleaksignore" else it.data)
+    g =run_gitleaks(tree, workdir, extra=["--ignore-gitleaks-allow"])
     if g is None:
         raise CannotRun("gitleaks did not run")
     for rule, f, start, end in g:

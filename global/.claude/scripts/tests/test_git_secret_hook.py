@@ -21,7 +21,7 @@ import git_secret_hook as hook  # noqa: E402
 import secret_literals as lit  # noqa: E402
 
 FAKE_GITLEAKS = """#!{py}
-import json, os, sys
+import json, os, re, sys
 a = sys.argv[1:]
 if os.path.exists(os.path.join(os.environ["HOME"], "gitleaks-broken")):
     sys.exit(3)
@@ -31,7 +31,7 @@ for folder, _dirs, files in os.walk("."):
         path = os.path.relpath(os.path.join(folder, f), ".")
         with open(path, "rb") as fh:
             for n, line in enumerate(fh.read().split(b"\\n"), 1):
-                if b"SHAPE-MARK" in line:
+                if b"SHAPE-MARK" in line or re.search(rb"secret[\\w-]*:[0-9a-f]{{16}}", line):
                     found.append({{"RuleID": "fake-rule", "File": path, "StartLine": n, "EndLine": n}})
 with open(a[a.index("--report-path") + 1], "w") as out:
     json.dump(found, out)
@@ -291,6 +291,45 @@ class Installed(unittest.TestCase):
         self.assertEqual(self.commit().returncode, 0)
         self.stage(".env", "REGION=somewhere\nDB_PASSWORD=changeme\n")
         self.assertNotEqual(self.commit().returncode, 0)
+
+    def test_fingerprint_lines_in_the_ignore_file_commit_and_push(self):
+        self.on()
+        lines = ["compose.yml:secret-check:" + secrets.token_hex(8), "a folder/x.yml:generic-api-key:12",
+                 "%s:app.env:1password-secret-key:3" % secrets.token_hex(20), "notes.md:jwt:4"]
+        self.stage(".gitleaksignore", "\n".join(lines) + "\n")
+        r = self.commit()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.git(self.repo, "push", "-q", "origin", "main")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def refused_in_the_ignore_file(self, line, hidden):
+        self.stage(".gitleaksignore", line + "\n")
+        self.commit("-q")                       # no hook yet, so the line is in history for the push to meet
+        self.on()
+        p = self.git(self.repo, "push", "origin", "main")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(".gitleaksignore:1  gitleaks", p.stderr)
+        self.stage(".gitleaksignore", "# changed\n" + line + " \n")
+        r = self.commit()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(".gitleaksignore:2  gitleaks", r.stderr)
+        self.assertNotIn(hidden, r.stdout + r.stderr + p.stdout + p.stderr)
+
+    def test_a_key_on_its_own_line_in_the_ignore_file_is_refused(self):
+        value = "SHAPE-MARK-" + secrets.token_hex(8)
+        self.refused_in_the_ignore_file(value, value)
+
+    def test_a_key_in_the_file_slot_of_a_fingerprint_is_refused(self):
+        value = "SHAPE-MARK-" + secrets.token_hex(8)
+        self.refused_in_the_ignore_file("%s:secret-check:%s" % (value, secrets.token_hex(8)), value)
+
+    def test_a_fingerprint_with_more_after_it_is_refused(self):
+        value = secrets.token_hex(8)
+        self.refused_in_the_ignore_file("x.yml:secret-check:%s and more" % value, value)
+
+    def test_a_key_where_the_rule_name_goes_is_refused(self):
+        value = "a1b2" + secrets.token_hex(8)
+        self.refused_in_the_ignore_file("app_secret:%s:1" % value, value)
 
     def test_a_receiving_repo_keeps_its_own_server_hook(self):
         hooks = os.path.join(self.bare, "hooks")
