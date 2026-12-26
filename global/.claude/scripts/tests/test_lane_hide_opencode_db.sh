@@ -163,4 +163,15 @@ HOME="$HOME_TEST" LANE_SCAN_REPOS="$HOME_TEST/repos" LANE_HIDE_REPOS="$HOME_TEST
 if files_have_value; then fail "the value stayed in the database after the opencode process ended: $(cut -c1-200 "$TMP/run4.out")"; fi
 ok
 
+# 4. A lane's --deny rules folder is read-only inside: nothing run there can loosen, remove or move a fence.
+DENY="$HOME_TEST/.claude/state/lanes/.deny"
+mkdir -p "$DENY"; printf 'Bash(gh*api*)\n' >"$DENY/fenced.txt"
+HOME="$HOME_TEST" LANE_SCAN_REPOS="$HOME_TEST/repos" LANE_HIDE_REPOS="$HOME_TEST/repos" KNOWN_SECRETS_DIR="$HOME_TEST/.config/afa/secrets" \
+  LANE_OPENCODE_DB="$TMP/none.db" LANE_TOOL_OUTPUT_DIR="$TMP/none" DENY="$DENY" \
+  bash "$SCRIPT" "$REPO" "$HAND" "$PROMPT" -- bash -c 'echo x >"$DENY/fenced.txt"; rm -f "$DENY/fenced.txt"; mv "$DENY" "$DENY.gone"; cat "$DENY/fenced.txt"' \
+  >"$TMP/run5.out" 2>&1 || fail "the fenced folder stopped the lane or was emptied: $(cat "$TMP/run5.out")"
+ok
+[ "$(cat "$DENY/fenced.txt" 2>/dev/null)" = 'Bash(gh*api*)' ] || fail "the lane changed its own deny rules: $(cat "$TMP/run5.out")"
+ok
+
 echo "All $checks checks passed"

@@ -132,6 +132,11 @@ if [ "${1:-}" = --inner ]; then
       case ",$opts," in *,ro,*) ;; *) die "the write scope left $mp writable; the lane is not started" ;; esac
     done
   fi
+  # A lane's --deny rules (.deny/<folder>.txt) decide whether its restart is fenced: nothing run in here may change or remove them.
+  deny_dir="$HOME/.claude/state/lanes/.deny"
+  if [ -d "$deny_dir" ]; then
+    mount --rbind "$deny_dir" "$deny_dir" 2>/dev/null && mount -o remount,bind,ro "$deny_dir" 2>/dev/null || die "cannot make $deny_dir read-only; the lane is not started"
+  fi
   # No capabilities and no new ones: the command cannot umount what was hidden above or mount over it.
   exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs "$@"
 fi
