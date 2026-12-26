@@ -21,6 +21,20 @@ or is a "Settled" heading. A claim that is neither a DECISION nor a PICK is refu
   - it is not only a card option label. A card click is a PICK; the label ("Keep them", "(Recommended)" and all) is never his words.
 A line that says UNCONFIRMED is an honest label and is not a claim.
 
+One typed yes for a pasted list (26 Dec 2026). A pasted prompt marks each thing that needs a yes with a line starting APPROVE.
+"yes-list" reads that paste from the session record, numbers the lines and makes a code from the session id, the message id and the
+whole message, so whoever wrote the prompt cannot know it. Jonathan types "YES <code>" (every line) or "YES <code> 1 3". Each
+approved line is recorded as a one-yes, never as typed words:
+
+    DECISION (Jonathan, 26 Dec 2026 4:10 PM, hub terminal, session 1a2b3c4d, one yes 7f3a92ab line 2): "the exact line 2"
+
+The checker makes the code again from the record and finds his yes. Refused: a paste or a yes outside his hub session on NX-01, a yes
+inside pasted text, an accepted suggestion, a card, or typed on a later day (Eastern); anything but the whole numbered line; a record
+whose date and time are not those of his yes; a list of more than 10 lines, a line over 200 characters, any character but plain ASCII,
+curly quotes, dashes and an ellipsis (another letter can look like an ASCII one and hide a word); and a line that names deleting, spending, rotating a
+key, sending or publishing, or changing a guard (it needs his own typed sentence; a word list finds these, so it cannot know what a
+line that names none of them will do).
+
 Which messages count is approved_text.py's rule (beside this file), so the two checkers cannot drift apart (26 Dec 2026: this one
 counted any pasted text, and a suggested prompt he accepted with a key, as words he typed):
   - typed: a {"type":"user"} entry, or a queued_command attachment, with origin.kind "human", not isMeta, not a sidechain, no tool
@@ -41,11 +55,14 @@ Subcommands:
   audit PATH... [--skip LISTFILE] [--search-projects]
                                            TSV rows: date, file:line, status, claim. Status is TRACED, UNCONFIRMED-card,
                                            UNCONFIRMED-no-quote, UNCONFIRMED-not-found or NO-SOURCE-KEPT. Read-only.
+  yes-list [--session ID]                  the newest pasted APPROVE list of the session, numbered, with its code and what he types
+  yes-records [--session ID]               the DECISION lines for every line he has said yes to. Read-only, both.
 Tests: python3 -m pytest tests/test_decision_quotes.py -q -p no:cacheprovider (from this folder)
 """
 import argparse
 import datetime
 import glob
+import hashlib
 import importlib.util
 import json
 import os
@@ -198,16 +215,25 @@ def _as_user_entry(d):
             "rowSource": d.get("rowSource") or att.get("rowSource"), "message": {"content": att.get("prompt")}}
 
 
-def _his_words(d, paste_counts):
-    """The pieces of one transcript entry that count as his words. paste_counts: this is his hub session on NX-01."""
+def _person_message(d):
+    """The whole text of a transcript entry a person typed or pasted, else None. Needs rules()."""
     r = rules()
     entry = _as_user_entry(d)
     if not r or entry is None or entry.get("rowSource") in ("harness", "local"):
-        return []
+        return None
     if entry.get("isCompactSummary") or entry.get("isVisibleInTranscriptOnly"):
-        return []  # a summary the model wrote of the conversation is not what he typed
+        return None  # a summary the model wrote of the conversation is not what he typed
     text = r.person_text(entry)
     if text is None or any(marker in text for marker in r.NOT_TYPED_MARKERS):
+        return None
+    return text
+
+
+def _his_words(d, paste_counts):
+    """The pieces of one transcript entry that count as his words. paste_counts: this is his hub session on NX-01."""
+    r = rules()
+    text = _person_message(d)
+    if text is None:
         return []
     outside, pasted = split_paste(text)
     if paste_counts and pasted and r.stated_in(text):
@@ -300,7 +326,7 @@ def load_evidence(path, include_current_text=True):
     r = rules()
     folder = os.path.basename(os.path.dirname(os.path.realpath(path)))
     lane_folder = bool(r) and any(marker in folder for marker in r.LANE_FOLDER_MARKERS)
-    paste_counts = bool(r) and folder == r.hub_folder_name() and r.machine_is_nx01()
+    paste_counts = in_his_hub(path)
     with f:
         for line in f:
             try:
@@ -327,6 +353,146 @@ def find_session_transcript(session_id):
         return None
     hits = sorted(glob.glob(str(projects_dir() / "*" / (session_id.lower() + "*.jsonl"))))
     return hits[0] if hits else None
+
+
+def in_his_hub(path):
+    """True when the transcript is his hub session's and this machine is NX-01: the only place a paste can count."""
+    r = rules()
+    return bool(r) and os.path.basename(os.path.dirname(os.path.realpath(path))) == r.hub_folder_name() and r.machine_is_nx01()
+
+
+# ---------------------------------------------------------------- one typed yes for a pasted list
+
+ONE_YES_RE = re.compile(r"\bone yes\s+([0-9a-f]{8})\s+line\s+([0-9]{1,2})\b", re.I)
+APPROVE_RE = re.compile(r"^[ \t]*APPROVE\b:?(.*)$", re.S)
+YES_RE = re.compile(r"yes[ \t]+([0-9a-f]{8})((?:[ \t]+[0-9]{1,2})*)", re.I)
+MAX_LIST_LINES, MAX_LINE_CHARS = 10, 200
+# a line that names one of these needs his own typed sentence: delete, spend, rotate a key, send or publish, change a guard
+OWN_SENTENCE_RE = re.compile(
+    # these count anywhere in a word: redeploy, resend, DBdelete, safeguard
+    r"delet|remov|purg|destroy|shred|truncat|trash|overwr|purchas|charg|subscri|refund|invoic|rotat|revok|token|secret|password|"
+    r"credential|send|publish|releas|deploy|announc|launch|transfer|migrat|discard|guard|hook|unlock|permission|"
+    # these are inside too many other words (investigate, clock, monkey), so they count as a word of their own
+    r"\b(?:wip(?:e|es|ed|ing)|eras\w*|drop(?:s|ped|ping)?|force\w*|rm|reset\w*|nuk(?:e|es|ed|ing)|prun(?:e|es|ed|ing)|"
+    r"spend\w*|spent|(?:re)?(?:pay(?:s|ing|ments?)?|paid)|buy\w*|bought|top[- ]?up|upgrad\w*|money|"
+    r"keys?|apikeys?|sent|e-?mail\w*|mail\w*|repl(?:y|ies|ied)|(?:re)?post(?:s|ed|ing)?|public|shar(?:e|es|ed|ing)|go(?:es|ing)?[- ]?live|"
+    r"prod|production|(?:re)?ship\w*|push\w*|wall|deny|denial|gates?|lock\w*|settings|rules?|protection\w*)\b|\$\s?[0-9]", re.I)
+# the only characters an approved line may hold beside printable ASCII: curly quotes, en and em dash, ellipsis
+PLAIN_PUNCTUATION = "\u2018\u2019\u201c\u201d\u2013\u2014\u2026"
+# where a name holds a word the list cannot see on its own: delete_user, userDelete, APIKey, key2
+NAME_BREAK_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_0-9]+")
+
+
+def has_hidden(text):
+    """True for a character that is hidden, changes direction, or could pass for an ASCII letter."""
+    return any(not (" " <= ch <= "~" or ch in PLAIN_PUNCTUATION) for ch in text)
+
+
+def approve_lines(text):
+    """The APPROVE lines of the pasted blocks of a message, in order, without the word APPROVE."""
+    out = []
+    for block in split_paste(text)[1]:
+        for line in block.split("\n"):  # not splitlines(): it would cut a line at a hidden separator and hide the rest
+            m = APPROVE_RE.match(line.rstrip("\r"))
+            if m:
+                out.append(m.group(1).strip(" "))
+    return out
+
+
+def list_problem(lines):
+    if len(lines) > MAX_LIST_LINES:
+        return "it has %d APPROVE lines; the most is %d" % (len(lines), MAX_LIST_LINES)
+    for n, line in enumerate(lines, 1):
+        if len(line) > MAX_LINE_CHARS:
+            return "line %d is over %d characters" % (n, MAX_LINE_CHARS)
+        if has_hidden(line):
+            return "line %d holds hidden, direction-changing or look-alike characters (plain ASCII only)" % n
+    return None
+
+
+def coverable(line):
+    """True when one typed yes may cover the line."""
+    apart = re.sub(r"(?<=[A-Z]{2})(?=[a-z])", " ", line)  # DBdrop; then each split on both, so DBdropTable is found
+    copies = [x for base in (line, apart) for x in (base, re.sub(r"[_0-9]+", " ", base), NAME_BREAK_RE.sub(" ", base))]
+    return bool(line) and not any(OWN_SENTENCE_RE.search(re.sub(r"[ \-\u2013\u2014]+", " ", x)) for x in copies)
+
+
+def yes_code(session, uuid, text):
+    return hashlib.sha256("\0".join((session, uuid, text)).encode("utf-8", "surrogatepass")).hexdigest()[:8]
+
+
+def _eastern(stamp):
+    """('26 Dec 2026', '4:19 PM') in Eastern time, or None when the stamp cannot be read."""
+    said = rules().eastern(stamp)
+    return tuple(said[:-len(" Eastern")].split(", ", 1)) if said.endswith(" Eastern") else None
+
+
+def yes_lists(path):
+    """Every pasted APPROVE list of his hub session on NX-01, oldest first, with the lines he has typed a yes for:
+    {"code", "lines", "problem", "pasted": (day, time), "approved": {line number: (day, time)}}."""
+    if not path or not in_his_hub(path):
+        return []
+    session, lists = os.path.basename(path)[:-len(".jsonl")], []
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    with f:
+        for raw in f:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            text = _person_message(d) if isinstance(d, dict) else None
+            if text is None:
+                continue
+            uuid, when = str(d.get("uuid") or ""), _eastern(str(d.get("timestamp") or ""))
+            if not uuid or not when:
+                continue
+            if rules().PASTE_MARKER in text:  # a message that holds a paste is never a yes
+                lines = approve_lines(text)
+                if lines:
+                    lists.append({"code": yes_code(session, uuid, text), "lines": lines, "problem": list_problem(lines),
+                                  "pasted": when, "approved": {}})
+                continue
+            m = YES_RE.fullmatch(text.strip())
+            if not m:
+                continue
+            for one in lists:
+                if one["code"] != m.group(1).lower() or one["problem"] or one["pasted"][0] != when[0]:
+                    continue
+                for n in [int(x) for x in m.group(2).split()] or range(1, len(one["lines"]) + 1):
+                    if 1 <= n <= len(one["lines"]) and coverable(one["lines"][n - 1]):
+                        one["approved"].setdefault(n, when)
+    return lists
+
+
+def judge_one_yes(quote, meta, code, number):
+    """('TRACED', '') or (code, message) for a DECISION line recorded as a one-yes."""
+    cited = SESSION_RE.search(meta)
+    if not cited:
+        return "bad-header", "a one-yes record must name the session that holds the paste (session <8-character id>)."
+    path = find_session_transcript(cited.group(1))
+    if not path:
+        return "no-source", "the transcript of session %s is not on this machine, so the one-yes cannot be checked." % cited.group(1)
+    one = next((x for x in yes_lists(path) if x["code"] == code), None)
+    if one is None:
+        why = "there is no pasted APPROVE list with the code %s in that session (a list counts only in his hub session on NX-01)" % code
+    elif one["problem"]:
+        why = "that list cannot be approved: " + one["problem"]
+    elif not 1 <= number <= len(one["lines"]):
+        why = "that list has no line %d" % number
+    elif quote != one["lines"][number - 1]:
+        why = "the quote is not line %d of that list, whole and unchanged" % number
+    elif not coverable(one["lines"][number - 1]):
+        why = "line %d names deleting, spending, a key, sending, publishing or a guard: it needs his own typed sentence" % number
+    elif number not in one["approved"]:
+        why = "he has not typed YES %s for line %d on the day it was pasted" % (code, number)
+    elif [p.strip() for p in meta.split(",")][1:2] != ["%s %s" % one["approved"][number]]:
+        why = "the date and time are not those of his yes, %s %s Eastern" % one["approved"][number]
+    else:
+        return "TRACED", ""
+    return "one-yes", why + ". Run: python3 ~/.claude/scripts/decision_quotes.py yes-records, or write PICK (not approved)."
 
 
 # ---------------------------------------------------------------- reading a line
@@ -576,6 +742,11 @@ def judge_decision(line, ctx, shell=False):
     if after:
         return "no-quote", ("there are words after the closing quote (\"%s\"), and they are not his. Put them on their own line "
                             "as PICK (not approved), or take them out. " % after[:60] + NO_QUOTE_FIX)
+    one = ONE_YES_RE.search(meta)
+    if one:
+        return judge_one_yes(quote, meta, one.group(1).lower(), int(one.group(2)))
+    if re.search(r"\bone yes\b", meta, re.I):
+        return "bad-header", "a one-yes record reads: session <id>, one yes <8-character code> line <number>."
     cited = SESSION_RE.search(meta)
     sources = [ctx.current()]
     if cited:
@@ -625,7 +796,8 @@ def audit_status(kind, line, ctx):
         return "UNCONFIRMED-card" if re.search(r"\bcard\b", line, re.I) else "UNCONFIRMED-no-quote"
     code, _ = judge_decision(line, ctx)
     return {"TRACED": "TRACED", "card": "UNCONFIRMED-card", "no-source": "NO-SOURCE-KEPT",
-            "bad-header": "UNCONFIRMED-no-quote", "no-quote": "UNCONFIRMED-no-quote", "not-found": "UNCONFIRMED-not-found"}[code]
+            "bad-header": "UNCONFIRMED-no-quote", "no-quote": "UNCONFIRMED-no-quote", "not-found": "UNCONFIRMED-not-found",
+            "one-yes": "UNCONFIRMED-not-found"}[code]
 
 
 def _skipped(path, skip_prefixes):
@@ -669,6 +841,35 @@ def _read(arg):
     return sys.stdin.read() if arg == "-" else Path(arg).expanduser().read_text(encoding="utf-8", errors="replace")
 
 
+def yes_list_text(path):
+    lists = yes_lists(path)
+    if not lists:
+        return None
+    one = lists[-1]
+    out = ["code %s  (pasted %s, %s Eastern)" % ((one["code"],) + one["pasted"])]
+    for n, line in enumerate(one["lines"], 1):
+        shown = line.encode("unicode_escape").decode("ascii") if has_hidden(line) else line
+        mark = "" if coverable(line) else "   [needs its own typed sentence]"
+        mark += "   [yes typed]" if n in one["approved"] else ""
+        out.append("  %d. %s%s" % (n, shown, mark))
+    if one["problem"]:
+        out.append("This list cannot be approved: %s." % one["problem"])
+    elif any(coverable(x) for x in one["lines"]):
+        out.append("To approve every line not marked, he types today:  YES %s" % one["code"])
+        out.append("To approve some, he names the numbers:             YES %s 1 3" % one["code"])
+    else:
+        out.append("Nothing here can be approved with one yes.")
+    return "\n".join(out)
+
+
+def yes_record_lines(path):
+    """The DECISION line for every line he has said yes to, newest list last."""
+    session = os.path.basename(path)[:8]
+    return ['DECISION (Jonathan, %s %s, hub terminal, session %s, one yes %s line %d): "%s"'
+            % (day, time, session, one["code"], n, one["lines"][n - 1])
+            for one in yes_lists(path) for n, (day, time) in sorted(one["approved"].items())]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -682,7 +883,23 @@ def main(argv=None):
     a.add_argument("paths", nargs="+")
     a.add_argument("--skip", help="a file listing path prefixes (one per line) the audit must not read")
     a.add_argument("--search-projects", action="store_true", help="when a DECISION names no session, look through every kept transcript")
+    for name in ("yes-list", "yes-records"):
+        sub.add_parser(name).add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID"),
+                                          help="the transcript id of his hub session (default: this session)")
     args = ap.parse_args(argv)
+    if args.cmd in ("yes-list", "yes-records"):
+        path = find_session_transcript(args.session)
+        if args.cmd == "yes-list":
+            said = yes_list_text(path) if path else None
+        else:
+            said = "\n".join(yes_record_lines(path)) if path else ""
+        if not said:
+            print("nothing: " + ("no transcript for that session" if not path else
+                                 "no line with a typed yes" if args.cmd == "yes-records" else
+                                 "no pasted APPROVE list in his hub session on NX-01 (a paste sent with a slash command does not count)"))
+            return 1
+        print(said)
+        return 0
     if args.cmd == "check":
         ctx = Context(args.transcript, lane=args.lane or os.environ.get("AFA_LANE") == "1")
         problems = check_text(_read(args.file), ctx)

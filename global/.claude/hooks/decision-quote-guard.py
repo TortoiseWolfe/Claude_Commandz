@@ -20,6 +20,7 @@ Refused: a line that says he answered, approved, decided or chose (or "his card 
 neither form; a DECISION header without Jonathan, a date, a time and a place; a DECISION quote not found in a message he typed (the
 current transcript, or the session its header names); a DECISION quote that is only a card option label. PICK lines and lines that say
 UNCONFIRMED are allowed.
+A DECISION header ending "one yes <code> line <N>" is a line of a pasted APPROVE list he said YES to (decision_quotes.py, yes-list).
 
 block: reason on stderr, exit 2 (Stop: {"decision":"block"} on stdout, exit 0).  allow: exit 0.
 Off switch: DECISION_GUARD=off. On any internal error the call is allowed and one line goes to ~/.claude/state/decision-guard.log.

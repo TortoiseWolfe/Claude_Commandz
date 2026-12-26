@@ -528,5 +528,189 @@ class PasteRule(Base):
         self.assertEqual(ev.typed, [])
 
 
+class OneYes(Base):
+    """One typed yes for a pasted APPROVE list. Every name, line and code here is made up."""
+
+    LINES = ["merge the invented change tonight", "delete the old invented files", "start the invented watch"]
+    DAY = "2026-12-26T20:00:00Z"  # 3:00 PM Eastern
+
+    def setUp(self):
+        super().setUp()
+        machine = Path(self.tmp.name) / "machine"
+        machine.write_text("NX-01\n", encoding="utf-8")
+        self.machine = machine
+        for key, value in (("APPROVED_TEXT_HUB_FOLDER", "hub"), ("APPROVED_TEXT_MACHINE_FILE", str(machine))):
+            old = os.environ.get(key)
+            os.environ[key] = value
+            self.addCleanup(lambda k=key, o=old: os.environ.pop(k, None) if o is None else os.environ.__setitem__(k, o))
+
+    def message(self, text, uuid, stamp=DAY, **extra):
+        return dict(typed_user(text), uuid=uuid, timestamp=stamp, **extra)
+
+    def pasted_list(self, lines=None, uuid="m1", **kw):
+        body = "Here is the run.\n" + "\n".join("APPROVE " + x for x in (lines or self.LINES)) + "\nEverything else is notes."
+        return self.message(paste(body), uuid, **kw)
+
+    def session(self, entries, folder="hub"):
+        path = self.home / ".claude" / "projects" / folder
+        path.mkdir(exist_ok=True)
+        path = path / (SID + "-0000-4000-8000-000000000000.jsonl")
+        path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        return str(path)
+
+    def code(self, entry):
+        return dq.yes_code(SID + "-0000-4000-8000-000000000000", entry["uuid"], entry["message"]["content"])
+
+    def judged(self, entries, number=1, quote=None, code=None, folder="hub", lines=None, when="26 Dec 2026 3:00 PM"):
+        self.session(entries, folder)
+        line = 'DECISION (Jonathan, %s, hub terminal, session %s, one yes %s line %d): "%s"' % (
+            when, SID, code or self.code(entries[0]), number, quote if quote is not None else (lines or self.LINES)[number - 1])
+        return [p[2] for p in dq.check_text(line, dq.Context(None))]
+
+    def with_yes(self, words="YES %s", first=None, **kw):
+        first = first or self.pasted_list()
+        return [first, self.message(words % self.code(first), "m2", **kw)]
+
+    def test_a_typed_yes_covers_the_numbered_lines(self):
+        self.assertEqual(self.judged(self.with_yes()), [])
+        self.assertEqual(self.judged(self.with_yes(), number=3), [])
+        self.assertEqual(self.judged(self.with_yes("  yes %s  "), number=3), [])
+
+    def test_a_yes_for_some_lines_covers_only_those(self):
+        self.assertEqual(self.judged(self.with_yes("YES %s 3"), number=3), [])
+        self.assertEqual(self.judged(self.with_yes("YES %s 3"), number=1), ["one-yes"])
+
+    def test_a_yes_sent_while_the_model_was_working_counts(self):
+        first = self.pasted_list()
+        yes = {"type": "attachment", "uuid": "m2", "timestamp": self.DAY,
+               "attachment": {"type": "queued_command", "prompt": "YES " + self.code(first), "origin": {"kind": "human"}}}
+        self.assertEqual(self.judged([first, yes]), [])
+
+    def test_a_paste_with_no_typed_yes_is_refused(self):
+        self.assertEqual(self.judged([self.pasted_list()]), ["one-yes"])
+
+    def test_a_yes_that_is_not_his_typing_is_refused(self):
+        first = self.pasted_list()
+        yes = "YES " + self.code(first)
+        card = card_answered(yes)
+        for bad in (self.message(paste(yes), "m2"),
+                    self.message(yes, "m2", promptSource="suggestion_accepted"),
+                    self.message(yes, "m2", isSidechain=True),
+                    self.message(yes, "m2", isMeta=True),
+                    dict(self.message(yes, "m2"), origin={"kind": "peer"}),
+                    dict(card, uuid="m2", timestamp=self.DAY),
+                    self.message(yes + " please", "m2"),
+                    self.message("I will not say " + yes, "m2")):
+            self.assertEqual(self.judged([first, bad]), ["one-yes"], bad)
+
+    def test_a_yes_typed_before_the_paste_is_refused(self):
+        first = self.pasted_list()
+        self.assertEqual(self.judged([self.message("YES " + self.code(first), "m0"), first], code=self.code(first)), ["one-yes"])
+
+    def test_the_next_day_in_eastern_time_is_refused(self):
+        late = self.pasted_list(stamp="2026-12-27T04:55:00Z")  # 11:55 PM Eastern on the 26th
+        self.assertEqual(self.judged(self.with_yes(first=late, stamp="2026-12-27T04:59:00Z"), when="26 Dec 2026 11:59 PM"), [])
+        self.assertEqual(self.judged(self.with_yes(first=late, stamp="2026-12-27T05:01:00Z")), ["one-yes"])
+
+    def test_only_the_whole_line_unchanged_counts(self):
+        for quote in ("merge the invented change", "merge the invented change tonight.", "Merge the invented change tonight",
+                      "start the invented watch"):
+            self.assertEqual(self.judged(self.with_yes(), quote=quote), ["one-yes"], quote)
+        self.assertEqual(self.judged(self.with_yes(), number=4, quote="Everything else is notes."), ["one-yes"])
+
+    def test_a_line_not_marked_approve_cannot_be_approved(self):
+        self.assertEqual(self.judged(self.with_yes(), number=2, quote="Everything else is notes."), ["one-yes"])
+
+    def test_a_line_that_needs_its_own_sentence_is_never_covered(self):
+        for words in ("YES %s", "YES %s 2"):
+            self.assertEqual(self.judged(self.with_yes(words), number=2), ["one-yes"])
+        for line in ("delete it", "remove the branch", "spend ten on it", "buy the plan", "costs $5", "rotate the key",
+                     "send the mail", "reply to them", "publish the page", "deploy to production", "change the guard",
+                     "edit the deny rules", "unlock main", "force the branch"):
+            self.assertFalse(dq.coverable(line), line)
+        for line in ("merge the invented change tonight", "start the invented watch", "read the invented notes"):
+            self.assertTrue(dq.coverable(line), line)
+
+    def test_a_paste_sent_again_needs_a_new_yes(self):
+        first, yes = self.with_yes()
+        again = self.pasted_list(uuid="m3")
+        self.assertNotEqual(self.code(first), self.code(again))
+        self.assertEqual(self.judged([first, yes, again], code=self.code(again)), ["one-yes"])
+
+    def test_a_list_that_is_too_long_or_hides_characters_cannot_be_approved(self):
+        for lines in (["watch thing %d" % i for i in range(11)], ["x" * 201], ["start the watch\u202e now"],
+                      ["start the watch\u200b"], ["start the\u00a0watch"], ["start the watch\u2028and more"],
+                      ["d\u0435lete the files"], ["start\tthe watch"]):
+            got = dq.yes_lists(self.session(self.with_yes(first=self.pasted_list(lines))))[0]
+            self.assertTrue(got["problem"], repr(lines[0]))
+            self.assertEqual(got["approved"], {}, repr(lines[0]))
+        self.assertEqual(self.judged(self.with_yes(first=self.pasted_list(["x" * 201])), lines=["x" * 201]), ["one-yes"])
+        ten = ["watch thing %d" % i for i in range(10)]
+        self.assertEqual(self.judged(self.with_yes(first=self.pasted_list(ten)), number=10, lines=ten), [])
+
+    def test_a_record_with_another_date_or_time_than_his_yes_is_refused(self):
+        for when in ("27 Dec 2026 3:00 PM", "3 Jan 2027 3:00 PM", "26 Dec 2026 3:01 PM", "26 Dec 2026 3:00 AM"):
+            self.assertEqual(self.judged(self.with_yes(), when=when), ["one-yes"], when)
+
+    def test_only_plain_characters_can_be_approved(self):
+        # Latin letters that look like ASCII ones, a fullwidth letter and a combining mark would hide a word from the list
+        for line in ("\u0261uard the thing", "de\u026Cete the files", "\uff44elete the files", "de\u0301lete the files",
+                     "d\u0131sable it", "pay \u00a35"):
+            self.assertTrue(dq.list_problem([line]), ascii(line))
+        self.assertIsNone(dq.list_problem(["merge the \u2018invented\u2019 change \u2014 \u201ctonight\u201d \u2013 then\u2026"]))
+
+    def test_a_listed_word_is_found_inside_a_name_and_the_publishing_verbs_are_listed(self):
+        for line in ("run delete_user tonight", "run the user_delete job", "call removeAll", "call userDelete", "read API_KEY",
+                     "print the apiKey", "change the APIKey", "merge the pre_commit_hook change", "set key2", "set the apikey",
+                     "ship it tonight", "launch the site", "transfer the domain", "push the branch", "run the migration",
+                     "make it go-live", "discard the old files", "nuke the folder", "prune the branches", "reset the history"):
+            self.assertFalse(dq.coverable(line), line)
+        for line in ("merge the invented change tonight", "watch the monkey_patch test", "start the invented watch"):
+            self.assertTrue(dq.coverable(line), line)
+
+    def test_a_prefix_odd_capitals_or_wide_spacing_do_not_hide_a_listed_word(self):
+        for line in ("redeploy the site", "resend the draft", "republish the page", "unpublish the page", "fix the DBdelete job",
+                     "run user_deLete", "autodelete old ones", "make it go  live", "make it go - live", "top  up the account",
+                     "reship it", "repost the note", "repay the loan", "clear the safeguard",
+                     "go\u2013live tonight", "top\u2014up the account", "run DBdrop", "run DBwipe", "run DBreset",
+                     "run DBdropTable", "run DBdrop_table", "run DBdrop2", "run DBwipeAll", "call DBuserDrop"):
+            self.assertFalse(dq.coverable(line), line)
+        for line in ("investigate the delegate list", "check the clock on the block", "note the monkey and the relationship",
+                     "restart the invented lane"):
+            self.assertTrue(dq.coverable(line), line)
+
+    def test_outside_his_hub_session_or_off_nx01_nothing_is_listed(self):
+        self.assertEqual(self.judged(self.with_yes(), folder="proj2"), ["one-yes"])
+        (self.home / ".claude" / "projects" / "proj2" / (SID + "-0000-4000-8000-000000000000.jsonl")).unlink()
+        self.machine.write_text("tower\n", encoding="utf-8")
+        self.assertEqual(self.judged(self.with_yes()), ["one-yes"])
+
+    def test_a_one_yes_record_needs_its_form(self):
+        self.session(self.with_yes())
+        for meta, want in (("one yes 12345678", "bad-header"), ("one yes abc line 1", "bad-header")):
+            line = 'DECISION (Jonathan, 26 Dec 2026 3:01 PM, hub terminal, session %s, %s): "x"' % (SID, meta)
+            self.assertEqual([p[2] for p in dq.check_text(line, dq.Context(None))], [want], meta)
+        line = 'DECISION (Jonathan, 26 Dec 2026 3:01 PM, hub terminal, one yes 12345678 line 1): "x"'
+        self.assertEqual([p[2] for p in dq.check_text(line, dq.Context(None))], ["bad-header"])
+
+    def test_the_commands_print_the_list_and_the_records(self):
+        first = self.pasted_list()
+        self.session([first])
+        env = dict(os.environ, HOME=str(self.home))
+        run = lambda cmd: subprocess.run([sys.executable, "-I", str(SCRIPT), cmd, "--session", SID],
+                                         capture_output=True, text=True, env=env)
+        listed = run("yes-list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("1. merge the invented change tonight\n", listed.stdout)
+        self.assertIn("2. delete the old invented files   [needs its own typed sentence]", listed.stdout)
+        self.assertIn("YES " + self.code(first), listed.stdout)
+        self.assertEqual(run("yes-records").returncode, 1)
+        self.session(self.with_yes(first=first))
+        records = run("yes-records")
+        self.assertEqual(records.returncode, 0, records.stderr)
+        self.assertEqual(records.stdout.count("DECISION ("), 2)  # line 2 needs its own sentence
+        self.assertEqual(dq.check_text(records.stdout, dq.Context(None)), [])
+
+
 if __name__ == "__main__":
     unittest.main()
