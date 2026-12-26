@@ -860,5 +860,42 @@ class Size(unittest.TestCase):
         self.assertLess(len(code), 1300)  # 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
+class FindGroups(Fixture):
+    r"""26 Dec: \( and \) are words find reads, not a subshell. Read as one, they cut the command and the pattern after them was judged as a path of its own."""
+    locked = False
+    SKIP = r"""\( -name CLAUDE.md -o -name AGENTS.md \) -not -path '*/node_modules/*'"""
+    LISTED = "~/repos/hub/coop/meetings"
+
+    def setUp(self):
+        super().setUp()
+        d = os.path.join(self.home, "tool", "node_modules")
+        os.makedirs(d)
+        for i in range(300):  # more than the wall looks at one by one
+            open(os.path.join(d, "f%d" % i), "w").close()
+
+    def test_an_exclusion_after_a_group_is_not_a_path(self):
+        for cmd in (
+            "find repos -maxdepth 2 %s -printf '%%s %%p\\n' | awk '{print}'" % self.SKIP,
+            "for d in one two; do find repos/$d %s -printf '%%p\\n' | head -3; done" % self.SKIP,
+            "find repos -type f %s -print0 | xargs -0 command grep -il word" % self.SKIP,
+            "bash -c \"find repos %s\"" % self.SKIP.replace("'", "\\\"").replace("\\\\\"", "\\\""),
+        ):
+            with self.subTest(cmd):
+                self.assertIsNone(self.rule("Bash", H, dict(command=cmd)))
+
+    def test_what_names_a_listed_path_is_still_refused(self):
+        read = "cat %s/2026-12-01.txt" % self.LISTED
+        for cmd in (
+            "cat */node_modules/*",  # the word as a real argument of a reader
+            "( %s )" % read,
+            "eval \\( %s \\)" % read,  # eval reads the literal brackets as a real subshell
+            "find repos \\( -name a \\) ; %s" % read,
+            "find repos \\( -name a \\) -print0 | xargs -0 %s" % read,
+            "find %s \\( -name '*.txt' \\) -exec cat {} +" % self.LISTED,  # the split let this one through
+        ):
+            with self.subTest(cmd):
+                self.assertIn(self.rule("Bash", H, dict(command=cmd)), ("W4", "W7"))
+
+
 if __name__ == "__main__":
     unittest.main()
