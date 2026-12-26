@@ -48,7 +48,7 @@ class GoesInAlone(unittest.TestCase):
         self.passes(("global/.claude/scripts/board/columns.md", "modified"), ("notes/weekly-report.md", "added"))
 
     def test_a_doc(self):
-        self.passes(("README.md", "modified"), ("docs/page.html", "added"), ("REFRESH.md", "modified"), ("CHANGES.md", "added"))
+        self.passes(("README.md", "modified"), ("docs/page.html", "added"), ("REFRESH.md", "modified"))
 
     def test_a_new_test_and_a_changed_test_of_a_plain_script(self):
         self.passes((S + "tests/test_anything.py", "added"), (S + "tests/test_word_count.py", "modified"),
@@ -106,6 +106,9 @@ class NeedsHisWord(unittest.TestCase):
         self.held(S + "install_thing.py", "added", word="installer")
         self.held("global/.claude/commands/prep.md", word="sessions act on it")
         self.held("CLAUDE.md", word="rules that sessions read")
+        self.held("docs/GEMINI.md", "added", word="rules that sessions read")
+        self.held("CLAUDE.local.md", "added", word="rules that sessions read")
+        self.held("CHANGES.md", "added", word="not one of the kinds")
         self.held("global/.claude/skills/x/SKILL.md", "added")
 
     def test_delete_and_rename(self):

@@ -49,12 +49,12 @@ Bash is refused when the command:
     links or re-permissions it.
 A verb counts however it is written: rm, /bin/rm, ./rm, \\rm or "rm".
 
-The installed merge scripts ~/.claude/scripts/lane_merge.py, merge_gate.py and sound_yes.py, and this hook's own installed copy
+The installed merge scripts ~/.claude/scripts/lane_merge.py, merge_gate.py, sound_yes.py and narrow_lock.py, and this hook's own installed copy
 ~/.claude/hooks/list-file-guard.py, are protected the same way (the allow rule runs lane_merge.py unasked, so a session may not
 rewrite it or what it loads; a read-only look at the hooks folder, "ls ~/.claude/hooks | grep x" or "grep -l x ~/.claude/hooks/*.py",
 is a read and passes, 4 Dec 2026), by an allowlist, not a list of
 writing verbs. They are refused for Write/Edit. In Bash, a command part that has a word resolving to one (any spelling,
-symlink, wildcard, folder change) passes only as (a) a run: "python3 -I" for all three (without -I the scripts folder is
+symlink, wildcard, folder change) passes only as (a) a run: "python3 -I" for all of them (without -I the scripts folder is
 first on sys.path, and a planted fnmatch.py or json.py there would run inside merge_gate.py or sound_yes.py);
 (b) a read: cat, head, tail, wc, grep, rg, sha256sum, md5sum, ls, stat, file, diff, cmp,
 "git diff --no-index --no-ext-diff --no-textconv" or "sed -n" without -i, -f or a w/e command, and no ">" redirect onto a protected path; or (c) a
@@ -156,10 +156,11 @@ PROTECTED = (
     os.path.join(AFA, "own-review-repos.txt"),
     os.path.join(AFA, "identity-guard-hosts.txt"),  # the sites he approved his address going to (issue 167): a session never approves its own
     # The live merge scripts. The one allow rule lets lane_merge.py run unasked, so a session may not rewrite it or the
-    # two scripts it loads. Reading and running them stay allowed: these are checked only beside a writing verb.
+    # scripts it loads. Reading and running them stay allowed: these are checked only beside a writing verb.
     os.path.join(SCRIPTS, "lane_merge.py"),
     os.path.join(SCRIPTS, "merge_gate.py"),
     os.path.join(SCRIPTS, "sound_yes.py"),
+    os.path.join(SCRIPTS, "narrow_lock.py"),
     # This hook's own installed copy is protected the same way, by the same allowlist: written, moved, linked or run any way but
     # "python3 -I" it is refused, but cat, grep, ls and the other readers may look at it (4 Dec 2026, hub job: a read-only ls of the
     # hooks folder and a grep -l over its .py files was refused as "the installed copy of list-file-guard.py; a session may not change it").
