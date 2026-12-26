@@ -918,6 +918,7 @@ class FindGroups(Fixture):
             "echo \\$'\\' # \\\n%s" % read,  # an escaped dollar opens a plain quote, which the next quote closes
             "echo $$'\\' # \\\n%s" % read,  # so does the second dollar of $$
             "bash -c 'echo # \\\ngrep -e \" # x\" \\\n%s/2026-12-01.txt'" % self.LISTED,  # the inner shell reads the quoted script itself
+            "echo '<<X # \\\n'; echo # \\\n%s" % read,  # a mark in a quote that stays open opens no heredoc
         ):
             with self.subTest(cmd):
                 self.assertIn(self.rule("Bash", H, dict(command=cmd)), ("W4", "W7"))

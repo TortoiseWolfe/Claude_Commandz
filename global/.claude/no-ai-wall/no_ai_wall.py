@@ -652,11 +652,11 @@ def strip_heredocs(text, comments=False):
                 waiting.pop(0)
             continue
         more = i + 1 < len(lines) and (len(line) - len(line.rstrip("\\"))) % 2 == 1  # odd only: \\ then a newline ends the line
-        comment = False
+        comment = quoted = False
         if comments:
             quote, start, comment = _shell_state(line[:-1] if more else line, quote, start)
             if quote and quote[-1] == "'" and "#" in head + line:  # a shell run on the quoted text reads it for itself: leave it as written
-                more = False
+                more, quoted = False, True
         line, head = head + line, ""
         if more:
             line = line[:-1]
@@ -665,7 +665,7 @@ def strip_heredocs(text, comments=False):
                 continue
         start = not quote
         out.append(line)
-        waiting.extend((m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(line))
+        waiting.extend((m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer("" if quoted else line))
     return "\n".join(out)
 
 
