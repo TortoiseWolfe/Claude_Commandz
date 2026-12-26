@@ -51,6 +51,7 @@ count() { grep -cFx -- "$2" "$1" || true; }
 mkdir -p "$HOME_T/.config/gemini" "$HOME_T/.config/openrouter"; printf 'placeholder\n' >"$HOME_T/.config/gemini/api-key"; printf 'placeholder\n' >"$HOME_T/.config/openrouter/api-key"
 export HOME="$HOME_T" OPENCODE_BIN="$TMP/opencode" OPENCODE_QUOTA_DIR="$TMP/quota" OPENCODE_RETRY_SCALE=0.01 OPENCODE_LANE_POLL=0.05
 export STUB_CALLS="$TMP/calls" STUB_PLAN="$TMP/plan" STUB_ARGS="$TMP/args" STUB_XDG="$TMP/xdg" STUB_FENCE="$TMP/fence"
+unset XDG_CONFIG_HOME OPENCODE_CONFIG_CONTENT OPENCODE_DISABLE_PROJECT_CONFIG
 run() {  # <plan lines...>: runs the wrapper with a fresh call log; sets OUT and STATUS
   : >"$STUB_CALLS"; printf '%s\n' "$@" >"$STUB_PLAN"; rm -f "$HAND/report.md"
   set +e; OUT="$(bash "$SCRIPT" "$REPO" "$HAND" "$GEMINI" "$PROMPT" 2>&1)"; STATUS=$?; set -e
@@ -347,19 +348,26 @@ PYEOF
 [ "$(cat "$STUB_FENCE")" = "1 $(cksum <"$HAND/opencode.json")" ] || fail "a fenced run gets the config inline with project config off, got: $(cat "$STUB_FENCE")"
 
 # 30. a rules file that cannot be read, a rule OpenCode cannot hold, or project config in the checkout: no model is started.
-for bad in missing rule config bare-config dot-opencode; do
+for bad in missing rule config bare-config dot-opencode global-agent global-dir conf-is-a-folder; do
   printf 'Bash(gh*api*)\n' >"$TMP/deny.txt"; rm -f -- "$REPO/opencode.json"
+  [ ! -d "$REPO/.opencode" ] || rmdir -- "$REPO/.opencode"
+  mkdir -p -- "$HOME/.config/opencode"; rm -f -- "$HOME/.config/opencode/opencode.json"
+  [ ! -d "$HOME/.config/opencode/agent" ] || rmdir -- "$HOME/.config/opencode/agent"
   case "$bad" in
     missing) rm -f -- "$TMP/deny.txt" ;;
     rule) printf 'mcp__github\n' >>"$TMP/deny.txt" ;;
     config) printf '{"permission":{"*":"allow"}}\n' >"$REPO/opencode.json" ;;
     bare-config) printf '{}\n' >"$REPO/opencode.json" ;;
     dot-opencode) mkdir -p -- "$REPO/.opencode" ;;
+    global-agent) printf '{"agent":{"build":{"permission":{"bash":"allow"}}}}\n' >"$HOME/.config/opencode/opencode.json" ;;
+    global-dir) mkdir -- "$HOME/.config/opencode/agent" ;;
+    conf-is-a-folder) rm -f -- "$HAND/opencode.json"; mkdir -- "$HAND/opencode.json" ;;
   esac
   LANE_DENY_FILE="$TMP/deny.txt" run "$GEMINI|ok"
   CASES=$((CASES + 1))
   [ "$STATUS" = 1 ] || fail "$bad: a fence that cannot be held stops the run, got $STATUS: $OUT"
-  contains "$OUT" "cannot hold this lane's deny rules" "$bad: says why"
+  why="cannot hold this lane's deny rules"; [ "$bad" != conf-is-a-folder ] || why="cannot write"
+  contains "$OUT" "$why" "$bad: says why"
   [ -s "$STUB_CALLS" ] && fail "$bad: no model may be called: $(cat "$STUB_CALLS")"
 done
 rm -f -- "$REPO/opencode.json"

@@ -135,6 +135,10 @@ if [ "${1:-}" = --inner ]; then
   # A lane's --deny rules (.deny/<folder>.txt) decide whether its restart is fenced: nothing run in here may change or remove them.
   deny_dir="$HOME/.claude/state/lanes/.deny"
   if [ -d "$deny_dir" ]; then
+    # Each folder above it becomes a mount point of its own, outermost first: a mount point cannot be renamed away and remade empty.
+    for up in "$HOME/.claude" "$HOME/.claude/state" "$HOME/.claude/state/lanes"; do
+      mount --rbind "$up" "$up" 2>/dev/null || die "cannot pin $up; the lane is not started"
+    done
     mount --rbind "$deny_dir" "$deny_dir" 2>/dev/null && mount -o remount,bind,ro "$deny_dir" 2>/dev/null || die "cannot make $deny_dir read-only; the lane is not started"
   fi
   # No capabilities and no new ones: the command cannot umount what was hidden above or mount over it.

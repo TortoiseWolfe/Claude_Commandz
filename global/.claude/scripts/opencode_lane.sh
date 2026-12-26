@@ -108,6 +108,11 @@ if [ -n "${LANE_DENY_FILE:-}" ]; then
   done <"$LANE_DENY_FILE"
   # The rules file says whether a restart is fenced: this lane may not touch it.
   deny_bash+=',"*.deny/*":"deny"'; deny_edit=',"*.deny/*":"deny"'
+fi
+# A fenced lane takes no other config that could carry permissions, agents or plugins: none in the checkout, and the user's own OpenCode config
+# only when it is plain settings. An agent's permissions there would outrank the fence. Checked at start and again before every model.
+fence_sources() {
+  local d top f base
   d="$(cd -- "$dir" && pwd -P)" || no_fence "cannot enter $dir"
   top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || top="$d"
   while :; do
@@ -117,10 +122,21 @@ if [ -n "${LANE_DENY_FILE:-}" ]; then
     [ "$d" != "$top" ] && [ "$d" != / ] || break
     d="$(dirname -- "$d")"
   done
-fi
+  base="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  for f in "$base"/{agent,agents,mode,modes,plugin,plugins} "$HOME"/.opencode/{agent,agents,mode,modes,plugin,plugins}; do
+    [ ! -e "$f" ] || no_fence "$f can change what the lane may do"
+  done
+  for f in "$base"/{config.json,opencode.json,opencode.jsonc} "$HOME"/.opencode/{opencode.json,opencode.jsonc}; do
+    [ -e "$f" ] || continue
+    python3 -I -c 'import json, sys
+plain = {"$schema", "autoupdate", "share", "theme", "model", "small_model", "provider", "disabled_providers", "enabled_providers"}
+sys.exit(0 if set(json.load(open(sys.argv[1]))) <= plain else 1)' "$f" 2>/dev/null || no_fence "$f is more than plain settings"
+  done
+}
+[ -z "${LANE_DENY_FILE:-}" ] || fence_sources
 mkdir -p -- "$hand"
 conf="$hand/opencode.json"
-cat >"$conf" <<JSON
+conf_json="$(cat <<JSON
 {"\$schema":"https://opencode.ai/config.json","autoupdate":false,"share":"disabled",
  "permission":{"*":"allow",${deny_web}
   "read":{"*":"allow","*.env":"deny","*.env.*":"deny","*api-key*":"deny","*.pem":"deny","*.netrc":"deny","*id_rsa*":"deny","*id_ed25519*":"deny"},
@@ -128,12 +144,17 @@ cat >"$conf" <<JSON
   "bash":{"*":"allow","*.env*":"deny","*api-key*":"deny","*.pem*":"deny","*id_rsa*":"deny","*id_ed25519*":"deny","*git*push*--force*":"deny","*git*push*--mirror*":"deny","*git*push*--all*":"deny","*git*push*+*":"deny","*API_KEY*":"deny","*git*push* -f*":"deny","*git*push* main":"deny","*git*push* main *":"deny","*git*push*:main":"deny","*git*push*:main *":"deny","*git*push* master":"deny","*git*push* master *":"deny","*git*push*:master":"deny","*git*push*:master *":"deny","*git*push*refs/heads/main*":"deny","*git*push*refs/heads/master*":"deny","*install_scripts.py*":"deny","printenv*":"deny","env":"deny","env *":"deny","*/proc/*/environ*":"deny","export -p*":"deny","*git*config*":"deny","*git* -c *":"deny","*git* -c*=*":"deny","*--config-env*":"deny","*.gitconfig*":"deny","*.git/config*":"deny","*.git/hooks*":"deny","*core.hooksPath*":"deny","*GIT_CONFIG*":"deny"${deny_bash}},
   "external_directory":{"*":"deny","$hand/**":"allow","$dir/**":"allow","$HOME/repos/.worktrees/$repo_name--*/**":"allow","$HOME/repos/.worktrees/$repo_name-wf-*/**":"allow"}}}
 JSON
-export OPENCODE_CONFIG="$conf"
-# A fenced lane also gets the config inline, read now, before any model runs: inline outranks every config file, so neither the file above
-# (it sits in the lane's own folder) nor a project file written mid-run can loosen the fence on a retry. Project config is switched off too.
+)"
+# Whatever sits at that path is removed, never written through or read back: the fence is only ever what this run built.
+rm -f -- "$conf" 2>/dev/null
+printf '%s\n' "$conf_json" >"$conf" || { echo "opencode: cannot write $conf; not starting" >&2; exit 1; }
+# A fenced lane gets the config inline only, from memory: the file above sits in the lane's own folder, so it is not loaded at all, and
+# project config is switched off. Nothing written mid-run can loosen the fence on a retry.
 if [ -n "${LANE_DENY_FILE:-}" ]; then
-  OPENCODE_CONFIG_CONTENT="$(cat -- "$conf")"
-  export OPENCODE_CONFIG_CONTENT OPENCODE_DISABLE_PROJECT_CONFIG=1
+  unset OPENCODE_CONFIG OPENCODE_CONFIG_DIR
+  export OPENCODE_CONFIG_CONTENT="$conf_json" OPENCODE_DISABLE_PROJECT_CONFIG=1
+else
+  export OPENCODE_CONFIG="$conf"
 fi
 
 # Every lane gets its own OpenCode data folder (database, log, tool output, snapshots) inside its hand-off folder. 13 Dec 2026: four lanes died within
@@ -262,6 +283,7 @@ for m in "${models[@]}"; do
   fi
   retries=0
   while :; do
+    [ -z "${LANE_DENY_FILE:-}" ] || fence_sources
     echo "opencode: model $m"
     : >"$log"
     # In the background so a loop on a rate-limit error (OpenCode retries and compacts forever) is caught while it runs, not after the time limit.
