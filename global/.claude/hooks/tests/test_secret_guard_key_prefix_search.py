@@ -1,4 +1,4 @@
-"""test_secret_guard_key_prefix_search.py: a search for a line that starts with a key's prefix holds no key (harmonic-egg, 26 Dec).
+"""test_secret_guard_key_prefix_search.py: a search for a line that starts with a key's prefix holds no key (26 Dec).
 
 Use when: you change which NAME=value pairs rule A of secret-guard reads as a literal secret. Every password and key here is made up,
 and built from pieces so no scanner reads this file as a leak.
