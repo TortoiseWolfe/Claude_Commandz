@@ -98,6 +98,19 @@ def test_a_walk_that_ends_past_its_budget_is_refused(home, monkeypatch):
     assert use(SEARCHES[0], home) == "folder"
 
 
+def test_a_walk_that_finds_nothing_is_stopped_at_its_budget(home, monkeypatch):
+    def long_and_empty(pattern):  # security review of 8e387b5e: nothing to check the time on until it ends
+        for _ in range(60):
+            time.sleep(0.05)
+        yield from ()
+
+    monkeypatch.setattr(sg, "bash_glob", long_and_empty)
+    monkeypatch.setattr(sg, "WALK_BUDGET", 0.2)
+    began = time.monotonic()
+    assert use(SEARCHES[0], home) == "folder"
+    assert time.monotonic() - began < 1.5
+
+
 def test_the_full_walk_takes_no_time_from_the_optional_walks(home):
     sg._GLOB_END[:] = [100.0]
     assert use(SEARCHES[0], home) is None

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
 import sys
 import time
@@ -904,6 +905,14 @@ def _glob_dir_too_big(pattern):
     except OSError:
         return False
     return False
+
+
+class _WalkTooLong(BaseException):
+    """The walk's time is up. Not an Exception, so nothing that skips unreadable folders swallows it."""
+
+
+def _stop_walk(signum, frame):
+    raise _WalkTooLong
 
 
 def _glob_deadline():
@@ -2326,16 +2335,21 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         left = WALK_BUDGET - sum(_WALK_SPENT)
         if left <= 0:
             return True
+        before = signal.signal(signal.SIGALRM, _stop_walk)  # an alarm, not a check per match: a walk that finds nothing must stop at the budget too
         try:
-            for n, m in enumerate(bash_glob(os.path.expanduser(gmail_norm(cand))), 1):
-                if m is None or inside(m) or n > GLOB_MATCH_MAX or time.monotonic() - began > left:
-                    return True
-        finally:
-            spent = time.monotonic() - began
-            _WALK_SPENT.append(spent)
-            if _GLOB_END:  # this walk takes nothing from the optional walks' time (GLOB_BUDGET), or they would give up and let a command through
-                _GLOB_END[0] += spent
-        if spent > left:  # ran past the budget after the last match: not looked at in the time the hook has
+            try:
+                signal.setitimer(signal.ITIMER_REAL, left)
+                for n, m in enumerate(bash_glob(os.path.expanduser(gmail_norm(cand))), 1):
+                    if m is None or inside(m) or n > GLOB_MATCH_MAX:
+                        return True
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, before)
+                spent = time.monotonic() - began
+                _WALK_SPENT.append(spent)
+                if _GLOB_END:  # this walk takes nothing from the optional walks' time (GLOB_BUDGET), or they would give up and let a command through
+                    _GLOB_END[0] += spent
+        except _WalkTooLong:
             return True
         _WALKED.add(key)
         return False
