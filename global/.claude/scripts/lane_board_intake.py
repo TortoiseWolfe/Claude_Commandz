@@ -1937,6 +1937,14 @@ def _quoted_rule(jobs):
         ""] + _not_started_ask())
 
 
+def _without_issue_reads(text):
+    """The template tells a lane to list and read issues with gh. A lane with no deny rules must not be handed those steps: drop
+    each list item or paragraph that names `gh issue`, and send "read the issue" to the quoted text."""
+    blocks = re.split(r"(?m)^(?=[ \t]*(?:[-*] |\d+\. |#)|[ \t]*$)", text)
+    kept = "".join(b for b in blocks if "gh issue" not in b)
+    return re.sub(r"Read the issue and its comments to the newest\.", "Take the job from its quoted text above.", kept)
+
+
 def _agy_prompt(source_key, job, rules):
     """agy edits files and runs nothing, and the backlog template is all commands: it gets one job in its own words."""
     return "\n".join([
@@ -2014,7 +2022,9 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts, name=None, rule=Non
     filled = filled.replace("{{never_extra}}", never_extra)
 
     head, _, rest = filled.partition("\n")          # under the title line, above every step of the template
-    return head + "\n\n" + (rule(ready_tickets[:10]) if rule else _github_rule(ready_text)) + rest
+    if rule:
+        return head + "\n\n" + rule(ready_tickets[:10]) + _without_issue_reads(rest)
+    return head + "\n\n" + _github_rule(ready_text) + rest
 
 
 def _write_backlog_prompt(source_key, content, now_ts, root=None, name=None):

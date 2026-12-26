@@ -468,6 +468,18 @@ def test_an_engine_that_runs_commands_gets_the_list_with_the_text_and_no_reading
     assert handed_of(world)["jobs"] == ["#1", "#2"]
 
 
+def test_an_engine_with_no_deny_rules_is_not_told_to_read_issues_with_gh(world):
+    intake.BACKLOG_TEMPLATE_PATH.write_text(
+        "# Lane {{lane}}\n\n## Setup\n- Keep the graph.\n- List the ready issues: `gh issue list -R {{repo}}\n  --state open`.\n"
+        "  Order them oldest first.\n\n## For each issue\n1. Read the issue and its comments to the newest. Ask nothing.\n"
+        "2. Worktree it. See `gh pr checks`.\n")
+    world.engines = {"codex"}
+    world.run(["own-tool"])
+    text = world.prompt_of("own-tool-backlog")
+    assert "gh issue" not in text and "Order them oldest first" not in text and "Read the issue and its comments" not in text
+    assert "Keep the graph" in text and "Take the job from its quoted text above. Ask nothing." in text and "gh pr checks" in text
+
+
 def test_an_engine_out_of_usage_is_passed_over(world):
     world.engines = {"agy", "codex", "copilot"}
     world.used_up = {"agy"}
