@@ -618,13 +618,31 @@ class Unknown(Exception):
     pass
 
 
-_COMMENT = re.compile(r"(?<![^ \t;&|()<>])#")
+def _shell_state(piece, quote, start):
+    """Where the shell is after this piece of a line: (the open quote or None, at the start of a word, inside a comment)."""
+    i = 0
+    while i < len(piece):
+        c = piece[i]
+        if c == "\\" and quote != "'":
+            i, start = i + 2, False
+            continue
+        if quote:
+            quote = None if c == quote[-1] else quote
+            start = False
+        elif c == "#" and start:
+            return None, True, True
+        else:
+            if c in "'\"":
+                quote = "$'" if c == "'" and piece[i - 1:i] == "$" else c
+            start = c in " \t;&|()<>"
+        i += 1
+    return quote, start, False
 
 
 def strip_heredocs(text, comments=False):
     """Heredoc bodies are data: their lines are dropped before the command is read, never scanned. As bash does, a continued line
     is joined before it is searched for <<. comments: a backslash does not continue a comment."""
-    out, waiting, head = [], [], ""
+    out, waiting, head, quote, start = [], [], "", None, True
     lines = text.split("\n")
     for i, line in enumerate(lines):
         if waiting:
@@ -632,12 +650,18 @@ def strip_heredocs(text, comments=False):
             if (line.lstrip("\t") if dash else line) == word:
                 waiting.pop(0)
             continue
+        more = i + 1 < len(lines) and (len(line) - len(line.rstrip("\\"))) % 2 == 1  # odd only: \\ then a newline ends the line
+        comment = False
+        if comments:
+            quote, start, comment = _shell_state(line[:-1] if more else line, quote, start)
+            comment = comment or bool(quote and quote[-1] == "'" and "#" in head + line)  # a shell run on the quoted text would end a comment here
         line, head = head + line, ""
-        if i + 1 < len(lines) and (len(line) - len(line.rstrip("\\"))) % 2:  # odd only: \\ then a newline ends the line
+        if more:
             line = line[:-1]
-            if not (comments and _COMMENT.search(line)):
+            if not comment:
                 head = line
                 continue
+        start = not quote
         out.append(line)
         waiting.extend((m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(line))
     return "\n".join(out)
@@ -651,20 +675,9 @@ class _Word(str):
     """A literal bracket: never an operator."""
 
 
-def tokens(text):
+def tokens(text, comments=False):
     """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides)."""
-    joined, commented = strip_heredocs(str(text)), strip_heredocs(str(text), comments=True)
-    toks = _words(joined)
-    if commented != joined:  # a # before a continuation is a comment or a quoted #: read it both ways, and either one can refuse
-        try:
-            toks += ["\n"] + _words(commented)
-        except ValueError:
-            pass
-    return toks
-
-
-def _words(text):
-    text = _WORD_PAREN.sub(lambda m: "\ue000" if m.group(1) == "(" else "\ue001", text)
+    text = _WORD_PAREN.sub(lambda m: "\ue000" if m.group(1) == "(" else "\ue001", strip_heredocs(str(text), comments))
     lx = shlex.shlex(text, posix=True, punctuation_chars=_OPS)
     lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
     mark = {"\ue000": "(", "\ue001": ")"}  # inside a longer word (a quoted program) the backslash form comes back, to be read again
@@ -883,6 +896,18 @@ class Shell:
             parts = simple_commands(tokens(text))
         except ValueError:
             return None
+        if strip_heredocs(str(text), True) != strip_heredocs(str(text)):  # a # before a continuation: judge the comment reading too
+            other = Shell(self.paths, self.cwd, self.locked, self.depth)  # from the same start, so neither reading moves the other
+            other.vars, other.funcs, other.written = dict(self.vars), dict(self.funcs), dict(self.written)
+            try:
+                hit = other.judge(simple_commands(tokens(text, True)))
+            except ValueError:
+                hit = None
+            if hit:
+                return hit
+        return self.judge(parts)
+
+    def judge(self, parts):
         self.alone = self.depth == 0 and len(parts) == 1 and not isinstance(parts[0], str)  # the whole text is one simple command: no ; && | ( ) around it
         return self.walk(parts)
 

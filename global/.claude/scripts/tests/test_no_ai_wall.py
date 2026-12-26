@@ -857,7 +857,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1320)  # 1300 until the review of pull request 736 (a line is joined before << is looked for, and a # before a continuation is read both ways) took about 15 lines; 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1360)  # 1320 until a second review of pull request 736 (the comment reading tracks quotes and starts from its own state) took about 30 lines; 1300 until the review of pull request 736 (a line is joined before << is looked for, and a # before a continuation is read both ways) took about 15 lines; 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 class FindGroups(Fixture):
@@ -911,6 +911,10 @@ class FindGroups(Fixture):
             "echo ok # note \\\ncat <<X \\\n; %s\nbody\nX" % read,
             "cat \\\n%s/2026-12-01.txt" % self.LISTED,  # a real continuation is still joined
             "grep -e ' # x' \\\n%s/2026-12-01.txt" % self.LISTED,  # a quoted # is not a comment
+            "echo # \\\ngrep -e ' # x' \\\n%s/2026-12-01.txt" % self.LISTED,  # a real comment and a quoted # in one command
+            "cd repos/hub; echo # \\\ncat coop/meetings/2026-12-01.txt",  # the second reading starts in the folder the first started in
+            "bash -c 'echo ok # x \\\n%s'" % read,  # single quotes keep the backslash for the inner shell
+            "echo \"a\n' b\" # \\\n%s" % read,  # an apostrophe inside double quotes opens nothing
         ):
             with self.subTest(cmd):
                 self.assertIn(self.rule("Bash", H, dict(command=cmd)), ("W4", "W7"))
