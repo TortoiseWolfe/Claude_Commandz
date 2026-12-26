@@ -15,3 +15,5 @@ global/.claude/hooks/tests/test_secret_guard_authuser_link.py:secret-check:8c0d2
 global/.claude/hooks/tests/test_secret_guard_authuser_link.py:secret-check:8e585e907cb02a02
 # Made-up values in guard tests (they must be refused by the guard under test); reviewed 26 Dec.
 global/.claude/hooks/tests/test_secret_guard_many_records.py:secret-check:01288ea2c0413288
+# Made-up values in guard tests (they must be refused by the guard under test); reviewed 26 Dec.
+global/.claude/hooks/tests/test_secret_guard_key_prefix_search.py:secret-check:8c0d25279696d28e

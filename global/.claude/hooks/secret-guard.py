@@ -52,6 +52,9 @@ URL_ID = re.compile(r"\d{7,10}(?![A-Za-z0-9_-])")
 # Google's ?authuser= picks which signed-in account a link opens: an address (or its number). Only that shape, only inside a link, and only up
 # to where the address ends, so whatever follows in the link (#..., &token=...) is still read.
 URL_ACCOUNT = re.compile(r"(?:\d{1,2}|[\w.+-]+(?:@|%40)(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})(?=$|[#/\\\]>}`,])")
+# A search for a line that starts with a key's prefix ('^NAME=.\?rk_live_'): after ^NAME=, only the optional one-character quote pattern (.\? or "\?, its backslash
+# doubled inside program text) and the public prefix of a Stripe key. Nothing may follow the prefix, so no part of a key fits.
+KEY_PREFIX_SEARCH = re.compile(r"""(?:[."]\\{1,2}\?)?(?:sk|rk|pk)_(?:live|test)_""")
 PLACEHOLDER = re.compile(r"placeholder|example|dummy|changeme|redacted|xxx+|^<.*>$|your[-_]", re.I)
 
 SENSITIVE = [
@@ -792,6 +795,8 @@ def find_secret(cmd):
             if account:
                 pos = m.start("val") + account.end()
                 continue
+        if m.start() and cmd[m.start() - 1] == "^" and KEY_PREFIX_SEARCH.fullmatch(val):
+            continue
         if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val) and not _jq_interpolation(cmd, m):
             return "literal value assigned to %s" % m.group("name").lstrip("-")[:40]
     for m in GLUED.finditer(cmd):
