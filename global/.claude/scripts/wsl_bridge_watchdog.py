@@ -134,7 +134,7 @@ def sysctl_conf():
 
 def local_alpine_image(timeout=20):
     """Return (image ID, lookup succeeded) for a tagged local Alpine image."""
-    argv = ["timeout", "15", "docker", "image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}} {{.Tag}}"]
+    argv = ["timeout", "-k", "3", "15", "docker", "image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}} {{.Tag}}"]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                            cwd="/mnt/c" if os.path.isdir("/mnt/c") else "/")
@@ -170,7 +170,7 @@ def run_root(script, timeout=100):
     pulled = False
     pull_failed = False
     if lookup_ok and image is None:
-        argv = ["timeout", "90", "docker", "pull", IMAGE]
+        argv = ["timeout", "-k", "5", "90", "docker", "pull", IMAGE]
         try:
             r = subprocess.run(argv, capture_output=True, timeout=timeout, cwd=cwd)
             if r.returncode == 0:
@@ -182,7 +182,7 @@ def run_root(script, timeout=100):
             pull_failed = True
 
     if image is not None:
-        argv = ["timeout", "90", "docker", "run", "--rm", "--privileged", "--pull=never", "--network", "none", image, "sh", "-c", script]
+        argv = ["timeout", "-k", "5", "90", "docker", "run", "--rm", "--privileged", "--pull=never", "--network", "none", image, "sh", "-c", script]
         try:
             r = subprocess.run(argv, capture_output=True, timeout=timeout, cwd=cwd)
             if r.returncode == 0:
