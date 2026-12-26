@@ -21,5 +21,19 @@ class PrepStep4Tests(unittest.TestCase):
         self.assertNotIn("its question asked by email to the named person, or (when it waits on Jonathan)", self.step)
 
 
+class PrepStep4bTicketTests(unittest.TestCase):
+    """Step 4b: a review finding goes on the open ticket for its cause; a new ticket is only for a new cause."""
+
+    def setUp(self):
+        self.step = next(l for l in PREP.read_text().splitlines() if "Then run the `rescuedogs-weekly-review` workflow" in l)
+
+    def test_open_tickets_are_searched_before_one_is_opened(self):
+        self.assertIn("search the open tickets for the same cause first", self.step)
+        self.assertIn("open a new ticket only for a new cause", self.step)
+
+    def test_one_ticket_per_finding_is_gone(self):
+        self.assertNotIn("Every finding becomes a GitHub issue", self.step)
+
+
 if __name__ == "__main__":
     unittest.main()
