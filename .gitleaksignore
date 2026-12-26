@@ -10,3 +10,6 @@ global/.claude/scripts/tests/test_secret_scrubber.py:private-key:596
 global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:eee4fc5d72ae7a01
 global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:a2bb4dabbd865b5f
 global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:babc674bfbd4ae06
+# Made-up values in guard tests (they must be refused by the guard under test); reviewed 26 Dec.
+global/.claude/hooks/tests/test_secret_guard_authuser_link.py:secret-check:8c0d25279696d28e
+global/.claude/hooks/tests/test_secret_guard_authuser_link.py:secret-check:8e585e907cb02a02

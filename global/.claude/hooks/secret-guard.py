@@ -49,6 +49,9 @@ FLAG_SP = re.compile(r"(?<![\w-])--(?:password|passwd|token|secret|api-?key|auth
 # job-boards.greenhouse.io/embed/job_app?for=x&token=4567891). The digits must end at a non-word character, so a value that goes on into
 # letters (a mixed token) still counts. A bare digit value was already allowed; this covers the same id with punctuation after it.
 URL_ID = re.compile(r"\d{7,10}(?![A-Za-z0-9_-])")
+# Google's ?authuser= picks which signed-in account a link opens: an address (or its number). Only that shape, only inside a link, and only up
+# to where the address ends, so whatever follows in the link (#..., &token=...) is still read.
+URL_ACCOUNT = re.compile(r"(?:\d{1,2}|[\w.+-]+(?:@|%40)(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})(?=$|[#/\\\]>}`,])")
 PLACEHOLDER = re.compile(r"placeholder|example|dummy|changeme|redacted|xxx+|^<.*>$|your[-_]", re.I)
 
 SENSITIVE = [
@@ -784,6 +787,11 @@ def find_secret(cmd):
             continue
         if m.start() and cmd[m.start() - 1] in "?&" and URL_ID.match(val) and "://" in re.split(r"\s", cmd[:m.start()])[-1]:
             continue
+        if m.group("name") == "authuser" and m.start() and cmd[m.start() - 1] in "?&" and "://" in re.split(r"\s", cmd[:m.start()])[-1]:
+            account = URL_ACCOUNT.match(val)
+            if account:
+                pos = m.start("val") + account.end()
+                continue
         if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val) and not _jq_interpolation(cmd, m):
             return "literal value assigned to %s" % m.group("name").lstrip("-")[:40]
     for m in GLUED.finditer(cmd):
