@@ -671,7 +671,8 @@ class OneYes(Base):
     def test_a_prefix_odd_capitals_or_wide_spacing_do_not_hide_a_listed_word(self):
         for line in ("redeploy the site", "resend the draft", "republish the page", "unpublish the page", "fix the DBdelete job",
                      "run user_deLete", "autodelete old ones", "make it go  live", "make it go - live", "top  up the account",
-                     "reship it", "repost the note", "repay the loan", "clear the safeguard"):
+                     "reship it", "repost the note", "repay the loan", "clear the safeguard",
+                     "go\u2013live tonight", "top\u2014up the account", "run DBdrop", "run DBwipe", "run DBreset"):
             self.assertFalse(dq.coverable(line), line)
         for line in ("investigate the delegate list", "check the clock on the block", "note the monkey and the relationship",
                      "restart the invented lane"):

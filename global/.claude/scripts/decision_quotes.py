@@ -412,8 +412,9 @@ def list_problem(lines):
 
 def coverable(line):
     """True when one typed yes may cover the line."""
-    copies = (line, re.sub(r"[_0-9]+", " ", line), NAME_BREAK_RE.sub(" ", line))  # capitals kept, then names split
-    return bool(line) and not any(OWN_SENTENCE_RE.search(re.sub(r"[ -]+", " ", x)) for x in copies)
+    copies = (line, re.sub(r"[_0-9]+", " ", line), NAME_BREAK_RE.sub(" ", line),  # capitals kept, then names split
+              re.sub(r"(?<=[A-Z]{2})(?=[a-z])", " ", line))  # DBdrop
+    return bool(line) and not any(OWN_SENTENCE_RE.search(re.sub(r"[ \-\u2013\u2014]+", " ", x)) for x in copies)
 
 
 def yes_code(session, uuid, text):
