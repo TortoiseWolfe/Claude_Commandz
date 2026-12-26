@@ -887,6 +887,19 @@ def _raise_to_calibration(reading, calibration, now_ts):
     return out
 
 
+RECALIBRATE_DROP = 10    # points below the claude.ai reading at which the week looks reset early
+
+
+def _reset_suspected(reading, calibration, now_ts):
+    """True when the status line figure, written after the claude.ai reading and in the same week, sits well below it: the week's
+    usage may have been reset early. The lower figure is not trusted by itself (a window can hand back an old one); it only asks
+    lane_board_task.py for one fresh claude.ai reading, which moves the floor."""
+    floor, ends, percent = calibration.get("percent"), calibration.get("window_ends"), reading.get("percent")
+    if floor is None or ends is None or percent is None or reading.get("stale"):
+        return False
+    return calibration["as_of"] < reading["as_of"] and calibration["as_of"] <= now_ts < ends and floor - percent >= RECALIBRATE_DROP
+
+
 def _estimate(path, now_ts, cache, full):
     value, fp, hit = _source_cached(cache, "estimate", path, full)
     if not hit:
@@ -1085,6 +1098,7 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     calibration = _calibration(ledger / "limit-calibration.json", now_ts,
                                 gauge_cache, full)
     estimate = _estimate(state_dir() / "hub-digest-budget.txt", now_ts, gauge_cache, full)
+    recalibrate = _reset_suspected(statusline, calibration, now_ts)
     statusline = _raise_to_calibration(statusline, calibration, now_ts)
     estimate = _raise_to_calibration(estimate, calibration, now_ts)
     readings = [statusline, calibration, estimate]
@@ -1144,7 +1158,7 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
                      "summary": [NO_SPEND] if no_spend else hd.spend_section(spend_data, top=5)[1]}
     console = console_load.load(now_ts, gauge_cache, lane_rows, _console(state_dir() / "console-probe.log", now_ts), full=full)
     return {
-        "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
+        "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree, "recalibrate": recalibrate,
                  "reset_at": reset_at, "days_left": days_left,
                  "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected"),
                  "too_early_to_project": estimate.get("too_early_to_project", False)},

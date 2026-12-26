@@ -22,11 +22,23 @@ out=$(run "{$base,$rl}" 1000000)
 [ "$(jq -r '.seven_day.resets_at, .five_hour.used_percentage, .five_hour.resets_at, .saved_at' "$F" | tr '\n' ' ')" = "1793000000 7 1792900000 1000000 " ] \
     && ok "reset time, 5-hour figures and saved_at saved" || bad "fields: $(cat "$F")"
 
-# 2. unchanged figures within 5 minutes: not rewritten; after 5 minutes: saved_at refreshed
+# 2. a window with no new reply never rewrites the file, however long it sits: its figures are as old as its last reply
 run "{$base,$rl}" 1000100 >/dev/null
-[ "$(jq -r .saved_at "$F")" = 1000000 ] && ok "unchanged figures inside 5 minutes are not rewritten" || bad "rewritten too soon"
-run "{$base,$rl}" 1000300 >/dev/null
-[ "$(jq -r .saved_at "$F")" = 1000300 ] && ok "saved_at refreshes after 5 minutes" || bad "saved_at not refreshed"
+[ "$(jq -r .saved_at "$F")" = 1000000 ] && ok "unchanged figures are not rewritten" || bad "rewritten too soon"
+run "{$base,$rl}" 1003000 >/dev/null
+[ "$(jq -r .saved_at "$F")" = 1000000 ] && ok "a quiet window does not re-stamp its old figures" || bad "old figures re-stamped"
+
+# 2b. 25 Dec 2026: after an early reset an idle window must not put its old figure back over an active window's new one
+base2=${base/'"session_id":"s1"'/'"session_id":"s2"'}
+after='"rate_limits":{"seven_day":{"used_percentage":2,"resets_at":1793000000}}'
+run "{$base2,$after}" 1003100 >/dev/null
+run "{$base,$rl}" 1003500 >/dev/null
+[ "$(jq -r .seven_day.used_percentage "$F")" = 2 ] && ok "an idle window does not overwrite a newer figure" || bad "old figure came back: $(cat "$F")"
+
+# 2c. a new reply with the same figures does refresh saved_at
+used='"context_window":{"context_window_size":200000,"current_usage":{"input_tokens":10,"output_tokens":5}}'
+run "{${base2/'"context_window":{"context_window_size":200000}'/$used},$after}" 1003600 >/dev/null
+[ "$(jq -r .saved_at "$F")" = 1003600 ] && ok "a new reply refreshes saved_at" || bad "saved_at not refreshed: $(cat "$F")"
 
 # 3. a changed figure is written at once
 run "{$base,"'"rate_limits":{"seven_day":{"used_percentage":42,"resets_at":1793000000}}}' 1000310 >/dev/null
