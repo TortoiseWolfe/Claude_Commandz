@@ -8,7 +8,8 @@ the kinds you listed. Anything that changes an existing guard, a permission, a s
 a daily line on what went in."
 
 Green CI with nothing skipped is lane_merge.py's own check. After it, for this repo and whether its lock reads on or off (a lock that
-reads off may be another machine's open window), three things must hold:
+reads off may be another machine's open window), a pull request from a fork, a bot or anyone without write on the repo needs his word
+(hub order of Sat 26 Dec 2026: this may not be a way for outsiders to start a lane). For the others three things must hold:
   1. the sorter (by path and status): every changed file is a tested script, board, report, doc, test or new guard. Anything else, and
      anything the sorter is unsure of, needs his word;
   2. the reviewer: a separate model, started here with no tools and shown only the file list and the diff, passes it. Anything but a
@@ -296,8 +297,30 @@ def review(files, patch):
     return read_answer(r.stdout)
 
 
+def outsider(gh, repo, number):
+    """Raises Stop unless the pull request's branch is in this repo and a person with write on it opened it. A fork, a bot, a login with
+    less than write and anything GitHub does not answer are all refused. Nothing the pull request's author wrote goes into the refusal."""
+    rc, out, _ = gh(["api", "repos/%s/pulls/%s" % (repo, number)], 60)
+    try:
+        doc = json.loads(out) if rc == 0 else None
+        head, user = doc["head"]["repo"], doc["user"]
+        fork = head is None or head["full_name"].casefold() != repo.casefold()
+        person, login = user["type"] == "User", user["login"]
+        named = bool(re.match(r"[A-Za-z0-9][A-Za-z0-9-]*\Z", login))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Stop("this one needs his word: could not read who opened it and from where")
+    if fork:
+        raise Stop("this one needs his word: it comes from a fork, not from a branch of this repo")
+    if not person or not named:
+        raise Stop("this one needs his word: a bot opened it, not a person")
+    rc, out, _ = gh(["api", "repos/%s/collaborators/%s/permission" % (repo, login), "--jq", ".permission"], 60)
+    if rc != 0 or out.strip() not in ("admin", "write"):
+        raise Stop("this one needs his word: whoever opened it does not show as having write on this repo")
+
+
 def gate(gh, repo, number, head, patch):
-    """Sorter, then reviewer. (the reviewer's reason, the file list), or raises Stop when this pull request needs his word."""
+    """Who opened it, then sorter, then reviewer. (the reviewer's reason, the file list), or raises Stop when this pull request needs his word."""
+    outsider(gh, repo, number)
     files = pr_files(gh, repo, number)
     problem = patch_problem(patch)
     if problem:

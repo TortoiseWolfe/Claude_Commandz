@@ -282,6 +282,15 @@ elif "/git/trees/" in path:
     print(json.dumps({"truncated": sc.get("truncated", False), "tree": tree}))
 elif path.endswith("/files"):
     print("\\n".join(pick("files", nth("file_reads"))))
+elif "/collaborators/" in path:
+    who = path.split("/collaborators/")[1].split("/")[0]
+    if who not in sc["perms"]:
+        die("HTTP 404 Not Found")
+    print(sc["perms"][who])
+elif "/pulls/" in path:
+    if sc["who"] is None:
+        die("HTTP 502")
+    print(json.dumps(sc["who"]))
 elif "/commits/" in path:
     print("b" * 40 + " 2026-11-11T09:00:00Z")
 elif "/logs" in path:
@@ -325,11 +334,16 @@ def pr(**kw):
     return p
 
 
+def opened_by(login="owner-person", kind="User", head=REPO):
+    return {"user": {"login": login, "type": kind}, "head": {"repo": None if head is None else {"full_name": head}}}
+
+
 class WholeRun(unittest.TestCase):
     def go(self, *extra, lock=True, repo=REPO, answer=None, marker=False, **sc):
         d = self.dir = fresh_dir(self)
         scenario = {"pr": pr(), "after": pr(state="MERGED", mergeCommit={"oid": "e" * 40}), "diff": DOC_DIFF,
-                    "files": ["modified\tdocs/notes.md"], "tree": TREE}
+                    "files": ["modified\tdocs/notes.md"], "tree": TREE,
+                    "who": opened_by(), "perms": {"owner-person": "admin", "helper": "write", "stranger": "read"}}
         scenario.update(sc)
         files = {"scenario.json": json.dumps(scenario), "github.json": json.dumps({"lock": lock}), "own.txt": "nobody/nothing\n",
                  "repos.txt": "TortoiseWolfe/*\n", "answer.json": answer or said(), "run.py": RUNNER % {"scripts": str(SCRIPTS)},
@@ -438,6 +452,23 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(self.go("--check", lock=False, marker=True), 0, self.out)
         self.assertEqual(self.github["puts"], [True])
         self.assertIs(self.github["lock"], True)
+
+    def test_a_stranger_a_fork_or_a_bot_never_goes_in_alone(self):
+        cases = ((opened_by("stranger"), "does not show as having write"),
+                 (opened_by("nobody-at-all"), "does not show as having write"),
+                 (opened_by(head="stranger/Claude_Commandz"), "comes from a fork"),
+                 (opened_by(head=None), "comes from a fork"),
+                 (opened_by("dependabot[bot]", "Bot"), "a bot opened it"),
+                 (None, "could not read who opened it"),
+                 ({"user": None, "head": None}, "could not read who opened it"))
+        for who, words in cases:
+            for lock in (True, False):
+                with self.subTest(who=who, lock=lock):
+                    self.not_merged(self.go(lock=lock, who=who), "needs his word", words)
+                    self.assertFalse(self.reviewed())
+
+    def test_a_person_with_write_goes_in(self):
+        self.assertEqual(self.go(who=opened_by("helper", head=REPO.lower())), 0, self.out)
 
     def test_another_repo_is_not_gated(self):
         self.assertEqual(self.go(repo="TortoiseWolfe/other", files=["modified\t" + GUARD_FILE], diff=GUARD_DIFF), 0, self.out)
