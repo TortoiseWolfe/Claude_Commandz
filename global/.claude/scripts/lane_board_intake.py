@@ -56,6 +56,7 @@ FILLS_DEFAULT = ["P0", "P1", "P2", "P4"]   # flags whose ready jobs fill a free 
 # The hold labels are "latent" (a later trigger) and "banked" (a later date) from waiting_labels.
 DATE_HOLD_LABELS = ("latent", "banked")
 NOT_BEFORE_RX = re.compile(r"(?i)(?:not before|must not merge before)\s+(\d{4}-\d{2}-\d{2})")
+PARKED_TITLE_RX = re.compile(r"(?i)^\s*parked\s*:")
 DEFAULT_RULES = {
     "version": 1, "lane_slots": 5, "console_day_ceiling_usd": 100, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT), "source_first": {},
     "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
@@ -95,6 +96,8 @@ def _issue_dated_hold(issue, rules, now_ts):
     for hl in DATE_HOLD_LABELS:
         if hl in labels:
             return True, f"label {hl}", None
+    if PARKED_TITLE_RX.search(str(issue.get("title", ""))):
+        return True, "title says Parked", None
     # Check title and body for "not before YYYY-MM-DD" or "must not merge before YYYY-MM-DD"
     title = str(issue.get("title", ""))
     body = str(issue.get("body", ""))
@@ -1230,6 +1233,45 @@ def held_reason(row):
     return "", ""
 
 
+# A job that cannot start yet is WAITING, never ready (Jonathan, 26 Dec 2026, 5:03 PM: "Don't count a job as ready if it can't start yet").
+# Three kinds, read from the row's own words:
+# only a person can do it (the NAME says to tell, remind or ask Jonathan, or to press Record); its start is ahead ("not before <date>", or
+# "parked until" with the due time still to come); it waits on an event (a part of the next step, after a full stop or a semicolon, that begins
+# "waits on/for ...", or "after/once ... <is confirmed, passes, lands, merges, ships, is done, answers>"). The row stays waiting until its
+# words change: nothing here can see whether the event has happened.
+PERSON_ONLY_RX = re.compile(r"(?i)\b(?:(?:tell|remind|ask)\s+(?:jonathan|me)\b|press(?:es)?\s+record\b)")
+PARKED_UNTIL_RX = re.compile(r"(?i)\bparked until\b")
+WAITS_ON_RX = re.compile(r"(?i)^(?:still\s+)?(?:waits?|waiting)\s+(?:on|for)\s+(.+?)[.;]?$")
+AFTER_EVENT_RX = re.compile(r"(?i)^(?:only\s+)?(?:after|once)\s+([^,:]*?\b(?:confirmed|passes|passed|lands|landed|merges|merged|ships|shipped|answers|"
+                            r"is done|is live|goes live)\b)")
+
+
+def cannot_start(row, now_ts):
+    """-> (who, why) for a dated row that cannot start yet, else ('', '')."""
+    name, step = str(row.get("name", "")).strip(), str(row.get("next_step", "")).strip()
+    if PERSON_ONLY_RX.search(name):
+        return "Jonathan", "waiting on a person: the job is a word to Jonathan or their own step, no lane can do it"
+    for text in (name, step):
+        m = NOT_BEFORE_RX.search(text)
+        if m:
+            try:
+                if date.fromisoformat(m.group(1)) >= _today(now_ts):
+                    return "its start date", "waiting for its start: not before " + m.group(1)
+            except ValueError:
+                pass
+    if PARKED_UNTIL_RX.search(name):
+        aware = row.get("_due")
+        day = _day(row.get("due"))
+        if (aware.timestamp() > now_ts) if aware else (day is not None and day > _today(now_ts)):
+            return "its start date", "waiting for its start: parked until " + (due_text(aware) if aware else str(row.get("due")))
+    for part in re.split(r"(?<=[.;])\s+", step):
+        m = WAITS_ON_RX.search(part) or AFTER_EVENT_RX.search(part)
+        if m:
+            event = _hd().plain_title(m.group(1), 120)     # scrubbed whole, then cut: the words go on the board
+            return event, "waiting on: " + event
+    return "", ""
+
+
 def deadline_tickets(source, rows, now_ts, rules):
     """Open dated work from hub/deadlines.tsv inside the show window (14 days ahead, any days late). kind client counts as client work.
     Each ticket keeps the full due time (due_at, due_text, due_rel), the owner, the next step and the source, and links to the source when it is a link."""
@@ -1254,6 +1296,8 @@ def deadline_tickets(source, rows, now_ts, rules):
                  "next_step": step, "source_text": src, "item_id": str(r.get("id", ""))}
         url = source_link(src + " " + step)
         held_who, held_why = held_reason(r)
+        if not held_who:
+            held_who, held_why = cannot_start(r, now_ts)
         if held_who:
             extra["held"] = True
             extra["held_why"] = held_why

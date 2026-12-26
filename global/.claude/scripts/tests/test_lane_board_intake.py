@@ -1295,6 +1295,74 @@ class DatedHolds(unittest.TestCase):
 
 
 
+class CannotStartYet(unittest.TestCase):
+    """Jonathan, 26 Dec 2026: a job that cannot start yet is not ready. The rows have the wording and shape of the board that day, with every
+    name made up (this repo is public)."""
+    RECORD = ("Card 9: tell Jonathan to press Record as the 10 AM call starts", "One line to him before 10 AM")
+    REMOVE = ("A client: remove new.example.test from their DNS after the switch",
+              "After the Thu 31 Dec switch is confirmed: delete the one A record new. Undo step in notes/dns-step.md")
+    HOURS = ("A client: tell Jonathan plainly whether the free hours reach 31 December",
+             "Lane made-up answers by 11 AM Sunday in forecast.md; hub tells Jonathan by noon")
+    PROMISED = ("A client: two things they were promised for Monday, the trial button and the update",
+                "Read notes/call.md for the exact words; after Saturday's release passes, give the button to lane one (draft only)")
+    PARKED = ("Lane made-up-finish parked until Mon 14 Dec 9:00 AM", "hub: restart lane made-up-finish from its hand-off, or close it with a reason")
+    SIGNIN = ("Video account: check and propose a profile after his done", "Still waits on his 'done' for the sign-in. Not raised during the holiday.")
+
+    def one(self, name, step, days=2, rid="row-1"):
+        out = build(rows=[dict(row(rid, days=days), owner="hub", name=name, next_step=step)])
+        return out, out["tickets"][0]
+
+    def test_each_of_todays_rows_is_waiting_says_for_what_and_is_not_offered(self):
+        for (name, step), words in ((self.RECORD, "a person"), (self.REMOVE, "the Thu 31 Dec switch is confirmed"), (self.HOURS, "a person"),
+                                    (self.PROMISED, "Saturday's release passes"), (self.PARKED, "parked until"),
+                                    (self.SIGNIN, "his 'done' for the sign-in")):
+            out, t = self.one(name, step, days=4)
+            self.assertFalse(t["ready"], name)
+            self.assertTrue(t["held"], name)
+            self.assertIn(words, t["held_why"], name)
+            self.assertTrue(t["waiting_on"], name)
+            self.assertIn("Held: " + t["held_why"], t["tip"])
+            self.assertEqual(out["next_jobs"], [], name)
+            self.assertEqual(li.ready_set(out, li.FILLS_DEFAULT), [], name)
+
+    def test_a_secret_in_the_words_it_waits_for_never_reaches_the_board(self):
+        made_up = "gh" + "p_" + "a1B2" * 9          # put together here, so no token-shaped text sits in the file
+        _, t = self.one("A client: rotate the thing", "Waits for the new value %s to be checked." % made_up)
+        self.assertFalse(t["ready"])
+        self.assertIn("[redacted]", t["held_why"])
+        self.assertNotIn(made_up[:12], json.dumps(t))
+
+    def test_work_that_can_start_now_stays_ready(self):
+        for name, step in (("A client: write the report", "Write it up and open the pull request"),
+                           ("Restart lanes held for the budget, then sort the blocked ones", "one restarted (checks running), another waits on 228"),
+                           ("Build the reminder page", "Add the button that tells the user to press it, then ship"),
+                           ("Write the hand-over", "After reading the notes, list what is left"),
+                           ("Send the draft", "Once a week, check the list")):
+            out, t = self.one(name, step)
+            self.assertTrue(t["ready"], (name, step, t.get("held_why")))
+            self.assertEqual(len(out["next_jobs"]), 1, name)
+
+    def test_a_start_date_ahead_waits_and_a_past_one_does_not(self):
+        today = datetime.fromtimestamp(NOW, ET).date()
+        for offset, ready in ((3, False), (0, False), (-2, True)):
+            _, t = self.one("A client: move the thing", "Move it, not before %s" % (today + timedelta(days=offset)).isoformat(), days=5)
+            self.assertEqual(t["ready"], ready, offset)
+
+    def test_a_parked_row_is_ready_once_its_time_has_come(self):
+        _, t = self.one(*self.PARKED, days=-1)
+        self.assertTrue(t["ready"])
+
+    def test_a_parked_title_holds_an_issue_and_the_word_inside_a_title_does_not(self):
+        t = {x["ref"]: x for x in build(issues=[issue(1, title="Parked: a made-up idea"), issue(2, title="Fix the parked cars page")])["tickets"]}
+        self.assertEqual((t["#1"]["ready"], t["#1"]["held_why"]), (False, "title says Parked"))
+        self.assertTrue(t["#2"]["ready"])
+
+    def test_the_shipped_rules_hold_an_issue_that_needs_a_decision(self):
+        out = build(issues=[issue(1, ["needs-decision"])], rule=li.load_rules())
+        t = out["tickets"][0]
+        self.assertEqual((t["ready"], t["waiting_on"]), (False, "Jonathan"))
+
+
 def pr(n, title="made-up change", body="", branch="made-up-branch", fork=False):
     return {"number": n, "title": title, "body": body, "headRefName": branch, "isCrossRepository": fork}
 
