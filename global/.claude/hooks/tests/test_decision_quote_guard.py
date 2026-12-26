@@ -31,7 +31,7 @@ def typed(text):
 
 def pasted(text):
     return {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
-                                                 "prompt": '<pasted_content id="a1">\n' + text + "\n</pasted_content>"}}
+                                                 "prompt": '<pasted_content id="a1">\n' + text + '\n</pasted_content id="a1">'}}
 
 
 CARD_ASKED = {"type": "assistant", "message": {"role": "assistant", "content": [
@@ -89,9 +89,11 @@ class Writes(Base):
         r = self.write(self.handoff, "## Done\n" + DECISION + "\n", [typed(TYPED)])
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_a_pasted_goal_counts_as_his(self):
-        r = self.write(self.handoff, DECISION + "\n", [pasted("/goal first do this. " + TYPED)])
-        self.assertEqual(r.returncode, 0, r.stderr)
+    def test_a_pasted_goal_alone_is_not_his_word(self):
+        line = DECISION.replace(", session 1a2b3c4d", "")
+        r = self.write(self.handoff, line + "\n", [pasted("/goal first do this. " + TYPED)])
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("Pasted text counts only", r.stderr)
 
     def test_a_pick_line_passes(self):
         r = self.write(self.handoff, PICK + "\n", [CARD_ASKED, CARD_CLICKED])

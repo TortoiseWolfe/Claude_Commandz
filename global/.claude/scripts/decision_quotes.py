@@ -21,9 +21,17 @@ or is a "Settled" heading. A claim that is neither a DECISION nor a PICK is refu
   - it is not only a card option label. A card click is a PICK; the label ("Keep them", "(Recommended)" and all) is never his words.
 A line that says UNCONFIRMED is an honest label and is not a claim.
 
-Transcript facts used (Claude Code JSONL): his typed words are {"type":"user"} entries whose content is text, not a tool result, not
-isMeta, not rowSource "harness", with no origin or origin.kind "human"; and {"type":"attachment"} entries whose attachment is a
-queued_command with origin.kind "human". Card answers are the tool result's toolUseResult {questions, answers, annotations}; an answer
+Which messages count is approved_text.py's rule (beside this file), so the two checkers cannot drift apart (26 Dec 2026: this one
+counted any pasted text, and a suggested prompt he accepted with a key, as words he typed):
+  - typed: a {"type":"user"} entry, or a queued_command attachment, with origin.kind "human", not isMeta, not a sidechain, no tool
+    result, no slash-command or harness marker, not an accepted suggestion. What he typed around a pasted block is typed; the block is not.
+  - pasted: only under his rule of 20 Dec: his hub session (the projects folder of ~/repos) on NX-01, a message that carries a date,
+    time and source, and then only the words inside quote marks in the pasted block.
+  - a transcript in a lane folder or a worktree folder never counts: the hub types into those and Claude Code records it as "human".
+If approved_text.py is missing or too old, no message counts.
+
+Transcript facts used (Claude Code JSONL): a pasted block is <pasted_content id="X">...</pasted_content id="X">; it ends only at the
+closing tag with its own id. Card answers are the tool result's toolUseResult {questions, answers, annotations}; an answer
 equal to an option label is a click, any other answer text was typed into Other. In a lane (AFA_LANE=1) the current transcript's own
 prompt is the hub's, so only a session named in the header can vouch for a quote.
 
@@ -38,6 +46,7 @@ Tests: python3 -m pytest tests/test_decision_quotes.py -q -p no:cacheprovider (f
 import argparse
 import datetime
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -137,26 +146,73 @@ def _blocks_text(content):
     return ""
 
 
-def _strip_paste_tags(text):
-    return re.sub(r"</?pasted_content[^>]*>", "", text)
+_RULES = None
+PASTE_OPEN_RE = re.compile(r"<pasted_content\b([^<>]*)>")
+# the words between a pair of quote marks; a straight mark opens only in front of a word and closes only behind one
+QUOTED_RE = re.compile("\u201c([^\u201c\u201d]*)\u201d|(?<![\\w\"])\"(?=[^\\s\"])([^\"]*?)(?<=[^\\s\"])\"(?![\\w\"])")
 
 
-def _human_user_text(d):
-    """The text of a user entry he typed, else ''."""
-    if d.get("type") != "user" or d.get("isMeta") or d.get("rowSource") in ("harness", "local"):
-        return ""
-    if d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly"):
-        return ""  # a summary the model wrote of the conversation is not what he typed
-    content = (d.get("message") or {}).get("content")
-    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-        return ""
-    origin = d.get("origin")
-    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
-        return ""
-    text = _strip_paste_tags(_blocks_text(content)).strip()
-    if text.startswith(("<local-command", "<command-name", "<command-message", "<system-reminder", "<task-notification")):
-        return ""
-    return text
+def rules():
+    """approved_text.py from this folder, or False when it is missing or older than the accepted-suggestion rule."""
+    global _RULES
+    if _RULES is None:
+        try:
+            spec = importlib.util.spec_from_file_location("approved_text", Path(__file__).resolve().with_name("approved_text.py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _RULES = module if hasattr(module, "accepted_suggestion") else False
+        except Exception:  # an error here must not reach the hook, which allows the call on any error
+            _RULES = False
+    return _RULES
+
+
+def split_paste(text):
+    """(the pieces outside every pasted block, the pasted blocks). A block ends only at the closing tag that matches its opening
+    tag, id and all; with none, everything after the opening tag is pasted."""
+    outside, pasted, at = [], [], 0
+    for m in PASTE_OPEN_RE.finditer(text):
+        if m.start() < at:
+            continue
+        outside.append(text[at:m.start()])
+        close = "</pasted_content%s>" % m.group(1)
+        end = text.find(close, m.end())
+        if end < 0:
+            pasted.append(text[m.end():])
+            at = len(text)
+        else:
+            pasted.append(text[m.end():end])
+            at = end + len(close)
+    outside.append(text[at:])
+    return [p for p in outside if p.strip()], pasted
+
+
+def _as_user_entry(d):
+    """A user entry, or a message he sent while the model was working (a queued_command) in the same shape; else None."""
+    if d.get("type") == "user":
+        return d
+    att = d.get("attachment")
+    if d.get("type") != "attachment" or not isinstance(att, dict) or att.get("type") != "queued_command":
+        return None
+    return {"type": "user", "origin": att.get("origin"), "promptSource": att.get("promptSource") or d.get("promptSource"),
+            "isMeta": d.get("isMeta") or att.get("isMeta"), "isSidechain": d.get("isSidechain"),
+            "rowSource": d.get("rowSource") or att.get("rowSource"), "message": {"content": att.get("prompt")}}
+
+
+def _his_words(d, paste_counts):
+    """The pieces of one transcript entry that count as his words. paste_counts: this is his hub session on NX-01."""
+    r = rules()
+    entry = _as_user_entry(d)
+    if not r or entry is None or entry.get("rowSource") in ("harness", "local"):
+        return []
+    if entry.get("isCompactSummary") or entry.get("isVisibleInTranscriptOnly"):
+        return []  # a summary the model wrote of the conversation is not what he typed
+    text = r.person_text(entry)
+    if text is None or any(marker in text for marker in r.NOT_TYPED_MARKERS):
+        return []
+    outside, pasted = split_paste(text)
+    if paste_counts and pasted and r.stated_in(text):
+        outside += [m.group(1) or m.group(2) or "" for block in pasted for m in QUOTED_RE.finditer(block)]
+    return outside
 
 
 def _label_set(questions):
@@ -222,14 +278,15 @@ def _note_card(d, ev):
             continue  # a multi-select answer: every part is a clicked label
         if _only_labels(norm(answer), own):
             continue  # the same, when a label itself holds a comma and so cannot be split on commas
+        answer = " ".join(split_paste(answer)[0])  # what he pasted into the Other box is not typed
         typed = _without_ticked(answer, own) if str(question) in multi else norm(answer)
         if typed:
             ev.typed.append(typed)
     notes = result.get("annotations")
     for note in notes.values() if isinstance(notes, dict) else []:
         text = note.get("notes") if isinstance(note, dict) else None
-        if isinstance(text, str) and text.strip():
-            ev.typed.append(norm(text))
+        for part in split_paste(text)[0] if isinstance(text, str) else []:
+            ev.typed.append(norm(part))
 
 
 def load_evidence(path, include_current_text=True):
@@ -240,6 +297,10 @@ def load_evidence(path, include_current_text=True):
     except (OSError, TypeError):
         return ev
     ev.found = True
+    r = rules()
+    folder = os.path.basename(os.path.dirname(os.path.realpath(path)))
+    lane_folder = bool(r) and any(marker in folder for marker in r.LANE_FOLDER_MARKERS)
+    paste_counts = bool(r) and folder == r.hub_folder_name() and r.machine_is_nx01()
     with f:
         for line in f:
             try:
@@ -249,16 +310,10 @@ def load_evidence(path, include_current_text=True):
             if not isinstance(d, dict):
                 continue
             _note_card(d, ev)
-            if not include_current_text:
-                continue
-            text = _human_user_text(d)
-            att = d.get("attachment")
-            if not text and d.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command":
-                origin = att.get("origin")
-                if isinstance(origin, dict) and origin.get("kind") == "human" and isinstance(att.get("prompt"), str):
-                    text = _strip_paste_tags(att["prompt"]).strip()
-            if text:
-                ev.typed.append(norm(text))
+            if include_current_text:
+                ev.typed += [norm(part) for part in _his_words(d, paste_counts) if norm(part)]
+    if lane_folder or not r:
+        ev.typed = []  # card text too; the option labels stay, so a click is still named as a click
     return ev
 
 
@@ -539,8 +594,13 @@ def judge_decision(line, ctx, shell=False):
     if nq and any(nq == label or (len(nq) >= 4 and nq in label) for label in labels if label):
         return "card", ("this quote is a card option label (\"%s\"), and a card click is not his typed word. "
                         "Record it as PICK (not approved): <the pick>, and ask him to type his answer." % quote.strip()[:60])
+    if not rules():
+        return "not-found", ("approved_text.py beside decision_quotes.py is missing or too old, so no message can be counted as his. "
+                             "Install it, or write the line as PICK (not approved).")
     return "not-found", ("this quote is not in any message he typed in %s. Check his exact words and quote them, or write it as "
-                         "PICK (not approved)." % ("the current transcript or session " + cited.group(1) if cited else "the current transcript"))
+                         "PICK (not approved). Pasted text counts only as quoted words with date, time and source in his hub session "
+                         "on NX-01; a suggested prompt he accepted never counts." %
+                         ("the current transcript or session " + cited.group(1) if cited else "the current transcript"))
 
 
 def check_text(text, ctx, shell=False, gh_post=False):
