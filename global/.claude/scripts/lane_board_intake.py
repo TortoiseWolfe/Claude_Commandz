@@ -1563,7 +1563,7 @@ LANE_SH_PATH = Path.home() / ".claude" / "scripts" / "lane.sh"
 LANE_CHECK_TIMEOUT = 180
 LANE_START_TIMEOUT = 300
 
-# The Windows drive and the owner's stated floor for starting anything (25 Dec 2026). A machine without the folder has no C: to check.
+# The Windows drive and the owner's floor (25 Dec 2026): under it only client jobs start. A machine without the folder has no C: to check.
 DISK_PATH = Path("/mnt/c")
 DISK_FLOOR_BYTES = 25 * 1024 ** 3
 
@@ -1704,7 +1704,26 @@ def _lanes_working_repos(lanes, rules):
             repo = src.get("repo", "")
             if key and (key in folder or key in name or (repo and repo.split("/")[-1] in folder)):
                 working_sources.add(key)
+    # The co-op takes one live step at a time, and its lanes are not named for the Deck: any one at work holds the Deck job.
+    if any(isinstance(l, dict) and _is_coop_lane(l) and (l.get("group") == "working" or l.get("live")) for l in lanes or []):
+        working_sources.add("deck")
     return working_sources
+
+
+def _is_coop_lane(lane):
+    """A lane doing the co-op's work: in one of its checkouts, or named for it."""
+    repo = str(lane.get("repo") or "").lower()
+    label = ("%s %s" % (lane.get("folder") or "", lane.get("name") or "")).lower()
+    return repo == "cd" or repo.startswith("cd-") or "coop" in label
+
+
+def _is_client_source(source_key, rules):
+    return any(src.get("key") == source_key and src.get("client") for src in rules.get("sources", []))
+
+
+def _is_client_ticket(ticket, rules):
+    """Client work: a source the rules mark client, or a dated row the board flagged as client work (P1 to P3)."""
+    return ticket.get("flag") in ("P1", "P2", "P3") or _is_client_source(ticket.get("source", ""), rules)
 
 
 def _backlog_name(source_key):
@@ -1918,7 +1937,7 @@ def _budget_hold(now_ts):
 
 
 def _disk_hold():
-    """The reason to start nothing when C: is under the floor, or None."""
+    """How C: stands when it is under the floor, or None."""
     if not os.path.isdir(DISK_PATH):
         return None
     try:
@@ -2017,9 +2036,10 @@ def _has_github_rule(prompt_file):
         return False
 
 
-def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch):
-    """Restart the source's stopped backlog lane, else start a new one. Returns (action, success, message) as _start_lane does."""
-    folder = _find_restartable_lane(source_key, lanes)
+def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch, fresh=False):
+    """Restart the source's stopped backlog lane, else start a new one (always a new one when fresh). Returns (action, success,
+    message) as _start_lane does."""
+    folder = None if fresh else _find_restartable_lane(source_key, lanes)
     if folder:
         lane_dir = os.path.join(str(LANES_STATE_DIR), folder)
         prompt_file = os.path.join(lane_dir, "prompt.md")
@@ -2081,17 +2101,16 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
         _log_filler("SKIP: no free slots (%d/%d working)" % (working, slots))
         return [("slots", "skip", "no free slots (%d/%d working)" % (working, slots))]
 
-    # 4. The owner's C: floor, then the week's budget
-    reason = _disk_hold()
-    if reason:
-        _log_filler("SKIP: %s" % reason)
-        return [("disk", "skip", reason)]
+    # 4. The week's budget; under the owner's C: floor only client jobs start
+    low = _disk_hold()
     reason = _budget_hold(now_ts)
     if reason:
         _log_filler("SKIP: %s" % reason)
         return [("budget", "skip", reason)]
 
     _log_filler("START: %d free slots, %d working, %d total" % (free_slots, working, slots))
+    if low:
+        _log_filler("NOTE: %s: client jobs only" % low)
 
     # Get working sources
     working_sources = _lanes_working_repos(lanes, rules)
@@ -2103,6 +2122,8 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
         if not ticket.get("ready"):
             continue
         if _is_skip_ticket(ticket, rules):
+            continue
+        if low and not _is_client_ticket(ticket, rules):
             continue
         source = ticket.get("source", "")
         if source not in tickets_by_source:
@@ -2158,7 +2179,9 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             if not dry_run:
                 _claim(source_key, now_ts)    # before the start, so a run that is cut off cannot lead to a second one
             try:
-                action, success, msg = _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, tmp if dry_run else None)
+                # A stopped lane's old list was not cut to client work, so under the floor such a source gets a new one.
+                action, success, msg = _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, tmp if dry_run else None,
+                                                   fresh=bool(low) and not _is_client_source(source_key, rules))
             except Exception as e:  # noqa: BLE001 - one job's failure never blocks the next ready job
                 action, success, msg = "error", False, _first_line(repr(e))
             attempts.append((source_key, action, msg, success))

@@ -319,13 +319,48 @@ def test_over_the_weekly_budget_nothing_starts(world):
     assert world.started() == []
 
 
-def test_under_25_gb_free_on_c_nothing_starts(world):
+def test_under_25_gb_free_on_c_only_client_jobs_start(world):
     world.free_gb = 24.9
-    results = world.run(["own-tool"])
-    assert world.started() == [], results
+    world.run(["own-tool", "client-site"])
+    assert world.started() == ["client-site-backlog"]
+
+
+def test_from_25_gb_free_on_c_every_job_starts(world):
     world.free_gb = 25.1
-    world.run(["own-tool"])
-    assert world.started() == ["own-tool-backlog"]
+    world.run(["own-tool", "client-site"])
+    assert sorted(world.started()) == ["client-site-backlog", "own-tool-backlog"]
+
+
+def test_under_the_floor_a_dated_client_row_starts_and_the_other_dated_rows_are_left_out(world):
+    world.free_gb = 18
+    SOURCES["deadlines"] = {"key": "deadlines", "name": "Dated work", "client": False, "kind": "deadlines"}
+    (world.root / "repos").mkdir(exist_ok=True)
+    try:
+        lane = world.old_lane("deadlines-backlog")
+        rows = [ticket("deadlines", ref="#1", title="client row", flag="P1"), ticket("deadlines", ref="#2", title="own row", flag="P4")]
+        world.run(["deadlines"], lanes=[lane], tickets=rows)
+    finally:
+        del SOURCES["deadlines"]
+    call = world.calls(real_only=True)[0]
+    assert "--restart" not in call          # the stopped lane's old list may hold rows that are not client work
+    prompt = Path(call[-1]).read_text(encoding="utf-8")
+    assert "client row" in prompt and "own row" not in prompt
+
+
+@pytest.mark.parametrize("busy", [
+    {"name": "coop-285-proof", "folder": "2026-12-24-coop-285-proof", "repo": "CD", "group": "working"},
+    {"name": "alerts", "folder": "2026-12-24-alerts", "repo": "cd-status", "group": "working"},
+    {"name": "coop-206-home", "folder": "2026-12-24-coop-206-home", "repo": "CD", "group": "waiting", "live": True},
+])
+def test_while_a_coop_lane_works_no_second_coop_job_starts(world, busy):
+    world.run(["deck", "client-site"], lanes=[busy])
+    assert world.started() == ["client-site-backlog"]
+
+
+def test_a_finished_coop_lane_does_not_hold_the_coop_job(world):
+    done = {"name": "coop-285-proof", "folder": "2026-12-24-coop-285-proof", "repo": "CD", "group": "idle", "live": False}
+    world.run(["deck"], lanes=[done])
+    assert world.started() == ["deck-backlog"]
 
 
 def test_a_job_waiting_on_a_persons_decision_is_never_started(world):
