@@ -328,12 +328,43 @@ def test_another_jobs_old_lane_is_not_restarted(world):
 
 # ---------------------------------------------------------------- checks before a start
 
-def test_over_the_weekly_budget_nothing_starts(world):
-    world.budget.update(projected=500.0, used=99.9)
-    now = 1798300800.0                     # a Saturday, inside the week's first limited phase
-    world.run(["own-tool"], now=now)
-    assert dispatch.budget_over(world.budget, now, held=True), "the fixture's figures must be over the limit"
-    assert world.started() == []
+LIMITED = 1798300800.0          # a Saturday, inside the week's first limited phase
+
+
+def filler_log(world):
+    return (world.state / "lane-filler.log").read_text()
+
+
+def test_the_filler_does_not_pace_the_week(world, monkeypatch):
+    """Jonathan, 27 Dec 2026: "Use my Claude plan ... No pacing." Projected 92%, three open slots, ready client work: three start."""
+    monkeypatch.setitem(SOURCES, "late-client", {"key": "late-client", "name": "Late", "client": True, "repo": "TortoiseWolfe/late-client"})
+    (world.root / "repos" / "late-client").mkdir()
+    world.budget.update(projected=92.0, used=44.0)
+    assert dispatch.budget_over(world.budget, LIMITED, held=True), "the figures must be over the limit the other doors still hold on"
+    busy = [{"name": "w%d" % i, "group": "working", "folder": "2026-12-01-w%d" % i} for i in range(2)]
+    world.run(["client-site", "deck", "late-client"], lanes=busy, now=LIMITED)
+    assert sorted(world.started()) == ["client-site-backlog", "deck-backlog", "late-client-backlog"]
+    past = [l for l in filler_log(world).splitlines() if "PAST" in l]
+    assert len(past) == 3 and all("projected at 92%" in l for l in past), past
+
+
+@pytest.mark.parametrize("figures", [{"projected": 500.0, "used": 99.9}, {"projected": None, "used": None}])
+def test_no_weekly_figure_holds_the_filler(world, figures):
+    world.budget.update(figures)
+    world.run(["own-tool"], now=LIMITED)
+    assert world.started() == ["own-tool-backlog"]
+    assert filler_log(world).count("PAST") == 1
+
+
+def test_under_the_old_limit_nothing_is_said_about_it(world):
+    world.run(["own-tool"], now=LIMITED)
+    assert world.started() == ["own-tool-backlog"] and "PAST" not in filler_log(world)
+
+
+def test_a_dry_run_past_the_old_limit_logs_no_start(world):
+    world.budget.update(projected=92.0)
+    world.run(["own-tool"], now=LIMITED, dry_run=True)
+    assert "PAST" not in filler_log(world)
 
 
 def test_under_25_gb_free_on_c_only_client_jobs_start(world):
@@ -791,10 +822,11 @@ def test_a_dry_run_checks_the_screen_and_types_nothing(world):
     assert not list((world.lanes_dir / lane["folder"]).glob("next-job-*"))
 
 
-def test_no_send_over_the_weekly_budget(world):
+def test_an_open_lane_is_sent_its_next_job_past_the_old_limit(world):
     world.budget.update(projected=500.0, used=99.9)
-    world.run(["client-site"], lanes=[idle_lane(world)], now=1798300800.0)
-    assert world.calls() == []
+    world.run(["client-site"], lanes=[idle_lane(world)], now=LIMITED)
+    assert len(world.sends()) == 1
+    assert filler_log(world).count("PAST") == 1
 
 
 # ---------------------------------------------------------------- the slot order and the plan it runs on
@@ -837,12 +869,6 @@ def test_the_same_reason_is_not_repeated_for_hours(world):
 def test_an_empty_queue_is_said(world):
     world.run(["own-tool"], tickets=[])
     assert "no ready job" in hub_lines(world)[0]
-
-
-def test_a_budget_hold_is_said(world):
-    world.budget.update(projected=500.0, used=99.9)
-    world.run(["own-tool"], now=1798300800.0)
-    assert len(hub_lines(world)) == 1
 
 
 def test_no_line_when_every_slot_is_filled_or_the_filler_is_off(world):

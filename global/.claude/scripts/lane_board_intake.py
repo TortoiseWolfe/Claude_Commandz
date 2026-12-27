@@ -2058,12 +2058,13 @@ def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, 
     return True, "started on %s" % engine
 
 
-def _budget_hold(now_ts):
-    """The weekly budget check the waiting room uses (an unknown figure holds). Returns the reason to start nothing, or None."""
+def _past_old_limit(now_ts):
+    """What the weekly budget check the waiting room uses would say, for the filler's log only; None when under the limit.
+    The filler holds nothing on it: Jonathan, 27 Dec 2026, "Use my Claude plan ... No pacing."""
     try:
         import openclaw_dispatch as dispatch
         return dispatch.budget_over(dispatch.LaneHost().week_budget(now=now_ts), now_ts, held=True)
-    except Exception as e:  # noqa: BLE001 - a check that cannot run holds, with its error on the log
+    except Exception as e:  # noqa: BLE001 - a check that cannot run goes on the log and holds nothing
         return "the weekly budget check failed: %s" % _first_line(str(e))
 
 
@@ -2395,14 +2396,9 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
         _log_filler("SKIP: no free slots (%d/%d working, %d starting)" % (working, slots, starting))
         return [("slots", "skip", "no free slots (%d/%d working)" % (working, slots))]
 
-    # 4. The week's budget; under the owner's C: floor only client jobs start
+    # 4. Under the owner's C: floor only client jobs start. The week's budget holds nothing here: it is only logged.
     low = _disk_hold()
-    reason = _budget_hold(now_ts)
-    if reason:
-        _log_filler("SKIP: %s" % reason)
-        if not dry_run:
-            _tell_hub_unfilled(free_slots, slots, [("budget", reason)], now_ts)
-        return [("budget", "skip", reason)]
+    past = None if dry_run else _past_old_limit(now_ts)
 
     _log_filler("START: %d free slots, %d working, %d total" % (free_slots, working, slots))
     if low:
@@ -2511,6 +2507,8 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                 # None: the lane may be running, so it takes a slot and the claim stays
                 word = "UNKNOWN" if success is None else ("WOULD START" if dry_run else "SENT" if action == "send" else "STARTED")
                 _log_filler("%s %s (%s): %s" % (word, source_key, action, msg))
+                if past:
+                    _log_filler("PAST the old weekly limit, started anyway (%s): %s" % (source_key, past))
                 started_count += 1
                 if msg == HELD_MESSAGE and not dry_run:
                     _claim(source_key, now_ts, extra=HELD_CLAIM_EXTRA)
