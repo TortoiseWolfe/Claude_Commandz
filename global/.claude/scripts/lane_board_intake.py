@@ -1634,9 +1634,6 @@ CLAIM_SECONDS = 600
 HUB_LINE_SECONDS = 3600
 HUB_SAME_REASON_SECONDS = 6 * 3600
 
-# An open backlog lane whose report line 1 starts like this has finished and waits on nobody, so it may be typed its next job.
-# EMPTY is the backlog template's own word for "nothing ready left".
-IDLE_LINE1 = ("QUEUE EMPTY", "DONE", "EMPTY")
 # A ticket a lane was given is not given again for this long.
 GIVEN_SECONDS = 24 * 3600
 SEND_TIMEOUT = 120
@@ -2080,8 +2077,9 @@ def _give(source_key, tickets, now_ts):
 
 
 def _finished_line(line1):
+    """True for a report whose line 1 says the lane finished and waits on nobody, so it may be typed its next job."""
     text = str(line1 or "").lstrip("#*> ").upper()
-    return text.startswith(IDLE_LINE1) and "PARKED" not in text
+    return text.startswith(FINISHED) and "PARKED" not in text
 
 
 def _report_word(line1):

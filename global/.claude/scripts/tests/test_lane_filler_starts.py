@@ -578,7 +578,7 @@ def job_file(world, send):
 
 
 @pytest.mark.parametrize("line1", ["QUEUE EMPTY items 2", "DONE items 1", "EMPTY 9:00 AM | done: 3 | nothing ready left",
-                                   "**QUEUE EMPTY** items 0"])
+                                   "**QUEUE EMPTY** items 0", "MERGED 9:00 AM | #5"])
 def test_an_idle_finished_client_lane_is_sent_its_next_job(world, line1):
     lane = idle_lane(world, line1=line1)
     results = world.run(["client-site"], lanes=[lane])
