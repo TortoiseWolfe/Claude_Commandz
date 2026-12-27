@@ -519,6 +519,28 @@ check "a skipped lane: the inbox names it and the reason" 'inbox344 | grep -q "1
 check "a skipped lane: the other two were started" '[ "$(lane_count 2026-10-28-alpha)$(lane_count 2026-10-28-cli)" = 11 ]'
 check "a skipped lane: a finished run leaves no marker" '[ ! -e $S/fleet-up.running ]'
 
+# 6e. 27 Dec 2026: a long job that died while nothing counted as an outage stayed dead (the co-op's test runner after a planned restart)
+jobs_setup() {  # <enabled> <container or -> <start command>
+  setup NCC-74656
+  printf '%s\n' "BOOT=2026-10-28T08:00:00" >"$FAKE_WIN"; printf '%s\n' "2026-10-28T08:00:00" >"$S/fleet-up.boot"
+  printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"
+  printf 'job\t%s\t%s\ttest -e %s/running\t%s\t%s\n' "$1" "$HOME/work" "$HOME/work" "$3" "$2" >"$HOME/.config/afa/services.tsv"
+}
+jobs_setup 1 - 'touch running'; run
+check "quiet machine, dead job: started" '[ -e $HOME/work/running ]'
+check "quiet machine, dead job: no recovery record" 'norec'
+check "quiet machine, dead job: one inbox line says so" '[ "$(grep -c "service job started" $S/peer-inbox.md)" = 1 ]'
+rm -f "$S/peer-inbox.md"; NOW=$((NOW + 60)); printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"; run
+check "quiet machine, job running: nothing said" '[ ! -e $S/peer-inbox.md ]'
+jobs_setup 0 - 'touch running'; run
+check "quiet machine, disabled job: left alone, nothing said" '[ ! -e $HOME/work/running ] && [ ! -e $S/peer-inbox.md ]'
+jobs_setup 1 ctr 'touch running'; run
+check "quiet machine, job with a container: left to the recovery run" '[ ! -e $HOME/work/running ] && [ ! -e $S/peer-inbox.md ]'
+jobs_setup 1 - 'false'; run; NOW=$((NOW + 60)); printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"; run
+check "quiet machine, job that cannot start: said once, not every run" '[ "$(grep -c "start command failed" $S/peer-inbox.md)" = 1 ]'
+jobs_setup 1 - 'touch running'; run --dry-run >"$FAKE_DIR/dry"
+check "quiet machine, dry run: says what it would start and starts nothing" 'grep -q "would start service job" $FAKE_DIR/dry && [ ! -e $HOME/work/running ]'
+
 # 7. bad flag
 bash "$HERE/fleet-up.sh" --nope >/dev/null 2>&1; check "unknown flag exits 2" '[ $? = 2 ]'
 
