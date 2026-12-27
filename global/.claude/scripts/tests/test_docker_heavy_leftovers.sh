@@ -171,11 +171,27 @@ until_clean neighbour 0 0 || fail "the neighbour removed its own things when it 
 
 # A record left behind (a reboot: no watcher) is finished by the next job.
 mkdir -p "$SCRATCH/dh-run.abc123"
-printf 'docker-heavy.run=dead-1\n' >"$ST/containers/deadc"
-printf 'run=dead-1\nowner=999999999\nstart=1\ntmp=%s\n' "$SCRATCH/dh-run.abc123" >"$HOME_T/.cache/docker-heavy/jobs/dead-1.made"
+printf 'docker-heavy.run=1-2-3\n' >"$ST/containers/deadc"
+printf 'com.docker.compose.project=again\n' >"$ST/volumes/again_data"
+printf 'run=1-2-3\nowner=999999999\nstart=1\ntmp=%s\nproject=again\n' "$SCRATCH/dh-run.abc123" >"$HOME_T/.cache/docker-heavy/jobs/1-2-3.made"
 dh --tag next -- docker run img true >/dev/null 2>&1 || fail "the next job runs"; ok
 have containers/deadc && fail "the dead job's container is gone"; ok
 [ "$(temps)" = 0 ] && [ "$(records)" = 0 ] || fail "the dead job's temp folder and record are gone"; ok
+have volumes/again_data || fail "a long-dead record removed a project that may be in use again"; ok
+
+# A record is a file any session could write: it cannot name a folder to delete, and --after takes no file from elsewhere.
+mkdir -p "$SCRATCH/dh-run./x" "$SCRATCH/real/dh-run.zzzzzz"
+ln -s "$SCRATCH/real" "$SCRATCH/link"
+printf 'run=4-5-6\nowner=999999999\nstart=1\ntmp=%s\n' "$SCRATCH/link/dh-run.zzzzzz" >"$HOME_T/.cache/docker-heavy/jobs/4-5-6.made"
+printf 'run=7-8-9\nowner=999999999\nstart=1\ntmp=%s\n' "$SCRATCH/dh-run./x/.." >"$HOME_T/.cache/docker-heavy/jobs/7-8-9.made"
+dh --tag forged -- docker run img true >/dev/null 2>&1 || fail "a job runs beside forged records"; ok
+[ -d "$SCRATCH/real/dh-run.zzzzzz" ] || fail "a path through a link was deleted"; ok
+[ -d "$SCRATCH/dh-run./x" ] || fail "a path with .. in it was deleted"; ok
+mkdir -p "$SCRATCH/elsewhere/dh-run.qqqqqq"
+printf 'run=1-1-1\nowner=999999999\nstart=1\ntmp=%s\n' "$SCRATCH/elsewhere/dh-run.qqqqqq" >"$SCRATCH/elsewhere/1-1-1.made"
+rc=0; dh --after "$SCRATCH/elsewhere/1-1-1.made" >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] && [ -d "$SCRATCH/elsewhere/dh-run.qqqqqq" ] || fail "--after took a record from outside the jobs folder (status $rc)"; ok
+rm -rf "$SCRATCH/dh-run." "$SCRATCH/real" "$SCRATCH/link" "$SCRATCH/elsewhere"
 
 # A compose project this run created goes: containers, volume, network. The project name comes from config and no value is printed.
 out=$(FAKE_PROJECT=fresh dh --tag c1 -- docker compose run t true 2>&1) || fail "compose run exits 0"; ok
@@ -199,6 +215,14 @@ touch "$ST/release-first"; wait "$fpid" || fail "the first compose run finished"
 have volumes/shared_data && have containers/shared-db-1 || fail "the first to end removed the project under the second"; ok
 touch "$ST/release-second"; wait "$spid" || fail "the second compose run finished"; ok
 [ -z "$(grep -rl 'com.docker.compose.project=shared' "$ST" 2>/dev/null)" ] || fail "the last one out removes the project"; ok
+
+# A stack started detached inside a project a live run created stays up when that run ends.
+dh --tag owner -- docker compose -p joined run t hold=owner >/dev/null 2>&1 &
+opid=$!
+wait_for "$ST/holding-owner" || fail "the owning compose run started"; ok
+dh --light -- docker compose -p joined up -d >/dev/null 2>&1 || fail "up -d beside it exits 0"; ok
+touch "$ST/release-owner"; wait "$opid" || fail "the owning compose run finished"; ok
+have containers/joined-db-1 && have volumes/joined_data || fail "the first run removed the detached stack"; ok
 
 # up -d that succeeds stays running; up -d that fails does not.
 dh -- docker compose -p served up -d >/dev/null 2>&1 || fail "up -d exits 0"; ok

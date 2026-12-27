@@ -128,11 +128,13 @@ gone() {
   done
   ids=$(timeout -k 5 20 "${list[@]}" 2>/dev/null) && [ -z "$ids" ]
 }
-# unmake <record>: remove what that one run made, then the record. Anything that would not go keeps the record, so a later job tries again.
+# unmake <record> [stale]: remove what that one run made, then the record. Anything that would not go keeps the record, so a later job tries again.
+# The record is a file any session of this user could write, so each value is checked for its own shape before it is used. "stale" is a record
+# whose script AND watcher are gone (a reboot, an engine outage): its compose project may have been started again since, so that is left alone.
 unmake() {
-  local rec="$1" run tmp proj other left=0 f
+  local rec="$1" stale="${2:-}" run tmp proj other left=0 f
   run=$(rec_get "$rec" run)
-  [ -n "$run" ] || { rm -f "$rec"; return 0; }
+  [[ "$run" =~ ^[0-9]+-[0-9]+-[0-9]+$ ]] || { rm -f "$rec"; return 0; }
   gone docker ps -aq --filter "label=docker-heavy.run=$run" -- docker rm -f -v || left=1
   gone docker volume ls -q --filter "label=docker-heavy.run=$run" -- docker volume rm || left=1
   proj=$(rec_get "$rec" project)
@@ -143,16 +145,18 @@ unmake() {
       printf 'project=%s\n' "$proj" >>"$other"; proj=""; break
     done
   fi
-  if [ -n "$proj" ]; then
+  [[ "$proj" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || proj=""
+  if [ -n "$proj" ] && [ -n "$stale" ]; then
+    echo "docker-heavy.sh: an earlier run made the compose project $proj and was never cleaned up. It may be in use again, so it is left alone (to remove it: docker compose -p $proj down -v)" >&2
+  elif [ -n "$proj" ]; then
     f="label=com.docker.compose.project=$proj"
     gone docker ps -aq --filter "$f" -- docker rm -f -v || left=1
     gone docker network ls -q --filter "$f" -- docker network rm || left=1
     gone docker volume ls -q --filter "$f" -- docker volume rm || left=1
   fi
   tmp=$(rec_get "$rec" tmp)
-  case "$tmp" in
-    /*/dh-run.??????)
-      if [ -d "$tmp" ] && [ ! -L "$tmp" ]; then
+  # only a folder named as this script names them, written as its own real path (no link and no .. on the way)
+  if [[ "$tmp" =~ ^/.*/dh-run\.[A-Za-z0-9]{6}$ ]] && [ -d "$tmp" ] && [ ! -L "$tmp" ] && [ "$(realpath -e -- "$tmp" 2>/dev/null)" = "$tmp" ]; then
         rm -rf -- "$tmp" 2>/dev/null || true
         if [ -e "$tmp" ]; then   # a container running as root wrote files here: a container removes them
           timeout -k 5 60 docker run --rm --network none --label "docker-heavy.run=$run" -v "$tmp:/t" "${DOCKER_HEAVY_CLEAN_IMAGE:-alpine:3}" \
@@ -160,17 +164,22 @@ unmake() {
           rm -rf -- "$tmp" 2>/dev/null || true
         fi
         [ ! -e "$tmp" ] || left=1
-      fi ;;
-  esac
+  fi
   if [ "$left" = 0 ]; then rm -f "$rec"; else echo "docker-heavy.sh: could not remove everything run $run made; the next job tries again ($rec)" >&2; fi
 }
 
 if [ "$ACTION" = after ]; then
   # The watcher: wait for the script that owns the record to end, then finish what it left.
+  # Only a record in the jobs folder, named for the run it holds: never a file from somewhere else.
+  name="${AFTER_REC##*/}"
+  if [ "$AFTER_REC" != "$JOBS/$name" ] || ! [[ "$name" =~ ^[0-9]+-[0-9]+-[0-9]+\.made$ ]] || [ "$(rec_get "$AFTER_REC" run).made" != "$name" ]; then
+    echo "docker-heavy.sh: --after takes a run record in $JOBS only" >&2; exit 2
+  fi
   while rec_alive "$AFTER_REC"; do sleep 1; done
   [ -e "$AFTER_REC" ] || exit 0
   child=$(rec_get "$AFTER_REC" child)
-  if [[ "$child" =~ ^[0-9]+$ ]] && [ "$(proc_start "$child" 2>/dev/null)" = "$(rec_get "$AFTER_REC" childstart)" ]; then
+  if [[ "$child" =~ ^[0-9]+$ ]] && [ "$(proc_start "$child" 2>/dev/null)" = "$(rec_get "$AFTER_REC" childstart)" ] \
+    && [ "$(cat "/proc/$child/comm" 2>/dev/null)" = timeout ]; then
     kill -TERM "$child" 2>/dev/null || true; sleep 2; kill -KILL -- "-$child" 2>/dev/null || true
   fi
   unmake "$AFTER_REC"
@@ -310,6 +319,18 @@ MYSTART=$(proc_start "$$")
 printf '%s\twaiting\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$$" "$SLOT" "$now" "$now" "$MYSTART" "${*:1:6}" "$TICKET" "$ALIVE_FD" > "$JOB"
 exec 9>>"$LOCK"
 fpid="" rpid="" RC=1 REC=""
+# A stack left running inside a project another run created: that run no longer removes the project from under it.
+keep_project() {
+  local proj other fd
+  proj=$(rec_get "$REC" uses)
+  [ -n "$proj" ] || return 0
+  exec {fd}>>"$DIR/claim.lock"
+  flock -w 60 "$fd" || true
+  for other in "$JOBS"/*.made; do
+    if [ "$other" != "$REC" ] && [ "$(rec_get "$other" project)" = "$proj" ]; then echo "project=" >>"$other"; fi
+  done
+  exec {fd}>&-
+}
 cleanup() {
   local ids i
   trap ':' HUP INT TERM   # a second signal must not stop the removal half way
@@ -326,6 +347,7 @@ cleanup() {
   fi
   if [ -n "$REC" ]; then
     if [ "$DETACHED" = 1 ] && [ "$RC" = 0 ]; then
+      keep_project
       rm -f "$REC"; echo "docker-heavy.sh: started detached (-d): its containers are left running" >&2
     else unmake "$REC"; fi
   fi
@@ -433,7 +455,7 @@ fi
 outside_notice >&2   # a notice only: the job starts either way
 # First finish what an earlier job left behind (killed outright, a reboot, an engine that stopped answering).
 for f in "$JOBS"/*.made; do
-  if [ -e "$f" ] && ! rec_alive "$f"; then unmake "$f"; fi
+  if [ -e "$f" ] && ! rec_alive "$f"; then unmake "$f" stale; fi
 done
 # Record what this run is about to make, before it makes it.
 REC="$JOBS/$RUNID.made"
