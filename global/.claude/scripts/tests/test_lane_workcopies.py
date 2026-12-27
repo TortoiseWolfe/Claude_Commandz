@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from test_lane_leftovers import MINE, THEIRS, TOOL, World
+from test_lane_leftovers import MINE, THEIRS, TOOL, World, tmp_path  # noqa: F401  (that fixture: no pytest-of-user folder is left)
 
 
 def iso(t):
