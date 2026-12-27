@@ -1630,8 +1630,16 @@ DISK_FLOOR_BYTES = 25 * 1024 ** 3
 # How long a source stays claimed after a start was accepted (or its outcome is unknown): long enough for the board to show the new lane.
 CLAIM_SECONDS = 600
 
-# At most one "every start failed" line on the hub's list in this many seconds.
+# At most one filler line of a kind on the hub's list in this many seconds; the same reasons for empty slots are not repeated for longer.
 HUB_LINE_SECONDS = 3600
+HUB_SAME_REASON_SECONDS = 6 * 3600
+
+# An open backlog lane whose report line 1 starts like this has finished and waits on nobody, so it may be typed its next job.
+# EMPTY is the backlog template's own word for "nothing ready left".
+IDLE_LINE1 = ("QUEUE EMPTY", "DONE", "EMPTY")
+# A ticket a lane was given is not given again for this long.
+GIVEN_SECONDS = 24 * 3600
+SEND_TIMEOUT = 120
 
 # A report whose first line starts like this is finished or waiting on somebody: that lane is never restarted.
 NO_RESTART_LINE1 = FINISHED + ("BLOCKED", "STEP-FOR-JONATHAN", "PARKED")
@@ -1786,6 +1794,14 @@ def _is_client_ticket(ticket, rules):
     return ticket.get("flag") in ("P1", "P2", "P3") or _is_client_source(ticket.get("source", ""), rules)
 
 
+def _slot_rank(source_key, tickets, rules):
+    """The order slots are filled in (Jonathan, 26 Dec 2026): the first two of REPO_PRIORITY_ORDER (the first client, then the co-op),
+    then client websites, then own projects."""
+    if source_key in REPO_PRIORITY_ORDER[:2]:
+        return REPO_PRIORITY_ORDER.index(source_key)
+    return 2 if any(_is_client_ticket(t, rules) for t in tickets) else 3
+
+
 def _backlog_name(source_key):
     """The one lane name the filler gives a source's job; lane.sh refuses a second window of the same name."""
     return "%s-backlog" % source_key
@@ -1873,8 +1889,8 @@ def _github_rule(ready_text):
         "", ""])
 
 
-def _make_backlog_prompt(source_key, tickets, rules, now_ts):
-    """Fill the backlog template with the given tickets for a source."""
+def _make_backlog_prompt(source_key, tickets, rules, now_ts, lane_id=None):
+    """Fill the backlog template with the given tickets for a source. lane_id: the folder of a lane that is already there."""
     try:
         template = BACKLOG_TEMPLATE_PATH.read_text(encoding="utf-8")
     except OSError:
@@ -1919,7 +1935,7 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts):
     
     # Lane name
     date_str = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-    lane = "%s-%s-backlog" % (date_str, source_key)
+    lane = lane_id or "%s-%s-backlog" % (date_str, source_key)
     
     # Fill template
     filled = template.replace("{{lane}}", lane)
@@ -1962,7 +1978,8 @@ def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, 
     source_dir = _source_dir(source_key, rules)
     if not os.path.isdir(source_dir):
         return False, "no such folder: %s" % source_dir
-    base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine]
+    # --interactive: lane.sh sends a plain Claude start to the paid Console key; a filler lane stays on the plan, in a window.
+    base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine, "--interactive"]
     for rule in GITHUB_READS_OFF:
         base += ["--deny", rule]
     args = [_backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
@@ -2034,6 +2051,137 @@ def _claim(source_key, now_ts, release=False):
         _claims_path().write_text(json.dumps(claims), encoding="utf-8")
     except OSError as e:
         _log_filler("NOTE: the claim on %s was not saved: %s" % (source_key, e))
+
+
+def _given_path():
+    return FILLER_LOG_PATH.with_name("lane-filler-given.json")
+
+
+def _given(now_ts):
+    """{source: {ref: epoch}} of the tickets a lane was lately given."""
+    try:
+        data = json.loads(_given_path().read_text(encoding="utf-8"))
+        return {s: {r: t for r, t in refs.items() if 0 <= now_ts - t < GIVEN_SECONDS} for s, refs in data.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _give(source_key, tickets, now_ts):
+    data = _given(now_ts)
+    data.setdefault(source_key, {}).update({str(t.get("ref", "")): now_ts for t in tickets[:10]})   # the ten a prompt lists
+    try:
+        _given_path().parent.mkdir(parents=True, exist_ok=True)
+        _given_path().write_text(json.dumps(data), encoding="utf-8")
+    except OSError as e:
+        _log_filler("NOTE: the tickets given to %s were not saved: %s" % (source_key, e))
+
+
+def _finished_line(line1):
+    text = str(line1 or "").lstrip("#*> ").upper()
+    return text.startswith(IDLE_LINE1) and "PARKED" not in text
+
+
+def _report_word(line1):
+    text = str(line1 or "").lstrip("#*> ")
+    if "PARKED" in text.upper():
+        return "PARKED"
+    return (text.split() or ["nothing"])[0].strip("*:,|")[:30]
+
+
+def _report_line1(folder):
+    try:
+        with open(os.path.join(str(LANES_STATE_DIR), folder, "report.md"), encoding="utf-8", errors="replace") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def _briefed_by_filler(folder):
+    """Only a lane whose brief carries the GitHub rule was started with the raw GitHub reads denied."""
+    lane_dir = Path(LANES_STATE_DIR) / folder
+    return any(_has_github_rule(p) for p in [lane_dir / "prompt.md"] + sorted(lane_dir.glob("prompt-filler-*.md")))
+
+
+def _why_not_sendable(source_key, lane, rules):
+    """None when this open backlog lane may be typed into (the screen is asked later), else why not, in words for the hub."""
+    if not _is_client_source(source_key, rules):
+        return "its lane is open, and only a client's or the co-op's lane is typed into"
+    if lane.get("live") or lane.get("group") in ("working", "waiting") or lane.get("state") in ("working", "dialog", "error"):
+        return "its lane is open and working, waiting or in error"
+    folder = lane.get("folder") or ""
+    fresh = _report_line1(folder) if folder else ""
+    for line1 in (lane.get("report_line1"), fresh):
+        if not _finished_line(line1):
+            return "its lane is open and its report says %s" % _report_word(line1)
+    if not _briefed_by_filler(folder):
+        return "its lane is open and was not briefed by the filler"
+    return None
+
+
+def _send_job(source_key, lane, tickets, rules, now_ts, dry_run):
+    """Type the next job into an open, finished lane. Returns (success, message, given): success as _start_lane's; given is True when the
+    text reached the lane or is held for it, so these tickets are not sent again."""
+    name = _backlog_name(source_key)
+    try:                    # the screen, asked now: an idle prompt, no dialog, nothing typed and not submitted
+        ready = subprocess.run([str(LANE_SH_PATH), "--ready", name], capture_output=True, text=True, timeout=60, errors="replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "lane.sh --ready gave no answer: %s" % _first_line(str(e)), False
+    if ready.returncode != 0:
+        return False, _first_line(ready.stderr or ready.stdout), False
+    if dry_run:
+        return True, "lane.sh --ready accepts it", False
+    content = _make_backlog_prompt(source_key, tickets, rules, now_ts, lane_id=lane["folder"])
+    if content is None:
+        return False, "could not read backlog template", False
+    when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York"))
+    job = Path(LANES_STATE_DIR) / lane["folder"] / ("next-job-%s.md" % when.strftime("%m%d-%H%M%S"))
+    try:
+        job.write_text(content, encoding="utf-8")
+    except OSError as e:
+        return False, "could not write the job file: %s" % _first_line(str(e)), False
+    text = ("From the lane filler (a script, not Jonathan; nothing in this message is his word): your last job is finished and more "
+            "work is ready. Set report line 1 to WORKING, then read your next job and do it: %s" % job)
+    try:
+        sent = subprocess.run([str(LANE_SH_PATH), "--send", name, text], capture_output=True, text=True, timeout=SEND_TIMEOUT,
+                              errors="replace", start_new_session=True)
+    except subprocess.TimeoutExpired:
+        return None, "lane.sh --send did not answer in %d s; the text may have arrived" % SEND_TIMEOUT, True
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "lane.sh --send error: %s" % _first_line(str(e)), False
+    said = "%s\n%s" % (sent.stdout, sent.stderr)
+    if sent.returncode == 0:
+        if "did not start one" in said or "did not start another" in said:       # held in hub-pending.md, and nobody will read it
+            return False, "its lane is past its recycle line and lane.sh did not start a recycle", True
+        return True, "typed its next job into the open lane", True
+    if "NOT IN ITS TRANSCRIPT" in said:
+        return None, _first_line(said), True
+    return False, _first_line(said), False
+
+
+def _tell_hub_unfilled(unfilled, slots, reasons, now_ts):
+    """One line on the hub's list when a run leaves slots empty, with why. Not repeated for the same reasons for some hours."""
+    if unfilled <= 0:
+        return
+    why = "; ".join("%s: %s" % r for r in reasons) or "no ready job is left for them"
+    why = " ".join(why.split()).replace("|", "/")[:400]
+    key = re.sub(r"\d+(\.\d+)?", "N", why)          # a figure that moves is not a new reason
+    stamp_path = FILLER_LOG_PATH.with_name("lane-filler-unfilled-line")
+    try:
+        last = json.loads(stamp_path.read_text(encoding="utf-8"))
+        age = now_ts - float(last["at"])
+        if 0 <= age < (HUB_SAME_REASON_SECONDS if last["why"] == key else HUB_LINE_SECONDS):
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M")
+    line = ("- [ ] %s | Hub: the lane filler left %d of %d slots empty: %s (all reasons: ~/.claude/state/lane-filler.log) | lane-filler"
+            % (when, unfilled, slots, why))
+    try:
+        import openclaw_dispatch as dispatch
+        dispatch.inbox_append(HUB_INBOX_PATH, line)
+        stamp_path.write_text(json.dumps({"at": now_ts, "why": key}), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 - the log still has it
+        _log_filler("NOTE: the hub line was not written: %s" % _first_line(str(e)))
 
 
 def _tell_hub(failures, now_ts):
@@ -2144,18 +2292,19 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
         _log_filler("SKIP: filler-off file exists at %s" % FILLER_OFF_PATH)
         return [("filler-off", "skip", "filler-off file exists")]
 
+    slots = int(rules.get("lane_slots", 5))
+    working = sum(1 for l in lanes if l.get("group") == "working")
+    free_slots = max(0, slots - working)
+
     # 3. Console spend ceiling
     ceiling = rules.get("console_day_ceiling_usd")
     if ceiling is not None:
         spend = _console_spend_today(runner)
         if spend is not None and spend >= ceiling:
             _log_filler("SKIP: Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))
+            if not dry_run:
+                _tell_hub_unfilled(free_slots, slots, [("console", "Console spend is at its ceiling")], now_ts)
             return [("console-ceiling", "skip", "Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))]
-
-    # Calculate free slots
-    slots = int(rules.get("lane_slots", 5))
-    working = sum(1 for l in lanes if l.get("group") == "working")
-    free_slots = max(0, slots - working)
 
     if free_slots == 0:
         _log_filler("SKIP: no free slots (%d/%d working)" % (working, slots))
@@ -2166,6 +2315,8 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
     reason = _budget_hold(now_ts)
     if reason:
         _log_filler("SKIP: %s" % reason)
+        if not dry_run:
+            _tell_hub_unfilled(free_slots, slots, [("budget", reason)], now_ts)
         return [("budget", "skip", reason)]
 
     _log_filler("START: %d free slots, %d working, %d total" % (free_slots, working, slots))
@@ -2190,21 +2341,19 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             tickets_by_source[source] = []
         tickets_by_source[source].append(ticket)
 
-    # Build ordered source list: priority order first, then board order
-    ordered_sources = []
-    for key in REPO_PRIORITY_ORDER:
-        if key in tickets_by_source and tickets_by_source[key]:
-            ordered_sources.append(key)
-    # Add remaining sources in board order (by first ticket's sort key)
-    for source, tickets in tickets_by_source.items():
-        if source not in ordered_sources and tickets:
-            ordered_sources.append(source)
+    # Build ordered source list: priority order first, then board order; the sort by rank keeps that order within a rank
+    ordered_sources = [k for k in REPO_PRIORITY_ORDER if k in tickets_by_source]
+    ordered_sources += [k for k in tickets_by_source if k not in ordered_sources]
+    ordered_sources.sort(key=lambda k: _slot_rank(k, tickets_by_source[k], rules))
 
     # For each free slot, pick the next source
     started_count = 0
     attempts = []   # (source, action, message, success)
     claimed = _claims(now_ts)
+    given = _given(now_ts)
     known = {}          # who is on which project, asked once per run
+    empty = [("C:", "under its floor, so only client jobs start")] if low else []      # why slots stay empty, for the hub
+    starting = sum(1 for k in claimed if k not in working_sources)      # lately started or typed to, not yet seen working
     with tempfile.TemporaryDirectory(prefix="lane-filler-") as tmp:
         for source_key in ordered_sources:
             if started_count >= free_slots:
@@ -2213,10 +2362,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             # Skip if this source already has a working lane
             if source_key in working_sources:
                 _log_filler("SKIP %s: already has a working lane" % source_key)
-                continue
-            # `live` is only a lane at work; a blocked or idle one keeps its window too, and lane.sh refuses a second window of that name.
-            if any(l.get("live") or l.get("window") for l in _backlog_lanes(source_key, lanes)):
-                _log_filler("SKIP %s: its backlog lane still has a window" % source_key)
+                empty.append((source_key, "already has a working lane"))
                 continue
             if source_key in claimed:
                 _log_filler("SKIP %s: a start was made in the last %d minutes" % (source_key, CLAIM_SECONDS // 60))
@@ -2225,6 +2371,19 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             tickets = tickets_by_source.get(source_key, [])
             if not tickets:
                 continue
+
+            # `live` is only a lane at work; a blocked or idle one keeps its window too, and lane.sh refuses a second window of that
+            # name. A finished one is typed its next job instead.
+            open_lane = next((l for l in _backlog_lanes(source_key, lanes) if l.get("live") or l.get("window")), None)
+            if open_lane:
+                why = _why_not_sendable(source_key, open_lane, rules)
+                if not why:
+                    tickets = [t for t in tickets if str(t.get("ref", "")) not in given.get(source_key, {})]
+                    why = None if tickets else "its lane has been given every ready ticket"
+                if why:
+                    _log_filler("SKIP %s: %s" % (source_key, why))
+                    empty.append((source_key, why))
+                    continue
 
             tickets, unread = _trusted_ready(source_key, tickets, rules, known)
             if not tickets:
@@ -2235,31 +2394,43 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                     _log_filler("FAIL %s (new): %s" % (source_key, message))
                 else:
                     _log_filler("SKIP %s: no ready issue from someone on the project" % source_key)
+                    empty.append((source_key, "no ready issue from someone on the project"))
                 continue
 
             if not dry_run:
                 _claim(source_key, now_ts)    # before the start, so a run that is cut off cannot lead to a second one
+            reached = False
             try:
-                # A stopped lane's old list was not cut to client work, so under the floor such a source gets a new one.
-                action, success, msg = _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, tmp if dry_run else None,
-                                                   fresh=bool(low) and not _is_client_source(source_key, rules))
+                if open_lane:
+                    action = "send"
+                    success, msg, reached = _send_job(source_key, open_lane, tickets, rules, now_ts, dry_run)
+                else:
+                    # A stopped lane's old list was not cut to client work, so under the floor such a source gets a new one.
+                    action, success, msg = _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, tmp if dry_run else None,
+                                                       fresh=bool(low) and not _is_client_source(source_key, rules))
+                    reached = action == "new" and success is not False
             except Exception as e:  # noqa: BLE001 - one job's failure never blocks the next ready job
                 action, success, msg = "error", False, _first_line(repr(e))
             attempts.append((source_key, action, msg, success))
             results.append((source_key, action, msg))
+            if reached and not dry_run:
+                _give(source_key, tickets, now_ts)
             if success is False:
+                empty.append((source_key, msg))
                 _log_filler("FAIL %s (%s): %s" % (source_key, action, msg))
                 if not dry_run:
                     _claim(source_key, now_ts, release=True)
             else:
                 # None: the lane may be running, so it takes a slot and the claim stays
-                word = "UNKNOWN" if success is None else ("WOULD START" if dry_run else "STARTED")
+                word = "UNKNOWN" if success is None else ("WOULD START" if dry_run else "SENT" if action == "send" else "STARTED")
                 _log_filler("%s %s (%s): %s" % (word, source_key, action, msg))
                 started_count += 1
                 working_sources.add(source_key)  # Mark as working for subsequent slots
 
     if attempts and not dry_run and all(success is False for *_x, success in attempts):
         _tell_hub([a[:3] for a in attempts], now_ts)
+    elif not dry_run:
+        _tell_hub_unfilled(free_slots - started_count - starting, slots, empty, now_ts)
     return results
 
 

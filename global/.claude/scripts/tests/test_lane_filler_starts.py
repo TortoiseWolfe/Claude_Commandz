@@ -26,6 +26,17 @@ here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
     f.write(json.dumps(argv) + "\\n")
+def told(file, default):
+    try:
+        return json.load(open(os.path.join(here, file))).get(argv[1], default)
+    except OSError:
+        return default
+if argv[:1] == ["--ready"]:
+    why = told("ready.json", "")
+    print(why or "READY " + argv[1], file=sys.stderr if why else sys.stdout); sys.exit(1 if why else 0)
+if argv[:1] == ["--send"]:
+    code, words = told("send.json", [0, "sent to %s: confirmed in its transcript" % argv[1]])
+    print(words); sys.exit(code)
 rest, flags, engine = [], set(), "claude"
 i = 0
 while i < len(argv):
@@ -139,7 +150,13 @@ class World:
             rows = [json.loads(l) for l in (self.bin / "calls.jsonl").read_text().splitlines()]
         except OSError:
             return []
-        return [r for r in rows if not (real_only and "--dry-run" in r)]
+        return [r for r in rows if not (real_only and ("--dry-run" in r or r[0] in ("--ready", "--send")))]
+
+    def sends(self):
+        return [r for r in self.calls() if r[0] == "--send"]
+
+    def tell(self, file, **kw):
+        (self.bin / file).write_text(json.dumps({k.replace("_", "-"): v for k, v in kw.items()}))
 
     def started(self):
         """The lane names lane.sh was really asked to start."""
@@ -408,11 +425,12 @@ def test_every_start_failing_puts_one_line_on_the_hub_list_an_hour(world):
     assert len(hub_lines(world)) == 2
 
 
-def test_one_good_start_means_no_hub_line(world):
+def test_one_good_start_still_names_the_slot_it_could_not_fill(world):
     world.refuse(all=["own-tool-backlog"])
     world.run(["own-tool", "other-tool"])
     assert world.started()[-1] == "other-tool-backlog"
-    assert hub_lines(world) == []
+    [line] = hub_lines(world)
+    assert "could not start any lane" not in line and "4 of 5" in line and "own-tool" in line
 
 
 def test_a_dry_run_asks_lane_sh_and_leaves_no_lane_folder(world):
@@ -527,3 +545,231 @@ def test_the_lane_is_denied_the_raw_github_reads(world, restart):
     assert {"Bash(gh*issue*view*)", "Bash(gh*issue*list*)", "Bash(gh*api*)", "WebFetch(domain:github.com)"} <= denied
     assert not [r for r in denied if " " in r or "," in r]          # lane.sh refuses those
     assert ("--restart" in call) == restart
+
+
+# ---------------------------------------------------------------- an open, idle, finished client lane is given its next job
+
+def idle_lane(world, name="client-site-backlog", line1="QUEUE EMPTY items 2", on_disk=None, **kw):
+    lane = world.old_lane(name, **dict({"group": "idle", "state": "idle", "window": True, "report_line1": line1}, **kw))
+    (world.lanes_dir / lane["folder"] / "report.md").write_text((line1 if on_disk is None else on_disk) + "\n\nmore\n")
+    return lane
+
+
+def job_file(world, send):
+    """The file the typed message points at."""
+    found = [w for w in send[2].split() if w.endswith(".md")]
+    assert len(found) == 1, send[2]
+    return Path(found[0])
+
+
+@pytest.mark.parametrize("line1", ["QUEUE EMPTY items 2", "DONE items 1", "EMPTY 9:00 AM | done: 3 | nothing ready left",
+                                   "**QUEUE EMPTY** items 0"])
+def test_an_idle_finished_client_lane_is_sent_its_next_job(world, line1):
+    lane = idle_lane(world, line1=line1)
+    results = world.run(["client-site"], lanes=[lane])
+    assert [r[1] for r in results] == ["send"], results
+    assert world.started() == []
+    [send] = world.sends()
+    assert send[1] == "client-site-backlog" and len(send) == 3
+    text = send[2]
+    assert "\n" not in text and not text.startswith("/") and len(text) < 600
+    assert "lane filler" in text and "not Jonathan" in text and "WORKING" in text
+    job = job_file(world, send)
+    assert job.parent == world.lanes_dir / lane["folder"]
+    written = job.read_text()
+    assert "#1: Do the thing" in written and intake.GITHUB_RULE_HEAD in written and lane["folder"] in written
+    assert (job.parent / "prompt.md").read_text().startswith("old prompt")
+
+
+def test_the_co_op_lane_is_sent_its_next_card(world):
+    world.run(["deck"], lanes=[idle_lane(world, "deck-backlog")])
+    assert [c[1] for c in world.sends()] == ["deck-backlog"]
+
+
+@pytest.mark.parametrize("kw", [
+    {"live": True},
+    {"group": "working", "state": "working"},
+    {"group": "waiting"},
+    {"state": "dialog"},
+    {"state": "working"},
+    {"state": "error", "group": "failed"},
+    {"line1": "BLOCKED: needs the owner's word"},
+    {"line1": "STEP-FOR-JONATHAN https://example.invalid"},
+    {"line1": "PARKED until 28 Dec"},
+    {"line1": "QUEUE EMPTY items 1, PARKED until 28 Dec"},
+    {"line1": "WORKING 9:00 AM | now on: a thing"},
+    {"line1": "RECYCLE 9:00 AM | handoff.md written"},
+    {"on_disk": "WORKING 9:00 AM | now on: a thing"},
+    {"on_disk": "BLOCKED: since the board was built"},
+    {"on_disk": ""},
+])
+def test_a_lane_that_is_busy_waiting_or_parked_is_never_typed_into(world, kw):
+    results = world.run(["client-site"], lanes=[idle_lane(world, **kw)])
+    assert world.sends() == [] and world.started() == [], results
+
+
+def test_the_screen_is_asked_just_before_the_text_is_typed(world):
+    world.tell("ready.json", client_site_backlog="not ready: a dialog is on its screen")
+    lane = idle_lane(world)
+    world.run(["client-site"], lanes=[lane])
+    assert world.sends() == []
+    assert [c[0] for c in world.calls()] == ["--ready"]
+    assert not list((world.lanes_dir / lane["folder"]).glob("next-job-*"))
+    assert "a dialog is on its screen" in hub_lines(world)[0]
+
+
+def test_an_own_project_lane_keeps_its_window_and_is_not_typed_into(world):
+    world.run(["own-tool"], lanes=[idle_lane(world, "own-tool-backlog")])
+    assert world.calls() == []
+    assert "own-tool" in hub_lines(world)[0]
+
+
+def test_a_lane_the_filler_did_not_brief_is_not_typed_into(world):
+    lane = world.old_lane("client-site-backlog", rule=False, group="idle", state="idle", window=True, report_line1="QUEUE EMPTY")
+    (world.lanes_dir / lane["folder"] / "report.md").write_text("QUEUE EMPTY\n")
+    world.run(["client-site"], lanes=[lane])
+    assert world.sends() == []
+
+
+def test_the_same_tickets_are_not_sent_twice(world):
+    lane = idle_lane(world)
+    world.run(["client-site"], lanes=[lane])
+    world.run(["client-site"], lanes=[lane], now=world.now + 1200)
+    assert len(world.sends()) == 1
+    two = [ticket("client-site"), ticket("client-site", ref="#2", title="Newer work")]
+    world.run(["client-site"], lanes=[lane], tickets=two, now=world.now + 2400)
+    assert len(world.sends()) == 2
+    written = job_file(world, world.sends()[1]).read_text()
+    assert "#2:" in written and "#1:" not in written
+
+
+def test_tickets_a_new_lane_started_with_are_not_sent_to_it_again(world):
+    world.run(["client-site"])
+    assert world.started() == ["client-site-backlog"]
+    world.run(["client-site"], lanes=[idle_lane(world)], now=world.now + 1200)
+    assert world.sends() == []
+
+
+def test_a_ticket_still_ready_a_day_later_is_sent_again(world):
+    lane = idle_lane(world)
+    world.run(["client-site"], lanes=[lane])
+    world.run(["client-site"], lanes=[lane], now=world.now + 25 * 3600)
+    assert len(world.sends()) == 2
+
+
+@pytest.mark.parametrize("answer", ["NOT SENT (a dialog is on its screen; typing would answer it)",
+                                    "DID NOT TAKE (text still in the input line after two Enters)"])
+def test_a_send_that_did_not_land_is_told_to_the_hub_and_tried_again(world, answer):
+    world.tell("send.json", client_site_backlog=[1, "sent to client-site-backlog: " + answer])
+    lane = idle_lane(world)
+    world.run(["client-site"], lanes=[lane])
+    assert answer.split(" (")[0] in hub_lines(world)[0]
+    world.run(["client-site"], lanes=[lane], now=world.now + 60)
+    assert len(world.sends()) == 2
+
+
+def test_a_send_that_may_have_landed_takes_its_slot_and_is_not_repeated(world):
+    world.tell("send.json", client_site_backlog=[1, "sent to client-site-backlog: NOT IN ITS TRANSCRIPT (the input line emptied)"])
+    lane = idle_lane(world)
+    busy = [{"name": "w%d" % i, "group": "working", "folder": "2026-12-01-w%d" % i} for i in range(4)]
+    world.run(["client-site", "own-tool"], lanes=busy + [lane])
+    world.run(["client-site"], lanes=[lane], now=world.now + 1200)
+    assert len(world.sends()) == 1 and world.started() == []
+
+
+def test_text_held_for_a_recycle_that_started_counts_as_given(world):
+    world.tell("send.json", client_site_backlog=[0, "held for client-site-backlog: it is at 200K, past its 128K line, so I did not "
+                                                    "type into its box. Your text is in x; I started its recycle"])
+    busy = [{"name": "w%d" % i, "group": "working", "folder": "2026-12-01-w%d" % i} for i in range(4)]
+    world.run(["client-site", "own-tool"], lanes=busy + [idle_lane(world)])
+    assert world.started() == [] and hub_lines(world) == []
+
+
+def test_text_held_with_no_recycle_is_told_to_the_hub_and_not_piled_up(world):
+    world.tell("send.json", client_site_backlog=[0, "held for client-site-backlog: it is at 200K, but recycling this lane is "
+                                                    "stopped so I did not start one. Your text is in x"])
+    lane = idle_lane(world)
+    world.run(["client-site"], lanes=[lane])
+    assert "did not start a recycle" in hub_lines(world)[0]
+    world.run(["client-site"], lanes=[lane], now=world.now + 1200)
+    assert len(world.sends()) == 1
+
+
+def test_a_dry_run_checks_the_screen_and_types_nothing(world):
+    lane = idle_lane(world)
+    results = world.run(["client-site"], lanes=[lane], dry_run=True)
+    assert [r[1] for r in results] == ["send"], results
+    assert [c[0] for c in world.calls()] == ["--ready"]
+    assert not list((world.lanes_dir / lane["folder"]).glob("next-job-*"))
+
+
+def test_no_send_over_the_weekly_budget(world):
+    world.budget.update(projected=500.0, used=99.9)
+    world.run(["client-site"], lanes=[idle_lane(world)], now=1798300800.0)
+    assert world.calls() == []
+
+
+# ---------------------------------------------------------------- the slot order and the plan it runs on
+
+def test_the_slot_order_is_first_client_then_co_op_then_clients_then_own(world, monkeypatch):
+    first = intake.REPO_PRIORITY_ORDER[0]
+    for key, client in ((first, True), ("scripthammer", False), ("late-client", True)):
+        monkeypatch.setitem(SOURCES, key, {"key": key, "name": key, "client": client, "repo": "TortoiseWolfe/" + key})
+        (world.root / "repos" / key).mkdir()
+    (world.root / "repos" / "late-client").mkdir(exist_ok=True)
+    world.run(["own-tool", "scripthammer", "client-site", "late-client", "deck", first], slots=9)
+    assert [n[:-len("-backlog")] for n in world.started()] == [
+        first, "deck", "client-site", "late-client", "scripthammer", "own-tool"]
+
+
+def test_a_filler_lane_stays_on_the_claude_plan(world):
+    """lane.sh routes a plain Claude start to the paid Console key; --interactive keeps the plan window."""
+    world.run(["client-site"])
+    assert all("--interactive" in c for c in world.calls())
+
+
+# ---------------------------------------------------------------- the hub hears why a slot stays empty
+
+def test_a_slot_that_cannot_be_filled_is_named_with_its_reason(world):
+    lane = idle_lane(world, line1="BLOCKED: needs the owner's word")
+    world.run(["client-site"], lanes=[lane])
+    [line] = hub_lines(world)
+    assert line.startswith("- [ ] ") and "5 of 5" in line and "client-site" in line and "BLOCKED" in line
+
+
+def test_the_same_reason_is_not_repeated_for_hours(world):
+    lane = idle_lane(world, line1="BLOCKED: needs the owner's word")
+    for later in (0, 300, 3700, 5 * 3600):
+        world.run(["client-site"], lanes=[lane], now=world.now + later)
+    assert len(hub_lines(world)) == 1
+    world.run(["client-site"], lanes=[lane], now=world.now + 7 * 3600)
+    assert len(hub_lines(world)) == 2
+
+
+def test_an_empty_queue_is_said(world):
+    world.run(["own-tool"], tickets=[])
+    assert "no ready job" in hub_lines(world)[0]
+
+
+def test_a_budget_hold_is_said(world):
+    world.budget.update(projected=500.0, used=99.9)
+    world.run(["own-tool"], now=1798300800.0)
+    assert len(hub_lines(world)) == 1
+
+
+def test_no_line_when_every_slot_is_filled_or_the_filler_is_off(world):
+    world.run(["own-tool"], slots=1)
+    (world.root / "filler-off").write_text("")
+    world.run(["own-tool"], now=world.now + 3700)
+    assert hub_lines(world) == []
+
+
+def test_a_job_just_started_is_not_reported_as_an_empty_slot(world):
+    world.run(["own-tool"], slots=1)
+    world.run(["own-tool"], slots=1, now=world.now + 60)        # the board has not caught up yet
+    assert hub_lines(world) == []
+
+
+def test_a_dry_run_tells_the_hub_nothing(world):
+    world.run(["own-tool"], tickets=[], dry_run=True)
+    assert hub_lines(world) == []

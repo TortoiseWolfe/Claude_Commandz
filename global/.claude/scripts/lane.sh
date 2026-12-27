@@ -95,6 +95,7 @@
 #                                       and no report from the last 3 days. "report:yes" is not "done": a lane stays open
 #                                       until its context is full (his rule, 19 Oct), so a report never means close the window.
 #   lane.sh --send <name> <text>        type <text> into the window, Enter, confirm it was submitted
+#   lane.sh --ready <name>              exit 0 only when the window waits at an empty input line with no dialog; reads the screen only
 #   lane.sh --model <name> <model>      switch a running lane's model (types /model into it), then put back the USER default model that
 #                                       /model saves (it moved the hub's own default to sonnet on 21 Oct); the index row follows. The
 #                                       settings file is touched only through user_model.py, which prints just the model key.
@@ -337,6 +338,7 @@ Usage:
   lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--interactive] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
   lane.sh --status
   lane.sh --send <name> <text>
+  lane.sh --ready <name>
   lane.sh [--dry-run] --model <name> <model>
   lane.sh [--dry-run] [--console] [--effort <level>] [--connectors] [--allow-low-tier] [--allow-high-tier "<reason>"] --resume <name>
   lane.sh [--dry-run] [--tier-reset] --recycle <name>
@@ -482,6 +484,7 @@ while [ $# -gt 0 ]; do
     # --send ends the options: everything after it is the lane's name and the text. install_wall_lock.py lets "lane.sh --send *" run outside the sandbox, and a later
     # --resume or --engine in that text must not be read as a flag (a blind review of the lock found that a start could ride along).
     --send) mode=send; shift; break ;;
+    --ready) mode=ready; shift ;;
     --tmux-check) mode=tmuxcheck; shift ;;
     --model) mode=model; shift ;;
     --recycle) mode=recycle; shift ;;
@@ -3233,6 +3236,27 @@ lane_screen_state() {  # <name>: idle, working or dialog
   elif pane_spinner "$pane"; then echo working
   else echo idle; fi
 }
+# lane.sh --ready <name>: exit 0 only when the window runs claude, waits at an empty input line, shows no dialog and is not mid-turn. The
+# lane filler asks this just before it types a next job into a finished lane. It reads the screen and types nothing.
+if [ "$mode" = ready ]; then
+  [ $# -eq 1 ] || { echo "usage: lane.sh --ready <name>" >&2; exit 1; }
+  name="$1"
+  not_ready() { echo "not ready: $name $*" >&2; exit 1; }
+  { tmux has-session -t "$SESSION" 2>/dev/null && window_exists "$name"; } || not_ready "has no window"
+  pane_is_claude "$name" || not_ready "is not running claude"
+  case "$(lane_screen_state "$name")" in
+    idle) ;;
+    dialog) not_ready "has a dialog on its screen" ;;
+    *) not_ready "is working, or its screen cannot be read" ;;
+  esac
+  pane="$(tmux capture-pane -e -p -t "$SESSION:$name" 2>/dev/null)" || not_ready "has a screen that cannot be read"
+  shown="$(strip_ansi <<<"$pane")"
+  ! command grep -aqF 'esc to interrupt' <<<"$(tail -n 8 <<<"$shown")" || not_ready "is working"
+  ! command grep -aqF 'Enter to confirm' <<<"$(tail -n 15 <<<"$shown")" || not_ready "is waiting on a prompt"
+  command grep -aq '^[[:space:]]*\(│[[:space:]]*\)\?❯' <<<"$shown" || not_ready "shows no input line"
+  pane_input_empty "$pane" || not_ready "holds typed text in its input line"
+  echo "READY $name"; exit 0
+fi
 # read_dialog_answer <name>: when the lane's screen is Claude Code's "Read outside the working directories" dialog and nothing else, print
 # "<option number><TAB><path>" for the option that allows the read and return 0; return 1 for any other screen (every other dialog stays
 # refused: a digit typed at a permission dialog we have not read is a permission decision). The number comes from the screen, never from a
