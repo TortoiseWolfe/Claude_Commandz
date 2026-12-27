@@ -42,8 +42,13 @@ class DockerSilent(Exception):
     """Docker is installed and did not answer: what mounts what is unknown, so nothing is removed."""
 
 
+def plain(text):
+    """A file name can hold a line break or a terminal code: each is shown as an escape, so one name stays on one line."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape", "backslashreplace").decode() for c in text)
+
+
 def say(text):
-    print(text, flush=True)
+    print(plain(text), flush=True)
 
 
 def valid(name):
@@ -336,37 +341,64 @@ def plain_env():
     return env
 
 
-def run_git(args):
+def run_git(args, common=None):
+    env = plain_env()
+    if common:
+        env["GIT_COMMON_DIR"] = common   # git uses the folder whose settings were judged, whatever its own commondir file says
     try:
         p = subprocess.run(("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null") + args,
-                           capture_output=True, text=True, timeout=20, env=plain_env(), cwd="/")
+                           capture_output=True, text=True, timeout=20, env=env, cwd="/")
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
     return p.returncode, p.stdout.strip()
 
 
+def pointer(path, prefix=b""):
+    """The path written in a .git or commondir file, read as git reads it: only line ends are cut. None for anything else."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        data = f.read(4097)
+    if len(data) > 4096 or not data.startswith(prefix):
+        return None
+    data = data[len(prefix):].rstrip(b"\r\n")
+    if not data or any(byte < 32 or byte == 127 for byte in data):
+        return None
+    return os.fsdecode(data)
+
+
 def git_dirs(folder):
-    """(git folder, common folder) of a checkout, read from its files without running git in it."""
+    """(git folder, common folder) of a checkout, read from its files without running git in it. (None, None) unless both are
+    real git folders: a .git file that points at another .git file, or a folder with no settings file, is not judged."""
     dot = os.path.join(folder, ".git")
     try:
         gd = dot
         if os.path.isfile(dot):
-            with open(dot, errors="replace") as f:
-                gd = os.path.join(folder, f.read(4096).partition("gitdir:")[2].strip())
+            to = pointer(dot, b"gitdir: ")
+            if to is None:
+                return None, None
+            gd = os.path.join(folder, to)
         common = gd
-        if os.path.exists(os.path.join(gd, "commondir")):
-            with open(os.path.join(gd, "commondir"), errors="replace") as f:
-                common = os.path.join(gd, f.read(4096).strip())
+        if os.path.lexists(os.path.join(gd, "commondir")):
+            to = pointer(os.path.join(gd, "commondir"))
+            if to is None:
+                return None, None
+            common = os.path.join(gd, to)
     except OSError:
         return None, None
-    return os.path.realpath(gd), os.path.realpath(common)
+    gd, common = os.path.realpath(gd), os.path.realpath(common)
+    if not (os.path.isfile(os.path.join(gd, "HEAD")) and os.path.isfile(os.path.join(common, "config"))):
+        return None, None
+    return gd, common
 
 
 def safe_to_ask(gd, common):
     """True when git can be run on this repository: its own settings, and what they include, are all on SAFE_KEYS."""
     for path in (os.path.join(common, "config"), os.path.join(gd, "config.worktree")):
-        if not os.path.exists(path):
+        if path.endswith("config.worktree") and not os.path.lexists(path):
             continue
+        if not os.path.isfile(path):
+            return False
         rc, out = run_git(("config", "--file", path, "--includes", "--name-only", "--list"))
         if rc or not all(SAFE_KEYS.fullmatch(key) for key in out.splitlines()):
             return False
@@ -378,7 +410,7 @@ def git(folder, *args):
     gd, common = git_dirs(folder)
     if not gd or not safe_to_ask(gd, common):
         return 1, ""
-    return run_git(("--git-dir=" + gd, "--work-tree=" + folder) + args)
+    return run_git(("--git-dir=" + gd, "--work-tree=" + folder) + args, common)
 
 
 def holds_work(entry):
