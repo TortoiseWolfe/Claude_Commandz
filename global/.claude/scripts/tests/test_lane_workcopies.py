@@ -170,6 +170,18 @@ def test_a_copy_with_something_only_there_is_kept_and_said(repo, change, why):
     assert why in (repo.w.state / "2026-12-27-one" / "workcopies-kept.txt").read_text()
 
 
+def test_the_kept_list_replaces_a_planted_link_and_keeps_one_name_on_one_line(repo, tmp_path):
+    wt = repo.copy("one")
+    (wt / "odd\nname").write_text("x")
+    victim = tmp_path / "victim"
+    victim.write_text("untouched")
+    listed = repo.w.state / "2026-12-27-one" / "workcopies-kept.txt"
+    listed.symlink_to(victim)
+    repo.w.run("close", "one")
+    assert victim.read_text() == "untouched"
+    assert not listed.is_symlink() and len(listed.read_text().splitlines()) == 1
+
+
 def test_a_parked_lanes_copy_waits_until_it_is_no_longer_parked(repo):
     wt = repo.copy("parked")
     (repo.w.tmp / "one").mkdir(parents=True)

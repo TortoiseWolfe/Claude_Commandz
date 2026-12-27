@@ -643,6 +643,25 @@ def remove_copy(wt, gd):
     return not os.path.lexists(wt)
 
 
+def write_kept(folder, lines):
+    """workcopies-kept.txt in the lane's folder. A lane's container can write there, so the list goes to a new file that then takes
+    the name: a link planted at the name is replaced, never written through."""
+    name = "workcopies-kept.txt"
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        new = "%s.%s" % (name, os.urandom(6).hex())
+        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd), "w", errors="backslashreplace") as f:
+            f.write("".join(plain(line) + "\n" for line in lines))
+        os.replace(new, name, src_dir_fd=fd, dst_dir_fd=fd)
+    except OSError:
+        say("could not write: %s" % os.path.join(folder, name))
+    finally:
+        os.close(fd)
+
+
 def remove_copies(name, sids, open_names, panes, mounted):
     """Remove the lane's finished work copies; each kept one is said, with why, and listed in the lane's folder. Returns the kept ones."""
     stays = []
@@ -659,9 +678,8 @@ def remove_copies(name, sids, open_names, panes, mounted):
         else:
             say("removed: work copy %s" % wt if remove_copy(wt, gd) else "could not remove: work copy %s" % wt)
     folders = [os.path.dirname(col[5]) for col in index_rows() if len(col) > 5 and col[1] == name]
-    if kept and folders and os.path.isdir(folders[-1]) and not DRY:
-        with open(os.path.join(folders[-1], "workcopies-kept.txt"), "w") as f:
-            f.write("".join(line + "\n" for line in kept))
+    if kept and folders and not DRY:
+        write_kept(folders[-1], kept)
     return stays
 
 
