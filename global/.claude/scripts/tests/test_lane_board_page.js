@@ -846,6 +846,7 @@ test("229. each dial's sub text explains what it measures and when it resets", a
   const spendSub = p.doc.querySelector('#gauges [data-key="spent-today"] .sub').textContent;
   assert(/Measures \$ spent today across all lanes/.test(spendSub), spendSub);
   assert(/Resets at midnight daily/.test(spendSub), spendSub);
+  assert(/of \$1000 on this dial/.test(spendSub), "the spend dial keeps a $1000 full scale on a small day: " + spendSub);
   // Console key
   const consoleSub = p.doc.querySelector('#gauges [data-key="console-key"] .sub').textContent;
   assert(/Measures console API key health/.test(consoleSub), consoleSub);
