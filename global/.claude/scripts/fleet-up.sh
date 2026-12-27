@@ -193,7 +193,8 @@ if [ "$mode" = heartbeat ]; then
   printf '%s\n%s\n' "$now" "$(date -d "@$now" -Is)" | atomic_write "$STATE/heartbeat"
   if "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then lane_windows | atomic_write "$LANES/live.tsv"; fi
   # Free the worktree locks lane.sh put on lanes that have no window any more (a running lane's worktree stays locked against `git worktree remove`).
-  if compgen -G "$HOME/repos/*/.git/worktrees/*/locked" >/dev/null && [ -x "$LANE_SH" ]; then
+  # The same call removes what a closed lane left (lane_leftovers.py sweep), so a lane temp folder is a reason to make it too.
+  if { compgen -G "$HOME/repos/*/.git/worktrees/*/locked" || compgen -G "${AFA_LANE_TMP_ROOT:-/tmp/afa-lane-tmp-$(id -u)}/*"; } >/dev/null && [ -x "$LANE_SH" ]; then
     timeout -k 5 30 bash "$LANE_SH" --unlock-gone >/dev/null 2>&1 8>&- 9>&- || true
   fi
   [ -e "$STATE/battery.present" ] && battery_check

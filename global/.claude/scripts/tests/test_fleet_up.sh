@@ -54,7 +54,7 @@ setup() {  # <machine>
   export HOME; HOME=$(mktemp -d "$T/home-$1-XXXXXX"); export FAKE_DIR; FAKE_DIR=$(mktemp -d "$T/fake-XXXXXX"); export FAKE_WIN="$FAKE_DIR/win"   # mktemp, never $RANDOM: a repeat reuses an old test's files
   mkdir -p "$HOME/.config/afa" "$HOME/.claude/state/lanes" "$FAKE_DIR" "$HOME/work"
   echo "$1" >"$HOME/.config/afa/machine"
-  export POWERSHELL="$T/bin/ps" TMUX_BIN="$T/bin/tmux" LANE_SH="$T/bin/lane.sh"
+  export POWERSHELL="$T/bin/ps" TMUX_BIN="$T/bin/tmux" LANE_SH="$T/bin/lane.sh" AFA_LANE_TMP_ROOT="$HOME/lanetmp"
   S=$HOME/.claude/state
 }
 # FLEET_BOOT_EPOCH is when this Linux machine started; by default it is after every fake clock here, so older tests still see a restart
@@ -98,6 +98,10 @@ check "no worktree lock: heartbeat does not call lane.sh --unlock-gone" '! grep 
 mkdir -p "$HOME/repos/proj/.git/worktrees/feat"; echo "lane.sh: lane x runs here" >"$HOME/repos/proj/.git/worktrees/feat/locked"
 run --heartbeat
 check "a worktree lock exists: heartbeat runs lane.sh --unlock-gone" 'grep -qx "lane.sh --unlock-gone" "$FAKE_DIR/lane.log"'
+setup NCC-74656
+mkdir -p "$AFA_LANE_TMP_ROOT/2026-10-28-alpha"
+run --heartbeat
+check "a lane temp folder exists: heartbeat runs lane.sh --unlock-gone, which removes a closed lane's" 'grep -qx "lane.sh --unlock-gone" "$FAKE_DIR/lane.log"'
 
 # 2. quiet machine: a fresh heartbeat and an unchanged boot do nothing
 setup NCC-74656
