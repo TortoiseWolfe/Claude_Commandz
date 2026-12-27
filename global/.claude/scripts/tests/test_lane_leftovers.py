@@ -3,6 +3,7 @@ A stub docker that keeps containers, volumes and networks in one JSON file stand
 are all under tmp_path. run_lane_leftovers_docker.sh is the same proof against a real engine."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -257,6 +258,33 @@ def test_a_repository_whose_settings_run_a_program_is_kept_and_nothing_runs(worl
     git("commit", "-qm", "a")
     git("remote", "add", "origin", "/nowhere")
     git("config", "filter.x.clean", "touch %s; cat" % ran)
+    (repo / ".gitattributes").write_text("* filter=x\n")
+    (repo / "f").write_text("b")
+    out = world.run("close", "one")
+    assert repo.exists() and not ran.exists(), out
+
+
+@pytest.mark.parametrize("trick", ["gitfile to a gitfile", "commondir ending in a space"])
+def test_a_git_folder_that_git_reads_differently_is_kept_and_nothing_runs(world, tmp_path, trick):
+    one = world.lane("one", MINE)
+    repo, ran = one["tmp"] / "planted", tmp_path / "ran"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / "f").write_text("a")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a")
+    git(repo, "remote", "add", "origin", "/nowhere")
+    if trick == "gitfile to a gitfile":
+        (repo / ".git").rename(repo / "real")
+        evil = repo / "real"
+        (repo / "mid").write_text("gitdir: real\n")
+        (repo / ".git").write_text("gitdir: mid\n")
+    else:
+        evil = repo / "c "
+        shutil.copytree(repo / ".git", evil)
+        (repo / ".git" / "commondir").write_text("../c \n")
+    with open(evil / "config", "a") as f:
+        f.write('[filter "x"]\n\tclean = touch %s; cat\n' % ran)
     (repo / ".gitattributes").write_text("* filter=x\n")
     (repo / "f").write_text("b")
     out = world.run("close", "one")
