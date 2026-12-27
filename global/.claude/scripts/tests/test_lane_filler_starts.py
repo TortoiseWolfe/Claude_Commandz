@@ -552,7 +552,22 @@ def test_the_lane_is_denied_the_raw_github_reads(world, restart):
 def idle_lane(world, name="client-site-backlog", line1="QUEUE EMPTY items 2", on_disk=None, **kw):
     lane = world.old_lane(name, **dict({"group": "idle", "state": "idle", "window": True, "report_line1": line1}, **kw))
     (world.lanes_dir / lane["folder"] / "report.md").write_text((line1 if on_disk is None else on_disk) + "\n\nmore\n")
+    deny_file(world, lane["folder"], intake.GITHUB_READS_OFF)
     return lane
+
+
+def deny_file(world, folder, rules):
+    """What lane.sh keeps, outside the lane's folder, for a lane started with --deny."""
+    (world.lanes_dir / ".deny").mkdir(exist_ok=True)
+    (world.lanes_dir / ".deny" / ("%s.txt" % folder)).write_text("".join(r + "\n" for r in rules))
+
+
+@pytest.mark.parametrize("kept", [0, 1])
+def test_a_lane_whose_github_reads_are_not_denied_is_not_typed_into(world, kept):
+    lane = idle_lane(world)          # its own prompt carries the GitHub rule, which is not proof: the lane can write that file
+    deny_file(world, lane["folder"], intake.GITHUB_READS_OFF[:kept])
+    world.run(["client-site"], lanes=[lane])
+    assert world.sends() == [] and world.started() == []
 
 
 def job_file(world, send):

@@ -2097,9 +2097,14 @@ def _report_line1(folder):
 
 
 def _briefed_by_filler(folder):
-    """Only a lane whose brief carries the GitHub rule was started with the raw GitHub reads denied."""
+    """Only a lane started with the raw GitHub reads denied is given ticket text. The proof is the deny file lane.sh keeps outside the
+    lane's folder (a lane can write its own prompt, not that file); the brief must carry the GitHub rule too."""
     lane_dir = Path(LANES_STATE_DIR) / folder
-    return any(_has_github_rule(p) for p in [lane_dir / "prompt.md"] + sorted(lane_dir.glob("prompt-filler-*.md")))
+    try:
+        denied = (Path(LANES_STATE_DIR) / ".deny" / ("%s.txt" % lane_dir.name)).read_text(encoding="utf-8").split()
+    except OSError:
+        return False
+    return set(GITHUB_READS_OFF) <= set(denied) and any(_has_github_rule(p) for p in [lane_dir / "prompt.md"] + sorted(lane_dir.glob("prompt-filler-*.md")))
 
 
 def _why_not_sendable(source_key, lane, rules):
