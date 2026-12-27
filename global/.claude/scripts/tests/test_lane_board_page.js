@@ -791,8 +791,8 @@ test("24. the arc is filled up to the needle and muted beyond it, and which side
 test("25. a dollar total is read on a scale that holds it, never pinned at the end of 0 to 100", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel({spend: {hub_usd: 26, lanes: [{name: "lane-a", usd: 12}], total_usd: 72, ingested_at: NOW - 30, no_spend: false}}));
   const spent = dialOf(p, "spent-today");
-  assert.deepStrictEqual([...spent.querySelectorAll(".ink text")].map(t => t.textContent), ["$0", "$50", "$100"]);
-  assert.strictEqual(spent.querySelector("path.fill").getAttribute("stroke-dasharray"), "72.00 100");
+  assert.deepStrictEqual([...spent.querySelectorAll(".ink text")].map(t => t.textContent), ["$0", "$500", "$1000"]);
+  assert.strictEqual(spent.querySelector("path.fill").getAttribute("stroke-dasharray"), "7.20 100");
   assert.strictEqual(spent.querySelector(".readout").textContent, "$72");
 });
 
