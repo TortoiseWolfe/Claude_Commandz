@@ -21,6 +21,7 @@ import email.utils
 import importlib.util
 import json
 import os
+import signal
 import sys
 
 CONFIG = "~/.config/afa/identity-guard.json"
@@ -105,20 +106,29 @@ def record_guard_refusal(payload, rule):
         pass
 
 
+def stopped(_signum, _frame):
+    """The hook's time limit ended the check: say so, because the hook refuses the draft either way."""
+    print("BLOCKED: the draft guard was stopped before it finished checking (time limit), so the draft is refused. "
+          "Make the same call again.", file=sys.stderr, flush=True)
+    os._exit(2)
+
+
 def main():
+    signal.signal(signal.SIGTERM, stopped)
     payload = {}
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
     except Exception as e:
+        print("BLOCKED: draft guard could not read the hook payload (%s)" % e, file=sys.stderr, flush=True)
         record_guard_refusal(payload, "unreadable-payload")
-        print("BLOCKED: draft guard could not read the hook payload (%s)" % e, file=sys.stderr)
         return 2
     reason = check(payload)
     if reason:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)      # the reason is about to be printed: nothing to add to it
+        print("BLOCKED: " + reason, file=sys.stderr, flush=True)
         record_guard_refusal(payload, "outbound-draft")
-        print("BLOCKED: " + reason, file=sys.stderr)
         return 2
     return 0
 
