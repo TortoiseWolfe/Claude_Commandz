@@ -45,6 +45,13 @@
 #   meanwhile). When that runs out it starts nothing and exits 75 ("gave up"), like the queue's own give-up, and the caller runs it again
 #   later. DOCKER_HEAVY_OLLAMA_WAIT=0 skips the check. It never unloads the model itself (a model unloads by itself OLLAMA_KEEP_ALIVE after its
 #   last request, 1m in the openclaw compose file). Ollama not answering, or /proc/meminfo unreadable, counts as nothing loaded: the job starts.
+# - Refuses to start on a full disk (27 Dec 2026: C: was at 5.3 GB). After the job has its slot and leftovers of earlier jobs are cleared, it
+#   reads how much C: has free and starts nothing under DOCKER_HEAVY_C_FLOOR_GB (default 25, the floor the C: watch used; 0 turns it off),
+#   exit 73. DOCKER_HEAVY_C_PATH (default /mnt/c/Windows) is the folder whose disk is read; where it does not exist there is no C: to check.
+#   A reading that fails says so and the job starts.
+# - Refuses a job that BUILDS an image while Docker's build cache is over DOCKER_HEAVY_CACHE_CAP_GB (default 20; 0 turns it off), exit 73.
+#   This is a check before the run, not a limit Docker enforces: Docker's garbage collection runs from time to time and nothing stops a cache
+#   from growing during a build. It reads `docker buildx du` and deletes nothing.
 # - Names what bypassed it. At the start of every job (stderr) and in --list it prints one "outside docker-heavy.sh: NAME uses N MB" line for each running
 #   container of DOCKER_HEAVY_OUTSIDE_MB (default 2048, 0 turns it off) or more that has no docker-heavy label, except names matching
 #   DOCKER_HEAVY_OUTSIDE_IGNORE (default ollama). A notice only: the job starts either way. (1 Dec 2026: a game capture and a render ran with plain docker run.)
@@ -284,6 +291,22 @@ elif [ "${cmd[1]:-}" = compose ]; then
   fi
 fi
 
+# builds: does this command build an image? Such a job adds to the build cache.
+builds() {
+  local a
+  case "${cmd[1]:-}" in
+    build) return 0 ;;
+    buildx) [[ "${cmd[2]:-}" =~ ^(build|b|bake)$ ]] ;;
+    builder|image) [ "${cmd[2]:-}" = build ] ;;
+    compose)
+      for a in "${cmd[@]:2}"; do
+        case "$a" in build|--build) return 0 ;; esac
+      done
+      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
 # volumes_asked: the named volumes a `docker run` asks for (-v name:/path, --mount type=volume,src=name), one a line.
 volumes_asked() {
   local i a v m part type src
@@ -423,6 +446,8 @@ printf 'tag %s since %s pid %s in %s: %s%s\n' "$TAG" "$(date '+%F %H:%M')" "$$" 
 OLLAMA_URL="${DOCKER_HEAVY_OLLAMA_URL:-http://127.0.0.1:11434}" OLLAMA_WAIT="${DOCKER_HEAVY_OLLAMA_WAIT:-1200}"
 OLLAMA_POLL="${DOCKER_HEAVY_OLLAMA_POLL:-10}" MEMINFO="${DOCKER_HEAVY_MEMINFO:-/proc/meminfo}" OLLAMA_RESERVE="${DOCKER_HEAVY_OLLAMA_RESERVE:-3072}"
 [[ "$OLLAMA_WAIT" =~ ^[0-9]+$ ]] && [[ "$OLLAMA_POLL" =~ ^[0-9]+$ ]] && [ "$OLLAMA_POLL" -gt 0 ] || { echo "docker-heavy.sh: DOCKER_HEAVY_OLLAMA_WAIT and DOCKER_HEAVY_OLLAMA_POLL must be numbers of seconds (poll above 0)" >&2; exit 2; }
+C_PATH="${DOCKER_HEAVY_C_PATH:-/mnt/c/Windows}" C_FLOOR="${DOCKER_HEAVY_C_FLOOR_GB:-25}" CACHE_CAP="${DOCKER_HEAVY_CACHE_CAP_GB:-20}"
+[[ "$C_FLOOR" =~ ^[0-9]+$ ]] && [[ "$CACHE_CAP" =~ ^[0-9]+$ ]] || { echo "docker-heavy.sh: DOCKER_HEAVY_C_FLOOR_GB and DOCKER_HEAVY_CACHE_CAP_GB must be whole numbers of GB" >&2; exit 2; }
 [[ "$OLLAMA_RESERVE" =~ ^[0-9]+$ ]] || { echo "docker-heavy.sh: DOCKER_HEAVY_OLLAMA_RESERVE must be a number of MB" >&2; exit 2; }
 # mem_mb 12g|4g|512m|1.5g|bytes: a docker memory size in whole MB (0 when it cannot be read).
 mem_mb() { awk -v v="$1" 'BEGIN { n = v + 0; u = tolower(substr(v, length(v))); if (u == "g") n *= 1024; else if (u == "m") n *= 1; else if (u == "k") n /= 1024; else n /= 1048576; print int(n) }'; }
@@ -457,6 +482,28 @@ outside_notice >&2   # a notice only: the job starts either way
 for f in "$JOBS"/*.made; do
   if [ -e "$f" ] && ! rec_alive "$f"; then unmake "$f" stale; fi
 done
+# Then the two limits (header), after that clearing so it gets a chance to free room, and before this job makes anything.
+if [ "$C_FLOOR" -gt 0 ] && [ -d "$C_PATH" ]; then
+  free_kb=$(timeout -k 5 20 df -Pk "$C_PATH" 2>/dev/null | awk 'NR == 2 { print $4 }') || free_kb=""
+  if ! [[ "$free_kb" =~ ^[0-9]+$ ]]; then
+    echo "docker-heavy.sh: could not read how much C: has free: the floor of ${C_FLOOR} GB was not checked." >&2
+  elif [ "$free_kb" -lt $(( C_FLOOR * 1048576 )) ]; then
+    echo "docker-heavy.sh: not starting: C: has $(( free_kb / 1048576 )) GB free, under the floor of ${C_FLOOR} GB. Nothing was started. Free room on C: first." >&2
+    exit 73
+  fi
+fi
+if [ "$CACHE_CAP" -gt 0 ] && builds; then
+  cache=$(timeout -k 5 60 docker buildx du 2>/dev/null | awk '$1 == "Total:" { print $2 }') || cache=""
+  # "1.777GB", "512.3MB" or "0B", in powers of 1000, printed as tenths of a GB
+  cache_gb=$(awk -v v="$cache" 'BEGIN { if (v !~ /^[0-9.]+[kMGT]?B$/) exit 1; n = v + 0; u = v; gsub(/[0-9.]/, "", u)
+    f["B"] = 1e-9; f["kB"] = 1e-6; f["MB"] = 1e-3; f["GB"] = 1; f["TB"] = 1e3; printf "%.1f", n * f[u] }') || cache_gb=""
+  if [ -z "$cache_gb" ]; then
+    echo "docker-heavy.sh: could not read the size of Docker's build cache: the cap of ${CACHE_CAP} GB was not checked." >&2
+  elif awk -v a="$cache_gb" -v b="$CACHE_CAP" 'BEGIN { exit !(a > b) }'; then
+    echo "docker-heavy.sh: not starting: this job builds an image and Docker's build cache holds ${cache_gb} GB, over the cap of ${CACHE_CAP} GB. Nothing was started. This is a check before the run, not a limit Docker enforces. 'docker builder prune --max-used-space ${CACHE_CAP}GB' trims the cache; it deletes cache, so ask the hub first." >&2
+    exit 73
+  fi
+fi
 # Record what this run is about to make, before it makes it.
 REC="$JOBS/$RUNID.made"
 printf 'run=%s\nowner=%s\nstart=%s\n' "$RUNID" "$$" "$MYSTART" >"$REC"
