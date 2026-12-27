@@ -4,6 +4,8 @@
     blocked_lanes.py section [--lanes-dir D] [--now ISO]   the digest's "Blocked lanes" lines (hub_digest.py imports blocked_section from here)
     blocked_lanes.py dropped [--lanes-dir D] [--now ISO]   lanes whose window closed while report line 1 is not DONE and names no holder (or "none"); the digest adds the first 12 under the Blocked lanes section
     blocked_lanes.py hub-rows [--lanes-dir D] [--now ISO]  one line per BLOCKED lane the hub, NX-01 or the tower takes (or "none"): /prep works each one in its own turn (issue 196)
+                                                           then one per lane waiting on the hub over 1 h (line 1 words, or a green open pull request under "Hub merges")
+    blocked_lanes.py waits-due [--lanes-dir D] [--state-dir S] [--now ISO] [--no-mark]   one "waiting on the hub: ..." line for waits that just passed 1 h, once per wait
     blocked_lanes.py check REPORT.md                       exit 0 pass; exit 1 REFUSE (line 1 starts BLOCKED and holds no "Takes it: <who>"); exit 2 ERROR
     blocked_lanes.py recheck-due [--lanes-dir D] [--state-dir S] [--now ISO] [--no-mark]   one "blocked re-check: ..." line for BLOCKED lanes whose Re-check date has passed (or 2 days after the report when none is given), once per lane per date
     blocked_lanes.py parked REPORT.md LANE [--now ISO]     line 1 "PARKED until <date>" (or "BLOCKED (... parked until <date> ...)") -> one line
@@ -15,8 +17,10 @@ hub/deadlines.tsv so the date wakes the hub. What a blocked lane waits for and w
 second parser); this file adds only the explicit "Takes it:" label and the folder walk. No model. Nothing from a report is printed except short fields.
 """
 import argparse
+import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -248,20 +252,251 @@ def owned_by_hub(takes):
     return not first_other or bool(re.search(r"\bnot\s*$", (takes or "")[:first_other.start()], re.I))
 
 
-def hub_rows(lanes_dir=None, now_ts=None):
-    """One line per BLOCKED lane whose Takes it is the hub, NX-01 or the tower, oldest first, for /prep to work this turn; 'none' when there are none.
-    A PARKED lane is not BLOCKED and never listed. The "Takes it" and "Moves it" words are the lane's own text, so they are quoted and labelled unverified:
+def hub_rows(lanes_dir=None, now_ts=None, state_dir=None):
+    """One line per BLOCKED lane whose Takes it is the hub, NX-01 or the tower, then one per lane waiting on the hub over an hour (wait_rows), each
+    group oldest first, for /prep to work this turn; 'none' when there are none. A PARKED lane is not BLOCKED and never listed as one. The "Takes it" and "Moves it" words are the lane's own text, so they are quoted and labelled unverified:
     a lane can name the hub as its owner, and the hub works out the action from a live check, never by running what the text says."""
     now_ts = time.time() if now_ts is None else now_ts
-    out = []
+    out, listed = [], set()
     for r in blocked_rows(lanes_dir, now_ts):
         if not owned_by_hub(r["takes"]):
             continue
+        listed.add(r["name"])
         f = lbn.line1_fields(r["line1"])
         moves = f.get("moves") or (r["next"] if not r["next"].startswith("unknown") else gist(r["line1"]))
         out.append("- %s | %s | takes it: %s | moves it (the lane's own words, unverified): \"%s\" | re-check: %s" % (
             r["name"], age_text(r["age_hours"]), r["takes"][:TAKES_SHOWN], lbn.clean(moves)[:NEXT_SHOWN], f.get("recheck") or "none given"))
+    rows, unchecked = wait_rows(lanes_dir, now_ts, state_dir)
+    for r in rows:
+        if r["name"] in listed and not r["prs"]:
+            continue   # already above, as BLOCKED
+        out.append(wait_line(r))
+    if unchecked:
+        out.append(unchecked_line(unchecked))
     return out or ["none"]
+
+
+# ----- lanes waiting on a word from the hub (27 Dec 2026) --------------------------------------------------------------------------------------
+# 26 Dec: a lane wrote "QUEUE EMPTY 12:57 PM, waiting on the hub: say no wait" and nobody saw it for a day, because hub-rows listed only BLOCKED lines.
+# A wait is (a) words on line 1 ("waiting on the hub", "waits for your merge", "hub:") or (b) a pull request under a "Hub merges" heading that GitHub
+# says is open, not a draft and green. It is listed once it is over WAIT_HOURS old, and the watch wakes the hub once for it.
+
+WAIT_HOURS = 1.0
+WAIT_WORDS = re.compile(r"(?<!not )\b(?:(?:wait(?:s|ing)?|held)\s+(?:on|for)\s+(?:the\s+hub\b|your\s+(?:merge|word|go|ok|pick|answer)\b)|(?<!by )(?<!by the )hub:)", re.I)
+MERGES_HEADING = re.compile(r"^#{2,3}\s*Hub merges\b", re.I)
+ANY_HEADING = re.compile(r"^(#{1,6})\s")
+REPO_PART = r"([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_][A-Za-z0-9._-]*)"   # nothing else ever reaches the GitHub query
+PR_URL = re.compile(r"github\.com/" + REPO_PART + r"/pull/(\d{1,7})\b")
+MERGE_CMD = re.compile(r"(?:\bgh pr merge|\blane_merge\.py)\s+(\d{1,7})\b[^`\n]*?\s(?:-R|--repo)[ =]+" + REPO_PART)
+NEVER_MERGE_ORGS = frozenset({"techjoysoftware", "elev8tek", "joy-of-coding", "scoutjob", "peermentor"})   # hub_digest.EMILY_HILL_ORGS, a test holds them equal
+REPORT_BYTES = 300000
+PR_CACHE_TTL = 600
+PR_BATCH = 30
+WAITS_SHOWN = 6
+
+
+def hub_merge_prs(text):
+    """["owner/repo#n"] named under any "Hub merges" heading of a report (a URL or a merge command), first mention first. Dr. Emily Hill's organizations
+    are never listed: nothing there is ours to merge."""
+    found, inside = [], 0   # inside: the level of the open "Hub merges" heading; a deeper heading stays inside it
+    for line in (text or "").splitlines():
+        heading = ANY_HEADING.match(line)
+        if heading:
+            level = len(heading.group(1))
+            if MERGES_HEADING.match(line):
+                inside = level
+                continue
+            if inside and level <= inside:
+                inside = 0
+            continue
+        if not inside:
+            continue
+        refs = [(m.group(1), m.group(2), m.group(3)) for m in PR_URL.finditer(line)]
+        refs += [(m.group(2), m.group(3), m.group(1)) for m in MERGE_CMD.finditer(line)]
+        for owner, repo, number in refs:
+            ref = "%s/%s#%d" % (owner, repo, int(number))
+            if owner.lower() not in NEVER_MERGE_ORGS and ref not in found:
+                found.append(ref)
+    return found
+
+
+def _ask_github(refs, gh):
+    """{ref: (state, green)} for the refs GitHub answered about. One query per PR_BATCH; a repo or number it cannot find is simply left out."""
+    out = {}
+    for start in range(0, len(refs), PR_BATCH):
+        part = refs[start:start + PR_BATCH]
+        asks = []
+        for i, ref in enumerate(part):
+            repo, number = ref.split("#")
+            owner, name = repo.split("/")
+            asks.append('p%d: repository(owner: "%s", name: "%s") { pullRequest(number: %s) { state isDraft '
+                        "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }" % (i, owner, name, number))
+        try:
+            r = subprocess.run([gh, "api", "graphql", "-f", "query=query { %s }" % " ".join(asks)], capture_output=True, text=True, timeout=45)
+            data = json.loads(r.stdout)["data"]   # one unknown repo makes gh exit 1 and still answer the rest
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            continue
+        for i, ref in enumerate(part):
+            try:
+                pr = data["p%d" % i]["pullRequest"]
+                state = pr["state"]
+            except (KeyError, TypeError):
+                continue
+            try:
+                checks = pr["commits"]["nodes"][-1]["commit"]["statusCheckRollup"]["state"]
+            except (KeyError, IndexError, TypeError):
+                checks = None
+            out[ref] = (state, state == "OPEN" and not pr.get("isDraft") and checks == "SUCCESS")
+    return out
+
+
+def green_refs(refs, state_dir, now_ts, gh=None):
+    """(set of refs that are open and green, set of refs nobody could answer about). A merged pull request is never asked again; the others at most
+    every PR_CACHE_TTL seconds. When GitHub does not answer, the last answer stands."""
+    gh = gh or os.environ.get("GH", "gh")
+    cache_file = Path(state_dir) / "pr-cache.json"
+    cache = _read_json(cache_file)
+    ask = []
+    for ref in refs:
+        old = cache.get(ref)
+        if not old or (old[1] != "MERGED" and not 0 <= now_ts - old[0] < PR_CACHE_TTL):
+            ask.append(ref)
+    if ask:
+        for ref, (state, green) in _ask_github(ask, gh).items():
+            cache[ref] = [now_ts, state, green]
+        _write_json(cache_file, cache)
+    return {r for r in refs if r in cache and cache[r][2]}, {r for r in refs if r not in cache}
+
+
+def _read_json(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(path, data):
+    """Whole or not at all (two watchers can run at once); a folder that cannot be written only means GitHub is asked again."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def waits_dir(lanes_dir):
+    return Path(lanes_dir).parent / "hub-waits"
+
+
+def wait_rows(lanes_dir=None, now_ts=None, state_dir=None, record=False, over=None, days=SHOW_DAYS):
+    """([row], unchecked) for every lane (newest folder per name, report written within `days` days) that has waited on the hub over WAIT_HOURS,
+    oldest first. A wait is as old as the first time `record` saw it, or as the report when that is older: a lane that rewrites its report while it
+    waits does not start its hour again. `record` (the watch only) keeps those first-seen times. unchecked is how many pull requests GitHub did not
+    answer about."""
+    lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
+    state_dir = Path(state_dir) if state_dir else waits_dir(lanes_dir)
+    now_ts = time.time() if now_ts is None else now_ts
+    ended = lbn.load_overrides(lanes_dir.parent.parent.parent) if over is None else over
+    seen = _read_json(state_dir / "seen.json")
+    lanes = []
+    for name, d in newest_folders(lanes_dir).items():
+        rep = d / "report.md"
+        try:
+            mtime = rep.stat().st_mtime
+            with open(rep, "rb") as fh:
+                text = fh.read(REPORT_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        o = ended.get(name)
+        if now_ts - mtime > days * 86400 or (isinstance(o, dict) and o.get("ended") and abs(float(o.get("as_of") or 0) - mtime) < 2):
+            continue
+        line1 = lbn.line1_of(text)
+        state = lbn.first_word(line1)   # a park has its own date; on a step for Jonathan "your" means Jonathan, so only words naming the hub count
+        said = state != "PARKED" and any(state != "STEP-FOR-JONATHAN" or "hub" in m.group(0).lower() for m in WAIT_WORDS.finditer(line1))
+        prs = hub_merge_prs(text)
+        if said or prs:
+            lanes.append((name, d.name, mtime, line1, said, prs))
+    green, unknown = green_refs(sorted({p for lane in lanes for p in lane[5]}), state_dir, now_ts)
+    rows, keep = [], {}
+    for name, folder, mtime, line1, said, prs in lanes:
+        prior = seen.get(name) or {}
+        prior = prior.get("signals", {}) if prior.get("folder") == folder else {}
+        signals = {}
+        for sig in (["line1"] if said else []) + [p for p in prs if p in green or (p in unknown and p in prior)]:
+            old = prior.get(sig) or {}
+            signals[sig] = {"since": min(old.get("since", mtime), mtime), "woke": bool(old.get("woke"))}
+        if not signals:
+            continue
+        keep[name] = {"folder": folder, "signals": signals}
+        due = [s for s in signals if now_ts - signals[s]["since"] > WAIT_HOURS * 3600]
+        if due:
+            since = min(signals[s]["since"] for s in due)
+            rows.append({"name": name, "folder": folder, "since": since, "age_hours": (now_ts - since) / 3600.0, "line1": line1,
+                         "said": "line1" in due, "prs": [p for p in due if p != "line1" and p in green], "due": due})
+    rows.sort(key=lambda r: (r["since"], r["name"]))
+    taken = set()   # a job started again under a new name lists the same pull request: it is one wait, under the oldest
+    for r in rows:
+        r["prs"] = [p for p in r["prs"] if p not in taken]
+        taken.update(r["prs"])
+    rows = [r for r in rows if r["said"] or r["prs"]]
+    if record:
+        _write_json(state_dir / "seen.json", keep)
+    return rows, len(unknown)
+
+
+def wait_line(r):
+    """One lane. Line 1 is the lane's own words, so it is quoted and labelled unverified."""
+    what = []
+    if r["said"]:
+        what.append('line 1 (the lane\'s own words, unverified): "%s"' % lbn.clean(r["line1"])[:NEXT_SHOWN])
+    if r["prs"]:
+        what.append("green and open under Hub merges: %s%s" % (", ".join(r["prs"][:4]), " and %d more" % (len(r["prs"]) - 4) if len(r["prs"]) > 4 else ""))
+    return "- %s | waited %s | %s" % (r["name"], age_text(r["age_hours"]), " | ".join(what))
+
+
+def unchecked_line(n):
+    return "- %d pull request%s under Hub merges not checked: GitHub did not answer" % (n, "" if n == 1 else "s")
+
+
+def wait_section(lanes_dir=None, now_ts=None, shown=WAITS_SHOWN, state_dir=None):
+    """The digest's lines, or [] when nothing waits."""
+    rows, unchecked = wait_rows(lanes_dir, now_ts, state_dir)
+    out = [wait_line(r) for r in rows[:shown]]
+    if len(rows) > shown:
+        out.append("- and %d more (blocked_lanes.py hub-rows)" % (len(rows) - shown))
+    if unchecked:
+        out.append(unchecked_line(unchecked))
+    return out
+
+
+def waits_due(lanes_dir=None, state_dir=None, now_ts=None, mark=True):
+    """The one wake line for the waits that just passed WAIT_HOURS and were not named yet, or ''. Each wait is named once; one that ends and starts
+    again is new."""
+    lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
+    state_dir = Path(state_dir) if state_dir else waits_dir(lanes_dir)
+    rows, _ = wait_rows(lanes_dir, now_ts, state_dir, record=mark)
+    seen = _read_json(state_dir / "seen.json")
+    fresh = []
+    for r in rows:
+        signals = (seen.get(r["name"]) or {}).get("signals", {})
+        if any(not signals.get(s, {}).get("woke") for s in r["due"]):
+            fresh.append(r)
+    if not fresh:
+        return ""
+    if mark:
+        for r in rows:
+            for s in r["due"]:
+                if s in (seen.get(r["name"]) or {}).get("signals", {}):
+                    seen[r["name"]]["signals"][s]["woke"] = True
+        _write_json(state_dir / "seen.json", seen)
+    # every one is named: each is marked as woken for, so a name left off here would never be said
+    named = ["%s (%s%s)" % (r["name"], age_text(r["age_hours"]), "; " + ", ".join(r["prs"][:2]) if r["prs"] else "") for r in fresh]
+    return "waiting on the hub: %d lane%s over 1 h, oldest first: %s. Answer or merge each (blocked_lanes.py hub-rows)" % (
+        len(fresh), "" if len(fresh) == 1 else "s", "; ".join(named))
 
 
 # ----- the watcher's checks --------------------------------------------------------------------------------------------------------------
@@ -471,6 +706,12 @@ def main(argv=None):
     h = sub.add_parser("hub-rows")
     h.add_argument("--lanes-dir")
     h.add_argument("--now")
+    h.add_argument("--state-dir")
+    wd = sub.add_parser("waits-due")
+    wd.add_argument("--lanes-dir")
+    wd.add_argument("--state-dir")
+    wd.add_argument("--now")
+    wd.add_argument("--no-mark", action="store_true")
     c = sub.add_parser("check")
     c.add_argument("report")
     rc = sub.add_parser("recheck-due")
@@ -492,7 +733,12 @@ def main(argv=None):
             print("\n".join(dropped_lines(dropped_rows(a.lanes_dir, now.timestamp()), shown=10**6)) or "none")
             return 0
         if a.cmd == "hub-rows":
-            print("\n".join(hub_rows(a.lanes_dir, now.timestamp())))
+            print("\n".join(hub_rows(a.lanes_dir, now.timestamp(), a.state_dir)))
+            return 0
+        if a.cmd == "waits-due":
+            line = waits_due(a.lanes_dir, a.state_dir, now.timestamp(), not a.no_mark)
+            if line:
+                print(line)
             return 0
         if a.cmd == "check":
             return check(a.report)

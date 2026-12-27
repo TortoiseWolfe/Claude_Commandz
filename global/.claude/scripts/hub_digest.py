@@ -2145,16 +2145,20 @@ def deadlines_check(a, now):
         sys.stderr.write("hub_digest --deadlines-check: %s: %s\n" % (type(exc).__name__, exc))
 
 
+WAITING_TITLE = "Waiting on the hub over 1 h (oldest first; answer or merge each this turn)"
 BLOCKED_TITLE = "Blocked lanes (report line 1 starts BLOCKED, window or none; every row gets an owner this turn: fixed, a lane, the tower or Jonathan)"
 
 
 def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log, tidy_text, budget, now,
                    report_hours=24, open_questions_text="", open_questions_error=None, spend=None, internship=None, hours=None,
-                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None, green_prs=None):
+                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None, green_prs=None, waiting=None):
     sections = []
 
     if deadlines is not None:   # the first section on the page: a date must never sit under anything else (30 Nov 2026, Hack4Hack)
         sections.append((_dl.TITLE, list(deadlines)))
+
+    if waiting:   # above the blocked lanes: a lane here needs one word or one merge from the hub (27 Dec 2026, a day unseen)
+        sections.append((WAITING_TITLE, [scrub(l) for l in waiting]))
 
     if blocked is not None:   # right after the dates: a blocked lane has no window, so no other section lists it (11 Dec 2026, "piling up 23 as blocked")
         sections.append((BLOCKED_TITLE, [scrub(l) for l in blocked]))
@@ -2297,8 +2301,8 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 
 
 HELD_LINE_WIDTHS = (170, 140, 115, 95, 80, 65, 55)  # the widths a held section's lines step down through when the page is over its cap
-HELD_FOLD_SOURCES = (("Deadlines", "hub/deadlines.tsv"), ("Co-op cards", "the Deck board"), ("Lanes running", "~/.claude/state/lanes/"), ("Blocked lanes", "blocked_lanes.py section"))  # where a folded held section's other lines live
-HELD_NARROW_ORDER = (("Lanes running", 55), ("Co-op cards", 55), ("Blocked lanes", 80), ("Deadlines", 80))  # (section, narrowest width); a deadline keeps its date and name
+HELD_FOLD_SOURCES = (("Deadlines", "hub/deadlines.tsv"), ("Co-op cards", "the Deck board"), ("Lanes running", "~/.claude/state/lanes/"), ("Blocked lanes", "blocked_lanes.py section"), ("Waiting on the hub", "blocked_lanes.py hub-rows"))  # where a folded held section's other lines live
+HELD_NARROW_ORDER = (("Lanes running", 55), ("Co-op cards", 55), ("Waiting on the hub", 80), ("Blocked lanes", 80), ("Deadlines", 80))  # (section, narrowest width); a deadline keeps its date and name
 
 
 def _narrow(line, limit):
@@ -2317,10 +2321,10 @@ def render(sections, now, machine, cap):
     def protected(t):
         return (t == "Open hub-inbox items" or t.startswith("Open client lines") or t.startswith("New since the last look")
                 or t.startswith("Client mail with no reply") or t.startswith("Deadlines")
-                or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes") or t.startswith(HUB_JOB_TITLE))
+                or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes") or t.startswith("Waiting on the hub") or t.startswith(HUB_JOB_TITLE))
 
     def held(t):  # the size cap does not cut these sections' lines: it narrows them, and only as the last step before the byte cut folds the last line into "(N more: <file>)"
-        return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes")
+        return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes") or t.startswith("Waiting on the hub")
 
     # The watcher check (pid file plus two pgrep calls) runs once per page, here, and not inside text(), which reruns on every cut pass.
     watch = lane_watcher_warning()
@@ -2541,9 +2545,10 @@ def main(argv=None):
     deadlines = None
     if a.deadlines_file or not a.roadmap_file:
         deadlines = deadlines_section(a.deadlines_file or DEADLINES_FILE, now, status, inbox, [] if a.roadmap_file else archive_texts())
-    blocked = None
+    blocked, waiting = None, None
     if not a.roadmap_file or a.lanes_dir != str(HOME / ".claude/state/lanes"):   # a test run with a fixture roadmap and no lanes folder of its own skips the live walk
         blocked = _bl.blocked_section(a.lanes_dir, now.timestamp())
+        waiting = _bl.wait_section(a.lanes_dir, now.timestamp())
     green_prs = None
     if not a.roadmap_file:
         green_prs = green_prs_section(now) + went_in_alone_lines(now)
@@ -2554,7 +2559,7 @@ def main(argv=None):
                           board=None if a.roadmap_file else board_notes_line(machine),
                           coop_cards=coop_cards, machines=machine_lines(now) + [l for l in [tower_alarm_line(inbox, now) if this_machine() in ("NX-01", "unknown") else None] if l],
                           rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)],
-                          green_prs=green_prs)
+                          green_prs=green_prs, waiting=waiting)
     page = render(secs, now, machine, a.cap)
     # Only the default-cap build, the one that writes the live page, is checked and can file an alert. A run with any other cap, raised or
     # lowered, is a one-off look (the hub reading lines the live page cuts) and prints its page. 23 Nov: a raised cap filed a false size
