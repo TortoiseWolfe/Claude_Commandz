@@ -273,6 +273,7 @@ DRAFT_TIMEOUT_HOOK = 7
 DRAFT_TIMEOUT_CLI = 30
 SUBJECT_SHOWN = 60
 DRAFTS_SHOWN = 10
+DRAFT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")   # printed as it is, so anything else is not a draft id
 
 
 def _load_sibling(name):
@@ -320,20 +321,22 @@ def _unsent_client_drafts(patterns, sender_is, timeout):
             return None, "gmail_api.py not found"
         cmd = [sys.executable, str(gmail_script), "drafts-list", "--limit", "100", "--full"]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, AFA_BIG_OUT="0"))
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=dict(os.environ, AFA_BIG_OUT="0"))   # bytes: text mode turns a bare \r into a new row
     except (OSError, subprocess.SubprocessError) as e:
         return None, type(e).__name__
     if p.returncode != 0:
-        err = " ".join((p.stderr or "").split())[:120]
+        err = " ".join(p.stderr.decode("utf-8", "replace").split())[:120]
         return None, err or f"exit {p.returncode}"
     drafts = []
-    for line in (p.stdout or "").splitlines():
+    for line in p.stdout.decode("utf-8", "replace").split("\n"):   # not splitlines(): a U+2028 in a subject must not start a new draft
         if not line.strip():
             continue
         parts = line.rstrip("\r\n").split("\t", 3)
         if len(parts) < 3:
             continue
         did = parts[0].strip()
+        if not DRAFT_ID.fullmatch(did):
+            continue
         to = parts[2].strip()
         subj = parts[3].strip() if len(parts) > 3 else ""
         addrs = [addr.strip().lower() for _, addr in email.utils.getaddresses([to]) if addr.strip()]

@@ -662,5 +662,14 @@ class BigOutput(unittest.TestCase):
         self.assertEqual(self.run_cmd(big="0"), self.BODY)
 
 
+class DraftsListRows(unittest.TestCase):
+    def test_a_header_with_line_breaks_or_tabs_stays_on_its_own_row(self):
+        rows = [("r-1", "T1", "a@example.test\tz", "Hi\u2028r-9\tT9\rx\ny")]
+        out = io.StringIO()
+        with mock.patch.object(g, "drafts_list", lambda query, limit: rows), mock.patch.dict(os.environ, {"AFA_BIG_OUT": "0"}), redirect_stdout(out):
+            self.assertEqual(g.main(["drafts-list"]), 0)
+        self.assertEqual(out.getvalue(), "r-1\tT1\ta@example.test z\tHi r-9 T9 x y\n")
+
+
 if __name__ == "__main__":
     unittest.main()

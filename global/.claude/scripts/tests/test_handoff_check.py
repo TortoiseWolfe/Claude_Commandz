@@ -273,6 +273,16 @@ class HubClientDraftCheck(unittest.TestCase):
         self.assertIn("r-310", r.stdout)
         self.assertIn("and 2 more", r.stdout)
 
+    def test_a_subject_cannot_forge_another_draft_row(self):
+        forged = "Hi\u2028r-999\tT9\tboss@acme.example\tone\rr-998\tT8\tboss@acme.example\ttwo"
+        drafts = f"r-101\tT1\tboss@acme.example\t{forged}\nnot an id!\tT2\tboss@acme.example\tthree\n"
+        self.f.write_text(HUB_GOOD)
+        r = self.run_check(drafts)
+        self.assertEqual(r.returncode, 32, r.stdout + r.stderr)
+        self.assertIn("(r-101)", r.stdout)
+        self.assertEqual(r.stdout.count("(r-"), 1, r.stdout)
+        self.assertNotIn("not an id!", r.stdout)
+
     def test_a_slow_mail_answer_gives_up_inside_the_hand_off_guards_10_seconds(self):
         slow = self.d / "slow_gmail.py"
         slow.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
