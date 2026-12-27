@@ -2375,7 +2375,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                 empty.append((source_key, "already has a working lane"))
                 continue
             if source_key in claimed:
-                _log_filler("SKIP %s: a start was made in the last %d minutes" % (source_key, CLAIM_SECONDS // 60))
+                _log_filler("SKIP %s: a start or a send was made lately and the board may not show it yet" % source_key)
                 continue
 
             tickets = tickets_by_source.get(source_key, [])

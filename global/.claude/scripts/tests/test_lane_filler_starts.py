@@ -813,10 +813,10 @@ def test_a_finished_lane_on_the_paid_key_or_naming_a_later_date_is_not_typed_int
 
 
 def test_a_held_send_leaves_the_other_claims_standing(world):
-    world.tell("send.json", deck_backlog=[0, "held for deck-backlog: it is past its line; I started its recycle"])
+    world.tell("send.json", client_site_backlog=[0, "held for client-site-backlog: it is past its line; I started its recycle"])
     busy = [{"name": "w%d" % i, "group": "working", "folder": "2026-12-01-w%d" % i} for i in range(3)]
-    lanes = busy + [idle_lane(world, name="deck-backlog")]
+    lanes = busy + [idle_lane(world)]          # held after the other source has claimed its slot
     sources = ["client-site", "deck", "own-tool"]
     for later in (0, 300):
         world.run(sources, lanes=lanes, now=world.now + later)
-        assert [c[-4] for c in world.calls(real_only=True)] == ["client-site-backlog"] and len(world.sends()) == 1, later
+        assert [c[-4] for c in world.calls(real_only=True)] == ["deck-backlog"] and len(world.sends()) == 1, later
