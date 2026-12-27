@@ -2145,7 +2145,7 @@ def deadlines_check(a, now):
         sys.stderr.write("hub_digest --deadlines-check: %s: %s\n" % (type(exc).__name__, exc))
 
 
-WAITING_TITLE = "Waiting on the hub over 1 h (oldest first; answer or merge each this turn)"
+WAITING_TITLE = "Waiting on the hub over 1 h (oldest first; answer each this turn)"
 BLOCKED_TITLE = "Blocked lanes (report line 1 starts BLOCKED, window or none; every row gets an owner this turn: fixed, a lane, the tower or Jonathan)"
 
 

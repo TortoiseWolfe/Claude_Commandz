@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -293,6 +294,10 @@ REPORT_BYTES = 300000
 OWN_OWNERS = ("TortoiseWolfe", "TurtleWolfe")
 PR_CACHE_TTL = 600
 PR_BATCH = 30
+GATE_LOCKED = "/usr/local/lib/afa-merge/merge_gate.py"
+GATE_GREEN = re.compile(r"GREEN (\d+)/(\d+) skips 0\b")
+GATE_BUDGET = 60   # seconds for all the gate calls of one run; the watch gives the whole run 120
+GATE_WORKERS = 6
 WAITS_SHOWN = 6
 
 
@@ -369,22 +374,58 @@ def _ask_github(refs, gh):
     return out
 
 
-def green_refs(refs, state_dir, now_ts, gh=None):
-    """(set of refs that are open and green, set of refs nobody could answer about). A merged pull request is never asked again; the others at most
-    every PR_CACHE_TTL seconds. When GitHub does not answer, the last answer stands."""
+def gate_path():
+    """merge_gate.py, found the way lane_watch.sh green_pr_check finds it: LANE_WATCH_MERGE_GATE, else the root-owned copy, else ~/.claude/scripts."""
+    path = os.environ.get("LANE_WATCH_MERGE_GATE") or GATE_LOCKED
+    return path if os.path.isfile(path) else os.path.expanduser("~/.claude/scripts/merge_gate.py")
+
+
+def _ask_gate(refs, gate):
+    """{ref: True or False} for the refs merge_gate.py answered about, True only for its "GREEN n/n skips 0". A gate that is missing, fails or runs
+    out of time answers nothing, so that ref is asked again next run."""
+    end = time.monotonic() + GATE_BUDGET
+
+    def one(ref):
+        left = end - time.monotonic()
+        if left <= 0:
+            return ref, None
+        repo, number = ref.split("#")
+        try:
+            r = subprocess.run([sys.executable, gate, number, "-R", repo], capture_output=True, text=True, timeout=left)
+        except (OSError, subprocess.TimeoutExpired):
+            return ref, None
+        if r.returncode not in (0, 1) or not r.stdout.strip():   # 2: the gate could not read GitHub, or is not there
+            return ref, None
+        m = GATE_GREEN.match(r.stdout)
+        return ref, bool(r.returncode == 0 and m and m.group(1) == m.group(2))
+
+    with ThreadPoolExecutor(max_workers=GATE_WORKERS) as pool:
+        return {ref: green for ref, green in pool.map(one, refs) if green is not None}
+
+
+def green_refs(refs, state_dir, now_ts, gh=None, gate=None):
+    """(set of refs merge_gate.py calls GREEN, set of refs nobody could answer about). GitHub saying open, not a draft, checks passed only picks
+    which refs are put to the gate. An answer is good for PR_CACHE_TTL seconds (a merged pull request is never asked again); an older one that
+    cannot be renewed lists nothing."""
     gh = gh or os.environ.get("GH", "gh")
     cache_file = Path(state_dir) / "pr-cache.json"
     cache = _read_json(cache_file)
-    ask = []
-    for ref in refs:
+
+    def fresh(ref):
         old = cache.get(ref)
-        if not old or (old[1] != "MERGED" and not 0 <= now_ts - old[0] < PR_CACHE_TTL):
-            ask.append(ref)
+        return bool(old) and (old[1] == "MERGED" or 0 <= now_ts - old[0] < PR_CACHE_TTL)
+
+    ask = [ref for ref in refs if not fresh(ref)]
     if ask:
-        for ref, (state, green) in _ask_github(ask, gh).items():
-            cache[ref] = [now_ts, state, green]
+        answered = _ask_github(ask, gh)
+        verdicts = _ask_gate([ref for ref, (_, maybe) in answered.items() if maybe], gate or gate_path())
+        for ref, (state, maybe) in answered.items():
+            if maybe and ref not in verdicts:
+                cache.pop(ref, None)
+            else:
+                cache[ref] = [now_ts, state, maybe and verdicts[ref]]
         _write_json(cache_file, cache)
-    return {r for r in refs if r in cache and cache[r][2]}, {r for r in refs if r not in cache}
+    return {r for r in refs if fresh(r) and cache[r][2]}, {r for r in refs if not fresh(r)}
 
 
 def _read_json(path):
@@ -474,12 +515,12 @@ def wait_line(r):
     if r["said"]:
         what.append('line 1 (the lane\'s own words, unverified): "%s"' % lbn.clean(r["line1"])[:NEXT_SHOWN])
     if r["prs"]:
-        what.append("green and open under Hub merges: %s%s" % (", ".join(r["prs"][:4]), " and %d more" % (len(r["prs"]) - 4) if len(r["prs"]) > 4 else ""))
+        what.append("merge_gate.py says GREEN under Hub merges: %s%s" % (", ".join(r["prs"][:4]), " and %d more" % (len(r["prs"]) - 4) if len(r["prs"]) > 4 else ""))
     return "- %s | waited %s | %s" % (r["name"], age_text(r["age_hours"]), " | ".join(what))
 
 
 def unchecked_line(n):
-    return "- %d pull request%s under Hub merges not checked: GitHub did not answer" % (n, "" if n == 1 else "s")
+    return "- %d pull request%s under Hub merges not checked: GitHub or the merge gate did not answer" % (n, "" if n == 1 else "s")
 
 
 def wait_section(lanes_dir=None, now_ts=None, shown=WAITS_SHOWN, state_dir=None):
@@ -515,7 +556,7 @@ def waits_due(lanes_dir=None, state_dir=None, now_ts=None, mark=True):
         _write_json(state_dir / "seen.json", seen)
     # every one is named: each is marked as woken for, so a name left off here would never be said
     named = ["%s (%s%s)" % (r["name"], age_text(r["age_hours"]), "; " + ", ".join(r["prs"][:2]) if r["prs"] else "") for r in fresh]
-    return "waiting on the hub: %d lane%s over 1 h, oldest first: %s. Answer or merge each (blocked_lanes.py hub-rows)" % (
+    return "waiting on the hub: %d lane%s over 1 h, oldest first: %s. Answer each; merge only what merge_gate.py calls GREEN (blocked_lanes.py hub-rows)" % (
         len(fresh), "" if len(fresh) == 1 else "s", "; ".join(named))
 
 

@@ -45,6 +45,19 @@ print(json.dumps({"data": data}))
 sys.exit(1 if missed else 0)
 """ % sys.executable
 
+# merge_gate.py's stand-in: "GREEN" for every ref but those named in gate.json, which get that word and exit 1 as the real one does.
+FAKE_GATE = """import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+ref = "%s#%s" % (sys.argv[3], sys.argv[1])
+with open(here / "gated", "a") as fh:
+    fh.write(ref + "\\n")
+if (here / "gate-down").exists():
+    sys.exit(2)
+word = json.loads((here / "gate.json").read_text()).get(ref)
+print(word or "GREEN 19/19 skips 0")
+sys.exit(1 if word else 0)
+"""
+
 
 class Waits(unittest.TestCase):
     def setUp(self):
@@ -63,9 +76,20 @@ class Waits(unittest.TestCase):
         (self.fake / "gh").write_text(FAKE_GH)
         (self.fake / "gh").chmod(0o755)
         self.github({})
-        old = os.environ.get("GH")
-        os.environ["GH"] = str(self.fake / "gh")
-        self.addCleanup(lambda: os.environ.__setitem__("GH", old) if old is not None else os.environ.pop("GH", None))
+        (self.fake / "merge_gate.py").write_text(FAKE_GATE)
+        self.gate({})
+        for key, value in (("GH", self.fake / "gh"), ("LANE_WATCH_MERGE_GATE", self.fake / "merge_gate.py")):
+            old = os.environ.get(key)
+            os.environ[key] = str(value)
+            self.addCleanup(lambda key=key, old=old: os.environ.__setitem__(key, old) if old is not None else os.environ.pop(key, None))
+
+    def gate(self, words):
+        """{ref: the verdict line the gate prints instead of GREEN}"""
+        (self.fake / "gate.json").write_text(json.dumps(words))
+
+    def gated(self):
+        f = self.fake / "gated"
+        return sorted(f.read_text().split()) if f.exists() else []
 
     def github(self, prs):
         """{ref: (state, isDraft, checks)}"""
@@ -171,7 +195,7 @@ class HubMerges(Waits):
         self.merges("2026-12-26-a", 1, 2, 3, 4, 5, 6)
         rows = self.rows()
         self.assertEqual([(r["name"], r["prs"]) for r in rows], [("a", ["TortoiseWolfe/app#1"])])
-        self.assertIn("green and open under Hub merges: TortoiseWolfe/app#1", bl.wait_line(rows[0]))
+        self.assertIn("merge_gate.py says GREEN under Hub merges: TortoiseWolfe/app#1", bl.wait_line(rows[0]))
 
     def test_a_merge_command_alone_and_a_deeper_heading_are_read(self):
         text = ("x\n## Hub merges and card writes\n### today\n845, plugin update:\n    gh pr merge 845 -R TortoiseWolfe/app --merge\n"
@@ -188,15 +212,42 @@ class HubMerges(Waits):
         self.assertEqual(self.asked().count("query="), 2)
         self.assertEqual(self.asked().splitlines()[-1].count("pullRequest("), 1)
 
-    def test_github_down_is_said_and_the_last_answer_stands(self):
+    def test_github_down_is_said_and_an_old_answer_lists_nothing(self):
         self.merges("2026-12-26-a", 1)
         (self.fake / "down").write_text("")
-        self.assertEqual(bl.wait_section(self.lanes, NOW.timestamp()), ["- 1 pull request under Hub merges not checked: GitHub did not answer"])
+        self.assertEqual(bl.wait_section(self.lanes, NOW.timestamp()), ["- 1 pull request under Hub merges not checked: GitHub or the merge gate did not answer"])
         (self.fake / "down").unlink()
         self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS")})
         self.assertIn("TortoiseWolfe/app#1", self.due())
         (self.fake / "down").write_text("")
-        self.assertEqual(self.names(at=1), ["a"])
+        self.assertEqual(self.names(at=1), [])
+
+    def test_green_on_github_but_refused_by_the_gate_is_not_listed_as_ready(self):
+        refused = {"TortoiseWolfe/app#1": "STALE: checks started 1:00 PM, main is now abc1234",
+                   "TortoiseWolfe/app#2": "PENDING 2/8 skips 0", "TortoiseWolfe/app#3": "WAIT: pull request #9 is ahead of this one",
+                   "TortoiseWolfe/app#4": "SKIPS 7/8 skips 1", "TortoiseWolfe/app#5": "GREEN 7/8 skips 0"}
+        self.github({r: ("OPEN", False, "SUCCESS") for r in refused})
+        self.gate(refused)
+        self.merges("2026-12-26-a", 1, 2, 3, 4, 5)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(bl.wait_section(self.lanes, NOW.timestamp()), [])
+        self.assertEqual(self.due(), "")
+        self.assertEqual(self.gated(), sorted(refused))
+
+    def test_only_what_github_calls_green_is_put_to_the_gate(self):
+        self.github({"TortoiseWolfe/app#1": ("OPEN", False, "PENDING"), "TortoiseWolfe/app#2": ("MERGED", False, "SUCCESS"),
+                     "TortoiseWolfe/app#3": ("OPEN", False, "SUCCESS")})
+        self.merges("2026-12-26-a", 1, 2, 3)
+        self.assertEqual(self.rows()[0]["prs"], ["TortoiseWolfe/app#3"])
+        self.assertEqual(self.gated(), ["TortoiseWolfe/app#3"])
+
+    def test_a_gate_that_does_not_answer_lists_nothing_and_is_asked_again(self):
+        self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS")})
+        self.merges("2026-12-26-a", 1)
+        (self.fake / "gate-down").write_text("")
+        self.assertEqual(bl.wait_section(self.lanes, NOW.timestamp()), ["- 1 pull request under Hub merges not checked: GitHub or the merge gate did not answer"])
+        (self.fake / "gate-down").unlink()
+        self.assertEqual(self.names(at=0.01), ["a"])
 
     def test_one_pull_request_in_two_lanes_is_one_wait(self):
         self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS")})

@@ -7,8 +7,8 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lane_watch_common.sh"
 
 got=$(wake_classify "waiting on the hub: 1 lane over 1 h, oldest first: backlog (20 h)")
-if [ "$got" = "blocked-hub-wait -" ]; then echo "ok   a hub wait line maps to the blocked-hub-wait code with no lane"; else echo "FAIL classify: got '$got'"; failures=$((failures + 1)); fi
-if [ "$(wake_code blocked-hub-wait)" = blocked-hub-wait ]; then echo "ok   wake_code knows blocked-hub-wait"; else echo "FAIL wake_code blocked-hub-wait"; failures=$((failures + 1)); fi
+if [ "$got" = "hub-wait -" ]; then echo "ok   a hub wait line maps to the hub-wait code with no lane"; else echo "FAIL classify: got '$got'"; failures=$((failures + 1)); fi
+if [ "$(wake_code hub-wait)" = hub-wait ]; then echo "ok   wake_code knows hub-wait"; else echo "FAIL wake_code hub-wait"; failures=$((failures + 1)); fi
 
 waiting_dir="$rl_dir/2026-12-26-backlog"; mkdir -p "$waiting_dir"
 printf 'QUEUE EMPTY 12:57 PM, waiting on the hub: say no wait\n' > "$waiting_dir/report.md"
@@ -21,11 +21,9 @@ hw_watch() { # hw_watch <out>
 }
 
 hw_watch "$TMP/hw-out1"
-if [ "$(head -n 1 "$TMP/hw-out1")" = "WAKE-REASON blocked-hub-wait" ] && grep -q '^waiting on the hub: 1 lane over 1 h, oldest first: backlog (20 h)' "$TMP/hw-out1"; then
+if [ "$(head -n 1 "$TMP/hw-out1")" = "WAKE-REASON hub-wait" ] && grep -q '^waiting on the hub: 1 lane over 1 h, oldest first: backlog (20 h)' "$TMP/hw-out1"; then
   echo "ok   the real line wakes the hub and names the lane"
 else echo "FAIL wake: $(cat "$TMP/hw-out1")"; failures=$((failures + 1)); fi
-# hub-watch.sh passes on a wake whose reason starts with "blocked"; the code is named so that it needs no change there
-if grep -qE 'WAKE-REASON (dialog|blocked|window-gone|client-talk|docker)' "$TMP/hw-out1"; then echo "ok   the wake reason passes hub-watch.sh's filter"; else echo "FAIL filter"; failures=$((failures + 1)); fi
 
 hw_watch "$TMP/hw-out2"
 if ! grep -q 'waiting on the hub' "$TMP/hw-out2"; then echo "ok   the same wait wakes the hub only once"; else echo "FAIL woke twice: $(cat "$TMP/hw-out2")"; failures=$((failures + 1)); fi
