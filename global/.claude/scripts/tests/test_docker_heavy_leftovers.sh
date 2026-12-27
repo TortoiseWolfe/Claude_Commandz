@@ -234,4 +234,14 @@ rc=0; dh -- docker compose -p broken up -d fail >/dev/null 2>&1 || rc=$?
 dh -- docker compose -p inner run t ls -d >/dev/null 2>&1 || fail "compose run with a command -d exits 0"; ok
 have containers/inner-db-1 && fail "the command's own -d was taken for detached"; ok
 
+# A long-dead record never hands its project to a live run that only works in it: that run would remove a stack someone started again.
+printf 'com.docker.compose.project=back\n' >"$ST/volumes/back_data"
+dh --tag user -- docker compose -p back run t hold=user >/dev/null 2>&1 &
+upid=$!
+wait_for "$ST/holding-user" || fail "the run in the restarted project started"; ok
+printf 'run=2-3-4\nowner=999999999\nstart=1\nproject=back\n' >"$HOME_T/.cache/docker-heavy/jobs/2-3-4.made"
+dh --light -- docker run img true >/dev/null 2>&1 || fail "the job that reads the dead record runs"; ok
+touch "$ST/release-user"; wait "$upid" || fail "the run in the restarted project finished"; ok
+have volumes/back_data || fail "a long-dead record gave a live run the project, and it was removed"; ok
+
 echo "test_docker_heavy_leftovers: $checks checks passed"

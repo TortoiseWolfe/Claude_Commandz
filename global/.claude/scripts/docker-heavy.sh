@@ -138,7 +138,7 @@ unmake() {
   gone docker ps -aq --filter "label=docker-heavy.run=$run" -- docker rm -f -v || left=1
   gone docker volume ls -q --filter "label=docker-heavy.run=$run" -- docker volume rm || left=1
   proj=$(rec_get "$rec" project)
-  if [ -n "$proj" ]; then
+  if [ -n "$proj" ] && [ -z "$stale" ]; then   # a stale record grants nobody the project
     for other in "$JOBS"/*.made; do
       # another run is working inside the project this one created: hand it over, the last one out removes it
       [ -e "$other" ] && [ "$other" != "$rec" ] && [ "$(rec_get "$other" uses)" = "$proj" ] && rec_alive "$other" || continue
