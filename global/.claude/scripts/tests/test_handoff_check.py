@@ -2,10 +2,15 @@
 
 Every hand-off here is invented text in a throwaway folder."""
 
+import contextlib
+import io
+import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
@@ -110,8 +115,11 @@ class HubHandoffCheck(unittest.TestCase):
         self.d = Path(fresh_dir(self))
         self.f = self.d / "hub-handoff-2026-01-01-0000.md"
 
-    def run_check(self, *args):
-        return subprocess.run([sys.executable, CHECK, str(self.f), "--hub", *args], capture_output=True, text=True)
+    def run_check(self, *args, env_extra=None):
+        env = dict(os.environ, HANDOFF_CHECK_TSV=str(self.d / "missing-senders.tsv"))
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run([sys.executable, CHECK, str(self.f), "--hub", *args], capture_output=True, text=True, env=env)
 
     def test_a_short_hub_hand_off_with_its_headings_is_ok(self):
         self.f.write_text(HUB_GOOD)
@@ -161,6 +169,140 @@ class HubHandoffCheck(unittest.TestCase):
     def test_max_flag_overrides_the_hub_limit(self):
         self.f.write_text(HUB_GOOD)
         self.assertEqual(self.run_check("--max", "50").returncode, 1)
+
+
+FAKE_GMAIL = r'''#!/usr/bin/env python3
+import json, os, sys
+log_path = os.environ.get("FAKE_GMAIL_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"argv": sys.argv[1:], "AFA_BIG_OUT": os.environ.get("AFA_BIG_OUT")}) + "\n")
+rc = int(os.environ.get("FAKE_GMAIL_RC", "0"))
+if rc != 0:
+    sys.stderr.write(os.environ.get("FAKE_GMAIL_ERR", "gmail_api: token expired\n"))
+    sys.exit(rc)
+sys.stdout.write(os.environ.get("FAKE_GMAIL_OUT", ""))
+'''
+
+
+class HubClientDraftCheck(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(fresh_dir(self))
+        self.f = self.d / "hub-handoff-2026-01-01-0000.md"
+        self.tsv = self.d / "client-senders.tsv"
+        self.tsv.write_text(
+            "client\trepo_dir\tkind\tgmail_from\n"
+            "Example\t~/repos/example\tmail\texample.test\n"
+            "Acme\t~/repos/acme\tmail\tboss@acme.example\n"
+        )
+        self.gmail = self.d / "fake_gmail.py"
+        self.gmail.write_text(FAKE_GMAIL)
+        self.gmail.chmod(0o755)
+        self.log = self.d / "gmail_calls.jsonl"
+
+    def run_check(self, drafts_out="", rc=0, err="", gmail_cmd=None, hub=True):
+        env = dict(
+            os.environ,
+            HANDOFF_CHECK_TSV=str(self.tsv),
+            HANDOFF_CHECK_GMAIL=str(gmail_cmd if gmail_cmd is not None else self.gmail),
+            FAKE_GMAIL_OUT=drafts_out,
+            FAKE_GMAIL_RC=str(rc),
+            FAKE_GMAIL_ERR=err,
+            FAKE_GMAIL_LOG=str(self.log),
+        )
+        args = [sys.executable, CHECK, str(self.f)] + (["--hub"] if hub else [])
+        return subprocess.run(args, capture_output=True, text=True, env=env)
+
+    def test_hub_refuses_when_unsent_client_drafts_are_not_named(self):
+        self.f.write_text(HUB_GOOD)
+        drafts = (
+            "r-101\tT1\tAlice <alice@example.test>\tRe: Launch plan\n"
+            "r-102\tT2\tboss@acme.example, other@personal.invalid\tOctober quote\n"
+            "r-103\tT3\tself@personal.invalid\tSelf note\n"
+        )
+        r = self.run_check(drafts)
+        self.assertEqual(r.returncode, 32, r.stdout + r.stderr)
+        self.assertIn("Re: Launch plan", r.stdout)
+        self.assertIn("r-101", r.stdout)
+        self.assertIn("October quote", r.stdout)
+        self.assertIn("r-102", r.stdout)
+        self.assertNotIn("r-103", r.stdout)
+        self.assertNotIn("Self note", r.stdout)
+        import json
+        call = json.loads(self.log.read_text().splitlines()[0])
+        self.assertEqual(call["argv"][0], "drafts-list")
+        self.assertIn("--full", call["argv"])
+        self.assertEqual(call["AFA_BIG_OUT"], "0")
+
+    def test_hub_allows_when_client_draft_is_named_by_id_or_subject(self):
+        drafts = (
+            "r-101\tT1\tsub@mail.example.test\tRe: Launch plan\n"
+            "r-102\tT2\tboss@acme.example\tOctober quote\n"
+        )
+        self.f.write_text(HUB_GOOD + "\n- Waiting on Jonathan: send r-101\n")
+        r_id = self.run_check(drafts)
+        self.assertEqual((r_id.returncode, r_id.stdout), (0, "ok\n"))
+
+        self.f.write_text(HUB_GOOD + '\n- Waiting on Jonathan: send "October quote"\n')
+        r_subj = self.run_check(drafts)
+        self.assertEqual((r_subj.returncode, r_subj.stdout), (0, "ok\n"))
+
+    def test_hub_warns_about_the_others_when_some_drafts_are_named(self):
+        drafts = (
+            "r-101\tT1\talice@example.test\tRe: Launch plan\n"
+            "r-102\tT2\tboss@acme.example\tOctober quote\n"
+        )
+        self.f.write_text(HUB_GOOD + "\n- Waiting on Jonathan: send r-101\n")
+        r = self.run_check(drafts)
+        self.assertEqual((r.returncode, r.stdout), (0, "ok\n"))
+        self.assertIn("warning", r.stderr)
+        self.assertIn("October quote", r.stderr)
+        self.assertIn("r-102", r.stderr)
+        self.assertNotIn("r-101", r.stderr)
+
+    def test_a_slow_mail_answer_gives_up_inside_the_hand_off_guards_10_seconds(self):
+        slow = self.d / "slow_gmail.py"
+        slow.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+        slow.chmod(0o755)
+        sys.path.insert(0, str(SCRIPTS))
+        import handoff_check
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HANDOFF_CHECK_TSV": str(self.tsv), "HANDOFF_CHECK_GMAIL": str(slow)}), contextlib.redirect_stderr(err):
+            start = time.monotonic()
+            got = handoff_check.problems(HUB_GOOD, handoff_check.HUB_MAX_BYTES, hub=True)   # the call the guard makes
+            took = time.monotonic() - start
+        self.assertEqual(got, (0, []))
+        self.assertLess(took, 9)
+        self.assertIn("draft check did not run (TimeoutExpired)", err.getvalue())
+
+    def test_hub_ignores_non_client_drafts_and_substring_domains(self):
+        self.f.write_text(HUB_GOOD)
+        drafts = (
+            "r-201\tT1\tother@notexample.test\tLookalike domain\n"
+            "r-202\tT2\tworker@acme.example\tSame domain different user\n"
+            "r-203\tT3\tself@personal.invalid\tSelf note\n"
+        )
+        r = self.run_check(drafts)
+        self.assertEqual((r.returncode, r.stdout), (0, "ok\n"))
+
+    def test_hub_does_not_refuse_when_mail_tool_errors_or_is_missing(self):
+        self.f.write_text(HUB_GOOD)
+        r_err = self.run_check(rc=1, err="gmail_api: token expired\n")
+        self.assertEqual((r_err.returncode, r_err.stdout), (0, "ok\n"))
+        lines_err = [ln for ln in r_err.stderr.splitlines() if ln.strip()]
+        self.assertEqual(len(lines_err), 1)
+        self.assertIn("draft check did not run", lines_err[0])
+
+        r_missing = self.run_check(gmail_cmd=self.d / "no-such-gmail.py")
+        self.assertEqual((r_missing.returncode, r_missing.stdout), (0, "ok\n"))
+        lines_missing = [ln for ln in r_missing.stderr.splitlines() if ln.strip()]
+        self.assertEqual(len(lines_missing), 1)
+        self.assertIn("draft check did not run", lines_missing[0])
+
+    def test_lane_handoff_does_not_run_draft_check(self):
+        self.f.write_text(GOOD)
+        r = self.run_check(rc=1, hub=False)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "ok\n", ""))
 
 
 REAL_LINE = ("Docker first (no host npm/node). Leave the no-AI wall alone; if it refuses a command, "
@@ -425,7 +567,8 @@ class RetryAGuardRefusal(unittest.TestCase):
         sys.path.insert(0, str(SCRIPTS))
         import handoff_check
         hub = "## Done\nx\n## Waiting\ny\n## Lanes\n- rule-g lane: rule G now blocks split reads; if the hook refuses a command the lane reruns it.\n"
-        self.assertEqual(handoff_check.problems(hub, 6144, hub=True), (0, []))
+        with mock.patch.dict(os.environ, {"HANDOFF_CHECK_TSV": "/nonexistent/client-senders.tsv"}):
+            self.assertEqual(handoff_check.problems(hub, 6144, hub=True), (0, []))
 
     def test_the_stop_and_report_wording_is_clean(self):
         for line in ("Leave the no-AI wall alone; if it refuses a command, stop and write BLOCKED with its words.",

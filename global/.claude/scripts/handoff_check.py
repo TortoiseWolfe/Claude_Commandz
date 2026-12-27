@@ -18,10 +18,16 @@ Headings it wants (any markdown level, any capitalisation): one starting "Done",
 Exit codes: 0 = ok (or rotated); 1 = too big; 2 = a heading missing; 3 = both; 4 = file unreadable; 5 = --hub with --rotate;
 bit 8 is added (so 8, 9, 10 or 11) when a hub hand-off has a Lessons heading.
 Bit 16 is added when a line tells the next session to retry, rephrase or split a command that a guard refused.
+Bit 32 is added when a hub hand-off names none of the unsent client drafts. When it names some of them, the others are printed to stderr as a
+warning and nothing is refused.
 Rotation never deletes: the whole old text is kept in the handoff-prev file, and it changes nothing when the size is fine.
 """
 import argparse
+import email.utils
+import importlib.util
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -260,7 +266,122 @@ Keep this file under 4 KB and about one job. History goes to handoff-prevN.md.
 """
 
 
-def problems(text, limit, hub=False):
+# Seconds the draft list may take. hub-handoff-guard.py is registered with a 10 s timeout, and a guard that runs out of time refuses nothing at all,
+# so the check gives up first. The command line has no such limit.
+DRAFT_TIMEOUT_HOOK = 7
+DRAFT_TIMEOUT_CLI = 30
+
+
+def _load_sibling(name):
+    """Load a helper module beside handoff_check.py, or None when absent."""
+    path = Path(__file__).resolve().parent / name
+    if not path.is_file():
+        return None
+    mod_name = f"handoff_check_{path.stem}"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        return None
+    return mod
+
+
+def _client_sender_patterns():
+    """Read client-senders patterns via class_resolver.py and matcher via alert_issues.py."""
+    cr = _load_sibling("class_resolver.py")
+    ai = _load_sibling("alert_issues.py")
+    if cr is None or ai is None:
+        return None, None, "client-senders reader unavailable"
+    tsv_path = os.environ.get("HANDOFF_CHECK_TSV") or str(Path.home() / "repos" / "hub" / "client-senders.tsv")
+    lists = cr.load_lists(cr.Config(clients=tsv_path))
+    if "clients" in lists.bad:
+        return None, None, "client-senders list unavailable"
+    return lists.sender_patterns, ai.sender_is, None
+
+
+def _unsent_client_drafts(patterns, sender_is, timeout):
+    """List unsent client drafts as [(draft_id, subject)], or (None, reason) on error."""
+    env_cmd = os.environ.get("HANDOFF_CHECK_GMAIL")
+    if env_cmd:
+        cmd = [env_cmd, "drafts-list", "--limit", "100", "--full"]
+    else:
+        gmail_script = Path(__file__).resolve().parent / "gmail_api.py"
+        if not gmail_script.is_file():
+            return None, "gmail_api.py not found"
+        cmd = [sys.executable, str(gmail_script), "drafts-list", "--limit", "100", "--full"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, AFA_BIG_OUT="0"))
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, type(e).__name__
+    if p.returncode != 0:
+        err = " ".join((p.stderr or "").split())[:120]
+        return None, err or f"exit {p.returncode}"
+    drafts = []
+    for line in (p.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.rstrip("\r\n").split("\t", 3)
+        if len(parts) < 3:
+            continue
+        did = parts[0].strip()
+        to = parts[2].strip()
+        subj = parts[3].strip() if len(parts) > 3 else ""
+        addrs = [addr.strip().lower() for _, addr in email.utils.getaddresses([to]) if addr.strip()]
+        if any(sender_is(addr, pat) for addr in addrs for pat in patterns):
+            drafts.append((did, subj))
+    return drafts, None
+
+
+def _draft_named(draft_id, subject, text):
+    """True when text names the draft by draft id or non-empty subject."""
+    if draft_id and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(draft_id) + r"(?![A-Za-z0-9_-])", text):
+        return True
+    subj_words = (subject or "").split()
+    if subj_words and " ".join(subj_words).lower() not in ("done", "waiting", "lanes"):
+        pat = r"\s+".join(re.escape(w) for w in subj_words)
+        if subj_words[0][0].isalnum():
+            pat = r"(?<![A-Za-z0-9])" + pat
+        if subj_words[-1][-1].isalnum():
+            pat = pat + r"(?![A-Za-z0-9])"
+        if re.search(pat, text, re.I):
+            return True
+    return False
+
+
+def _describe(drafts):
+    return ", ".join(f'"{subj or "(no subject)"}" ({did})' for did, subj in drafts)
+
+
+def _missing_client_drafts(text, timeout):
+    """Return the unsent client drafts when the text names none of them. When it names some, warn about the others and return []."""
+    patterns, sender_is, err = _client_sender_patterns()
+    if err:
+        sys.stderr.write(f"handoff_check: draft check did not run ({err})\n")
+        return []
+    if not patterns:
+        return []
+    drafts, err = _unsent_client_drafts(patterns, sender_is, timeout)
+    if err:
+        sys.stderr.write(f"handoff_check: draft check did not run ({err})\n")
+        return []
+    if not drafts:
+        return []
+    missing = [(did, subj) for did, subj in drafts if not _draft_named(did, subj, text)]
+    if len(missing) == len(drafts):
+        return missing
+    if missing:
+        sys.stderr.write(f"handoff_check: warning, unsent client drafts not named in hand-off: {_describe(missing)}\n")
+    return []
+
+
+def problems(text, limit, hub=False, draft_timeout=DRAFT_TIMEOUT_HOOK):
     size = len(text.encode("utf-8"))
     out = []
     code = 0
@@ -274,6 +395,11 @@ def problems(text, limit, hub=False):
     if hub and re.search(LESSONS, text, re.I | re.M):
         out.append('a Lessons heading: turn each lesson into a hub-list job line (muse_poll_record.sh inbox "Job: ...") and cut the section')
         code |= 8
+    if hub:
+        missing_drafts = _missing_client_drafts(text, draft_timeout)
+        if missing_drafts:
+            out.append("unsent client drafts not named in hand-off: " + _describe(missing_drafts))
+            code |= 32
     if not hub:
         for n, sentence in retry_instructions(text):
             out.append("line %d tells the next session to retry or reshape a refusal (%s...); a guard's refusal is final: "
@@ -306,7 +432,7 @@ def main(argv=None):
     except (OSError, UnicodeDecodeError) as e:
         sys.stderr.write("handoff_check: cannot read %s: %s\n" % (path, e))
         return 4
-    code, found = problems(text, limit, a.hub)
+    code, found = problems(text, limit, a.hub, draft_timeout=DRAFT_TIMEOUT_CLI)
     if a.rotate and code & 1:
         prev = next_prev(path)
         prev.write_text(text, encoding="utf-8")
