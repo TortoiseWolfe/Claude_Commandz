@@ -64,6 +64,7 @@ lane --engine agy onboard "$MAIN" gemini-3.8-flash-high "$P"
 assert_exit 0 "$LAST_RC" 'agy real start in main checkout succeeds'
 assert_contains "$LAST_OUT" 'own worktree: '"$HOME_T"'/repos/.worktrees/own-app--onboard (branch lane/onboard from main); the main checkout '"$MAIN"' is not touched' 'real start creates worktree and prints message'
 [ -d "$HOME_T/repos/.worktrees/own-app--onboard" ] || fail 'worktree folder was created'; ok
+[ "$(cat "$MAIN/.git/worktrees/own-app--onboard/afa-lane")" = onboard ] || fail 'worktree is marked as this lane'\''s'; ok
 [ -d "$HOME_T/repos/.worktrees/own-app--onboard/.git" ] || [ -f "$HOME_T/repos/.worktrees/own-app--onboard/.git" ] || fail 'worktree has git dir'; ok
 # main checkout stays on original branch
 main_branch="$(git -C "$MAIN" rev-parse --abbrev-ref HEAD)"
