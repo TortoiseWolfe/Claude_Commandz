@@ -788,3 +788,25 @@ def test_a_job_just_started_is_not_reported_as_an_empty_slot(world):
 def test_a_dry_run_tells_the_hub_nothing(world):
     world.run(["own-tool"], tickets=[], dry_run=True)
     assert hub_lines(world) == []
+
+
+def test_a_send_held_for_a_recycle_keeps_its_slot_until_the_recycle_can_be_over(world):
+    world.tell("send.json", client_site_backlog=[0, "held for client-site-backlog: it is past its line; I started its recycle"])
+    busy = [{"name": "w%d" % i, "group": "working", "folder": "2026-12-01-w%d" % i} for i in range(4)]
+    lanes = busy + [idle_lane(world)]
+    for later in (0, 300, 900, 1500):          # lane.sh gives a recycle up to 1500 s, and the lane is not "working" until it is over
+        world.run(["client-site", "own-tool"], lanes=lanes, now=world.now + later)
+        assert world.started() == [] and len(world.sends()) == 1, later
+
+
+def test_a_lane_just_started_holds_its_slot_before_the_board_shows_it(world):
+    busy = [{"name": "w%d" % i, "group": "working", "folder": "2026-12-01-w%d" % i} for i in range(4)]
+    world.run(["own-tool", "other-tool"], lanes=busy)
+    world.run(["own-tool", "other-tool"], lanes=busy, now=world.now + 300)
+    assert [c[-4] for c in world.calls(real_only=True)] == ["own-tool-backlog"]
+
+
+@pytest.mark.parametrize("kw", [{"billing": "console"}, {"later_date_flag": True}])
+def test_a_finished_lane_on_the_paid_key_or_naming_a_later_date_is_not_typed_into(world, kw):
+    world.run(["client-site"], lanes=[idle_lane(world, **kw)])
+    assert world.sends() == [] and world.started() == []

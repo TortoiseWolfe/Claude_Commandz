@@ -1640,6 +1640,9 @@ IDLE_LINE1 = ("QUEUE EMPTY", "DONE", "EMPTY")
 # A ticket a lane was given is not given again for this long.
 GIVEN_SECONDS = 24 * 3600
 SEND_TIMEOUT = 120
+# Text held for a recycle reaches the lane only when the recycle ends, and lane.sh gives that 1500 s: the slot stays claimed that much longer.
+HELD_CLAIM_EXTRA = 1200
+HELD_MESSAGE = "held for its next job, and its recycle started"
 
 # A report whose first line starts like this is finished or waiting on somebody: that lane is never restarted.
 NO_RESTART_LINE1 = FINISHED + ("BLOCKED", "STEP-FOR-JONATHAN", "PARKED")
@@ -2035,7 +2038,7 @@ def _claims(now_ts):
     """{source: epoch} of the starts too recent for the board to be trusted to show them."""
     try:
         data = json.loads(_claims_path().read_text(encoding="utf-8"))
-        return {k: v for k, v in data.items() if 0 <= now_ts - v < CLAIM_SECONDS}
+        return {k: v for k, v in data.items() if -HELD_CLAIM_EXTRA <= now_ts - v < CLAIM_SECONDS}
     except (OSError, ValueError, AttributeError, TypeError):
         return {}
 
@@ -2113,6 +2116,10 @@ def _why_not_sendable(source_key, lane, rules):
         return "its lane is open, and only a client's or the co-op's lane is typed into"
     if lane.get("live") or lane.get("group") in ("working", "waiting") or lane.get("state") in ("working", "dialog", "error"):
         return "its lane is open and working, waiting or in error"
+    if lane.get("billing") == "console":
+        return "its open lane runs on the paid Console key"
+    if lane.get("later_date_flag"):
+        return "its lane is open and its report names a later date"
     folder = lane.get("folder") or ""
     fresh = _report_line1(folder) if folder else ""
     for line1 in (lane.get("report_line1"), fresh):
@@ -2157,7 +2164,7 @@ def _send_job(source_key, lane, tickets, rules, now_ts, dry_run):
     if sent.returncode == 0:
         if "did not start one" in said or "did not start another" in said:       # held in hub-pending.md, and nobody will read it
             return False, "its lane is past its recycle line and lane.sh did not start a recycle", True
-        return True, "typed its next job into the open lane", True
+        return True, HELD_MESSAGE if "held for " in said else "typed its next job into the open lane", True
     if "NOT IN ITS TRANSCRIPT" in said:
         return None, _first_line(said), True
     return False, _first_line(said), False
@@ -2299,7 +2306,10 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
 
     slots = int(rules.get("lane_slots", 5))
     working = sum(1 for l in lanes if l.get("group") == "working")
-    free_slots = max(0, slots - working)
+    # A lane lately started or typed to, which the board does not show working yet, holds its slot too.
+    claimed, working_sources = _claims(now_ts), _lanes_working_repos(lanes, rules)
+    starting = sum(1 for k in claimed if k not in working_sources)
+    free_slots = max(0, slots - working - starting)
 
     # 3. Console spend ceiling
     ceiling = rules.get("console_day_ceiling_usd")
@@ -2312,7 +2322,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
             return [("console-ceiling", "skip", "Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))]
 
     if free_slots == 0:
-        _log_filler("SKIP: no free slots (%d/%d working)" % (working, slots))
+        _log_filler("SKIP: no free slots (%d/%d working, %d starting)" % (working, slots, starting))
         return [("slots", "skip", "no free slots (%d/%d working)" % (working, slots))]
 
     # 4. The week's budget; under the owner's C: floor only client jobs start
@@ -2327,9 +2337,6 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
     _log_filler("START: %d free slots, %d working, %d total" % (free_slots, working, slots))
     if low:
         _log_filler("NOTE: %s: client jobs only" % low)
-
-    # Get working sources
-    working_sources = _lanes_working_repos(lanes, rules)
 
     # Build priority list of sources with ready tickets
     # First, collect all ready tickets by source
@@ -2354,11 +2361,9 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
     # For each free slot, pick the next source
     started_count = 0
     attempts = []   # (source, action, message, success)
-    claimed = _claims(now_ts)
     given = _given(now_ts)
     known = {}          # who is on which project, asked once per run
     empty = [("C:", "under its floor, so only client jobs start")] if low else []      # why slots stay empty, for the hub
-    starting = sum(1 for k in claimed if k not in working_sources)      # lately started or typed to, not yet seen working
     with tempfile.TemporaryDirectory(prefix="lane-filler-") as tmp:
         for source_key in ordered_sources:
             if started_count >= free_slots:
@@ -2430,12 +2435,14 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                 word = "UNKNOWN" if success is None else ("WOULD START" if dry_run else "SENT" if action == "send" else "STARTED")
                 _log_filler("%s %s (%s): %s" % (word, source_key, action, msg))
                 started_count += 1
+                if msg == HELD_MESSAGE and not dry_run:
+                    _claim(source_key, now_ts + HELD_CLAIM_EXTRA)
                 working_sources.add(source_key)  # Mark as working for subsequent slots
 
     if attempts and not dry_run and all(success is False for *_x, success in attempts):
         _tell_hub([a[:3] for a in attempts], now_ts)
     elif not dry_run:
-        _tell_hub_unfilled(free_slots - started_count - starting, slots, empty, now_ts)
+        _tell_hub_unfilled(free_slots - started_count, slots, empty, now_ts)
     return results
 
 
