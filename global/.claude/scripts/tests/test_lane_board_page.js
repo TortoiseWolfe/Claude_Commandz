@@ -791,8 +791,8 @@ test("24. the arc is filled up to the needle and muted beyond it, and which side
 test("25. a dollar total is read on a scale that holds it, never pinned at the end of 0 to 100", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel({spend: {hub_usd: 26, lanes: [{name: "lane-a", usd: 12}], total_usd: 72, ingested_at: NOW - 30, no_spend: false}}));
   const spent = dialOf(p, "spent-today");
-  assert.deepStrictEqual([...spent.querySelectorAll(".ink text")].map(t => t.textContent), ["$0", "$50", "$100"]);
-  assert.strictEqual(spent.querySelector("path.fill").getAttribute("stroke-dasharray"), "72.00 100");
+  assert.deepStrictEqual([...spent.querySelectorAll(".ink text")].map(t => t.textContent), ["$0", "$500", "$1000"]);
+  assert.strictEqual(spent.querySelector("path.fill").getAttribute("stroke-dasharray"), "7.20 100");
   assert.strictEqual(spent.querySelector(".readout").textContent, "$72");
 });
 
@@ -846,6 +846,7 @@ test("229. each dial's sub text explains what it measures and when it resets", a
   const spendSub = p.doc.querySelector('#gauges [data-key="spent-today"] .sub').textContent;
   assert(/Measures \$ spent today across all lanes/.test(spendSub), spendSub);
   assert(/Resets at midnight daily/.test(spendSub), spendSub);
+  assert(/of \$1000 on this dial/.test(spendSub), "the spend dial keeps a $1000 full scale on a small day: " + spendSub);
   // Console key
   const consoleSub = p.doc.querySelector('#gauges [data-key="console-key"] .sub').textContent;
   assert(/Measures console API key health/.test(consoleSub), consoleSub);
