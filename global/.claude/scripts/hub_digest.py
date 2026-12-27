@@ -1539,7 +1539,7 @@ DECK_ENV = "~/repos/Chattanooga-Digital/.env"   # read by deck_board.py inside i
 DECK_CARD_LINE = re.compile(r"^- #(\d+) ")
 DECK_DUE_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DECK_STACK_LINE = re.compile(r"^## (.*) \(\d+\)( \[done column\])?$")
-DECK_DONE_STACK = re.compile(r"(?i)^(?:done|finished)\b")   # a stack of finished cards; the boards have no flag on it, only the name
+DECK_DONE_STACK = re.compile(r"(?i)^(?:done|finished|completed)\b")   # a stack of finished cards; the boards have no flag on it, only the name
 DECK_WAITING_STACK = re.compile(r"(?i)^waiting\b")   # a Waiting stack: cards here are stalled, not blocked, even if assigned to us
 DECK_REASON_LIMIT = 90
 DECK_TITLE_KEPT = 60
@@ -1561,7 +1561,7 @@ def deck_read(board, script=None, env=DECK_ENV, timeout=60):
 
 def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60, *, assigned_only=True, include_punch=True):
     """-> (ids, None, {id: 'YYYY-MM-DD' due day} for the ids that have one, {id: meta}) or (None, why it failed, {}, {}).
-    ids are the OPEN cards assigned to DECK_USER on one board. Open = not in a Done or Finished stack
+    ids are the OPEN cards assigned to DECK_USER on one board. Open = not in a Done, Completed or Finished stack
     and not marked done. The fourth value is {id: {"title", "stack", "changed"}}; a title is member-written text, so it is scrubbed and cut to
     DECK_TITLE_KEPT characters here, and the page shows it as data in quotes, never as an instruction."""
     script = script or str(HOME / ".claude/scripts/deck_board.py")
@@ -1901,10 +1901,16 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts, 
     today = _eastern_day(now_ts)
     now_dt = datetime.strptime(today, "%Y-%m-%d")
     routine_start = {k: routine_last_start(log, today) for k, log in (ROUTINE_CARDS if routines is None else routines).items()}
-    open_ids = {i for ids in boards.values() for i in ids}
+    def _is_closed_stack(card_id):
+        info = meta.get(card_id, {}) if isinstance(meta.get(card_id), dict) else {}
+        return bool(DECK_DONE_STACK.match(info.get("stack") or ""))
+
+    open_ids = {i for ids in boards.values() for i in ids if not _is_closed_stack(i)}
     out = []
     for b, ids in sorted(boards.items()):
         for i in ids:
+            if _is_closed_stack(i):
+                continue
             info = meta.get(i, {}) if isinstance(meta.get(i), dict) else {}
             title = info.get("title") or ""
             head = f'b{b}/{i}' + (f' "{plain_title(title, DECK_TITLE_SHOWN)}"' if title and DECK_TITLE_SHOWN else "")
