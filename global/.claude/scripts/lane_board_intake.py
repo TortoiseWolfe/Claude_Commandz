@@ -2043,12 +2043,12 @@ def _claims(now_ts):
         return {}
 
 
-def _claim(source_key, now_ts, release=False):
+def _claim(source_key, now_ts, release=False, extra=0):
     claims = _claims(now_ts)
     if release:
         claims.pop(source_key, None)
     else:
-        claims[source_key] = now_ts
+        claims[source_key] = now_ts + extra        # extra: held this much longer; the others still expire by the real time
     try:
         _claims_path().parent.mkdir(parents=True, exist_ok=True)
         _claims_path().write_text(json.dumps(claims), encoding="utf-8")
@@ -2436,7 +2436,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                 _log_filler("%s %s (%s): %s" % (word, source_key, action, msg))
                 started_count += 1
                 if msg == HELD_MESSAGE and not dry_run:
-                    _claim(source_key, now_ts + HELD_CLAIM_EXTRA)
+                    _claim(source_key, now_ts, extra=HELD_CLAIM_EXTRA)
                 working_sources.add(source_key)  # Mark as working for subsequent slots
 
     if attempts and not dry_run and all(success is False for *_x, success in attempts):
