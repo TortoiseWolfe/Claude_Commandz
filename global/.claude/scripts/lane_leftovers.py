@@ -18,9 +18,13 @@ The hand-off folder under ~/.claude/state/lanes is never touched. Containers of 
 Sessions that began before this script first ran here are left alone, so
 nothing that existed before it arrived is removed. A sweep closes only a lane that this HOME's index.tsv lists. A recycle keeps whatever handoff.md names. A thing a process holds open, another owner's container mounts, or that holds uncommitted or
 unpushed git work stays, and is named.
+A closed lane's work copies (git worktrees) go too, by `git worktree remove` with no --force: only one lane.sh marked for it, or one a
+shell call of its own sessions made, and only when its HEAD is pushed and nothing is uncommitted, untracked, or ignored beyond what a
+build makes again (a .env keeps the copy). Each kept one is named, with why, in the lane folder's workcopies-kept.txt.
 """
 import argparse
 import datetime
+import fnmatch
 import glob
 import json
 import os
@@ -335,8 +339,11 @@ def holds_work(entry):
     return None
 
 
-def remove_path(path, handoff, held, mounted):
+def remove_path(path, handoff, held, mounted, stays=()):
     """One file or folder of the lane's. True when it is gone."""
+    if any(under(w, path) for w in stays):
+        say("kept: %s (a work copy that stays is in it)" % path)
+        return False
     if handoff and (path in handoff or named(handoff, os.path.basename(path))):
         say("kept: %s (handoff.md names it)" % path)
         return False
@@ -369,6 +376,172 @@ def remove_path(path, handoff, held, mounted):
     return gone
 
 
+# ---- work copies (git worktrees)
+
+# What a build makes again. Anything else that git ignores keeps the copy.
+BUILT_DIRS = {"node_modules", "__pycache__", ".next", "dist", "build", "out", "coverage", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+              ".turbo", ".svelte-kit", ".vite"}
+BUILT_FILES = ("*.pyc", "*.tsbuildinfo", ".eslintcache", "next-env.d.ts")
+SETTINGS_FILES = (".env", ".env.*", "*.env", ".npmrc", ".dev.vars")
+HALF_DONE = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply")
+
+
+def read_small(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read(65536)
+    except OSError:
+        return ""
+
+
+def worktree_calls(sid, limit):
+    """(command, asked, answered) of each shell call in a session, or its subagents, that runs `worktree add`."""
+    found = []
+    for main in transcripts(sid):
+        if not new_session(main, limit):
+            continue
+        for path in [main] + glob.glob(main[:-len(".jsonl")] + "/subagents/**/*.jsonl", recursive=True):
+            asked = {}
+            try:
+                with open(path, errors="replace") as f:
+                    for line in f:
+                        if "worktree" not in line and not any(i in line for i in asked):
+                            continue
+                        try:
+                            record = json.loads(line)
+                            when = stamp_of(record.get("timestamp"))
+                            parts = record["message"]["content"]
+                        except (ValueError, AttributeError, KeyError, TypeError):
+                            continue
+                        for part in parts if isinstance(parts, list) else []:
+                            if not isinstance(part, dict) or when is None:
+                                continue
+                            if part.get("type") == "tool_use" and part.get("name") == "Bash":
+                                command = str((part.get("input") or {}).get("command"))
+                                if "worktree add" in command:
+                                    asked[part.get("id") or ""] = (command, when)
+                            elif part.get("type") == "tool_result" and part.get("tool_use_id") in asked:
+                                command, start = asked.pop(part["tool_use_id"])
+                                found.append((command, start, when))
+            except OSError:
+                pass
+    return found
+
+
+def copies_of(name, sids, limit):
+    """(work copy, its git folder) for each one this lane made: lane.sh marked it for the lane, or a shell call of one of the lane's own
+    sessions that names it ran `worktree add` while it was being created."""
+    calls = [c for sid in sids for c in worktree_calls(sid, limit)]
+    base = os.path.expanduser("~/repos")
+    out = []
+    for depth in ("", "*", "*/*"):
+        for gd in sorted(glob.glob(os.path.join(base, depth, ".git", "worktrees", "*"))):
+            wt = read_small(os.path.join(gd, "gitdir")).strip()
+            if not wt.endswith("/.git") or not os.path.isdir(wt[:-5]):
+                continue
+            wt = wt[:-5]
+            try:
+                born = os.stat(os.path.join(gd, "commondir")).st_mtime   # written once, when the copy is made
+            except OSError:
+                continue
+            if born < limit:
+                continue
+            if read_small(os.path.join(gd, "afa-lane")).strip() == name or any(
+                    start - 2 <= born <= end + 2 and (wt in command or named(command, os.path.basename(wt)))
+                    for command, start, end in calls):
+                out.append((wt, gd))
+    return out
+
+
+def built(wt, rel):
+    """True when the ignored path is something a build makes again, with no settings file in it."""
+    parts = rel.split("/")
+    if "node_modules" in parts:
+        return True   # a .env inside a package is the package's
+    def settings(n):
+        return any(fnmatch.fnmatch(n, p) for p in SETTINGS_FILES)
+    if settings(parts[-1]):
+        return False
+    if not any(p in BUILT_DIRS for p in parts):
+        return any(fnmatch.fnmatch(parts[-1], p) for p in BUILT_FILES)
+    for folder, dirs, files in os.walk(os.path.join(wt, rel)):
+        if ".git" in dirs or ".git" in files or any(settings(n) for n in files):
+            return False
+        dirs[:] = [d for d in dirs if d != "node_modules"]
+    return True
+
+
+def why_kept(wt, gd, open_names, held, panes, mounted):
+    """Why this work copy stays, or None when nothing in it is only here."""
+    if not ours(wt):
+        return "it is not a plain folder of this user's"
+    if os.path.exists(os.path.join(gd, "locked")):
+        return "it is locked"
+    if any(under(p, wt) for p in panes):
+        return "a window stands in it"
+    if any(under(h, wt) for h in held):
+        return "a running process holds it"
+    if any(under(m, wt) or under(wt, m) for m in mounted):
+        return "a container that stays mounts it"
+    for col in index_rows():
+        if len(col) > 5 and col[1] in open_names:
+            notes = read_small(col[5]) + read_small(os.path.join(os.path.dirname(col[5]), "handoff.md"))
+            if wt in notes or named(notes, os.path.basename(wt)):
+                return "the open lane %s names it" % col[1]
+    if any(os.path.exists(os.path.join(gd, f)) for f in HALF_DONE):
+        return "a merge or rebase is half done in it"
+    rc, ahead = git(wt, "log", "HEAD", "--not", "--remotes", "-1", "--format=%h")
+    if rc:
+        return "git cannot read it"
+    if ahead:
+        return "commit %s is not pushed" % ahead
+    rc, listed = git(wt, "ls-files", "-v")
+    if rc or any(line[0].islower() or line[0] == "S" for line in listed.splitlines()):
+        return "git is told not to look at changes in some of its files"
+    rc, out = git(wt, "status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all")
+    if rc:
+        return "git cannot read it"
+    for entry in filter(None, out.split("\0")):
+        if not entry.startswith("!! "):
+            return "it has uncommitted or untracked work (%s)" % entry.split(None, 1)[-1]
+        if not built(wt, entry[3:].rstrip("/")):
+            return "it holds %s, which git ignores and no build makes again" % entry[3:]
+    return None
+
+
+def remove_copy(wt, gd):
+    """`git worktree remove` with no --force. In a session of its own, so the caller's time limit cannot leave half a copy."""
+    try:
+        subprocess.Popen(("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--git-dir",
+                          os.path.dirname(os.path.dirname(gd)), "worktree", "remove", wt), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True).wait(timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return not os.path.lexists(wt)
+
+
+def remove_copies(name, sids, open_names, panes, mounted):
+    """Remove the lane's finished work copies; each kept one is said, with why, and listed in the lane's folder. Returns the kept ones."""
+    stays = []
+    kept, held = [], None
+    for wt, gd in copies_of(name, sids, since()):
+        held = held_paths() if held is None else held
+        why = why_kept(wt, gd, open_names, held, panes, mounted)
+        if why:
+            kept.append("%s: %s" % (wt, why))
+            stays.append(wt)
+            say("kept: work copy %s (%s)" % (wt, why))
+        elif DRY:
+            say("would remove: work copy %s" % wt)
+        else:
+            say("removed: work copy %s" % wt if remove_copy(wt, gd) else "could not remove: work copy %s" % wt)
+    folders = [os.path.dirname(col[5]) for col in index_rows() if len(col) > 5 and col[1] == name]
+    if kept and folders and os.path.isdir(folders[-1]) and not DRY:
+        with open(os.path.join(folders[-1], "workcopies-kept.txt"), "w") as f:
+            f.write("".join(line + "\n" for line in kept))
+    return stays
+
+
 # ---- the three events
 
 def recycle(name, handoff_file, transcript):
@@ -394,8 +567,8 @@ def recycle(name, handoff_file, transcript):
                 remove_path(folder, handoff, held, mounted)
 
 
-def close(name, open_names=()):
-    """True when nothing of the lane's is left."""
+def close(name, open_names=(), panes=()):
+    """True when nothing of the lane's is left; a work copy that stays for a reason does not count."""
     live = {sid for other in open_names if valid(other) for sid in sessions_of(other)}
     keep = {s for sid in live for t in transcripts(sid) for s in scratch_of(t)}
     mine = [sid for sid in sessions_of(name) if sid not in live]
@@ -410,10 +583,11 @@ def close(name, open_names=()):
     tmp = tmp_of(name)
     folders = sorted(f for f in folders if ours(f))
     mounted = remove_containers(name, folders + ([tmp] if ours(tmp) else []), "")
+    stays = remove_copies(name, mine, open_names, panes, mounted)   # before the temp folders: a copy can be inside one
     held = held_paths()
-    left = [f for f in folders if not remove_path(f, "", held, mounted)]
+    left = [f for f in folders if not remove_path(f, "", held, mounted, stays)]
     if ours(tmp):   # entry by entry: one kept thing does not keep the rest
-        left += [e for e in sorted(os.listdir(tmp)) if not remove_path(os.path.join(tmp, e), "", held, mounted)]
+        left += [e for e in sorted(os.listdir(tmp)) if not remove_path(os.path.join(tmp, e), "", held, mounted, stays)]
         if not DRY and not any(under(m, tmp) or under(tmp, m) for m in mounted) and not any(under(h, tmp) for h in held):
             try:
                 os.rmdir(tmp)
@@ -462,7 +636,7 @@ def sweep(open_names, panes):
                 continue
         if os.path.exists(mark) and time.time() - os.stat(mark).st_mtime < wait:
             continue
-        if close(name, open_names) and os.path.exists(mark) and not DRY:
+        if close(name, open_names, panes) and os.path.exists(mark) and not DRY:
             os.unlink(mark)
 
 

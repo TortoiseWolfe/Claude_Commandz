@@ -3759,6 +3759,8 @@ own_worktree() {  # <name>
   else
     wt_out="$(git -C "$top" worktree add -b "$branch" "$wt" "$base_ref" 2>&1)"
   fi || { printf 'own worktree: git worktree add failed: %s\n' "$(printf '%s\n' "$wt_out" | tail -n1)" >&2; return 1; }
+  # lane_leftovers.py removes a finished copy when the lane is closed; this says which lane it was made for
+  printf '%s\n' "$name" >"$(git -C "$wt" rev-parse --absolute-git-dir)/afa-lane" 2>/dev/null || true
   dir="$wt${sub:+/$sub}"
   echo "own worktree: $wt (branch $branch from $base_ref); the main checkout $top is not touched"
 }
