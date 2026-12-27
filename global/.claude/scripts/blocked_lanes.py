@@ -290,6 +290,7 @@ PR_URL = re.compile(r"github\.com/" + REPO_PART + r"/pull/(\d{1,7})\b")
 MERGE_CMD = re.compile(r"(?:\bgh pr merge|\blane_merge\.py)\s+(\d{1,7})\b[^`\n]*?\s(?:-R|--repo)[ =]+" + REPO_PART)
 NEVER_MERGE_ORGS = frozenset({"techjoysoftware", "elev8tek", "joy-of-coding", "scoutjob", "peermentor"})   # hub_digest.EMILY_HILL_ORGS, a test holds them equal
 REPORT_BYTES = 300000
+OWN_OWNERS = ("TortoiseWolfe", "TurtleWolfe")
 PR_CACHE_TTL = 600
 PR_BATCH = 30
 WAITS_SHOWN = 6
@@ -318,6 +319,24 @@ def hub_merge_prs(text):
             if owner.lower() not in NEVER_MERGE_ORGS and ref not in found:
                 found.append(ref)
     return found
+
+
+def own_repo_test(home):
+    """ref -> True only for a pull request in one of Jonathan's own repos, by lane_watch.sh green_own_repo's rule (issue 278): his account, and the
+    repo on neither client list under <home>/repos/hub. GitHub is never asked about any other. A list that cannot be read means none is his own."""
+    hub = Path(home) / "repos/hub"
+    try:
+        paths = (hub / "client-repos.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+        senders = (hub / "client-senders.tsv").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return lambda ref: False
+    clients = {os.path.basename("".join(p.split("#")[0].split())).lower() for p in paths}
+    clients |= {os.path.basename(cols[1]).lower() for cols in ([c for c in line.split("\t") if c] for line in senders) if len(cols) > 1}
+
+    def own(ref):
+        owner, name = ref.split("#")[0].split("/")
+        return owner in OWN_OWNERS and name.lower() not in clients
+    return own
 
 
 def _ask_github(refs, gh):
@@ -402,6 +421,7 @@ def wait_rows(lanes_dir=None, now_ts=None, state_dir=None, record=False, over=No
     now_ts = time.time() if now_ts is None else now_ts
     ended = lbn.load_overrides(lanes_dir.parent.parent.parent) if over is None else over
     seen = _read_json(state_dir / "seen.json")
+    own = own_repo_test(lanes_dir.parent.parent.parent)
     lanes = []
     for name, d in newest_folders(lanes_dir).items():
         rep = d / "report.md"
@@ -417,7 +437,7 @@ def wait_rows(lanes_dir=None, now_ts=None, state_dir=None, record=False, over=No
         line1 = lbn.line1_of(text)
         state = lbn.first_word(line1)   # a park has its own date; on a step for Jonathan "your" means Jonathan, so only words naming the hub count
         said = state != "PARKED" and any(state != "STEP-FOR-JONATHAN" or "hub" in m.group(0).lower() for m in WAIT_WORDS.finditer(line1))
-        prs = hub_merge_prs(text)
+        prs = [p for p in hub_merge_prs(text) if own(p)]   # a client's or anyone else's: only line 1 can make it a wait
         if said or prs:
             lanes.append((name, d.name, mtime, line1, said, prs))
     green, unknown = green_refs(sorted({p for lane in lanes for p in lane[5]}), state_dir, now_ts)

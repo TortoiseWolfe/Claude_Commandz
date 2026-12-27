@@ -54,6 +54,10 @@ class Waits(unittest.TestCase):
         self.lanes = self.home / ".claude/state/lanes"
         self.lanes.mkdir(parents=True)
         self.state = self.home / ".claude/state/hub-waits"
+        self.hub = self.home / "repos/hub"
+        self.hub.mkdir(parents=True)
+        (self.hub / "client-repos.txt").write_text("# clients\n~/repos/Acme-Client\n")
+        (self.hub / "client-senders.tsv").write_text("a@x.test\tBeta-Client\n")
         self.fake = self.home / "fake"
         self.fake.mkdir()
         (self.fake / "gh").write_text(FAKE_GH)
@@ -155,27 +159,27 @@ class Words(Waits):
 
 
 class HubMerges(Waits):
-    URL = "https://github.com/Acme/app/pull/%d"
+    URL = "https://github.com/TortoiseWolfe/app/pull/%d"
 
     def merges(self, folder, *numbers, **kw):
-        body = "\n## Hub merges\n" + "".join("- [a change](%s): `gh pr merge %d -R Acme/app --merge`\n" % (self.URL % n, n) for n in numbers)
+        body = "\n## Hub merges\n" + "".join("- [a change](%s): `gh pr merge %d -R TortoiseWolfe/app --merge`\n" % (self.URL % n, n) for n in numbers)
         return self.lane(folder, "QUEUE EMPTY items 2", body=body, **kw)
 
     def test_a_green_open_pull_request_is_a_wait(self):
-        self.github({"Acme/app#1": ("OPEN", False, "SUCCESS"), "Acme/app#2": ("MERGED", False, "SUCCESS"),
-                     "Acme/app#3": ("OPEN", False, "FAILURE"), "Acme/app#4": ("OPEN", True, "SUCCESS"), "Acme/app#5": ("OPEN", False, "PENDING")})
+        self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS"), "TortoiseWolfe/app#2": ("MERGED", False, "SUCCESS"),
+                     "TortoiseWolfe/app#3": ("OPEN", False, "FAILURE"), "TortoiseWolfe/app#4": ("OPEN", True, "SUCCESS"), "TortoiseWolfe/app#5": ("OPEN", False, "PENDING")})
         self.merges("2026-12-26-a", 1, 2, 3, 4, 5, 6)
         rows = self.rows()
-        self.assertEqual([(r["name"], r["prs"]) for r in rows], [("a", ["Acme/app#1"])])
-        self.assertIn("green and open under Hub merges: Acme/app#1", bl.wait_line(rows[0]))
+        self.assertEqual([(r["name"], r["prs"]) for r in rows], [("a", ["TortoiseWolfe/app#1"])])
+        self.assertIn("green and open under Hub merges: TortoiseWolfe/app#1", bl.wait_line(rows[0]))
 
     def test_a_merge_command_alone_and_a_deeper_heading_are_read(self):
-        text = ("x\n## Hub merges and card writes\n### today\n845, plugin update:\n    gh pr merge 845 -R Acme/app --merge\n"
-                "## Needs Jonathan\nhttps://github.com/Acme/app/pull/9\n")
-        self.assertEqual(bl.hub_merge_prs(text), ["Acme/app#845"])
+        text = ("x\n## Hub merges and card writes\n### today\n845, plugin update:\n    gh pr merge 845 -R TortoiseWolfe/app --merge\n"
+                "## Needs Jonathan\nhttps://github.com/TortoiseWolfe/app/pull/9\n")
+        self.assertEqual(bl.hub_merge_prs(text), ["TortoiseWolfe/app#845"])
 
     def test_a_merged_pull_request_is_never_asked_again_and_an_open_one_not_for_ten_minutes(self):
-        self.github({"Acme/app#1": ("MERGED", False, "SUCCESS"), "Acme/app#2": ("OPEN", False, "SUCCESS")})
+        self.github({"TortoiseWolfe/app#1": ("MERGED", False, "SUCCESS"), "TortoiseWolfe/app#2": ("OPEN", False, "SUCCESS")})
         self.merges("2026-12-26-a", 1, 2)
         self.rows()
         self.rows(at=0.1)
@@ -189,13 +193,13 @@ class HubMerges(Waits):
         (self.fake / "down").write_text("")
         self.assertEqual(bl.wait_section(self.lanes, NOW.timestamp()), ["- 1 pull request under Hub merges not checked: GitHub did not answer"])
         (self.fake / "down").unlink()
-        self.github({"Acme/app#1": ("OPEN", False, "SUCCESS")})
-        self.assertIn("Acme/app#1", self.due())
+        self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS")})
+        self.assertIn("TortoiseWolfe/app#1", self.due())
         (self.fake / "down").write_text("")
         self.assertEqual(self.names(at=1), ["a"])
 
     def test_one_pull_request_in_two_lanes_is_one_wait(self):
-        self.github({"Acme/app#1": ("OPEN", False, "SUCCESS")})
+        self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS")})
         self.merges("2026-12-25-first", 1, age_hours=30)
         self.merges("2026-12-26-second", 1, age_hours=5)
         self.assertEqual(self.names(), ["first"])
@@ -205,6 +209,25 @@ class HubMerges(Waits):
         self.assertEqual(self.names(), [])
         self.assertEqual(self.asked(), "")
         self.assertEqual(bl.NEVER_MERGE_ORGS, hd.EMILY_HILL_ORGS)
+
+    def test_a_client_repo_or_anyone_elses_is_never_asked_about(self):
+        refs = ["TortoiseWolfe/Acme-Client", "TortoiseWolfe/beta-client", "PM-Beer/scout-connector"]
+        self.lane("2026-12-26-c", "DONE", body="## Hub merges\n" + "".join("https://github.com/%s/pull/3\n" % r for r in refs))
+        self.github({r + "#3": ("OPEN", False, "SUCCESS") for r in refs})
+        self.assertEqual(self.names(), [])
+        self.assertEqual(self.asked(), "")
+
+    def test_unreadable_client_lists_ask_about_nothing(self):
+        (self.hub / "client-senders.tsv").unlink()
+        self.github({"TortoiseWolfe/app#1": ("OPEN", False, "SUCCESS")})
+        self.merges("2026-12-26-a", 1)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(self.asked(), "")
+
+    def test_a_client_lane_that_says_it_waits_is_still_listed(self):
+        self.lane("2026-12-26-c", REAL, body="## Hub merges\nhttps://github.com/TortoiseWolfe/Acme-Client/pull/3\n")
+        self.assertEqual([(r["name"], r["prs"]) for r in self.rows()], [("c", [])])
+        self.assertEqual(self.asked(), "")
 
 
 class Once(Waits):
