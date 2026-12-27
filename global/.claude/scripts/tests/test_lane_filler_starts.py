@@ -567,7 +567,7 @@ def test_a_lane_whose_github_reads_are_not_denied_is_not_typed_into(world, kept)
     lane = idle_lane(world)          # its own prompt carries the GitHub rule, which is not proof: the lane can write that file
     deny_file(world, lane["folder"], intake.GITHUB_READS_OFF[:kept])
     world.run(["client-site"], lanes=[lane])
-    assert world.sends() == [] and world.started() == []
+    assert world.sends() == [] and world.started() == ["client-site-backlog-2"]
 
 
 def job_file(world, send):
@@ -604,23 +604,96 @@ def test_the_co_op_lane_is_sent_its_next_card(world):
 @pytest.mark.parametrize("kw", [
     {"live": True},
     {"group": "working", "state": "working"},
-    {"group": "waiting"},
     {"state": "dialog"},
     {"state": "working"},
-    {"state": "error", "group": "failed"},
-    {"line1": "BLOCKED: needs the owner's word"},
-    {"line1": "STEP-FOR-JONATHAN https://example.invalid"},
-    {"line1": "PARKED until 28 Dec"},
-    {"line1": "QUEUE EMPTY items 1, PARKED until 28 Dec"},
     {"line1": "WORKING 9:00 AM | now on: a thing"},
     {"line1": "RECYCLE 9:00 AM | handoff.md written"},
     {"on_disk": "WORKING 9:00 AM | now on: a thing"},
-    {"on_disk": "BLOCKED: since the board was built"},
     {"on_disk": ""},
 ])
-def test_a_lane_that_is_busy_waiting_or_parked_is_never_typed_into(world, kw):
+def test_a_lane_still_at_its_job_is_not_typed_into_and_gets_no_second_lane(world, kw):
     results = world.run(["client-site"], lanes=[idle_lane(world, **kw)])
     assert world.sends() == [] and world.started() == [], results
+
+
+STOPPED = [
+    {"state": "error", "group": "failed"},
+    {"line1": "BLOCKED: needs the owner's word", "group": "failed"},
+    {"line1": "STEP-FOR-JONATHAN https://example.invalid", "group": "waiting"},
+    {"group": "waiting"},
+    {"line1": "PARKED until 28 Dec"},
+    {"line1": "QUEUE EMPTY items 1, PARKED until 28 Dec"},
+    {"on_disk": "BLOCKED: since the board was built"},
+    {"billing": "console"},
+    {"later_date_flag": True},
+]
+
+
+@pytest.mark.parametrize("kw", STOPPED)
+def test_a_stopped_lane_keeps_its_window_and_the_next_lane_starts_beside_it(world, kw):
+    results = world.run(["client-site"], lanes=[idle_lane(world, **kw)])
+    assert world.sends() == []                      # its window is left as it is
+    assert world.started() == ["client-site-backlog-2"], results
+    assert not [c for c in world.calls() if "--restart" in c]
+    [prompt] = [c[-1] for c in world.calls(real_only=True)]
+    assert Path(prompt).parent.name.endswith("-client-site-backlog-2")
+    assert Path(prompt).parent.name in Path(prompt).read_text()     # the brief names the new lane's own folder
+
+
+def test_a_finished_lane_is_typed_into_before_another_is_started(world):
+    lanes = [idle_lane(world, line1="BLOCKED: a key", group="failed"), idle_lane(world, "client-site-backlog-2")]
+    world.run(["client-site"], lanes=lanes)
+    assert [c[1] for c in world.sends()] == ["client-site-backlog-2"] and world.started() == []
+
+
+def test_a_second_lane_at_work_holds_the_source(world):
+    lanes = [idle_lane(world, line1="BLOCKED: a key", group="failed"),
+             idle_lane(world, "client-site-backlog-2", line1="WORKING", group="working", state="working", live=True)]
+    world.run(["client-site"], lanes=lanes)
+    assert world.calls() == []
+
+
+def test_three_stopped_windows_are_the_most_one_source_may_have(world):
+    names = ["client-site-backlog", "client-site-backlog-2", "client-site-backlog-3"]
+    world.run(["client-site"], lanes=[idle_lane(world, n, line1="BLOCKED: a key", group="failed") for n in names])
+    assert world.calls() == []
+    assert "3 of its lanes are open and stopped" in hub_lines(world)[0]
+
+
+def test_the_tickets_a_blocked_lane_was_given_are_not_given_to_the_next_one(world):
+    world.run(["client-site"])
+    blocked = idle_lane(world, line1="BLOCKED: a key", group="failed")
+    two = [ticket("client-site"), ticket("client-site", ref="#2", title="Newer work")]
+    world.run(["client-site"], lanes=[blocked], tickets=two, now=world.now + 1200)
+    assert world.started() == ["client-site-backlog", "client-site-backlog-2"]
+    written = Path(world.calls(real_only=True)[-1][-1]).read_text()
+    assert "#2:" in written and "#1:" not in written
+
+
+def dated(item, **kw):
+    return ticket("dated", ref="client", flag="P1", title="Row " + item, item_id=item, **kw)
+
+
+def test_the_dated_rows_lane_gets_its_next_client_row_though_every_row_has_the_same_ref(world, monkeypatch):
+    monkeypatch.setitem(SOURCES, "dated", {"key": "dated", "name": "Dated work", "client": False})
+    world.run(["dated"], tickets=[dated("one")])
+    lane = idle_lane(world, "dated-backlog")
+    world.run(["dated"], lanes=[lane], tickets=[dated("one"), dated("two")], now=world.now + 1200)
+    [send] = world.sends()
+    written = job_file(world, send).read_text()
+    assert "Row two" in written and "Row one" not in written
+
+
+def test_a_row_taken_from_a_stopped_lane_points_at_that_lanes_report(world, monkeypatch):
+    monkeypatch.setitem(SOURCES, "dated", {"key": "dated", "name": "Dated work", "client": False})
+    world.run(["dated"], tickets=[dated("one", last_lane="2026-12-20-old-lane")])
+    assert "2026-12-20-old-lane had this and stopped" in Path(world.calls(real_only=True)[-1][-1]).read_text()
+
+
+def test_a_busy_lane_with_an_old_blocked_line_takes_a_slot(world):
+    busy = [{"name": "w%d" % i, "group": "failed", "state": "working", "window": True, "folder": "2026-12-01-w%d" % i} for i in range(5)]
+    world.run(["client-site"], lanes=busy)
+    assert world.calls() == []
 
 
 def test_the_screen_is_asked_just_before_the_text_is_typed(world):
@@ -635,8 +708,8 @@ def test_the_screen_is_asked_just_before_the_text_is_typed(world):
 
 def test_an_own_project_lane_keeps_its_window_and_is_not_typed_into(world):
     world.run(["own-tool"], lanes=[idle_lane(world, "own-tool-backlog")])
-    assert world.calls() == []
-    assert "own-tool" in hub_lines(world)[0]
+    assert world.sends() == []
+    assert world.started() == ["own-tool-backlog-2"]
 
 
 def test_a_lane_the_filler_did_not_brief_is_not_typed_into(world):
@@ -746,14 +819,14 @@ def test_a_filler_lane_stays_on_the_claude_plan(world):
 # ---------------------------------------------------------------- the hub hears why a slot stays empty
 
 def test_a_slot_that_cannot_be_filled_is_named_with_its_reason(world):
-    lane = idle_lane(world, line1="BLOCKED: needs the owner's word")
+    lane = idle_lane(world, line1="WORKING 9:00 AM")
     world.run(["client-site"], lanes=[lane])
     [line] = hub_lines(world)
-    assert line.startswith("- [ ] ") and "5 of 5" in line and "client-site" in line and "BLOCKED" in line
+    assert line.startswith("- [ ] ") and "5 of 5" in line and "client-site" in line and "WORKING" in line
 
 
 def test_the_same_reason_is_not_repeated_for_hours(world):
-    lane = idle_lane(world, line1="BLOCKED: needs the owner's word")
+    lane = idle_lane(world, line1="WORKING 9:00 AM")
     for later in (0, 300, 3700, 5 * 3600):
         world.run(["client-site"], lanes=[lane], now=world.now + later)
     assert len(hub_lines(world)) == 1
@@ -809,7 +882,7 @@ def test_a_lane_just_started_holds_its_slot_before_the_board_shows_it(world):
 @pytest.mark.parametrize("kw", [{"billing": "console"}, {"later_date_flag": True}])
 def test_a_finished_lane_on_the_paid_key_or_naming_a_later_date_is_not_typed_into(world, kw):
     world.run(["client-site"], lanes=[idle_lane(world, **kw)])
-    assert world.sends() == [] and world.started() == []
+    assert world.sends() == []
 
 
 def test_a_held_send_leaves_the_other_claims_standing(world):

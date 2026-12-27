@@ -1291,6 +1291,51 @@ class HeldRows(unittest.TestCase):
             self.assertEqual(out["counts"]["P1"]["ready"], 0, owner)
             self.assertEqual(out["counts"]["P1"]["held"], 1, owner)
 
+    # 27 Dec 2026: 28 of 32 urgent rows were held by lanes that had finished days before, and the slots stood empty all night.
+    def owned(self, line1=None, lane=None, minutes=600, owner="fixture-lane", step="Write it up"):
+        """The one ticket for a row owned by fixture-lane. line1: its report's first line, minutes old (None: no lane folder at all)."""
+        with TemporaryDirectory() as d:
+            if line1 is not None:
+                report = Path(d) / "2026-12-01-fixture-lane" / "report.md"
+                report.parent.mkdir()
+                report.write_text(line1 + "\n", encoding="utf-8")
+                os.utime(report, (NOW - minutes * 60, NOW - minutes * 60))
+            lanes = [dict({"name": "fixture-lane", "group": "idle", "state": "idle", "window": True, "live": False}, **lane)] if lane is not None else []
+            [t] = li.deadline_tickets({"key": "deadlines"}, [dict(row("r", days=2), owner=owner, next_step=step)], NOW, rules(), lanes=lanes, lanes_dir=d)
+            return t
+
+    def test_a_row_whose_lane_finished_or_died_is_free_and_names_that_lane(self):
+        for line1, lane in (("QUEUE EMPTY | items 3", {}), ("DONE", {}), ("WORKING 9:00 AM", {"group": "failed", "state": "stopped", "window": False}),
+                            ("QUEUE EMPTY", None), ("WORKING 9:00 AM", None), ("PARKED until 27 Dec", None)):
+            t = self.owned(line1, lane)
+            self.assertTrue(t["ready"], (line1, lane))
+            self.assertNotIn("held", t)
+            self.assertEqual(t["last_lane"], "2026-12-01-fixture-lane")
+        self.assertTrue(self.owned("DONE", {}, owner="fixture-lane (NX-01)")["ready"])
+
+    def test_a_row_whose_lane_is_at_it_or_waits_on_somebody_stays_held(self):
+        for line1, lane, minutes in (("WORKING", {"group": "working", "state": "working"}, 600), ("BLOCKED: old", {"group": "failed", "state": "working"}, 600),
+                                     ("WORKING", {"live": True}, 600), ("QUEUE EMPTY", {"state": "dialog", "group": "waiting"}, 600),
+                                     ("BLOCKED: a key", {"group": "failed"}, 600), ("STEP-FOR-JONATHAN", None, 600), ("PARKED until 30 Dec", {}, 600),
+                                     ("QUEUE EMPTY", {}, 10)):
+            t = self.owned(line1, lane, minutes)
+            self.assertTrue(t.get("held"), (line1, lane, minutes))
+            self.assertFalse(t["ready"])
+
+    def test_an_owner_with_no_lane_folder_is_a_person_and_keeps_the_row(self):
+        for owner in ("Pat", "NX-01 hub", "hub-nx01", "fixture-lane"):
+            self.assertTrue(self.owned(None, None, owner=owner).get("held"), owner)
+
+    def test_a_row_freed_from_its_lane_still_waits_for_its_production_window(self):
+        t = self.owned("QUEUE EMPTY", {}, step="Change it in the Sunday afternoon window, then close")
+        self.assertFalse(t["ready"])
+        self.assertIn("Sunday afternoon window", t["held_why"])
+
+    def test_a_busy_lane_with_an_old_blocked_line_takes_a_slot(self):
+        busy = {"name": "a", "group": "failed", "state": "working", "window": True}
+        out = build(issues=[issue(1)], lanes=[busy, {"name": "b", "group": "failed", "state": "idle", "window": True}])
+        self.assertEqual((out["working"], out["opening"]), (1, 4))
+
     def test_start_list_prints_nothing_when_the_only_dated_row_is_owned_by_jonathan(self):
         out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Call them")], [])
         self.assertEqual(out["next_jobs"], [])

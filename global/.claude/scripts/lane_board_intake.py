@@ -8,7 +8,7 @@ Tests: tests/test_lane_board_intake.py (made-up issues and cards only, gh replac
 CLI: lane_board_intake.py start-list [--model FILE] prints the model's ready jobs for open lane slots.
 CLI: lane_board_intake.py start-wake [--model FILE] [--state FILE] [--gap-min N] [--max-age-min N] prints ONE "filler: ..." line when a lane slot is free and a
      ready P0 to P2 job has no lane on it (issue 211: the board's In column sat at 228 with 0 working, because nothing started lanes from next_jobs). lane_watch.sh's
-     check_filler runs it on every poll and wakes the hub with the line. A "ready" ticket is one with nobody holding it (a ticket owned by a lane is "held", never ready).
+     check_filler runs it on every poll and wakes the hub with the line. A "ready" ticket is one with nobody holding it (a ticket owned by a lane that is still at it is "held", never ready; a stopped lane holds nothing, see stopped_owner).
      It prints nothing when the model is older than --max-age-min (default 30), when no slot is free, when the jobs are the ones it already named, or when it
      named jobs less than --gap-min (default 30) minutes ago; the state file keeps the last list and time.
      Machine scope (issue 309): a source in lane_board_priorities.json may carry "machine": "nx-01"; its jobs belong to that machine's lanes. Both commands read this
@@ -1211,16 +1211,54 @@ def card_tickets(source, cards, now_ts, rules, deck=None, waits=None):
 WINDOW_PHRASE = re.compile(r"\b(?:production|co-?op|first|next|(?:mon|tues?|wednes|thurs?|fri|satur|sun)day)\b[\w\s-]{0,24}?\bwindow\b", re.I)
 
 
-def held_reason(row):
+# A dated row stays with its lane this long after the lane last wrote its report, so a lane between two steps does not lose its job.
+IDLE_HOLD_SECONDS = 30 * 60
+# A stopped lane whose report starts with one of these waits on somebody: a second lane would only stop at the same place.
+WAITS_ON_SOMEBODY = ("BLOCKED", "STEP-FOR-JONATHAN", "QUESTION")
+
+
+def _at_work(lane):
+    """A lane whose window is busy takes a slot, also when its report still says BLOCKED from before (the board files that one under Blocked)."""
+    return isinstance(lane, dict) and (lane.get("group") == "working" or bool(lane.get("state") == "working" and lane.get("window")))
+
+
+def stopped_owner(name, lanes, now_ts, lanes_dir=None):
+    """The folder of the lane that owns a dated row when that lane has stopped, else ''. 27 Dec 2026: 28 of 32 urgent rows were held by
+    lanes that had finished days before (Jonathan: "A lane that isn't working doesn't get to hold a job."). An owner with no lane folder
+    is a person or the hub, not a lane: ''."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name or ""):
+        return ""
+    lanes_dir = Path.home() / ".claude" / "state" / "lanes" if lanes_dir is None else Path(lanes_dir)
+    mine = [l for l in lanes or [] if isinstance(l, dict) and l.get("name") == name]
+    if any(_at_work(l) or l.get("live") or l.get("state") == "dialog" or l.get("group") == "waiting" for l in mine):
+        return ""
+    folders = sorted(lanes_dir.glob("20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-" + name))
+    if not folders:
+        return ""
+    has_window = any(l.get("window") for l in mine)
+    try:
+        report = folders[-1] / "report.md"
+        written = report.stat().st_mtime
+        with open(report, encoding="utf-8", errors="replace") as f:
+            line1 = f.readline().lstrip("#*> ").upper()
+    except OSError:
+        return "" if has_window else folders[-1].name        # an open lane with no report yet has only just started
+    if now_ts - written < IDLE_HOLD_SECONDS or line1.startswith(WAITS_ON_SOMEBODY) or (has_window and line1.startswith("PARKED")):
+        return ""
+    return folders[-1].name
+
+
+def held_reason(row, stopped=""):
     """-> (who, why) for a dated row that no new lane may start, else ('', ''). 13 Dec 2026, issue 278: four rows that a lane already owned or
     that wait for a production window filled every free slot, so the ready tickets behind them never reached a lane. An owner other than
     Jonathan, the hub or Hatch is a lane that already holds the row. 21 Dec 2026, issue 410: a row owned by Jonathan or Hatch is held by that
-    person (the next step is theirs, no lane can do it); only the hub's own rows stay startable."""
+    person (the next step is theirs, no lane can do it); only the hub's own rows stay startable. stopped: stopped_owner()'s answer; a lane
+    that has stopped holds nothing, and the row then only waits for a window it names."""
     owner = str(row.get("owner", "")).strip()
     if owner.lower() in ("jonathan", "hatch"):
         name = owner.capitalize()
         return name, "owned by " + name + ": the next step is theirs, no lane can take it"
-    if owner and owner.lower() not in ("jonathan", "hub", "hatch"):
+    if owner and not stopped and owner.lower() not in ("jonathan", "hub", "hatch"):
         name = re.sub(r"\s*\([^()]*\)\s*$", "", owner)
         return "lane " + name, "owned by lane " + name
     step = str(row.get("next_step", ""))
@@ -1230,7 +1268,7 @@ def held_reason(row):
     return "", ""
 
 
-def deadline_tickets(source, rows, now_ts, rules):
+def deadline_tickets(source, rows, now_ts, rules, lanes=None, lanes_dir=None):
     """Open dated work from hub/deadlines.tsv inside the show window (14 days ahead, any days late). kind client counts as client work.
     Each ticket keeps the full due time (due_at, due_text, due_rel), the owner, the next step and the source, and links to the source when it is a link."""
     hd = _hd()
@@ -1253,7 +1291,11 @@ def deadline_tickets(source, rows, now_ts, rules):
         extra = {"due_at": aware.isoformat() if aware else "", "due_text": when, "due_rel": rel, "owner": owner,
                  "next_step": step, "source_text": src, "item_id": str(r.get("id", ""))}
         url = source_link(src + " " + step)
-        held_who, held_why = held_reason(r)
+        # lanes None: nobody read the lanes, so no owner is known to have stopped
+        stopped = "" if lanes is None else stopped_owner(re.sub(r"\s*\([^()]*\)\s*$", "", str(r.get("owner", "")).strip()), lanes, now_ts, lanes_dir)
+        held_who, held_why = held_reason(r, stopped)
+        if stopped:
+            extra["last_lane"] = stopped
         if held_who:
             extra["held"] = True
             extra["held_why"] = held_why
@@ -1476,7 +1518,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
     flows = flows or {}
     today = today or {}
     sources, tickets = [], []
-    working = sum(1 for l in lanes if l.get("group") == "working")
+    working = sum(1 for l in lanes if _at_work(l))
     deck = deck_template() if deck is None else deck
     for src in rules.get("sources", []):
         kind, key = src.get("kind"), src.get("key")
@@ -1504,7 +1546,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
                             "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
                                                                          "Click to open the busiest board in the Deck"])})
         elif kind == "deadlines":
-            mine = deadline_tickets(src, deadline_rows, now_ts, rules)
+            mine = deadline_tickets(src, deadline_rows, now_ts, rules, lanes=lanes)
             sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
                             "age_limit_s": 24 * 3600, "client": False, "what": "dated items", "url": "",
                             "flow": snapshot_flow(key, [t["id"] for t in mine] if deadline_rows is not None else None, now_ts, hist),
@@ -1761,7 +1803,7 @@ def _lanes_working_repos(lanes, rules):
     """Return a set of source keys that currently have a working lane."""
     working_sources = set()
     for lane in lanes or []:
-        if not isinstance(lane, dict) or lane.get("group") != "working":
+        if not _at_work(lane):
             continue
         # Determine which source this lane is working on
         folder = lane.get("folder", "")
@@ -1773,7 +1815,7 @@ def _lanes_working_repos(lanes, rules):
             if key and (key in folder or key in name or (repo and repo.split("/")[-1] in folder)):
                 working_sources.add(key)
     # The co-op takes one live step at a time, and its lanes are not named for the Deck: any one at work holds the Deck job.
-    if any(isinstance(l, dict) and _is_coop_lane(l) and (l.get("group") == "working" or l.get("live")) for l in lanes or []):
+    if any(isinstance(l, dict) and _is_coop_lane(l) and (_at_work(l) or l.get("live")) for l in lanes or []):
         working_sources.add("deck")
     return working_sources
 
@@ -1802,28 +1844,38 @@ def _slot_rank(source_key, tickets, rules):
     return 2 if any(_is_client_ticket(t, rules) for t in tickets) else 3
 
 
-def _backlog_name(source_key):
-    """The one lane name the filler gives a source's job; lane.sh refuses a second window of the same name."""
-    return "%s-backlog" % source_key
+# At most this many open windows for one source: the stopped ones wait for the hub, the last one is the lane at work.
+BACKLOG_WINDOWS = 3
+
+
+def _backlog_name(source_key, number=1):
+    """The lane name the filler gives a source's job. lane.sh refuses a second window of the same name, so while a stopped lane keeps its
+    window (only Jonathan's word closes one) the next lane is <source>-backlog-2, then -3."""
+    return "%s-backlog" % source_key + ("-%d" % number if number > 1 else "")
+
+
+def _free_backlog_name(source_key, open_lanes):
+    """The first of the source's lane names with no open window, or None when all are taken."""
+    taken = {l.get("name") for l in open_lanes}
+    return next((n for n in (_backlog_name(source_key, i) for i in range(1, BACKLOG_WINDOWS + 1)) if n not in taken), None)
 
 
 def _backlog_lanes(source_key, lanes):
     """This source's own backlog lanes, newest folder first. Other lanes (a mail lane, an old one-off) are other jobs."""
-    name = _backlog_name(source_key)
-    found = [l for l in lanes or [] if isinstance(l, dict) and l.get("name") == name]
+    names = {_backlog_name(source_key, i) for i in range(1, BACKLOG_WINDOWS + 1)}
+    found = [l for l in lanes or [] if isinstance(l, dict) and l.get("name") in names]
     return sorted(found, key=lambda l: str(l.get("folder", "")), reverse=True)
 
 
 def _find_restartable_lane(source_key, lanes):
-    """The folder of this source's newest backlog lane when it stopped with work left: not running, not finished, not waiting on a person.
-    Returns the lane folder name or None."""
+    """This source's newest backlog lane when it stopped with work left: not running, not finished, not waiting on a person. Or None."""
     for lane in _backlog_lanes(source_key, lanes)[:1]:
         line1 = str(lane.get("report_line1") or "").lstrip("#*> ").upper()
         if lane.get("live") or lane.get("group") in ("working", "waiting") or lane.get("state") in ("done", "working"):
             return None
         if line1.startswith(NO_RESTART_LINE1):
             return None
-        return lane.get("folder") or None
+        return lane if lane.get("folder") else None
     return None
 
 
@@ -1910,7 +1962,9 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts, lane_id=None):
     ready_tickets = _ready_for(source_key, tickets, rules)
     ready_lines = []
     for t in ready_tickets[:10]:  # Limit to first 10
-        ready_lines.append("- %s: %s" % (t.get("ref", ""), t.get("title", "")))
+        before = (" (lane folder ~/.claude/state/lanes/%s had this and stopped: read its report.md first, and if what is left waits for a date or a "
+                  "person, leave it)" % t["last_lane"]) if t.get("last_lane") else ""
+        ready_lines.append("- %s: %s%s" % (t.get("ref", ""), t.get("title", ""), before))
     ready_text = "\n".join(ready_lines) if ready_lines else "(none)"
     
     # Kind note
@@ -1952,10 +2006,10 @@ def _make_backlog_prompt(source_key, tickets, rules, now_ts, lane_id=None):
     return head + "\n\n" + _github_rule(ready_text) + rest
 
 
-def _write_backlog_prompt(source_key, content, now_ts, root=None):
+def _write_backlog_prompt(name, content, now_ts, root=None):
     """Write the filled prompt to the lane state directory. A folder where a lane already reported keeps its prompt.md."""
     when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York"))
-    lane_dir = Path(root or LANES_STATE_DIR) / ("%s-%s" % (when.strftime("%Y-%m-%d"), _backlog_name(source_key)))
+    lane_dir = Path(root or LANES_STATE_DIR) / ("%s-%s" % (when.strftime("%Y-%m-%d"), name))
     try:
         lane_dir.mkdir(parents=True, exist_ok=True)
         prompt_file = lane_dir / "prompt.md"
@@ -1971,7 +2025,7 @@ def _first_line(text):
     return next((l.strip() for l in (text or "").splitlines() if l.strip()), "no message")[:200]
 
 
-def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, dry_run=False):
+def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, dry_run=False, name=None):
     """Ask lane.sh --dry-run, then start. Returns (True, message) started (or, on a dry run, accepted), (False, message) nothing
     was started, or (None, message) when the real start gave no answer in time and the lane may be running."""
     engine = engine or _source_engine(source_key, rules)
@@ -1982,7 +2036,7 @@ def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None, 
     base = [str(LANE_SH_PATH)] + (["--restart"] if restart else []) + ["--engine", engine, "--interactive"]
     for rule in GITHUB_READS_OFF:
         base += ["--deny", rule]
-    args = [_backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
+    args = [name or _backlog_name(source_key), source_dir, "sonnet", os.path.expanduser(prompt_file)]
     try:
         check = subprocess.run(base + ["--dry-run"] + args, capture_output=True, text=True, timeout=LANE_CHECK_TIMEOUT, errors="replace")
     except (OSError, subprocess.SubprocessError) as e:
@@ -2066,9 +2120,14 @@ def _given(now_ts):
         return {}
 
 
+def _ticket_key(ticket):
+    """What tells a source's tickets apart: every dated row carries the same ref ("client"), so its own id comes first."""
+    return str(ticket.get("item_id") or ticket.get("ref", ""))
+
+
 def _give(source_key, tickets, now_ts):
     data = _given(now_ts)
-    data.setdefault(source_key, {}).update({str(t.get("ref", "")): now_ts for t in tickets[:10]})   # the ten a prompt lists
+    data.setdefault(source_key, {}).update({_ticket_key(t): now_ts for t in tickets[:10]})   # the ten a prompt lists
     try:
         _given_path().parent.mkdir(parents=True, exist_ok=True)
         _given_path().write_text(json.dumps(data), encoding="utf-8")
@@ -2108,9 +2167,19 @@ def _briefed_by_filler(folder):
     return set(GITHUB_READS_OFF) <= set(denied) and any(_has_github_rule(p) for p in [lane_dir / "prompt.md"] + sorted(lane_dir.glob("prompt-filler-*.md")))
 
 
-def _why_not_sendable(source_key, lane, rules):
+def _still_at_it(lane):
+    """True while an open backlog lane still has its job: busy, on a dialog the hub answers, or its report says it is working (or it has
+    none yet). A finished, blocked, waiting, parked or broken one does not, and its source may have another lane."""
+    if _at_work(lane) or lane.get("live") or lane.get("state") in ("working", "dialog"):
+        return True
+    if lane.get("state") == "error":
+        return False
+    return _report_word(_report_line1(lane.get("folder") or "")).upper() in ("WORKING", "RECYCLE", "NOTHING")
+
+
+def _why_not_sendable(source_key, lane, rules, tickets=()):
     """None when this open backlog lane may be typed into (the screen is asked later), else why not, in words for the hub."""
-    if not _is_client_source(source_key, rules):
+    if not (_is_client_source(source_key, rules) or (tickets and all(_is_client_ticket(t, rules) for t in tickets))):
         return "its lane is open, and only a client's or the co-op's lane is typed into"
     if lane.get("live") or lane.get("group") in ("working", "waiting") or lane.get("state") in ("working", "dialog", "error"):
         return "its lane is open and working, waiting or in error"
@@ -2131,7 +2200,7 @@ def _why_not_sendable(source_key, lane, rules):
 def _send_job(source_key, lane, tickets, rules, now_ts, dry_run):
     """Type the next job into an open, finished lane. Returns (success, message, given): success as _start_lane's; given is True when the
     text reached the lane or is held for it, so these tickets are not sent again."""
-    name = _backlog_name(source_key)
+    name = lane["name"]
     try:                    # the screen, asked now: an idle prompt, no dialog, nothing typed and not submitted
         ready = subprocess.run([str(LANE_SH_PATH), "--ready", name], capture_output=True, text=True, timeout=60, errors="replace")
     except (OSError, subprocess.SubprocessError) as e:
@@ -2254,15 +2323,17 @@ def _has_github_rule(prompt_file):
         return False
 
 
-def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch, fresh=False):
-    """Restart the source's stopped backlog lane, else start a new one (always a new one when fresh). Returns (action, success,
-    message) as _start_lane does."""
-    folder = None if fresh else _find_restartable_lane(source_key, lanes)
-    if folder:
+def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch, fresh=False, name=None):
+    """Restart the source's stopped backlog lane, else start a new one (always a new one when fresh), called name. Returns (action,
+    success, message) as _start_lane does."""
+    name = name or _backlog_name(source_key)
+    old = None if fresh else _find_restartable_lane(source_key, lanes)
+    if old:
+        folder = old["folder"]
         lane_dir = os.path.join(str(LANES_STATE_DIR), folder)
         prompt_file = os.path.join(lane_dir, "prompt.md")
         if _has_github_rule(prompt_file):
-            success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules, dry_run=dry_run)
+            success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules, dry_run=dry_run, name=old["name"])
             if success is not False:
                 return "restart", success, msg
         else:
@@ -2271,13 +2342,14 @@ def _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, scratch, fre
     source_dir = _source_dir(source_key, rules)
     if not os.path.isdir(source_dir):
         return "new", False, "no such folder: %s" % source_dir
-    content = _make_backlog_prompt(source_key, tickets, rules, now_ts)
+    day = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    content = _make_backlog_prompt(source_key, tickets, rules, now_ts, "%s-%s" % (day, name))
     if content is None:
         return "new", False, "could not read backlog template"
-    lane_dir, prompt_file = _write_backlog_prompt(source_key, content, now_ts, root=scratch)
+    lane_dir, prompt_file = _write_backlog_prompt(name, content, now_ts, root=scratch)
     if lane_dir is None:
         return "new", False, "could not write backlog prompt"
-    success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules, dry_run=dry_run)
+    success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules, dry_run=dry_run, name=name)
     return "new", success, msg
 
 
@@ -2303,7 +2375,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
         return [("filler-off", "skip", "filler-off file exists")]
 
     slots = int(rules.get("lane_slots", 5))
-    working = sum(1 for l in lanes if l.get("group") == "working")
+    working = sum(1 for l in lanes if _at_work(l))
     # A lane lately started or typed to, which the board does not show working yet, holds its slot too.
     claimed, working_sources = _claims(now_ts), _lanes_working_repos(lanes, rules)
     starting = sum(1 for k in claimed if k not in working_sources)
@@ -2381,12 +2453,19 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                 continue
 
             # `live` is only a lane at work; a blocked or idle one keeps its window too, and lane.sh refuses a second window of that
-            # name. A finished one is typed its next job instead.
-            open_lane = next((l for l in _backlog_lanes(source_key, lanes) if l.get("live") or l.get("window")), None)
-            if open_lane:
-                why = _why_not_sendable(source_key, open_lane, rules)
+            # name. A finished one is typed its next job; past one that is blocked, waiting or parked a lane with the next name is started.
+            open_lanes = [l for l in _backlog_lanes(source_key, lanes) if l.get("live") or l.get("window")]
+            open_lane, name = None, None
+            if open_lanes:
+                whys = [(l, _why_not_sendable(source_key, l, rules, tickets)) for l in open_lanes]
+                why = next((w or "its lane is open and still has its job" for l, w in whys if _still_at_it(l)), None)
                 if not why:
-                    tickets = [t for t in tickets if str(t.get("ref", "")) not in given.get(source_key, {})]
+                    open_lane = next((l for l, w in whys if not w), None)
+                    name = _free_backlog_name(source_key, open_lanes)
+                    if not open_lane and not name:
+                        why = "%d of its lanes are open and stopped, the most one job may have: %s" % (len(open_lanes), whys[0][1])
+                if not why:
+                    tickets = [t for t in tickets if _ticket_key(t) not in given.get(source_key, {})]
                     why = None if tickets else "its lane has been given every ready ticket"
                 if why:
                     _log_filler("SKIP %s: %s" % (source_key, why))
@@ -2415,7 +2494,7 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                 else:
                     # A stopped lane's old list was not cut to client work, so under the floor such a source gets a new one.
                     action, success, msg = _try_source(source_key, tickets, rules, lanes, now_ts, dry_run, tmp if dry_run else None,
-                                                       fresh=bool(low) and not _is_client_source(source_key, rules))
+                                                       fresh=bool(name) or (bool(low) and not _is_client_source(source_key, rules)), name=name)
                     reached = action == "new" and success is not False
             except Exception as e:  # noqa: BLE001 - one job's failure never blocks the next ready job
                 action, success, msg = "error", False, _first_line(repr(e))
