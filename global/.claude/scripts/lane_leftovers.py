@@ -103,6 +103,28 @@ def under(path, folder):
     return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
+def inside(path, root):
+    """A real folder of this user's under root, reached with no symbolic link on the way, root itself included."""
+    if not (ours(root) and ours(path) and under(path, root)):
+        return False
+    real_root = os.path.join(os.path.realpath(os.path.dirname(root)), os.path.basename(root))
+    return os.path.realpath(path) == os.path.normpath(os.path.join(real_root, os.path.relpath(path, root)))
+
+
+def open_parent(root, path):
+    """An open handle on the folder that holds path, walked down from root one real folder at a time, so that a folder swapped for a
+    link afterwards changes nothing. OSError when a link is on the way."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(os.path.join(os.path.realpath(os.path.dirname(root)), os.path.basename(root)), flags)
+    for part in os.path.relpath(path, root).split("/")[:-1]:
+        try:
+            below = os.open(part, flags, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = below
+    return fd
+
+
 # ---- the lane's sessions and their folders
 
 def index_rows():
@@ -304,13 +326,63 @@ def held_paths():
     return held
 
 
-def git(folder, *args):
+# Settings that cannot make status, log, ls-files or a removal run a program. core.hookspath is overridden on every call, merge drivers
+# run only on a merge, and include.path is followed, so what it pulls in is judged by this same list.
+SAFE_KEYS = re.compile(r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|hookspath"
+                       r"|autocrlf|eol|sparsecheckout|sparsecheckoutcone|quotepath|untrackedcache|splitindex)|include\.path"
+                       r"|extensions\.worktreeconfig|user\..*|pull\..*|push\..*|init\.defaultbranch|remote\.pushdefault|merge\..*"
+                       r"|remote\..*\.(url|pushurl|fetch|gh-resolved)|branch\..*\.(remote|merge|rebase|pushremote|vscode-merge-base)")
+
+
+def plain_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+    return env
+
+
+def run_git(args):
     try:
-        p = subprocess.run(("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", folder) + args,
-                           capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.run(("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null") + args,
+                           capture_output=True, text=True, timeout=20, env=plain_env(), cwd="/")
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return 1, ""
     return p.returncode, p.stdout.strip()
+
+
+def git_dirs(folder):
+    """(git folder, common folder) of a checkout, read from its files without running git in it."""
+    dot = os.path.join(folder, ".git")
+    try:
+        gd = dot
+        if os.path.isfile(dot):
+            with open(dot, errors="replace") as f:
+                gd = os.path.join(folder, f.read(4096).partition("gitdir:")[2].strip())
+        common = gd
+        if os.path.exists(os.path.join(gd, "commondir")):
+            with open(os.path.join(gd, "commondir"), errors="replace") as f:
+                common = os.path.join(gd, f.read(4096).strip())
+    except OSError:
+        return None, None
+    return os.path.realpath(gd), os.path.realpath(common)
+
+
+def safe_to_ask(gd, common):
+    """True when git can be run on this repository: its own settings, and what they include, are all on SAFE_KEYS."""
+    for path in (os.path.join(common, "config"), os.path.join(gd, "config.worktree")):
+        if not os.path.exists(path):
+            continue
+        rc, out = run_git(("config", "--file", path, "--includes", "--name-only", "--list"))
+        if rc or not all(SAFE_KEYS.fullmatch(key) for key in out.splitlines()):
+            return False
+    return True
+
+
+def git(folder, *args):
+    """git on a checkout, only when safe_to_ask() says so; a failed call otherwise."""
+    gd, common = git_dirs(folder)
+    if not gd or not safe_to_ask(gd, common):
+        return 1, ""
+    return run_git(("--git-dir=" + gd, "--work-tree=" + folder) + args)
 
 
 def holds_work(entry):
@@ -324,11 +396,12 @@ def holds_work(entry):
         if linked or ".git" in dirs:
             rc, remotes = git(folder, "remote")
             if linked or rc or remotes:
-                rc2, dirty = git(folder, "status", "--porcelain")
-                if rc or rc2 or dirty:
-                    return folder
+                rc2, dirty = git(folder, "status", "--porcelain", "--ignore-submodules=all")
+                rc5, staged = git(folder, "ls-files", "-s")
+                if rc or rc2 or dirty or rc5 or any(line.startswith("160000 ") for line in staged.splitlines()):
+                    return folder   # unreadable, changed, or holding a submodule, which git would have to run inside
                 if not linked:
-                    rc3, ahead = git(folder, "log", "--branches", "HEAD", "--not", "--remotes", "-1", "--format=%h")
+                    rc3, ahead = git(folder, "log", "--no-show-signature", "--branches", "HEAD", "--not", "--remotes", "-1", "--format=%h")
                     rc4, stashed = git(folder, "stash", "list")
                     if rc3 or rc4 or ahead or stashed:
                         return folder
@@ -360,18 +433,28 @@ def remove_path(path, handoff, held, mounted, stays=()):
     if DRY:
         say("would remove: %s" % path)
         return False
+    root = next((r for r in (tmp_root(), claude_root()) if under(path, r) and path != r), None)
     try:
-        if os.path.islink(path) or not os.path.isdir(path):
-            os.unlink(path)
+        fd = open_parent(root, path) if root else None
+    except OSError:
+        fd = None
+    if fd is None:
+        say("kept: %s (a link is on the way to it)" % path)
+        return False
+    target = "/proc/self/fd/%d/%s" % (fd, os.path.basename(path))
+    try:
+        if os.path.islink(target) or not os.path.isdir(target):
+            os.unlink(target)
         else:
-            for folder in (row[0] for row in os.walk(path)):   # a read-only folder (a module cache) would stop the removal
+            for folder in (row[0] for row in os.walk(target)):   # a read-only folder (a module cache) would stop the removal
                 s = os.lstat(folder)
                 if s.st_uid == UID and stat.S_ISDIR(s.st_mode):
                     os.chmod(folder, stat.S_IMODE(s.st_mode) | 0o700)
-            shutil.rmtree(path, ignore_errors=True)
+            shutil.rmtree(target, ignore_errors=True)
     except OSError:
         pass
-    gone = not os.path.lexists(path)
+    gone = not os.path.lexists(target)
+    os.close(fd)
     say("removed: %s" % path if gone else "could not remove all of: %s" % path)
     return gone
 
@@ -475,6 +558,11 @@ def why_kept(wt, gd, open_names, held, panes, mounted):
     """Why this work copy stays, or None when nothing in it is only here."""
     if not ours(wt):
         return "it is not a plain folder of this user's"
+    common = os.path.dirname(os.path.dirname(gd))
+    if git_dirs(wt) != (os.path.realpath(gd), os.path.realpath(common)):
+        return "its .git file does not point at the checkout that lists it"
+    if not safe_to_ask(gd, common):
+        return "its repository's git settings could run a program"
     if os.path.exists(os.path.join(gd, "locked")):
         return "it is locked"
     if any(under(p, wt) for p in panes):
@@ -490,7 +578,7 @@ def why_kept(wt, gd, open_names, held, panes, mounted):
                 return "the open lane %s names it" % col[1]
     if any(os.path.exists(os.path.join(gd, f)) for f in HALF_DONE):
         return "a merge or rebase is half done in it"
-    rc, ahead = git(wt, "log", "HEAD", "--not", "--remotes", "-1", "--format=%h")
+    rc, ahead = git(wt, "log", "--no-show-signature", "HEAD", "--not", "--remotes", "-1", "--format=%h")
     if rc:
         return "git cannot read it"
     if ahead:
@@ -498,9 +586,12 @@ def why_kept(wt, gd, open_names, held, panes, mounted):
     rc, listed = git(wt, "ls-files", "-v")
     if rc or any(line[0].islower() or line[0] == "S" for line in listed.splitlines()):
         return "git is told not to look at changes in some of its files"
-    rc, out = git(wt, "status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all")
+    rc, out = git(wt, "status", "--porcelain", "--ignore-submodules=all", "-z", "--ignored=matching", "--untracked-files=all")
     if rc:
         return "git cannot read it"
+    rc, staged = git(wt, "ls-files", "-s")
+    if rc or any(line.startswith("160000 ") for line in staged.splitlines()):
+        return "it holds a submodule"
     for entry in filter(None, out.split("\0")):
         if not entry.startswith("!! "):
             return "it has uncommitted or untracked work (%s)" % entry.split(None, 1)[-1]
@@ -513,7 +604,7 @@ def remove_copy(wt, gd):
     """`git worktree remove` with no --force. In a session of its own, so the caller's time limit cannot leave half a copy."""
     try:
         subprocess.Popen(("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--git-dir",
-                          os.path.dirname(os.path.dirname(gd)), "worktree", "remove", wt), stdin=subprocess.DEVNULL,
+                          os.path.dirname(os.path.dirname(gd)), "worktree", "remove", wt), stdin=subprocess.DEVNULL, cwd="/", env=plain_env(),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True).wait(timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -553,18 +644,18 @@ def recycle(name, handoff_file, transcript):
         return
     tmp = tmp_of(name)
     scratch = sorted(scratch_of(transcript)) if transcript and new_session(transcript, since()) else []
-    folders = ([tmp] if ours(tmp) else []) + [s for s in scratch if ours(s)]
+    scratch = [s for s in scratch if inside(s, claude_root())]
+    folders = ([tmp] if inside(tmp, tmp_root()) else []) + scratch
     mounted = remove_containers(name, folders, handoff)
     held = held_paths()
-    if ours(tmp):   # the folder itself stays: the running lane's TMPDIR points at it
+    if inside(tmp, tmp_root()):   # the folder itself stays: the running lane's TMPDIR points at it
         for entry in sorted(os.listdir(tmp)):
             remove_path(os.path.join(tmp, entry), handoff, held, mounted)
     for folder in scratch:
-        if ours(folder):
-            if folder + "/" in handoff:
-                say("kept: %s (handoff.md names a file in it)" % folder)
-            else:
-                remove_path(folder, handoff, held, mounted)
+        if folder + "/" in handoff:
+            say("kept: %s (handoff.md names a file in it)" % folder)
+        else:
+            remove_path(folder, handoff, held, mounted)
 
 
 def close(name, open_names=(), panes=()):
@@ -581,12 +672,12 @@ def close(name, open_names=(), panes=()):
         if new:
             folders |= set(glob.glob(os.path.join(claude_root(), "*", sid)))
     tmp = tmp_of(name)
-    folders = sorted(f for f in folders if ours(f))
-    mounted = remove_containers(name, folders + ([tmp] if ours(tmp) else []), "")
+    folders = sorted(f for f in folders if inside(f, claude_root()))
+    mounted = remove_containers(name, folders + ([tmp] if inside(tmp, tmp_root()) else []), "")
     stays = remove_copies(name, mine, open_names, panes, mounted)   # before the temp folders: a copy can be inside one
     held = held_paths()
     left = [f for f in folders if not remove_path(f, "", held, mounted, stays)]
-    if ours(tmp):   # entry by entry: one kept thing does not keep the rest
+    if inside(tmp, tmp_root()):   # entry by entry: one kept thing does not keep the rest
         left += [e for e in sorted(os.listdir(tmp)) if not remove_path(os.path.join(tmp, e), "", held, mounted, stays)]
         if not DRY and not any(under(m, tmp) or under(tmp, m) for m in mounted) and not any(under(h, tmp) for h in held):
             try:

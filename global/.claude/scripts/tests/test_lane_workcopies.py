@@ -130,6 +130,16 @@ def merging(repo, wt):
     (repo.main / ".git" / "worktrees" / wt.name / "MERGE_HEAD").write_text("0" * 40 + "\n")
 
 
+def planted(repo, wt):
+    repo.git(repo.main, "config", "filter.x.clean", "touch %s; cat" % (repo.w.root / "ran"))
+    (repo.main / ".git" / "info" / "attributes").write_text("* filter=x\n")
+    os.utime(wt / "a.txt")
+
+
+def repointed(repo, wt):
+    (wt / ".git").write_text("gitdir: %s\n" % (repo.main / ".git"))
+
+
 def named_by_an_open_lane(repo, wt):
     (repo.w.state / "2026-12-27-two" / "handoff.md").write_text("carry on in %s\n" % wt)
 
@@ -146,14 +156,16 @@ def named_by_an_open_lane(repo, wt):
     (hidden, "not to look at changes"),
     (merging, "half done"),
     (named_by_an_open_lane, "the open lane two names it"),
+    (planted, "could run a program"),
+    (repointed, "does not point at"),
 ], ids=["changed", "untracked", "env", "env-in-build", "ignored-dir", "ignored-file", "unpushed", "locked", "hidden", "merging",
-        "named"])
+        "named", "planted-program", "repointed"])
 def test_a_copy_with_something_only_there_is_kept_and_said(repo, change, why):
     wt = repo.copy("keep")
     change(repo, wt)
     (repo.w.tmp / "one").mkdir(parents=True)
     out = repo.run("sweep", "--open", "two")   # lane one has no window, lane two is open
-    assert wt.exists(), out
+    assert wt.exists() and not (repo.w.root / "ran").exists(), out
     assert "kept: work copy %s" % wt in out and why in out, out
     assert why in (repo.w.state / "2026-12-27-one" / "workcopies-kept.txt").read_text()
 

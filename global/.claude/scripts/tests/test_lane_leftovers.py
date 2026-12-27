@@ -245,6 +245,45 @@ def test_a_link_is_removed_and_not_followed(world):
     assert not lane["tmp"].exists() and (outside / "keep").exists()
 
 
+def test_a_repository_whose_settings_run_a_program_is_kept_and_nothing_runs(world, tmp_path):
+    one = world.lane("one", MINE)
+    repo, ran = one["tmp"] / "planted", tmp_path / "ran"
+    git = lambda *a: subprocess.run(("git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid") + a,
+                                    check=True, capture_output=True)
+    repo.mkdir()
+    git("init", "-q")
+    (repo / "f").write_text("a")
+    git("add", "-A")
+    git("commit", "-qm", "a")
+    git("remote", "add", "origin", "/nowhere")
+    git("config", "filter.x.clean", "touch %s; cat" % ran)
+    (repo / ".gitattributes").write_text("* filter=x\n")
+    (repo / "f").write_text("b")
+    out = world.run("close", "one")
+    assert repo.exists() and not ran.exists(), out
+
+
+def test_a_temp_root_that_is_a_link_is_not_followed(world, tmp_path):
+    victim = tmp_path / "victim"
+    (victim / "one").mkdir(parents=True)
+    (victim / "one" / "keep").write_text("x")
+    (world.state / ".leftovers-since").write_text("0\n")
+    world.tmp.symlink_to(victim)
+    world.run("close", "one")
+    assert (victim / "one" / "keep").exists()
+
+
+def test_a_linked_folder_on_the_way_to_a_scratch_folder_is_not_followed(world, tmp_path):
+    one = world.lane("one", MINE)
+    victim = tmp_path / "victim"
+    (victim / MINE).mkdir(parents=True)
+    (victim / MINE / "keep").write_text("x")
+    (world.claude / "linked").symlink_to(victim)
+    out = world.run("close", "one")
+    assert (victim / MINE / "keep").exists(), out
+    assert not one["tmp"].exists(), out
+
+
 def test_sweep_leaves_a_lane_parked_for_a_later_restart(world):
     one = world.lane("one", MINE)
     (world.state.parent / "fleet-up.pending").write_text("one\t1\n")
