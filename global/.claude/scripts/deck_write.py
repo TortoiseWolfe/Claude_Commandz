@@ -991,14 +991,12 @@ def main(argv=None):
     result, reason = "posted", ""
     try:
         c = read_env(first.env, first.prefix)
-        wrote = False
         try:
             for a, due in zip(ops, dues):
-                wrote = wrote or a.action != "show"   # counted before the request: a half-done write still happened
                 run_one(c, first.board, a, due)
         finally:
-            if wrote:
-                record_write()   # one visit = one write for the wait, even if a later part of it failed
+            if _ctx.get("took"):   # only a write that reached (or may have reached) the board starts the gap
+                record_write()
     except SystemExit as stop:
         if stop.code == EXIT_UNPROVEN:
             result, reason = "unproven", _ctx.get("reason") or "accepted, read-back did not prove it"

@@ -545,6 +545,14 @@ class DrainSafety(Harness):
         self.assertEqual(self.entry()["status"], "unproven")
         self.assertIn("timed out", self.entry()["last_error"])
 
+    def test_a_queued_write_that_timed_out_after_it_was_sent_still_takes_the_slot(self):
+        def lost(c, method, path, body=None, api=None):
+            raise TimeoutError("timed out")
+
+        self.assertEqual(self.real_drain(lost, [(STACK_A, CARD)]), 1)
+        self.assertEqual(self.entry()["status"], "unproven")
+        self.assertEqual(deck_write.read_last_write()[0], NOON)
+
     def test_an_ordinary_failure_is_retried_as_before(self):
         self.assertEqual(self.drain(SystemExit("deck_write: HTTP 403")), 1)
         e = self.entry()
@@ -637,6 +645,68 @@ class DrainSafety(Harness):
         self.assertTrue(line.startswith("1 queued"), line)
         self.assertIn(", 1 not proven (check by hand)", line)
         self.assertIn(", 1 stuck mid-post (check by hand)", line)
+
+    def test_failed_queued_write_does_not_block_next_approved_write(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            deck_write.main(["queue", "--env", "unused.cfg", "4", "title", "--card", "10", "--text", "Approved second"])
+        second_id = deck_write.load_queue()[1]["id"]
+
+        def broken_first():
+            raise SystemExit("deck_write: card 9 is not open on board 4")
+            yield
+
+        self.assertEqual(self.real_drain(lambda *a, **k: {}, broken_first()), 1)
+        # First row failed (nothing changed on the board): recorded as failed in the log, retry backoff kept, NO spacing gap started.
+        entries = deck_write.load_queue()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual((entries[0]["id"], entries[0]["status"], entries[0]["attempts"]), (self.qid, "queued", 1))
+        self.assertEqual(entries[0]["not_before"], (NOON + deck_write.timedelta(seconds=deck_write.RETRY_S)).isoformat(timespec="seconds"))
+        self.assertIsNone(deck_write.read_last_write())
+        self.assertEqual(self.log_lines()[-1].split("\t")[1], "failed")
+
+        # 1 minute later (well inside the 6-18 min gap and before row 1's 10-min retry), the approved second write drains at once.
+        one_min_later = NOON + deck_write.timedelta(minutes=1)
+        with mock.patch.object(deck_write, "now", return_value=one_min_later):
+            code = self.real_drain(lambda *a, **k: {}, [(STACK_A, dict(CARD, id=10)), (STACK_A, dict(CARD, id=10, title="Approved second"))])
+        self.assertEqual(code, 0)
+        remaining = deck_write.load_queue()
+        self.assertEqual([e["id"] for e in remaining], [self.qid])
+        self.assertEqual(remaining[0]["attempts"], 1)
+        self.assertEqual(deck_write.read_last_write()[0], one_min_later)
+        posted = self.log_lines()[-1].split("\t")
+        self.assertEqual((posted[1], posted[5]), ("posted", second_id))
+
+    def test_failed_queued_write_does_not_restart_an_expired_gap_and_parks_after_max_attempts(self):
+        old_time = NOON - deck_write.timedelta(minutes=30)
+        with mock.patch.object(deck_write, "now", return_value=old_time), mock.patch.object(deck_write, "pick_gap", return_value=600):
+            deck_write.record_write()
+        with contextlib.redirect_stdout(io.StringIO()):
+            deck_write.main(["queue", "--env", "unused.cfg", "4", "title", "--card", "10", "--text", "Approved second"])
+
+        def refused_post(c, method, path, body=None, api=None):
+            raise SystemExit("deck_write: PUT /boards/4/stacks/5/cards/9: HTTP 403")
+
+        # Failing at NOON does not overwrite the expired last-write record.
+        self.assertEqual(self.real_drain(refused_post, [(STACK_A, CARD)]), 1)
+        self.assertEqual(deck_write.read_last_write()[0], old_time)
+
+        # Approved second write still drains immediately 1 minute later.
+        with mock.patch.object(deck_write, "now", return_value=NOON + deck_write.timedelta(minutes=1)):
+            self.assertEqual(self.real_drain(lambda *a, **k: {}, [(STACK_A, dict(CARD, id=10)), (STACK_A, dict(CARD, id=10, title="Approved second"))]), 0)
+
+        # Failed first row stays retry-gated for RETRY_S (10 min) per attempt and parks as "failed" after MAX_ATTEMPTS (3).
+        deck_write.last_write_path().unlink(missing_ok=True)
+        with mock.patch.object(deck_write, "now", return_value=NOON + deck_write.timedelta(minutes=5)):
+            self.assertEqual(self.real_drain(refused_post, []), 0)
+            self.assertEqual(deck_write.load_queue()[0]["attempts"], 1)
+        with mock.patch.object(deck_write, "now", return_value=NOON + deck_write.timedelta(minutes=10)):
+            self.assertEqual(self.real_drain(refused_post, [(STACK_A, CARD)]), 1)
+            self.assertEqual((deck_write.load_queue()[0]["status"], deck_write.load_queue()[0]["attempts"]), ("queued", 2))
+            self.assertIsNone(deck_write.read_last_write())
+        with mock.patch.object(deck_write, "now", return_value=NOON + deck_write.timedelta(minutes=20)):
+            self.assertEqual(self.real_drain(refused_post, [(STACK_A, CARD)]), 1)
+            self.assertEqual((deck_write.load_queue()[0]["status"], deck_write.load_queue()[0]["attempts"]), ("failed", 3))
+            self.assertIsNone(deck_write.read_last_write())
 
 
 class BumpQueue(IsolatedState):
