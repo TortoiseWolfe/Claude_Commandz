@@ -206,6 +206,11 @@ fi
 # started below: a child that keeps either holds that lock after this script exits. 4 Nov 2026: the tmux server started here kept fd 9, and
 # from then on every refresh run found the lock taken and exited silently, so the hub digest was not rebuilt for 17 hours.
 exec 8>"$STATE/fleet-up.run.lock"; flock -n 8 || exit 0
+# Stray test folders a week old go once a day (tmp_sweep.py, workspace issue 388): nothing else cleans /tmp here. A test run sets
+# FLEET_NOW and never sweeps the real folder.
+if [ -z "${FLEET_NOW:-}" ] && [ -f "$HOME/.claude/scripts/tmp_sweep.py" ]; then
+  timeout 90 python3 "$HOME/.claude/scripts/tmp_sweep.py" --apply --daily >/dev/null 2>&1 8>&- || true
+fi
 LOGF="$STATE/fleet-up.log"
 
 hb_epoch=""; [ -r "$STATE/heartbeat" ] && hb_epoch=$(head -1 "$STATE/heartbeat")
