@@ -159,7 +159,9 @@ PY
     fi ;;
 esac
 STUB
-chmod +x "$BIN/sleep" "$BIN/tmux"
+# The runner's own docker cannot be reached from here, and a silent engine keeps every temp file: this one answers with nothing.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/docker"
+chmod +x "$BIN/sleep" "$BIN/tmux" "$BIN/docker"
 
 checks=0
 fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }

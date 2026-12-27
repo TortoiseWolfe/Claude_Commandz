@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tmpdirs import fresh_dir  # noqa: E402
+
 SCRIPTS = Path(__file__).resolve().parents[1]
 TOOL = SCRIPTS / "lane_leftovers.py"
 UID = os.getuid()
@@ -104,6 +107,12 @@ class World:
         with open(self.state / "index.tsv", "a") as f:
             f.write("\t".join(["2026-12-27", name, "/repo", "m", "subscription", "p", str(hand / "report.md"), sid]) + "\n")
         return {"tmp": tmp, "scratch": scratch, "tasks": tasks.parent, "transcript": transcript, "hand": hand}
+
+
+@pytest.fixture
+def tmp_path():
+    """Shadows pytest's tmp_path: its pytest-of-<user> folder would stay in the temp folder (test_no_tmp_leak.py fails on that)."""
+    return Path(fresh_dir()).resolve()
 
 
 @pytest.fixture

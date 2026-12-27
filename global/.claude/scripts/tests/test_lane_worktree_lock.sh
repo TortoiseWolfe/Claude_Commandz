@@ -25,7 +25,9 @@ esac
 exit 0
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/sleep"
-chmod +x "$BIN/tmux" "$BIN/sleep"
+# The runner's own docker cannot be reached from here, and a silent engine keeps every temp file: this one answers with nothing.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/docker"
+chmod +x "$BIN/tmux" "$BIN/sleep" "$BIN/docker"
 KEYS="$TMP/keys.log"; : >"$KEYS"
 g() { git -c user.name=t -c user.email=t@x.invalid "$@"; }
 
