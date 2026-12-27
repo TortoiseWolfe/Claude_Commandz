@@ -58,6 +58,14 @@ in Docker with `timeout`, then known_secrets_scan.py), fast-forward main, push. 
 commit that touches other files: `git pull --rebase --autostash`, then push. A conflict: stop and say so.
 
 ## 6. End
+- **On NX-01, open the next hub first** (Jonathan, 27 Dec 2026: "After every hand-off, a new hub has to open by itself
+  and take over the watch"). Run this with a 6 minute command timeout (360000 ms):
+  `~/.claude/scripts/hub-next.sh <full path of the hand-off file>`
+  It opens one new tab and waits up to 4 minutes for the new hub and its watch.
+  - Exit 0 (`NEW HUB <id> UP | WATCH RUNNING yes`): go on to the marker below.
+  - `REFUSED`: fix what it names and run it again (a file over 15 minutes old: check the live state again and save it).
+    "Already opened": look for that hub; do not remove the lock to get a second one.
+  - Any other end: the new hub is not proven. Stay: no marker, keep your watch, and say what is missing.
 - `touch ~/.claude/state/hub-handed-off.<session id>` (the stop hook lets the session end once a fresh hand-off file
   and this marker both exist); then answer no more lane wakes.
   Never take the id from the newest transcript in the project folder: another session may have written one more
@@ -65,4 +73,5 @@ commit that touches other files: `git pull --rebase --autostash`, then push. A c
   lane-watch-guard block message, which says "this session's id is <id>, so run touch <path>": run that exact
   `touch`. If the guard has not blocked yet, end the turn once; its block message then names the path.
 - Last message, outcome first, two layers: what was handed off, the hand-off file path on its own line, the question
-  that went to Hatch, and: "Open a fresh terminal in ~/repos and run /prep."
+  that went to Hatch, and the new hub's id (on a machine other than NX-01: "Open a fresh terminal in ~/repos and run
+  /prep.").
