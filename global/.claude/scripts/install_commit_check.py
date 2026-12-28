@@ -15,7 +15,6 @@ Test hooks: COMMIT_CHECK_HOME (where the files go), COMMIT_CHECK_REPOS (where th
 """
 import os
 import pwd
-import re
 import shlex
 import shutil
 import stat
@@ -97,10 +96,7 @@ def line_may_remain(repo):
         return None
     except OSError as e:
         return "its settings file can't be read: %s" % e.strerror
-    urls = re.findall(r'(?m)^\s*(?:push)?url\s*=\s*"?([^"\s]+)', text.decode("utf-8", "replace"))
-    if override().encode() not in text or (urls and all(hook.is_foreign(u) for u in urls)):
-        return None
-    return "its settings file still names the check"
+    return "its settings file still names the check" if override().encode() in text else None
 
 
 def would_change_owner(repo):

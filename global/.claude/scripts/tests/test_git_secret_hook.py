@@ -571,6 +571,17 @@ class Installed(unittest.TestCase):
             fh.write("[broken\n")
         self.undone(self.install("undo"))
 
+    def test_undo_names_that_repo_even_when_its_remote_became_someone_elses(self):
+        self.three()
+        self.assertEqual(self.install().returncode, 0)
+        app = os.path.dirname(os.path.dirname(self.config("app")))
+        for name in self.git(app, "remote").stdout.split():
+            self.git(app, "remote", "remove", name)
+        self.git(app, "remote", "add", "origin", "https://github.com/Someone/x.git")
+        with open(self.config("app"), "a") as fh:
+            fh.write("[broken\n")
+        self.undone(self.install("undo"))
+
     def test_undo_does_not_change_the_owner_of_a_config(self):
         self.three()
         self.assertEqual(self.install().returncode, 0)
