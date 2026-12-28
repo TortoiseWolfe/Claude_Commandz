@@ -39,6 +39,11 @@ AWAY = re.compile(
     r"|^\s*(?:going to bed|heading (?:to bed|out)|afk|good ?night)\b", re.I)
 # "when I've told you I'm away" and "I'm not going to say I am away" are not him saying it.
 NOT_SAYING = re.compile(r"\b(?:when|whenever|if|once|until|unless|whether|not|never|told you|say(?:s|ing)?)\b|n['\u2019]t\b", re.I)
+# All that may follow the away phrase in its sentence. "I'm out of patience", "I'm leaving that to you" and "I'm away
+# tomorrow" are not him saying he is away now. Refusing is the safe side: the old hub waits at the window.
+AWAY_TAIL = re.compile(
+    r"(?:\s+(?:right now|now|tonight|for now|for (?:the (?:rest of the )?(?:night|day|evening)|a (?:bit|while)|"
+    r"(?:about )?(?:an|a few|\d+) (?:hours?|minutes?))))*[\s.!;)\"']*", re.I)
 
 
 def _slash_command(d):
@@ -58,13 +63,13 @@ def _slash_command(d):
 
 
 def typed_lines(path):
-    """[(timestamp, text)] he typed in one transcript; None for a lane's transcript (a machine types there)."""
-    out, ev = [], dq.Evidence()
-    try:
-        f = open(path, encoding="utf-8", errors="replace")
-    except OSError:
-        return out
-    with f:
+    """([(timestamp, text)] he typed in one transcript, whether it is a lane's). OSError when it cannot be read.
+
+    A machine types into lanes: its "Hub:" lines and start messages are never his, and in a lane's transcript (the
+    first text in it is one of those) neither is a slash command (/clear, /model). Anything else counts as his.
+    """
+    out, slash, lane, ev = [], [], None, dq.Evidence()
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
                 d = json.loads(line)
@@ -82,12 +87,17 @@ def typed_lines(path):
                 origin = att.get("origin")
                 if isinstance(origin, dict) and origin.get("kind") == "human" and isinstance(att.get("prompt"), str):
                     text = re.sub(r"</?pasted_content[^>]*>", "", att["prompt"]).strip()
-            if LANE_LINE.match(text):
-                return None
-            text = text or _slash_command(d)
-            if text and not HUB_START.match(text):
+            if not text:
+                command = _slash_command(d)
+                if command:
+                    slash.append((when, command))
+                continue
+            machine = bool(LANE_LINE.match(text))
+            if lane is None:
+                lane = machine
+            if not machine and not HUB_START.match(text):
                 out.append((when, text))
-    return out
+    return out + ([] if lane else slash), bool(lane)
 
 
 def says_away(words, text):
@@ -95,25 +105,34 @@ def says_away(words, text):
     wanted = dq.norm(words)
     if not wanted or not AWAY.search(words.strip()):
         return False
-    for sentence in re.split(r"[.!?;\n]+", text):
-        if wanted in dq.norm(sentence):
-            said = AWAY.search(sentence.strip())
-            if said and not NOT_SAYING.search(sentence.strip()[:said.start()]):
-                return True
+    for sentence in re.findall(r"[^.!?;\n]+[.!?;]*", text):
+        sentence = sentence.strip()
+        if "?" in sentence or wanted not in dq.norm(sentence):
+            continue
+        said = AWAY.search(sentence)
+        if said and not NOT_SAYING.search(sentence[:said.start()]) and AWAY_TAIL.fullmatch(sentence[said.end():]):
+            return True
     return False
 
 
 def why_not_away(words, projects=PROJECTS):
     """'' when he said it and has typed nothing since, else the reason."""
-    lines = []
+    every, statements = [], []
     since = time.time() - DAYS * 86400
     for path in glob.glob(os.path.join(projects, "*.jsonl")):
-        if os.path.getmtime(path) >= since:
-            lines += typed_lines(path) or []
-    said = max((when for when, text in lines if says_away(words, text)), default=None)
+        try:
+            if os.path.getmtime(path) < since:
+                continue
+            lines, lane = typed_lines(path)
+        except OSError:
+            return f"cannot read the transcript {os.path.basename(path)}, so he may have typed since"
+        every += lines
+        if not lane:
+            statements += lines
+    said = max((when for when, text in statements if says_away(words, text)), default=None)
     if said is None:
         return f"no line he typed in the last {DAYS} days says he is away in these words: \"{words}\""
-    later = sorted(when for when, _ in lines if when > said)
+    later = sorted(when for when, _ in every if when > said)
     if later:
         return f"he typed again at {clock(later[-1])}, after \"{words}\": he is back"
     return ""
@@ -147,7 +166,10 @@ def hubs(sessions=SESSIONS, projects=PROJECTS, repos=REPOS, proc="/proc"):
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
         sid = str(d.get("sessionId") or "")
-        lines = typed_lines(os.path.join(projects, sid + ".jsonl")) or []
+        try:
+            lines, _ = typed_lines(os.path.join(projects, sid + ".jsonl"))
+        except OSError:
+            lines = []  # a window with no transcript yet: nothing typed in it
         out.append({"id": sid[:8], "tty": tty, "title": str(d.get("name") or ""),
                     "typed": max((when for when, _ in lines), default="")})
     return sorted(out, key=lambda h: h["typed"], reverse=True)
