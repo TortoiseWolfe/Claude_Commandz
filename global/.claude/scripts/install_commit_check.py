@@ -15,8 +15,10 @@ Test hooks: COMMIT_CHECK_HOME (where the files go), COMMIT_CHECK_REPOS (where th
 """
 import os
 import pwd
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -71,9 +73,49 @@ def live(repo):
     return hook.git_out("config", "--get", "core.hooksPath", cwd=repo) == hooks_dir()
 
 
+def config_of(repo):
+    return os.path.join(repo, ".git", "config")
+
+
+def unreadable(repo):
+    """None when git answers for this folder's own .git. It skips an unusable one and answers for a parent folder's
+    repo, so nothing git says about the folder may be trusted before this."""
+    common = hook.git_out("rev-parse", "--git-common-dir", cwd=repo)
+    if common is None:
+        return "git can't read the repo"
+    if os.path.realpath(os.path.join(repo, common)) != os.path.realpath(os.path.join(repo, ".git")):
+        return "git can't read the repo (it uses a parent folder's instead)"
+    return None
+
+
+def line_may_remain(repo):
+    """For a repo git can't read: why its include line may still be there, or None. Reads the file itself."""
+    try:
+        with open(config_of(repo), "rb") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return "its settings file can't be read: %s" % e.strerror
+    urls = re.findall(r'(?m)^\s*(?:push)?url\s*=\s*"?([^"\s]+)', text.decode("utf-8", "replace"))
+    if override().encode() not in text or (urls and all(hook.is_foreign(u) for u in urls)):
+        return None
+    return "its settings file still names the check"
+
+
+def would_change_owner(repo):
+    """git config replaces the file by rename: why that would give it another owner or group, or None."""
+    path = os.path.realpath(config_of(repo))
+    st, folder = os.stat(path), os.stat(os.path.dirname(path))
+    gid = folder.st_gid if folder.st_mode & stat.S_ISGID else os.getegid()
+    if st.st_uid != os.geteuid() or st.st_gid != gid:
+        return "rewriting %s would change its owner or group" % path
+    return None
+
+
 def locked(repo):
     """Why this account can't write the repo's settings file, or None. Opens it and writes nothing."""
-    path = os.path.join(repo, hook.git_out("rev-parse", "--git-common-dir", cwd=repo) or ".git", "config")
+    path = config_of(repo)
     try:
         with open(path, "r+b"):
             return None
@@ -95,8 +137,9 @@ def why_not(repo, there):
     """Why an own repo is not live, in plain words, from what is on disk now."""
     if not (there and os.path.isfile(override())):
         return "the check's files are missing from %s; run install again" % home()
-    if hook.git_out("rev-parse", "--git-common-dir", cwd=repo) is None:
-        return "git can't read the repo"
+    reason = unreadable(repo)
+    if reason:
+        return reason
     wins = "a hook setting of its own wins (core.hooksPath = %s)" % hook.git_out("config", "--get", "core.hooksPath",
                                                                                   cwd=repo)
     if hook.included(override(), repo):
@@ -117,7 +160,7 @@ def status(errors=None):
     ours = [r for r in repos() if hook.is_ours(cwd=r)]
     other = [r for r in repos() if not hook.is_ours(cwd=r)]
     there = all(os.path.isfile(os.path.join(home(), f)) for f in FILES)
-    good = [r for r in ours if there and live(r) and hook.included(override(), r)]
+    good = [r for r in ours if there and not unreadable(r) and live(r) and hook.included(override(), r)]
     for r in ours:
         if r not in good:
             reason = why_not(r, there)
@@ -156,7 +199,7 @@ def install():
     errors = {}
     for repo in repos():
         try:
-            if hook.is_ours(cwd=repo):
+            if not unreadable(repo) and hook.is_ours(cwd=repo):
                 hook.cover(override(), repo)
         except OSError as e:            # one repo that can't be covered must not leave the later ones uncovered
             errors[repo] = e.strerror or str(e)
@@ -169,10 +212,15 @@ def undo():
     left = []
     for repo in repos():
         try:
+            if unreadable(repo):
+                reason = line_may_remain(repo)
+                if reason:
+                    left.append((repo, reason))
+                continue
             if not hook.included(override(), repo):
                 continue
-            # git config writes by rename: it would replace a file we can't write, and so change its owner
-            reason = locked(repo)
+            # git config writes by rename: it would replace a file we can't write, or one that is not ours
+            reason = locked(repo) or would_change_owner(repo)
             if reason is None:
                 r = subprocess.run(["git", "config", "--local", "--fixed-value", "--unset-all", "include.path",
                                     override()], cwd=repo, capture_output=True, text=True)
@@ -181,14 +229,14 @@ def undo():
             reason = str(e)
         if reason:
             left.append((repo, reason))
+    for repo, reason in left:          # before the files go, so a failed removal can't hide them
+        print("INCLUDE LINE NOT REMOVED  %s  (%s)" % (repo, reason))
     made = [override()] + [os.path.join(hooks_dir(), n) for n in HOOKS] + [os.path.join(home(), f) for f in FILES]
     for path in made:
         if os.path.isfile(path):
             os.remove(path)
-    for repo, reason in left:
-        print("INCLUDE LINE NOT REMOVED  %s  (%s)" % (repo, reason))
     if left:
-        print("the check's files and global setting are gone, but %d repos above still hold the include line" % len(left))
+        print("the check's files and global setting are gone, but %d repos above may still hold the include line" % len(left))
         return 1
     print("the commit and push check is off; git reads each repo's own hooks again")
     return 0

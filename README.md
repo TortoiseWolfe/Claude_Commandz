@@ -224,7 +224,7 @@ python3 ~/repos/Claude_Commandz/global/.claude/scripts/install_commit_check.py s
 
 A repo that cannot be covered (say its `.git/config` belongs to another user) does not stop the others: `status`, and the
 end of `install`, print a `NOT LIVE` line for it with the reason. `undo` likewise names any repo whose include line it could
-not remove and exits 1.
+not remove, or cannot check, and exits 1. It leaves a `.git/config` owned by another user or group as it is.
 
 It needs a `gitleaks` program on `PATH` or in `~/.local/bin`. One run of `install` points git's global `core.hooksPath`
 at the check; each repo's own hooks still run after it. Each of our repos also gets an include line at the end of its

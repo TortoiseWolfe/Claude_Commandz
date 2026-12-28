@@ -40,8 +40,15 @@ sys.exit(1 if found else 0)
 
 
 # Runs the installer with writes to one file failing for every user (root ignores mode bits): argv is file, how, script, mode.
-FAILING_OPEN = """import builtins, runpy, sys
+FAILING_OPEN = """import builtins, os, runpy, sys
 target, how, script, what = sys.argv[1:]
+real_stat = os.stat
+def owned_by_another(path, *a, **k):
+    st = real_stat(path, *a, **k)
+    if how == "owner" and path == os.path.realpath(target):
+        return os.stat_result(list(st)[:4] + [st.st_uid + 1] + list(st)[5:10])
+    return st
+os.stat = owned_by_another
 real = builtins.open
 def guarded(path, mode="r", *a, **k):
     if path == target:
@@ -548,6 +555,38 @@ class Installed(unittest.TestCase):
         before = self.state("app")
         self.undone(self.failing("locked", "undo"))
         self.assertEqual(self.state("app"), before)
+
+    def test_a_bad_git_folder_under_a_covered_parent_is_not_live(self):
+        self.git(self.root, "init", "-q", os.path.join(self.root, "repos"))
+        os.makedirs(os.path.join(self.root, "repos/bad/.git"))
+        for r in (self.install(), self.install("status")):
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("uses a parent folder's", self.not_live(r, "bad"))
+            self.assertIn("LIVE ON 2 of 3", r.stdout)
+
+    def test_undo_names_a_repo_git_cannot_read_that_holds_the_line(self):
+        self.three()
+        self.assertEqual(self.install().returncode, 0)
+        with open(self.config("app"), "a") as fh:
+            fh.write("[broken\n")
+        self.undone(self.install("undo"))
+
+    def test_undo_does_not_change_the_owner_of_a_config(self):
+        self.three()
+        self.assertEqual(self.install().returncode, 0)
+        before = self.state("app")
+        r = self.failing("owner", "undo")
+        self.undone(r)
+        self.assertIn("would change its owner", r.stdout)
+        self.assertEqual(self.state("app"), before)
+
+    def test_undo_passes_over_an_unreadable_repo_of_someone_else(self):
+        self.on()
+        other = os.path.join(self.root, "repos/other")
+        self.git(self.root, "init", "-q", other)
+        self.write("repos/other/.git", "config", '[remote "origin"]\n\turl = https://github.com/Someone/x.git\n[broken\n')
+        r = self.install("undo")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
