@@ -1,5 +1,6 @@
 """hub-next.sh: every refusal, the dry run, the test tab and the proof of the new hub, with a fake wt.exe and a fake
 process list. No Windows, no real Claude session."""
+import json
 import os
 import subprocess
 import tempfile
@@ -10,6 +11,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1]
 SCRIPT = SCRIPTS / "hub-next.sh"
 GOOD = "# hub hand-off\n\n## Done\n- x\n\n## Waiting on Jonathan\n- y\n\n## Lanes\n- z\n"
+
+AWAY = "I'm going to bed"
 
 # Records the call, then does what the case asks: runs the tab's script (test tab), or writes the session record and
 # the process list a started hub would leave.
@@ -43,6 +46,7 @@ class HubNext(unittest.TestCase):
         for name in ("wt", "ps"):
             (self.d / name).chmod(0o755)
         self.file = self.handoff("hub-handoff-2026-01-02-0900.md")
+        self.typed("merge the green ones", AWAY + ". Keep going.")
 
     def handoff(self, name, text=GOOD, age=0):
         path = self.d / name
@@ -51,7 +55,17 @@ class HubNext(unittest.TestCase):
         os.utime(path, (then, then))
         return path
 
-    def run_it(self, *args, mode="hub"):
+    def typed(self, *lines, name="aaaaaaaa.jsonl", first=()):
+        """A hub transcript: each line is what he typed, one minute apart."""
+        records = list(first)
+        for n, text in enumerate(lines):
+            records.append({"type": "user", "timestamp": f"2026-01-02T09:{n:02d}:00.000Z",
+                            "origin": {"kind": "human"}, "message": {"content": text}})
+        (self.d / "projects" / name).write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    def run_it(self, *args, mode="hub", away=AWAY):
+        if away is not None and "--test" not in args:
+            args = (*args, "--away", away)
         env = dict(os.environ, FAKE=str(self.d), FAKE_WT_MODE=mode, FAKE_WATCH=str(SCRIPTS / "hub-watch.sh"),
                    HUB_NEXT_STATE=str(self.d), HUB_NEXT_PROJECTS=str(self.d / "projects"), HUB_NEXT_REPOS=str(self.d),
                    HUB_NEXT_CHECK=str(SCRIPTS / "handoff_check.py"), HUB_NEXT_PS=str(self.d / "ps"),
@@ -95,12 +109,52 @@ class HubNext(unittest.TestCase):
         self.assertIn("already opened", again.stderr)
         self.assertEqual(len(self.opened()), 1)
 
+    def test_refuses_with_no_away_words(self):
+        self.assert_refused(self.run_it(self.file, away=None), "no --away")
+
+    def test_refuses_words_he_never_typed(self):
+        self.assert_refused(self.run_it(self.file, away="I'm heading out"), "no line he typed")
+
+    def test_refuses_a_typed_line_that_does_not_say_he_is_away(self):
+        self.assert_refused(self.run_it(self.file, away="merge the green ones"), "no line he typed")
+
+    def test_refuses_his_rule_about_being_away_and_a_denial(self):
+        for text in ("Only open a new hub by yourself when I've told you I'm away.", "I'm not going to say I'm away."):
+            with self.subTest(text):
+                self.typed(text)
+                self.assert_refused(self.run_it(self.file, away="I'm away"), "no line he typed")
+
+    def test_refuses_once_he_has_typed_again(self):
+        clear = "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"
+        for text in ("which window is this", clear):
+            with self.subTest(text[:12]):
+                self.typed(AWAY, text)
+                self.assert_refused(self.run_it(self.file), "he is back")
+
+    def test_refuses_away_words_that_came_from_a_tool_or_a_notice(self):
+        self.typed("merge the green ones", first=[
+            {"type": "user", "timestamp": "2026-01-02T10:00:00.000Z", "origin": {"kind": "task-notification"},
+             "message": {"content": AWAY}},
+            {"type": "user", "timestamp": "2026-01-02T10:01:00.000Z",
+             "message": {"content": [{"type": "tool_result", "content": AWAY}]}}])
+        self.assert_refused(self.run_it(self.file), "no line he typed")
+
+    def test_a_machines_start_message_and_a_lanes_lines_are_not_him_coming_back(self):
+        start = ("<command-message>prep</command-message>\n<command-name>/prep</command-name>\n"
+                 "<command-args>You are the new NX-01 hub: the old hub opened you.</command-args>")
+        self.typed(start, name="bbbbbbbb.jsonl")
+        self.typed("Your task is in /x/prompt.md.", "Hub: carry on", name="cccccccc.jsonl")
+        lines = (self.d / "projects" / "bbbbbbbb.jsonl").read_text().replace("T09:00", "T11:00")
+        (self.d / "projects" / "bbbbbbbb.jsonl").write_text(lines)
+        r = self.run_it(self.file, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_dry_run_opens_and_writes_nothing(self):
         r = self.run_it(self.file, "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(str(self.file), r.stdout)
         self.assertIn("hub-watch.sh", r.stdout)
-        self.assertIn("do not wait for him", r.stdout)
+        self.assertIn("Do not wait for him", r.stdout)
         self.assertEqual(self.opened(), [])
         self.assertFalse((self.d / "hub-next").exists())
 

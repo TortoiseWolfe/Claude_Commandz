@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# hub-next.sh: after a hub hand-off, open one new hub in a Windows Terminal tab and prove from outside that it took over.
-# Use when: the hub has written its hand-off file and is about to end (the last step of /handoff).
+# hub-next.sh: while Jonathan is away, open one new hub in a Windows Terminal tab after a hand-off and prove it took over.
+# Use when: the hub has written its hand-off file AND a line Jonathan typed says he is away. At his keyboard no hub is
+# opened: the hub says the hand-off is ready and waits for /clear and /prep in the same window.
 #
-#   hub-next.sh <hand-off file>             open the new hub, then wait until it is up with its watch running
-#   hub-next.sh <hand-off file> --dry-run   run the refusals and print what would be opened; opens and writes nothing
+#   hub-next.sh <hand-off file> --away "<his words>"             open the new hub, wait until it is up with its watch running
+#   hub-next.sh <hand-off file> --away "<his words>" --dry-run   run the refusals, print what would be opened; writes nothing
 #   hub-next.sh [<hand-off file>] --test    open a tab that runs a harmless command and closes itself; never starts a hub
 #
-# Refuses unless the file is the newest ~/.claude/state/hub-handoff-*.md, was changed in the last 15 minutes and passes
-# handoff_check.py --hub, and refuses a second hub from the same file. Exit 0 only when the new hub is up AND its watch
+# Refuses unless the words are a line he typed saying he is away, with nothing typed since (hub_windows.py --away), and
+# unless the file is the newest ~/.claude/state/hub-handoff-*.md, was changed in the last 15 minutes and passes
+# handoff_check.py --hub; refuses a second hub from the same file. Exit 0 only when the new hub is up AND its watch
 # is running (with --test: the tab opened AND closed). Exit 1 = something is missing, so the old hub stays; 2 = refused.
 # The hub is started the way restart-all.py starts it, in the tab lanes-back.ps1 opens (wt.exe new-tab ... wsl.exe).
 set -u
@@ -24,17 +26,19 @@ WATCH=$HERE/hub-watch.sh
 WAIT=${HUB_NEXT_WAIT:-240}
 STEP=${HUB_NEXT_STEP:-5}
 
-usage() { echo "usage: hub-next.sh <hand-off file> [--dry-run] [--test]" >&2; exit 2; }
+usage() { echo "usage: hub-next.sh <hand-off file> --away \"<his words>\" [--dry-run] | [<hand-off file>] --test" >&2; exit 2; }
 refuse() { echo "REFUSED: $1" >&2; echo "No new hub was opened. The old hub stays." >&2; exit 2; }
 
-file='' dry=0 tst=0
-for a in "$@"; do
-  case $a in
+file='' away='' dry=0 tst=0
+while [ $# -gt 0 ]; do
+  case $1 in
     --dry-run) dry=1 ;;
     --test) tst=1 ;;
+    --away) [ $# -gt 1 ] || usage; away=$2; shift ;;
     -*) usage ;;
-    *) [ -z "$file" ] || usage; file=$a ;;
+    *) [ -z "$file" ] || usage; file=$1 ;;
   esac
+  shift
 done
 [ -n "$file" ] || [ $tst -eq 1 ] || usage
 
@@ -96,6 +100,8 @@ why=$(why_not "$file")
 [ -z "$why" ] || refuse "$why"
 file=$(readlink -f -- "$file")
 [ -f "$WATCH" ] || refuse "the watch script is missing: $WATCH"
+[ -n "$away" ] || refuse "no --away: a new hub opens only when a line he typed says he is away. He is at the keyboard: say the hand-off is ready and wait for /clear and /prep in this window."
+why=$(python3 "$HERE/hub_windows.py" --away "$away" --projects "$PROJECTS" 2>&1) || refuse "${why:-hub_windows.py could not check that he is away}"
 
 id=$(cat /proc/sys/kernel/random/uuid)
 short=${id:0:8}
@@ -105,7 +111,7 @@ launch=$WORK/$base.launch.sh
 # The watch hands over at this time; midnight is as far as it can count.
 until_at=$(date -d '+3 hours' +%H:%M)
 [ "$(date -d '+3 hours' +%F)" = "$(date +%F)" ] || until_at=23:59
-message="/prep You are the new NX-01 hub: the old hub handed off and opened you. Read the hand-off file $file and take over from it. Arm the watch first, before anything else: run this exact command with run_in_background true: bash $WATCH \"$until_at\" . Arm it again each time it returns. Jonathan is away; do not wait for him."
+message="/prep You are the new NX-01 hub: the old hub handed off and opened you. Read the hand-off file $file and take over from it. Arm the watch first, before anything else: run this exact command with run_in_background true: bash $WATCH \"$until_at\" . Arm it again each time it returns. Jonathan is away, his words: \"$away\". Do not wait for him. When you hand off and he is still away, name those words to hub-next.sh --away. When he types again, tell him in one line that this window, NX-01-hub, is the one to use and which to close."
 # As restart-all.py: with the key loaded, an interactive bash (for his PATH; its ssh-add line then asks nothing).
 if ssh-add -l >/dev/null 2>&1; then start="exec bash -ic 'exec \"\$@\"' hub"; else start=exec; fi
 

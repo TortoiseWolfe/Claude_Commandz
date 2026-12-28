@@ -66,7 +66,7 @@ class ContextWarnTests(unittest.TestCase):
         for name in ("AFA_HANDOFF_K", "AFA_HANDOFF_START_K", "AFA_HANDOFF_FRESH_K", "AFA_LANE"):
             env.pop(name, None)
         if not real_defaults:
-            # The tier logic is tested at the old 100/250/200/330K sizes; the shipped defaults (150K line) have their own test below.
+            # The tier logic is tested at the old 100/250/200/330K sizes; the shipped defaults (30% free line) have their own test below.
             env.update({"AFA_HANDOFF_K": "330", "AFA_HANDOFF_START_K": "250", "AFA_HANDOFF_FRESH_K": "200"})
         env.update(extra_env or {})
         payload = {
@@ -123,11 +123,11 @@ class ContextWarnTests(unittest.TestCase):
     def test_330k_tier_repeats_every_turn(self):
         self.write_transcript((331_000, 0, 0))
         output1 = self.call_hook()
-        self.assertIn("hand off and end, no new work", self.warning(output1)["additionalContext"])
+        self.assertIn("write the hand-off now, no new work", self.warning(output1)["additionalContext"])
         self.assertIn("touch ~/.claude/state/hub-handed-off.fixture-session", self.warning(output1)["additionalContext"])
 
         output2 = self.call_hook()
-        self.assertIn("hand off and end, no new work", self.warning(output2)["additionalContext"])
+        self.assertIn("write the hand-off now, no new work", self.warning(output2)["additionalContext"])
 
     def test_every_size_gets_the_per_turn_line_and_tiers_fire_as_specified(self):
         seen = []
@@ -139,8 +139,8 @@ class ContextWarnTests(unittest.TestCase):
         self.assertNotIn("\n", seen[0])
         self.assertIn("start the running hand-off file now", seen[1])
         self.assertIn("start wrapping up", seen[2])
-        self.assertIn("hand off and end", seen[3])
-        self.assertIn("hand off and end", seen[4])
+        self.assertIn("write the hand-off now", seen[3])
+        self.assertIn("write the hand-off now", seen[4])
 
     def test_line_prints_once_per_prompt_not_after_every_tool_call(self):
         # Issue 224: the line printed after every tool call; every print lands in the hub's own context.
@@ -167,7 +167,7 @@ class ContextWarnTests(unittest.TestCase):
         self.assertIn("start the running hand-off file now", text)
         self.assertEqual(self.call_hook(event="PostToolUse"), "")
 
-    HAND_OFF = "hand off and end, no new work"
+    HAND_OFF = "write the hand-off now, no new work"
 
     def tool_calls(self, count):
         """Outputs of that many tool calls in a row."""
@@ -214,8 +214,8 @@ class ContextWarnTests(unittest.TestCase):
         self.assertIn(self.HAND_OFF, self.warning(self.call_hook(event="PostToolUse"))["additionalContext"])
         self.assertEqual(self.call_hook(event="PostToolUse"), "")
 
-    def test_the_capped_warning_holds_at_the_shipped_150k_line(self):
-        self.write_transcript((151_000, 0, 0))
+    def test_the_capped_warning_holds_at_the_shipped_line(self):
+        self.write_transcript((258_000, 0, 0))
         self.assertIn(self.HAND_OFF, self.warning(self.call_hook(event="UserPromptSubmit", real_defaults=True))["additionalContext"])
         outputs = [self.call_hook(event="PostToolUse", real_defaults=True) for _ in range(10)]
         self.assertEqual(outputs[:9], [""] * 9)
@@ -252,35 +252,35 @@ class ContextWarnTests(unittest.TestCase):
     def test_hand_off_warning_at_330k(self):
         self.write_transcript((330_000, 0, 0))
         output = self.call_hook()
-        self.assertIn("hand off and end, no new work", self.warning(output)["additionalContext"])
+        self.assertIn("write the hand-off now, no new work", self.warning(output)["additionalContext"])
 
     def test_setting_moves_points(self):
         self.write_transcript((100_000, 0, 0))
         output = self.call_hook(extra_env={"AFA_HANDOFF_K": "100"})
-        self.assertIn("hand off and end, no new work", self.warning(output)["additionalContext"])
+        self.assertIn("write the hand-off now, no new work", self.warning(output)["additionalContext"])
 
-    def test_shipped_defaults_put_the_hand_off_line_at_150k(self):
-        # Jonathan, 11 Nov: hand off at about 150K, at the first natural break (was 330K).
+    def test_shipped_defaults_put_the_hand_off_line_at_30_percent_free(self):
+        # Jonathan, 27 Dec 2026: "At 30% free, write the hand-off". 30% free of 367K is 256.9K used.
         self.handoff.unlink()
-        self.write_transcript((99_000, 0, 0))
-        self.assertEqual(self.warning(self.call_hook(real_defaults=True))["additionalContext"], "Hub context: 99K of 367K")
-        self.write_transcript((100_000, 0, 0))
-        out = self.warning(self.call_hook(real_defaults=True, session="s100"))["additionalContext"]
+        self.write_transcript((199_000, 0, 0))
+        self.assertEqual(self.warning(self.call_hook(real_defaults=True))["additionalContext"], "Hub context: 199K of 367K")
+        self.write_transcript((200_000, 0, 0))
+        out = self.warning(self.call_hook(real_defaults=True, session="s200"))["additionalContext"]
         self.assertIn("no hub-handoff", out)
-        self.write_transcript((125_000, 0, 0))
-        out = self.warning(self.call_hook(real_defaults=True, session="s125"))["additionalContext"]
+        self.write_transcript((230_000, 0, 0))
+        out = self.warning(self.call_hook(real_defaults=True, session="s230"))["additionalContext"]
         self.assertIn("start the running hand-off file now", out)
-        self.write_transcript((130_000, 0, 0))
-        out = self.warning(self.call_hook(real_defaults=True, session="s130"))["additionalContext"]
-        self.assertIn("Hand-off line is 150K: start wrapping up", out)
-        self.write_transcript((150_000, 0, 0))
-        out = self.warning(self.call_hook(real_defaults=True, session="s150"))["additionalContext"]
-        self.assertIn("hand off and end, no new work", out)
+        self.write_transcript((237_000, 0, 0))
+        out = self.warning(self.call_hook(real_defaults=True, session="s237"))["additionalContext"]
+        self.assertIn("Hand-off line is 257K: start wrapping up", out)
+        self.write_transcript((257_000, 0, 0))
+        out = self.warning(self.call_hook(real_defaults=True, session="s257"))["additionalContext"]
+        self.assertIn("write the hand-off now, no new work", out)
 
     def test_bad_setting_falls_back_to_defaults(self):
         self.write_transcript((330_000, 0, 0))
         out = self.warning(self.call_hook(extra_env={"AFA_HANDOFF_K": "lots"}))["additionalContext"]
-        self.assertIn("hand off and end, no new work", out)
+        self.assertIn("write the hand-off now, no new work", out)
 
     def test_200k_with_no_fresh_handoff_file_warns(self):
         self.handoff.unlink()
@@ -331,7 +331,7 @@ class ContextWarnTests(unittest.TestCase):
         self.assertIn("no hub-handoff", out)
         self.write_transcript((331_000, 0, 0))
         out = self.warning(self.call_hook(session="late"))["additionalContext"]
-        self.assertIn("hand off and end, no new work", out)
+        self.assertIn("write the hand-off now, no new work", out)
         self.assertNotIn("no hub-handoff", out)
 
     def test_size_mode_on_missing_file_exits_1_quietly(self):

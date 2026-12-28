@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Warn the hub before its context reaches the hand-off line (150K tokens by default, at the first natural break and never mid-task; Jonathan raised it from 330K on 11 Nov; auto-compact is at 367K).
+"""Warn the hub before its context reaches the hand-off line (30% free: 257K tokens of the 367K where it auto-compacts; Jonathan, 27 Dec 2026).
 
 The hub (cwd = ~/repos) gets a short "Hub context: NNNK of 367K" line once per prompt, plus three tiers.
 The line comes with the UserPromptSubmit event; a PostToolUse call prints it only when no prompt event has shown it in this session
 (a resumed session's first tool call), because every print lands in the hub's own context (issue 224, 5 Nov 2026: it printed after
 every tool call). A tier warning still arrives on whichever event first sees the crossing, with the line above it.
 All come from absolute token counts, not percentages of an auto-compaction window:
-  - AFA_HANDOFF_FRESH_K (default 100): from this size on, a warning that no hub-handoff-*.md newer than 30 minutes exists in the state
+  - AFA_HANDOFF_FRESH_K (default 200): from this size on, a warning that no hub-handoff-*.md newer than 30 minutes exists in the state
     folder (silent when one does), repeated at most every 10 minutes until the file is there (issue 227: three sessions on 4 Nov reached
     the hand-off line with no running file);
-  - AFA_HANDOFF_START_K (default 125): "start the running hand-off file now", once per session;
-  - hand-off line minus 20K (130K by default): "start wrapping up", once per session;
-  - AFA_HANDOFF_K (default 150): "hand off and end, no new work" with the marker to touch,
+  - AFA_HANDOFF_START_K (default 230): "start the running hand-off file now", once per session;
+  - hand-off line minus 20K (237K by default): "start wrapping up", once per session;
+  - AFA_HANDOFF_K (default 257): "write the hand-off now, no new work" (then wait for /clear and /prep in the same window) with the marker to touch,
     on the call that first sees the crossing, then with every prompt and on every 10th tool call
     between prompts (it printed after every tool call until 12 Nov 2026, which added text exactly
     when the window was fullest; lane-watch-guard.py lets the session stop once
@@ -30,9 +30,10 @@ import sys
 import time
 
 READ_LIMIT = 512 * 1024
-DEFAULT_HANDOFF_K = 150
-DEFAULT_HANDOFF_START_K = 125
-DEFAULT_HANDOFF_FRESH_K = 100
+# His line, 27 Dec 2026: "At 30% free, write the hand-off". The status line's free figure is of 367K usable, so 30% free is 256.9K used.
+DEFAULT_HANDOFF_K = 257
+DEFAULT_HANDOFF_START_K = 230
+DEFAULT_HANDOFF_FRESH_K = 200
 FRESH_HANDOFF_SECS = 30 * 60   # a hand-off file touched within this long counts as the running one
 NAG_EVERY_SECS = 10 * 60       # the no-file warning repeats at most this often
 EARLY_MARGIN_K = 20  # the early warning comes this many thousand tokens before the hand-off line
@@ -169,7 +170,7 @@ def main():
                 line_mark.write_text("1", encoding="ascii")
             except OSError:
                 pass
-        # No running hand-off file yet: say so from the fresh-file point on, at most every 10 minutes (the 150K tier already says it past that).
+        # No running hand-off file yet: say so from the fresh-file point on, at most every 10 minutes (the hand-off tier already says it past that).
         note = None
         fresh_k = get_setting("AFA_HANDOFF_FRESH_K", DEFAULT_HANDOFF_FRESH_K)
         if fresh_k * 1000 <= size < handoff_k * 1000 and not has_fresh_handoff(state_dir, time.time()):
@@ -219,8 +220,7 @@ def main():
                 extra = (
                     f"Context is at {tokens_k}K tokens. Hand-off line is {handoff_k}K: "
                     "start wrapping up. Finish the step in hand, answer any open receptionist "
-                    "questions, run /session-prime, then sign off telling the operator to close "
-                    "this terminal, open a fresh one in ~/repos and type /prep."
+                    "questions and run /session-prime."
                 )
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(str(threshold_k), encoding="ascii")
@@ -229,8 +229,9 @@ def main():
         # HANDOFF_REPEAT_CALLS-th tool call. A count that cannot be read or written means warn.
         if threshold_k >= handoff_k and handoff_warning_due(state_dir / ("context-handoff-calls." + session_id), is_prompt):
             extra = (
-                f"Hub context {tokens_k}K: hand off and end, no new work. "
-                f"When the hand-off file is written: touch ~/.claude/state/hub-handed-off.{session_id}"
+                f"Hub context {tokens_k}K, past the hand-off line: write the hand-off now, no new work. Tell Jonathan it is ready and wait "
+                f"for him to type /clear and /prep in this window; lanes and the watch keep running. "
+                f"Only when he is away and hub-next.sh shows the new hub up: touch ~/.claude/state/hub-handed-off.{session_id}"
             )
 
         if note:
