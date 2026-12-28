@@ -39,6 +39,25 @@ sys.exit(1 if found else 0)
 """
 
 
+# Runs the installer with writes to one file failing for every user (root ignores mode bits): argv is file, how, script, mode.
+FAILING_OPEN = """import builtins, runpy, sys
+target, how, script, what = sys.argv[1:]
+real = builtins.open
+def guarded(path, mode="r", *a, **k):
+    if path == target:
+        if how == "locked" and set(mode) & set("wax+"):
+            raise PermissionError(13, "Permission denied", path)
+        if how == "full" and "a" in mode:
+            raise OSError(28, "No space left on device", path)
+        if how == "crash" and "a" in mode:
+            raise RuntimeError("stopped partway")
+    return real(path, mode, *a, **k)
+builtins.open = guarded
+sys.argv = [script, what]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
 def compose(line):
     return "services:\n  app:\n    environment:\n      " + line + "\n"
 
@@ -420,6 +439,115 @@ class Installed(unittest.TestCase):
         os.symlink(shutil.which("git"), os.path.join(only_git, "git"))
         self.env["PATH"] = only_git
         self.assertEqual(self.install().returncode, 2)
+
+    # One repo that cannot be covered, between two that can: the walk is aaa, app, zzz.
+    def three(self):
+        for name in ("aaa", "zzz"):
+            self.git(self.root, "init", "-q", os.path.join(self.root, "repos", name))
+
+    def config(self, name):
+        return os.path.join(self.root, "repos", name, ".git", "config")
+
+    def state(self, name):
+        with open(self.config(name), "rb") as fh:
+            st = os.fstat(fh.fileno())
+            return fh.read(), st.st_uid, st.st_gid, st.st_mode, st.st_ino
+
+    def lines(self, name):
+        with open(self.config(name)) as fh:
+            return fh.read().count("override.gitconfig")
+
+    def failing(self, how, what="install", name="app"):
+        return self.run_in(self.root, sys.executable, "-I", "-c", FAILING_OPEN, self.config(name), how,
+                           str(SCRIPTS / "install_commit_check.py"), what)
+
+    def not_live(self, r, name="app"):
+        start = "NOT LIVE  %s  (" % os.path.join(self.root, "repos", name)
+        found = [ln for ln in r.stdout.split("\n") if ln.startswith(start)]
+        self.assertEqual(len(found), 1, r.stdout + r.stderr)
+        return found[0]
+
+    def test_an_unwritable_config_does_not_stop_the_other_repos(self):
+        self.three()
+        os.chmod(self.config("app"), 0o444)
+        before = self.state("app")
+        for r in (self.failing("locked"), self.failing("locked", "status")):
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            line = self.not_live(r)
+            self.assertIn("can't be written by this account (%s, owned by " % self.config("app"), line)
+            self.assertEqual(r.stdout.count("NOT LIVE"), 1)
+            self.assertEqual(r.stdout.rstrip().split("\n")[-1], "LIVE ON 2 of 3 own repos")
+        self.assertEqual((self.lines("aaa"), self.lines("app"), self.lines("zzz")), (1, 0, 1))
+        self.assertEqual(self.state("app"), before)
+
+    def test_a_config_that_becomes_writable_is_covered_on_the_next_run(self):
+        self.three()
+        self.assertEqual(self.failing("locked").returncode, 1)
+        self.assertEqual((self.lines("app"), self.lines("zzz")), (0, 1))
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LIVE ON 3 of 3", r.stdout)
+        self.assertEqual((self.lines("aaa"), self.lines("app"), self.lines("zzz")), (1, 1, 1))
+
+    def test_a_full_install_after_a_crash_partway_writes_each_line_once(self):
+        self.three()
+        self.assertIn("stopped partway", self.failing("crash").stderr)
+        self.assertEqual((self.lines("aaa"), self.lines("app"), self.lines("zzz")), (1, 0, 0))
+        for _ in range(2):
+            self.assertEqual(self.install().returncode, 0)
+        self.assertEqual((self.lines("aaa"), self.lines("app"), self.lines("zzz")), (1, 1, 1))
+
+    def test_an_error_status_cannot_see_is_printed_by_install(self):
+        self.three()
+        r = self.failing("full")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("run install again; install hit: No space left on device", self.not_live(r))
+        self.assertIn("LIVE ON 2 of 3", r.stdout)
+
+    def test_status_says_why_a_repo_is_not_live(self):
+        self.on()
+        with open(self.config("app")) as fh:
+            covered = fh.read()
+        plain = covered[:covered.index("[include]")]
+
+        def why(text):
+            self.write("repos/app/.git", "config", text)
+            r = self.install("status")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("LIVE ON 0 of 1", r.stdout)
+            return self.not_live(r)
+
+        self.assertIn("global setting reaches it today", why(plain))
+        self.assertIn("of its own wins (core.hooksPath = elsewhere); run install again",
+                      why(plain + "[core]\n\thooksPath = elsewhere\n"))
+        self.assertIn("of its own wins (core.hooksPath = elsewhere))", why(covered + "[core]\n\thooksPath = elsewhere\n"))
+        self.assertIn("git can't read the repo", why("[broken\n"))
+        os.remove(os.path.join(self.root, ".local/share/commit-check/secret_scan.py"))
+        self.assertIn("files are missing", why(covered))
+
+    def undone(self, r):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("INCLUDE LINE NOT REMOVED  %s  (" % os.path.join(self.root, "repos/app"), r.stdout)
+        self.assertNotIn("check is off", r.stdout)
+        self.assertEqual((self.lines("aaa"), self.lines("app"), self.lines("zzz")), (0, 1, 0))
+        self.assertEqual(self.git(self.root, "config", "--global", "--get", "core.hooksPath").stdout, "")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".local/share/commit-check/git_secret_hook.py")))
+
+    def test_undo_goes_on_past_a_repo_git_cannot_change(self):
+        self.three()
+        self.assertEqual(self.install().returncode, 0)
+        self.write("repos/app/.git", "config.lock", "")
+        r = self.install("undo")
+        self.undone(r)
+        self.assertIn("could not lock", r.stdout)
+
+    def test_undo_leaves_an_unwritable_config_as_it_is(self):
+        self.three()
+        self.assertEqual(self.install().returncode, 0)
+        os.chmod(self.config("app"), 0o444)
+        before = self.state("app")
+        self.undone(self.failing("locked", "undo"))
+        self.assertEqual(self.state("app"), before)
 
 
 if __name__ == "__main__":

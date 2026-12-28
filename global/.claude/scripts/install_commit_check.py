@@ -5,7 +5,7 @@ Use when: a person turns the check on or off. One command each way; a lane does 
 
   install_commit_check.py install   copy the check to ~/.local/share/commit-check and point git at it
   install_commit_check.py undo      take git's settings back out and remove the copied files
-  install_commit_check.py status    LIVE ON n of n own repos; run install again for any it shows as NOT LIVE
+  install_commit_check.py status    LIVE ON n of n own repos; each NOT LIVE line says why
 
 How it reaches a repo: the global setting core.hooksPath. A repo that sets its own core.hooksPath (husky, .githooks)
 would win over that, so each repo of Jonathan's gets an include section at the END of its .git/config, which wins over the
@@ -14,6 +14,7 @@ checking hooks themselves. The repo's own hooks still run.
 Test hooks: COMMIT_CHECK_HOME (where the files go), COMMIT_CHECK_REPOS (where the repos are).
 """
 import os
+import pwd
 import shlex
 import shutil
 import subprocess
@@ -70,14 +71,60 @@ def live(repo):
     return hook.git_out("config", "--get", "core.hooksPath", cwd=repo) == hooks_dir()
 
 
-def status():
+def locked(repo):
+    """Why this account can't write the repo's settings file, or None. Opens it and writes nothing."""
+    path = os.path.join(repo, hook.git_out("rev-parse", "--git-common-dir", cwd=repo) or ".git", "config")
+    try:
+        with open(path, "r+b"):
+            return None
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        error = e.strerror
+    try:
+        uid = os.stat(path).st_uid
+        owner = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        owner = "user id %d" % uid
+    except OSError:
+        owner = "unknown"
+    return "its settings file can't be written by this account (%s, owned by %s: %s)" % (path, owner, error)
+
+
+def why_not(repo, there):
+    """Why an own repo is not live, in plain words, from what is on disk now."""
+    if not (there and os.path.isfile(override())):
+        return "the check's files are missing from %s; run install again" % home()
+    if hook.git_out("rev-parse", "--git-common-dir", cwd=repo) is None:
+        return "git can't read the repo"
+    wins = "a hook setting of its own wins (core.hooksPath = %s)" % hook.git_out("config", "--get", "core.hooksPath",
+                                                                                  cwd=repo)
+    if hook.included(override(), repo):
+        return wins
+    reason = locked(repo)
+    if reason:
+        return reason
+    if live(repo):
+        return ("no include line: git's global setting reaches it today, but a hook setting it gains later would switch "
+                "the check off; run install again")
+    if hook.git_out("config", "--local", "--includes", "--get", "core.hooksPath", cwd=repo) is not None:
+        return wins + "; run install again"
+    return "run install again"
+
+
+def status(errors=None):
+    """errors: repo -> what install ran into there."""
     ours = [r for r in repos() if hook.is_ours(cwd=r)]
     other = [r for r in repos() if not hook.is_ours(cwd=r)]
     there = all(os.path.isfile(os.path.join(home(), f)) for f in FILES)
     good = [r for r in ours if there and live(r) and hook.included(override(), r)]
     for r in ours:
         if r not in good:
-            print("NOT LIVE  %s" % r)
+            reason = why_not(r, there)
+            error = (errors or {}).get(r)
+            if error and error not in reason:
+                reason += "; install hit: %s" % error
+            print("NOT LIVE  %s  (%s)" % (r, reason))
     for r in other:
         print("left alone (not ours)  %s" % r)
     print("LIVE ON %d of %d own repos" % (len(good), len(ours)))
@@ -106,22 +153,43 @@ def install():
     with open(override(), "w") as fh:
         fh.write('[core]\n\thooksPath = "%s"\n' % hooks_dir())
     git("config", "--global", "core.hooksPath", hooks_dir())
+    errors = {}
     for repo in repos():
-        if hook.is_ours(cwd=repo):
-            hook.cover(override(), repo)
-    return status()
+        try:
+            if hook.is_ours(cwd=repo):
+                hook.cover(override(), repo)
+        except OSError as e:            # one repo that can't be covered must not leave the later ones uncovered
+            errors[repo] = e.strerror or str(e)
+    return status(errors)
 
 
 def undo():
     if hook.git_out("config", "--global", "--get", "core.hooksPath") == hooks_dir():
         git("config", "--global", "--unset", "core.hooksPath")
+    left = []
     for repo in repos():
-        if hook.included(override(), repo):
-            git("config", "--local", "--fixed-value", "--unset-all", "include.path", override(), cwd=repo)
+        try:
+            if not hook.included(override(), repo):
+                continue
+            # git config writes by rename: it would replace a file we can't write, and so change its owner
+            reason = locked(repo)
+            if reason is None:
+                r = subprocess.run(["git", "config", "--local", "--fixed-value", "--unset-all", "include.path",
+                                    override()], cwd=repo, capture_output=True, text=True)
+                reason = (r.stderr.strip() or "git config returned %d" % r.returncode) if r.returncode else None
+        except OSError as e:
+            reason = str(e)
+        if reason:
+            left.append((repo, reason))
     made = [override()] + [os.path.join(hooks_dir(), n) for n in HOOKS] + [os.path.join(home(), f) for f in FILES]
     for path in made:
         if os.path.isfile(path):
             os.remove(path)
+    for repo, reason in left:
+        print("INCLUDE LINE NOT REMOVED  %s  (%s)" % (repo, reason))
+    if left:
+        print("the check's files and global setting are gone, but %d repos above still hold the include line" % len(left))
+        return 1
     print("the commit and push check is off; git reads each repo's own hooks again")
     return 0
 
