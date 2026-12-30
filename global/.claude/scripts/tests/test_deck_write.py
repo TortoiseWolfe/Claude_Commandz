@@ -343,6 +343,75 @@ class OtherReadBacks(Harness):
         self.assertEqual(code, deck_write.EXIT_UNPROVEN)
 
 
+def files_call(sent=b"picture", served=None, already=(), listed=True, post=None):
+    """A fake server for one upload: `already` is on the card before the POST; after it the list also holds the new file (unless
+    listed is False) and a download gives `served` (default: what was sent). `post` as a BaseException is raised by the POST."""
+    seen = []
+
+    def fake(c, method, path, body=None, api=deck_write.API, payload=None, ctype="application/json", raw_answer=False):
+        seen.append((method, api, path, payload, ctype))
+        if method == "POST":
+            if isinstance(post, BaseException):
+                raise post
+            return {"id": 71}
+        if raw_answer:
+            return sent if served is None else served
+        posted = any(x[0] == "POST" for x in seen)
+        return list(already) + ([{"id": 71, "type": "file", "data": "shot.png"}] if posted and listed else [])
+    fake.seen = seen
+    return fake
+
+
+class Attach(Harness):
+    def setUp(self):
+        super().setUp()
+        self.file = Path(self._dir) / "shot.png"
+        self.file.write_bytes(b"picture")
+
+    def attach(self, fake, *extra, path=None):
+        self.fake = fake
+        return self.run_main(*extra, "attach", "--card", "9", "--file", str(path or self.file), finds=[(STACK_A, CARD)], call=fake)
+
+    def test_an_upload_read_back_byte_for_byte_is_posted_logged_and_paced(self):
+        self.assertEqual(self.attach(files_call()), "returned")
+        self.assertIn("read back: attachment 71, same bytes", self.out)
+        method, api, path, payload, ctype = self.fake.seen[1]
+        self.assertEqual((method, api), ("POST", "/index.php/apps/deck/api/v1.1"))
+        self.assertTrue(path.endswith("/cards/9/attachments"))
+        self.assertTrue(ctype.startswith("multipart/form-data; boundary="))
+        self.assertIn(b'name="type"\r\n\r\nfile\r\n', payload)
+        self.assertIn(b'filename="shot.png"\r\nContent-Type: image/png\r\n\r\npicture\r\n', payload)
+        self.assertTrue(self.fake.seen[-1][2].endswith("/attachments/file/71"))
+        self.assertEqual(self.log_lines()[0].split("\t")[1:5], ["posted", "4", "9", "attach"])
+        self.assertIsNotNone(deck_write.read_last_write())
+
+    def test_other_bytes_or_a_missing_entry_is_unproven(self):
+        for fake in (files_call(served=b"something else"), files_call(listed=False)):
+            self.assertEqual(self.attach(fake), deck_write.EXIT_UNPROVEN)
+            self.assertEqual(self.log_lines()[-1].split("\t")[1], "unproven")
+
+    def test_a_lost_answer_to_the_upload_is_unproven_not_a_failure_to_retry(self):
+        self.assertEqual(self.attach(files_call(post=TimeoutError("timed out"))), deck_write.EXIT_UNPROVEN)
+        self.assertIn("do not post it again", self.err)
+
+    def test_a_name_already_on_the_card_is_not_uploaded_again(self):
+        code = self.attach(files_call(already=[{"id": 5, "type": "file", "data": "shot.png"}]))
+        self.assertIn("already has a file named", code)
+        self.assertEqual([x[0] for x in self.fake.seen], ["GET"])
+
+    def test_a_dry_run_makes_no_request(self):
+        self.fake = files_call()
+        with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(deck_write, "call", self.fake):
+            deck_write.main(["--env", "unused.cfg", "--board", "4", "--dry-run", "attach", "--card", "9", "--file", str(self.file)])
+        self.assertIn("would run attach on card 9", out.getvalue())
+        self.assertEqual(self.fake.seen, [])
+
+    def test_a_file_that_is_not_there_or_not_a_full_path_is_refused_before_any_request(self):
+        for bad in (Path(self._dir) / "nothing.png", Path("shot.png")):
+            self.assertIn("full path", self.attach(files_call(), path=bad))
+            self.assertEqual(self.fake.seen, [])
+
+
 class WhatAnAnswerMeans(IsolatedState):
     """call() itself, with the network opener faked: which HTTP answers to a write say "refused" and which say "maybe taken"."""
     def answer(self, method, code):
