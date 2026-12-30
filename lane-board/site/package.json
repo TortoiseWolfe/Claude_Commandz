@@ -4,7 +4,7 @@
   "description": "Lane board accessibility tests",
   "main": "test-a11y.js",
   "scripts": {
-    "test": "node test-a11y.js && node test-contrast.js"
+    "test": "node test-a11y.js && node test-contrast.js --selftest && node test-contrast.js"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.9.0",

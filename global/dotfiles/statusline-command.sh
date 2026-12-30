@@ -91,23 +91,26 @@ USAGE_DIR="$SDIR/u"    # one append-only file per day: "session_id input output"
 # Claude Code hands the status line the 5-hour and 7-day used percentages and their reset times (Unix seconds) once a
 # session has had its first reply; a key paid by the token gets none. Save them for the budget reader and the hub digest
 # to read: $STATUSLINE_RATE_LIMITS_FILE, default ~/.config/ledger/statusline-rate-limits.json, replaced by write-to-unique-tmp
-# + mv (many sessions run this at once). Written when a figure changed or the last write is 5 minutes old, so a quiet
-# session still refreshes "saved". Nothing is written when the 7-day figure is absent. Failures here never touch the line.
+# + mv (many sessions run this at once). A window's figures are those of its own last reply, so it writes only when they
+# change or it has had a new reply: "saved" is never renewed on old figures (25 Dec 2026: after an early usage reset,
+# quiet windows kept putting the old figure back). Nothing is written when the 7-day figure is absent. Failures here never
+# touch the line.
 if [[ "$rl7_pct" =~ ^[0-9]+(\.[0-9])?$ && "$rl7_reset" =~ ^[0-9]+$ ]]; then
     [[ "$rl5_pct" =~ ^[0-9]+(\.[0-9])?$ ]] || { rl5_pct=null; rl5_reset=null; }
     [[ "$rl5_reset" =~ ^([0-9]+|null)$ ]] || rl5_reset=null
     RL_FILE="${STATUSLINE_RATE_LIMITS_FILE:-$HOME_DIR/.config/ledger/statusline-rate-limits.json}"
-    RL_MARK="$SDIR/rl-last"
+    RL_MARK="$SDIR/r/$session_id"
     rl_now="$rl7_pct $rl7_reset $rl5_pct $rl5_reset"
-    rl_prev="" rl_at=0
-    [ -f "$RL_MARK" ] && IFS='|' read -r rl_prev rl_at < "$RL_MARK"
-    [[ "$rl_at" =~ ^[0-9]+$ ]] || rl_at=0
-    if [ "$rl_prev" != "$rl_now" ] || [ ! -f "$RL_FILE" ] || [ $(( now - rl_at )) -ge 300 ]; then
-        mkdir -p "${RL_FILE%/*}" "$SDIR"
+    rl_prev="" rl_psig=""
+    [ -f "$RL_MARK" ] && IFS='|' read -r rl_prev rl_psig < "$RL_MARK"
+    rl_sig=$rl_psig
+    [ "$ctx_used" -gt 0 ] && rl_sig="${resp_in}.${ctx_used}.${resp_out}"   # no context figure: no reply to tell by
+    if [ "$rl_prev" != "$rl_now" ] || [ "$rl_psig" != "$rl_sig" ] || [ ! -f "$RL_FILE" ]; then
+        mkdir -p "${RL_FILE%/*}" "$SDIR/r"
         printf '{"version":1,"seven_day":{"used_percentage":%s,"resets_at":%s},"five_hour":{"used_percentage":%s,"resets_at":%s},"saved_at":%s}\n' \
             "$rl7_pct" "$rl7_reset" "$rl5_pct" "$rl5_reset" "$now" > "$RL_FILE.$$" \
             && mv -f "$RL_FILE.$$" "$RL_FILE" \
-            && { printf '%s|%s\n' "$rl_now" "$now" > "$RL_MARK.$$" && mv -f "$RL_MARK.$$" "$RL_MARK"; }
+            && { printf '%s|%s\n' "$rl_now" "$rl_sig" > "$RL_MARK.$$" && mv -f "$RL_MARK.$$" "$RL_MARK"; }
         rm -f "$RL_FILE.$$" "$RL_MARK.$$"
     fi
 fi

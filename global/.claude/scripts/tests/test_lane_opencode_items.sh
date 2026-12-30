@@ -77,7 +77,7 @@ done
 # 5. Another opencode model, another engine, or the Claude engine: no warning, however many items.
 lane --dry-run --engine opencode oc5a "$OPEN" opencode/big-pickle "$TMP/numbered.md"
 hasnt "$LAST_OUT" "$W" "an opencode/ model is not the 20-a-day one"
-lane --dry-run --engine opencode oc5b "$OPEN" openrouter/nvidia/nemotron-3-ultra-550b-a55b:free "$TMP/numbered.md"
+lane --dry-run --engine opencode oc5b "$OPEN" openrouter/recursive/flint-v1.1:free "$TMP/numbered.md"
 hasnt "$LAST_OUT" "$W" "an openrouter/ model is not warned about"
 lane --dry-run --engine agy oc5c "$OPEN" gemini-3.8-flash-high "$TMP/numbered.md"
 hasnt "$LAST_OUT" "$W" "agy is not warned about"

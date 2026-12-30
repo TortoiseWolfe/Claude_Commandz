@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +45,123 @@ def build(issues=None, cards=None, rows=None, lanes=None, rule=None):
     r = rule or rules()
     lists = {"harmonic-egg": (issues if issues is not None else [], NOW - 60), "claude-commandz": ([], NOW - 60)}
     return li.build_intake(NOW, r, lists, cards or [], rows if rows is not None else [], lanes or [])
+
+
+def who(login, kind="User"):
+    return None if login is None else {"login": login, "__typename": kind}
+
+
+def written(number, title, author="owner-person", edited_by=None, renamed_by=None, kind="User"):
+    """One open issue as trusted_issue's list query answers it."""
+    return {"number": number, "title": title, "author": who(author, kind), "editor": who(edited_by),
+            "lastEditedAt": "2026-12-25T00:00:00Z" if edited_by else None,
+            "timelineItems": {"nodes": [{"actor": who(renamed_by)}] if renamed_by else []}}
+
+
+class OpenIssues:
+    """The fake GitHub for start-list and start-wake: the open issues by repo, and who may write to a repo."""
+    def __init__(self, lists):
+        rule = {s["key"]: s.get("repo") for s in li.load_rules()["sources"]}
+        self.issues = {rule[key]: [written(i["number"], i["title"]) for i in found] for key, found in lists.items()}
+        self.broken, self.lists = set(), []
+
+    def __call__(self, cmd, **_kw):
+        done = lambda rc, out="", err="": subprocess.CompletedProcess(cmd, rc, out, err)
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            fields = dict(a.split("=", 1) for a in cmd[3:] if "=" in a)
+            repo = "%s/%s" % (fields["owner"], fields["name"])
+            self.lists.append(repo)
+            if repo in self.broken:
+                return done(1, err="HTTP 502")
+            page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.issues.get(repo, [])}
+            return done(0, json.dumps({"data": {"repository": {"issues": page}}}))
+        login = cmd[2].split("/")[-2]
+        return done(0, {"owner-person": "admin", "helper": "write"}.get(login, "read") + "\n")
+
+
+def fake_github(test, **lists):
+    """Every listed issue is open and written by a project person; li.main never reaches the real gh."""
+    patch = mock.patch.object(li.trusted_issue, "RUN", OpenIssues({key.replace("_", "-"): found for key, found in lists.items()}))
+    patch.start()
+    test.addCleanup(patch.stop)
+
+
+class StartListIsProjectPeopleOnly(unittest.TestCase):
+    """Jonathan, 26 Dec 2026: the hub's start list holds a stranger's issue."""
+    def setUp(self):
+        mine = [issue(1, title="owner job"), issue(2, title="stranger wrote"), issue(3, title="stranger edited"),
+                issue(4, title="stranger renamed"), issue(5, title="bot wrote"), issue(6, title="helper job")]
+        self.gh = OpenIssues({"claude-commandz": mine, "harmonic-egg": [issue(8, title="client job")]})
+        self.repo = li._source_repo("claude-commandz", li.load_rules())
+        self.other = li._source_repo("harmonic-egg", li.load_rules())
+        self.gh.issues[self.repo] = [written(1, "owner job"), written(2, "stranger wrote", "stranger"),
+                                     written(3, "stranger edited", edited_by="stranger"), written(4, "stranger renamed", renamed_by="stranger"),
+                                     written(5, "bot wrote", "some-bot", kind="Bot"), written(6, "helper job now", "helper")]
+        tickets = [{"ready": True, "flag": "P2", "source": "claude-commandz", "ref": "#%d" % i["number"], "title": i["title"]} for i in mine]
+        tickets.append({"ready": True, "flag": "P2", "source": "harmonic-egg", "ref": "#8", "title": "client job"})
+        tickets.append({"ready": True, "flag": "P2", "source": "deck", "ref": "card 9", "title": "card job"})
+        for n, t in enumerate(tickets):
+            t["id"] = "t%d" % n
+        self.block = {"slots": 10, "working": 0, "tickets": tickets, "next_jobs": ["P2 claude-commandz #2 stranger wrote"]}
+        patch = mock.patch.object(li.trusted_issue, "RUN", self.gh)
+        patch.start()
+        self.addCleanup(patch.stop)
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.model = Path(folder.name) / "model.json"
+
+    def run_it(self, command="start-list", block=None):
+        self.model.write_text(json.dumps({"built_at": NOW, "intake": block or self.block}))
+        argv = [command, "--model", str(self.model)]
+        if command == "start-wake":
+            argv += ["--state", str(self.model.with_name("s.json")), "--now", str(NOW)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"}), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(li.main(argv), 0)
+        return out.getvalue(), err.getvalue()
+
+    def test_an_outsiders_issue_is_never_named_and_the_title_is_githubs(self):
+        out, err = self.run_it()
+        self.assertEqual(sorted(out.splitlines()), ["P2 claude-commandz #1 owner job", "P2 claude-commandz #6 helper job now",
+                                                    "P2 deck card 9 card job", "P2 harmonic-egg #8 client job"])
+        for number in (2, 3, 4, 5):
+            self.assertIn("HELD %s #%d" % (self.repo, number), err)
+        self.assertNotIn("stranger wrote", err)
+
+    def test_the_wake_line_counts_only_what_passed(self):
+        out, _ = self.run_it("start-wake")
+        self.assertIn("4 ready job(s) have no lane", out)
+
+    def test_a_repo_that_cannot_be_read_gives_no_job_and_the_rest_still_show(self):
+        self.gh.broken.add(self.repo)
+        out, err = self.run_it()
+        self.assertNotIn("claude-commandz", out)
+        self.assertIn("harmonic-egg #8", out)
+        self.assertIn("could not check who wrote", err)
+
+    def test_an_issue_that_is_not_open_is_not_named(self):
+        self.gh.issues[self.other] = []
+        self.assertNotIn("harmonic-egg", self.run_it()[0])
+
+    def test_the_answer_is_reused_until_a_new_number_shows_up(self):
+        self.run_it()
+        self.run_it()
+        self.assertEqual(self.gh.lists, [self.repo, self.other])
+        self.gh.issues[self.other].append(written(11, "stranger again", "stranger"))
+        block = dict(self.block, tickets=self.block["tickets"] + [{"ready": True, "flag": "P2", "source": "harmonic-egg", "ref": "#11", "title": "x", "id": "t11"}])
+        self.assertNotIn("#11", self.run_it(block=block)[0])
+        self.assertEqual(self.gh.lists, [self.repo, self.other, self.other])
+
+    def test_a_source_the_rules_do_not_list_is_never_passed_unchecked(self):
+        with mock.patch.object(li, "load_rules", lambda *a, **k: {"sources": []}):      # what the built-in defaults hold
+            out, err = self.run_it()
+        self.assertEqual(out, "")
+        self.assertIn("the rules do not list that source", err)
+        self.assertNotIn("stranger", out + err)
+
+    def test_with_no_free_slot_nothing_is_named_and_github_is_not_asked(self):
+        self.assertEqual(self.run_it(block=dict(self.block, working=10))[0], "")
+        self.assertEqual(self.gh.lists, [])
 
 
 class RuleFile(unittest.TestCase):
@@ -270,6 +387,7 @@ class MachineScope(unittest.TestCase):
         self.assertEqual(li.start_list(self.block(), machine=""), [])
 
     def test_the_command_reads_this_machine_from_the_environment(self):
+        fake_github(self, harmonic_egg=[issue(1, title="fixture outage"), issue(2, title="older fixture job")])
         with TemporaryDirectory() as folder:
             model = Path(folder) / "model.json"
             model.write_text(json.dumps({"built_at": NOW, "intake": self.block()}))
@@ -425,6 +543,7 @@ class StartWake(unittest.TestCase):
             self.assertEqual(1, len([x for x in got if x]))
 
     def test_the_command_prints_the_line_and_nothing_when_quiet(self):
+        fake_github(self, harmonic_egg=[issue(1, title="fixture outage"), issue(2, title="older fixture job")])
         with TemporaryDirectory() as folder:
             model = Path(folder) / "model.json"
             model.write_text(json.dumps({"built_at": NOW, "intake": self.block()}))
@@ -531,6 +650,7 @@ class StartList(unittest.TestCase):
         ]
         self.assertEqual(out["opening"], 3)  # open slots are slots minus working: ready jobs fill them, they do not use them up
         self.assertEqual(out["next_jobs"], expected)  # so the list is as long as the open slots, three here
+        fake_github(self, harmonic_egg=[issue(1, title="fixture outage"), issue(2, title="older fixture job"), issue(3, title="newer fixture job")])
         with TemporaryDirectory() as folder:
             model = Path(folder) / "model.json"
             model.write_text(json.dumps({"intake": out}))
@@ -1171,6 +1291,51 @@ class HeldRows(unittest.TestCase):
             self.assertEqual(out["counts"]["P1"]["ready"], 0, owner)
             self.assertEqual(out["counts"]["P1"]["held"], 1, owner)
 
+    # 27 Dec 2026: 28 of 32 urgent rows were held by lanes that had finished days before, and the slots stood empty all night.
+    def owned(self, line1=None, lane=None, minutes=600, owner="fixture-lane", step="Write it up"):
+        """The one ticket for a row owned by fixture-lane. line1: its report's first line, minutes old (None: no lane folder at all)."""
+        with TemporaryDirectory() as d:
+            if line1 is not None:
+                report = Path(d) / "2026-12-01-fixture-lane" / "report.md"
+                report.parent.mkdir()
+                report.write_text(line1 + "\n", encoding="utf-8")
+                os.utime(report, (NOW - minutes * 60, NOW - minutes * 60))
+            lanes = [dict({"name": "fixture-lane", "group": "idle", "state": "idle", "window": True, "live": False}, **lane)] if lane is not None else []
+            [t] = li.deadline_tickets({"key": "deadlines"}, [dict(row("r", days=2), owner=owner, next_step=step)], NOW, rules(), lanes=lanes, lanes_dir=d)
+            return t
+
+    def test_a_row_whose_lane_finished_or_died_is_free_and_names_that_lane(self):
+        for line1, lane in (("QUEUE EMPTY | items 3", {}), ("DONE", {}), ("WORKING 9:00 AM", {"group": "failed", "state": "stopped", "window": False}),
+                            ("QUEUE EMPTY", None), ("WORKING 9:00 AM", None), ("PARKED until 27 Dec", None)):
+            t = self.owned(line1, lane)
+            self.assertTrue(t["ready"], (line1, lane))
+            self.assertNotIn("held", t)
+            self.assertEqual(t["last_lane"], "2026-12-01-fixture-lane")
+        self.assertTrue(self.owned("DONE", {}, owner="fixture-lane (NX-01)")["ready"])
+
+    def test_a_row_whose_lane_is_at_it_or_waits_on_somebody_stays_held(self):
+        for line1, lane, minutes in (("WORKING", {"group": "working", "state": "working"}, 600), ("BLOCKED: old", {"group": "failed", "state": "working"}, 600),
+                                     ("WORKING", {"live": True}, 600), ("QUEUE EMPTY", {"state": "dialog", "group": "waiting"}, 600),
+                                     ("BLOCKED: a key", {"group": "failed"}, 600), ("STEP-FOR-JONATHAN", None, 600), ("PARKED until 30 Dec", {}, 600),
+                                     ("QUEUE EMPTY", {}, 10)):
+            t = self.owned(line1, lane, minutes)
+            self.assertTrue(t.get("held"), (line1, lane, minutes))
+            self.assertFalse(t["ready"])
+
+    def test_an_owner_with_no_lane_folder_is_a_person_and_keeps_the_row(self):
+        for owner in ("Pat", "NX-01 hub", "hub-nx01", "fixture-lane"):
+            self.assertTrue(self.owned(None, None, owner=owner).get("held"), owner)
+
+    def test_a_row_freed_from_its_lane_still_waits_for_its_production_window(self):
+        t = self.owned("QUEUE EMPTY", {}, step="Change it in the Sunday afternoon window, then close")
+        self.assertFalse(t["ready"])
+        self.assertIn("Sunday afternoon window", t["held_why"])
+
+    def test_a_busy_lane_with_an_old_blocked_line_takes_a_slot(self):
+        busy = {"name": "a", "group": "failed", "state": "working", "window": True}
+        out = build(issues=[issue(1)], lanes=[busy, {"name": "b", "group": "failed", "state": "idle", "window": True}])
+        self.assertEqual((out["working"], out["opening"]), (1, 4))
+
     def test_start_list_prints_nothing_when_the_only_dated_row_is_owned_by_jonathan(self):
         out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Call them")], [])
         self.assertEqual(out["next_jobs"], [])
@@ -1431,6 +1596,35 @@ class JonathansList(unittest.TestCase):
                 "- [ ] other repo https://github.com/TortoiseWolfe/harmonic-egg/issues/4 and Claude_Commandz#5\n")
         got = li.jonathan_list_issues(body)
         self.assertEqual(got, {("tortoisewolfe/claude_commandz", 2), ("tortoisewolfe/harmonic-egg", 4), ("tortoisewolfe/claude_commandz", 5)})
+
+
+class SkippedTurn(unittest.TestCase):
+    """A turn gh_room skips must not let an old list expire into "unknown": held work would then read as free."""
+
+    def setUp(self):
+        def skipped(cmd, **kw):
+            raise AssertionError("a skipped turn asked GitHub: %s" % cmd)
+        skipped.skipped = True
+        self.runner = skipped
+        self.cache = {"intake_prs": {"o/r": {"prs": [{"number": 1}], "as_of": 0, "checked_at": 0}},
+                      "intake_jlist": {"items": [["o/r", 7]], "as_of": 0, "checked_at": 0}}
+        self.later = li.PR_KEEP * 4
+
+    def test_pull_requests_stand_and_the_next_turn_still_asks(self):
+        for full in (False, True):
+            self.assertEqual(li.prs_for("o/r", self.later, self.cache, full=full, runner=self.runner), [{"number": 1}])
+        self.assertEqual(self.cache["intake_prs"]["o/r"]["checked_at"], 0)
+
+    def test_jonathans_list_stands_and_the_next_turn_still_asks(self):
+        self.assertEqual(li.jonathan_list_for(self.later, self.cache, runner=self.runner), {("o/r", 7)})
+        self.assertEqual(self.cache["intake_jlist"]["checked_at"], 0)
+
+    def test_nothing_saved_stays_unknown(self):
+        def refused(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 75, stdout="", stderr="")
+        refused.skipped = True
+        self.assertIsNone(li.prs_for("o/r", self.later, {}, runner=refused))
+        self.assertIsNone(li.jonathan_list_for(self.later, {}, runner=refused))
 
 
 if __name__ == "__main__":

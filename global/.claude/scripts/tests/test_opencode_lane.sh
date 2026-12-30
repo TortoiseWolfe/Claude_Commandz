@@ -12,7 +12,7 @@ mkdir -p "$HOME_T" "$REPO" "$HAND"
 echo 'do the thing' >"$PROMPT"
 
 GEMINI=google/gemini-3-flash-preview
-ROUTER=openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+ROUTER=openrouter/recursive/flint-v1.1:free
 ZEN=opencode/big-pickle
 
 # Stub: calls are logged as "<model>". STUB_PLAN is a file with one line per call to a model, "<model>|<action>"; each call to a model uses the
@@ -32,6 +32,7 @@ case "${action:-ok}" in
   day) printf 'Error: Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day\n'; exit 1 ;;
   nodelay) printf 'Error: 429 RESOURCE_EXHAUSTED\n'; exit 1 ;;
   crash) printf 'boom: not a quota problem\n'; exit 7 ;;
+  dead) printf '\033[91m\033[1mError: \033[0m[Vendor] Function id '"'"'f0f0-1234'"'"' version '"'"'null'"'"': Specified function in account '"'"'ACCT-SECRET-77'"'"' is not found\n'; exit 1 ;;
   sig) printf 'Error: Function call is missing a thought_signature in functionCall parts. function call `default_api:todowrite`, position 4\n'; exit 1 ;;
   *) printf 'tests ran: this text says rate limit and quota but is not an Error line\n'; exit 0 ;;
 esac
@@ -271,5 +272,57 @@ CASES=$((CASES + 1))
 for f in log/a.log tool-output/tool_1; do
   grep -qF -- "--min-age 0 $HAND/opencode-data/opencode/$f" "$HOME_T/.claude/scripts/scrub_known_secrets.py.called" 2>/dev/null || fail "$f should be scrubbed with --min-age 0: $(cat "$HOME_T/.claude/scripts/scrub_known_secrets.py.called" 2>/dev/null)"
 done
+
+# 24. issue 542 (21 Dec 2026): a model that dies at its start on an error that is not a quota line (the vendor no longer serves the function:
+# "Specified function ... is not found") is recorded as bad and the next model takes the same prompt, instead of the lane dying on it.
+export OPENCODE_BAD_MODEL_DIR="$TMP/bad"; rm -rf -- "$TMP/bad" "$TMP/quota"
+run "$GEMINI|dead" "$GEMINI|dead"
+CASES=$((CASES + 1))
+[ "$STATUS" = 0 ] || fail "a dead first model then a working second should exit 0, got $STATUS: $OUT"
+contains "$OUT" "opencode: $GEMINI failed at its start" "the failed start is named"
+contains "$OUT" "is not found" "the reason is printed"
+lacks "$(grep '^opencode:' <<<"$OUT")" "ACCT-SECRET-77" "the account text in the error is not copied into the one-line reason (the model's own raw output stays as it was)"
+contains "$OUT" "opencode: model $ROUTER" "the next model takes over"
+[ "$(count "$STUB_CALLS" "$GEMINI")" = 1 ] || fail "a model that failed at its start is not retried in the same run: $(cat "$STUB_CALLS")"
+[ "$(ls "$TMP/bad" 2>/dev/null | wc -l)" = 1 ] || fail "one record for the failed model: $(ls "$TMP/bad" 2>/dev/null)"
+grep -qF "is not found" "$TMP"/bad/* || fail "the record holds the reason"
+! grep -rqF "ACCT-SECRET-77" "$TMP/bad" || fail "the record holds no account text"
+
+# 25. the next run skips that model without calling it, and says why in one line.
+run "$GEMINI|ok"
+CASES=$((CASES + 1))
+[ "$STATUS" = 0 ] || fail "skipping a recorded model should still exit 0: $OUT"
+contains "$OUT" "skipping $GEMINI: it failed its last start" "the skip is explained"
+[ "$(count "$STUB_CALLS" "$GEMINI")" = 0 ] || fail "a recorded model is not called: $(cat "$STUB_CALLS")"
+contains "$OUT" "opencode: model $ROUTER" "the next model runs"
+
+# 26. a record older than the time limit is ignored, and a model that then works clears it.
+OPENCODE_BAD_MODEL_TTL=0 run "$GEMINI|ok"
+CASES=$((CASES + 1))
+[ "$(count "$STUB_CALLS" "$GEMINI")" = 1 ] || fail "an expired record lets the model run again: $(cat "$STUB_CALLS")"
+[ "$(ls "$TMP/bad" 2>/dev/null | wc -l)" = 0 ] || fail "a model that works clears its record: $(ls "$TMP/bad")"
+
+# 27. every model dead at its start: exit 75 with one line saying no free model started (lane_quota_fallback.sh moves the lane to Claude on it) and a FAILED report.
+rm -rf -- "$TMP/bad"
+run "$GEMINI|dead" "$ROUTER|dead" "$ZEN|dead"
+CASES=$((CASES + 1))
+[ "$STATUS" = 75 ] || fail "all models dead at start should exit 75, got $STATUS: $OUT"
+contains "$OUT" "opencode: no free model started ($GEMINI $ROUTER $ZEN)" "the final line the fall-back reads"
+lacks "$OUT" "free quota exhausted" "a dead model is not a quota problem"
+grep -qF "no free model started" "$HAND/report.md" || fail "the FAILED report says no free model started: $(cat "$HAND/report.md")"
+# the next start skips all three at once and still ends with that line
+run "$GEMINI|ok"
+CASES=$((CASES + 1))
+[ "$STATUS" = 75 ] || fail "all models recorded: exit 75, got $STATUS: $OUT"
+[ -s "$STUB_CALLS" ] && fail "no model is called when all are recorded: $(cat "$STUB_CALLS")"
+contains "$OUT" "opencode: no free model started" "the skip run ends with the same line"
+
+# 28. a run that was going for a while before it failed is not a start failure: no record, and the exit is the model's own.
+rm -rf -- "$TMP/bad"
+OPENCODE_START_FAIL_SECS=0 run "$GEMINI|dead"
+CASES=$((CASES + 1))
+[ "$STATUS" != 0 ] || fail "a late failure still fails the run"
+[ "$(ls "$TMP/bad" 2>/dev/null | wc -l)" = 0 ] || fail "a late failure is not recorded: $(ls "$TMP/bad")"
+unset OPENCODE_BAD_MODEL_DIR
 
 echo "ok: $CASES cases"

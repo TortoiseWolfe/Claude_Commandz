@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lane merge: the one narrow merge a lane may run. Checks everything, squash-merges one pull request, writes the roll-up line. No model.
+"""Lane merge: the one narrow merge a lane may run. Checks everything, squash-merges one pull request, writes the roll-up line.
 
   python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO            check everything, then squash-merge, then write the roll-up line
   python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO --check    check everything and print the verdict; merge nothing, write nothing
@@ -14,11 +14,15 @@ It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   3. merge_gate.py does not say GREEN, or says STALE (the checks started before the base branch moved, unless what the base gained touches nothing this
   pull request depends on; Job 317), 4. the CI (continuous integration, the automatic checks) logs show any skipped,
   deselected (unless another job of the run used the opposite pytest -m marker filter and passed exactly that many), expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
-  test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a log cannot be fetched, or a job whose
-  log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary, or a build-only job: the workflow file at the checked commit shows that job with only set-up steps and install, audit or compile commands, no test command),
+  test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a repo's counting job
+  (COUNT_LINE_JOBS) shows fewer count lines than listed for it or a tests/ step of it prints none, or a log cannot be fetched, or a job whose
+  log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary, one of a repo's own listed non-test jobs, or a build-only job: the workflow file at the checked commit shows that job with only set-up steps and install, audit or compile commands, no test command),
   5. the diff touches a database migration or a deploy step, or anything under .github/ (a change to the CI itself can make
   its own checks pass); old names count too, so a renamed or deleted file is seen, 6. the branch moved while it was checked,
   7. gh itself will not merge (branch protection that needs a review ends here).
+On Claude_Commandz, whether main reads locked or not, narrow_lock.py adds two gates after these (a sorter that lets through only tested
+scripts, boards, reports, docs, tests and new guards, and a separate model reviewer that must pass the diff) and records what went in
+alone; when main is locked it takes the lock off for the one merge and puts it back. So on that one repo this file does call a model.
 The merge is pinned to the commit that was checked (--match-head-commit), so what was checked is what merges.
 The two lists are private files, one pattern per line (OWNER/REPO or OWNER/*, any letter case, # starts a comment):
 merge-repos.txt names the repos we merge in, and everything else is refused; own-review-repos.txt names repos that keep
@@ -34,6 +38,7 @@ Fixed in the file, never read from the environment: the gh program (gh on the PA
 this file as a module and set those four names. MERGE_GATE_NOW pins only the time printed in the roll-up line.
 """
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import json
@@ -57,6 +62,7 @@ def _load_beside(name):
 
 
 merge_gate = _load_beside("merge_gate")
+narrow_lock = _load_beside("narrow_lock")
 
 LOCK_DIR = "/usr/local/lib/afa-merge"
 RUN_FORM = "python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO"
@@ -204,6 +210,20 @@ GO_SUMMARY = re.compile(r"^\s*(ok|FAIL)\s+\S+\s+[\d.]+s|^\s*--- PASS:")
 # "shell tests run: 18" once it is done. Each line is a whole line of its own, so a workflow comment echoed into the log never matches.
 SHELL_CHECKS = re.compile(r"^\s*(\d+) checks passed, (\d+) failed\s*$")
 SHELL_RAN = re.compile(r"^\s*shell tests run: (\d+)\s*$")
+# cd-nextcloud's own test files print "17 passed, 0 failed" (no pytest "in 1.2s"), and its link check prints "59 links checked, 0 broken".
+# Read for the repos listed here only, so such a line proves nothing anywhere else. Whole lines only; a failed, broken or skipped count
+# above zero is unclean, and a count of zero is no summary. One job runs several test files, so one count line proves only one of them:
+# each job that prints counts is listed with the number it must show (read from the job's log, 23 Dec 2026), and a step that runs a file
+# under tests/ must print a count of its own. A new count-printing job is refused until it is listed; a job that gains a test file can
+# have its number raised here.
+COUNT_LINE_JOBS = {"chattanooga-digital/cd-nextcloud": {
+    "python and php scripts compile, offline tests pass": 4,
+    "relative links in the docs resolve": 1,
+}}
+STEP_START = re.compile(r"^##\[group\]Run (.*)$")
+TEST_FILE = re.compile(r"(?<![\w.-])tests/[\w./-]+")
+COUNT_LINES = (re.compile(r"^\s*(\d+) passed, (\d+) failed(?:, (\d+) skipped)?\s*$"),
+               re.compile(r"^\s*(\d+) links checked, (\d+) broken\s*$"))
 # pa11y-ci (ScriptHammer's "accessibility" job, issue 527). Its last line is "✔ 5/5 URLs passed"; each URL gets " > <url> - N errors" and the
 # run opens with "Running Pa11y on N URLs:". pa11y-ci has no skip state, so a clean X/X with X of at least 1 proves nothing was left out. A run of
 # 0 URLs, a "0/0", any X below Y, a "✘" line or a URL with errors is unclean; a log with none of these lines is no summary at all.
@@ -232,7 +252,12 @@ REPO_QUIET_JOBS = {"tortoisewolfe/scripthammer": frozenset({
     "conformance result",
     "signup mailer result",
     "e2e (local) result",
-})}
+}),
+    # cd-nextcloud (read from .github/workflows/pr-checks.yml, 22 Dec 2026): a shell lint and a YAML and compose file check.
+    "chattanooga-digital/cd-nextcloud": frozenset({
+        "shellcheck (errors)",
+        "stack file is valid yaml and a valid compose file",
+    })}
 
 # A roll-up (gate) job runs no tests: it only checks that the jobs it needs ended in success, and prints one line such as
 # "pytest suite: success; pytest hooks: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
@@ -513,7 +538,30 @@ def clean_line(raw):
     return STAMP.sub("", ANSI.sub("", raw)).rstrip("\r")
 
 
-def scan_log(text, totals=None):
+def count_report(text):
+    """(count lines with a count above zero, [test files whose own step printed none]) for one job log of a repo in COUNT_LINE_JOBS."""
+    counted = 0
+    silent = []
+    test, had = None, False  # the test file the current step runs, and whether that step has printed a count yet
+    for raw in text.splitlines():
+        line = clean_line(raw)
+        step = STEP_START.match(line)
+        if step:
+            if test and not had:
+                silent.append(test)
+            named = TEST_FILE.search(step.group(1))
+            test, had = named.group(0) if named else None, False
+            continue
+        m = next(filter(None, (rx.match(line) for rx in COUNT_LINES)), None)
+        if m and int(m.group(1)) > 0:
+            counted += 1
+            had = True
+    if test and not had:
+        silent.append(test)
+    return counted, silent
+
+
+def scan_log(text, totals=None, counts_too=False):
     """(summaries seen, [(skip count, line)] for every line with a skip-like count above zero).
     With a dict as `totals`, a pytest "N deselected" is not counted as unclean here: the dict gets "passed" and "deselected", each the
     largest count on any pytest summary line of this log (a workflow often prints the same summary twice, once by pytest and once by its
@@ -581,6 +629,14 @@ def scan_log(text, totals=None):
         m = SHELL_RAN.match(line)
         if m and int(m.group(1)) > 0:
             saw = True
+        m = next(filter(None, (rx.match(line) for rx in COUNT_LINES)), None) if counts_too else None
+        if m:
+            done, *bad = (int(g or 0) for g in m.groups())
+            if sum(bad):
+                saw = True
+                found += sum(bad)
+            elif done > 0:
+                saw = True
         m = PA11Y_SUMMARY.match(line)
         if m:
             done, total = int(m.group(2)), int(m.group(3))
@@ -678,11 +734,24 @@ def check_logs(repo, pr):
                    % (name, (err.strip() or "gh failed")[:200]))
         jobs += 1
         totals = {}
-        seen, skips = scan_log(out, totals)
+        count_jobs = COUNT_LINE_JOBS.get(repo.lower())
+        seen, skips = scan_log(out, totals, counts_too=count_jobs is not None)
         runs.append((name, marker_filter(out), totals["passed"], totals["deselected"]))
         if skips:
             n, line = skips[0]
             refuse("job %r shows %d skipped or unclean test(s): %r; fix the skip, or the hub decides this one" % (name, n, line[:200]))
+        if count_jobs is not None:
+            counted, silent = count_report(out)
+            need = count_jobs.get(name.strip().lower())
+            if silent:
+                refuse("job %r ran %s and that step printed no count above zero, so zero skips is not proven; the hub checks this one"
+                       % (name, silent[0]))
+            if need is None and counted:
+                refuse("job %r prints count lines but how many it must show is not recorded (COUNT_LINE_JOBS), so zero skips is not "
+                       "proven; the hub checks this one" % name)
+            if need is not None and counted < need:
+                refuse("job %r shows %d of %d count lines, so zero skips is not proven; if the branch is behind main, update it so CI "
+                       "runs again, or the hub checks this one" % (name, counted, need))
         if seen:
             ran = True
             summarized.add(name.strip().lower())
@@ -860,6 +929,7 @@ def check_diff(number, repo):
     hit = patch_rule(patch)
     if hit:
         refuse("%s (file %s, rule: added line with %s: %r)" % (where, hit[0], hit[1], hit[2]))
+    return patch
 
 
 # ---- the whole run -------------------------------------------------------------------------------------------------------
@@ -903,6 +973,10 @@ def run(number, repo, check_only):
     if not REPO_RX.match(repo):
         refuse("-R must look like OWNER/REPO")
     check_repo(repo)
+    state_dir = os.path.expanduser(STATE_DIR)
+    # narrow_lock.py's gates hold for its repo whatever the lock reads; the lock itself only decides whether a window is opened.
+    gated = narrow_lock.applies(repo)
+    locked = gated and narrow_lock.locked_now(gh, repo, state_dir)
     pr, why = read_pr(number, repo)
     if pr is None:
         refuse("could not read the pull request (%s)" % why[:200])
@@ -912,8 +986,12 @@ def run(number, repo, check_only):
         refuse("the checks are not green (%s); wait or fix, then try again" % line)
     check_fresh(pr, repo)
     jobs, unreadable, quiet = check_logs(repo, pr)
-    check_diff(number, repo)
+    patch = check_diff(number, repo)
     head = pr["headRefOid"]
+    if gated:
+        if pr.get("baseRefName") != "main":
+            refuse("this pull request does not merge into main; the hub decides this one")
+        passed, files = narrow_lock.gate(gh, repo, number, head, patch)
     # The diff was read after the checks. Read the pull request once more: if its head moved in between, the diff that was
     # read may belong to a commit whose checks were never looked at.
     again, why = read_pr(number, repo)
@@ -922,22 +1000,46 @@ def run(number, repo, check_only):
     if again.get("headRefOid") != head:
         refuse("the branch moved while it was being checked (head was %s, now %s); wait for the new checks, then try again"
                % (head[:8], (again.get("headRefOid") or "unknown")[:8]))
+    if again.get("baseRefName") != pr.get("baseRefName"):
+        refuse("the base branch was changed while the pull request was being checked; run it again")
+    if gated:
+        # the review takes minutes: what it was shown must still be what is there, and the checks still green
+        if check_diff(number, repo) != patch or narrow_lock.pr_files(gh, repo, number) != files:
+            refuse("the diff or the file list changed while it was being reviewed; run it again")
+        if merge_gate.verdict(again)[0] != "GREEN":
+            refuse("the checks stopped being green while it was being reviewed; wait, then try again")
     text, detail, nr = facts(repo, pr, c, jobs, unreadable, quiet)
+    if gated:
+        detail += "; went in alone, separate reviewer passed: %s" % passed
     if check_only:
         print("WOULD MERGE %s head %s on green (%s%s)" % (text, head[:8], detail, nr))
         return 0
-    rc, out, err = gh(["pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch", "--match-head-commit", head], 180)
-    if rc != 0:
-        refuse("gh would not merge: %s" % (err.strip() or out.strip() or "no message"))
+    merge = ["pr", "merge", str(number), "-R", repo, "--squash", "--delete-branch", "--match-head-commit", head]
+    url = pr.get("url") or "https://github.com/%s/pull/%s" % (repo, number)
+    day = datetime.date.today()
+    with narrow_lock.window(gh, repo, state_dir) if locked else contextlib.nullcontext():
+        if gated:
+            narrow_lock.record(state_dir, url, pr.get("title"), "trying", day)
+        rc, out, err = gh(merge, 180)
+    refused = "gh would not merge: %s" % (err.strip() or out.strip() or "no message")
+    if rc != 0 and not gated:
+        refuse(refused)
+    # Read the pull request whatever gh returned: an error can follow a merge that happened.
     after, why = read_pr(number, repo)
     oid = ((after or {}).get("mergeCommit") or {}).get("oid") or ""
-    if not after or (after.get("state") or "").upper() != "MERGED" or not oid:
+    merged = bool(after) and (after.get("state") or "").upper() == "MERGED" and bool(oid)
+    if gated and merged:
+        narrow_lock.record(state_dir, url, pr.get("title"), "in", day)
+    elif gated and after and rc not in (0, 127):   # 127: gh timed out or did not run, so GitHub may still be merging
+        narrow_lock.record(state_dir, url, pr.get("title"), "out", day)
+    if rc != 0 and not merged:
+        refuse(refused)
+    if not merged:
         print("MERGE NOT CONFIRMED: gh said the merge went through but the pull request does not show MERGED with a merge commit; "
               "look at it by hand. The roll-up line was not written.")
         return 1
     note = "- %s %s squash-merged %s on green (%s; lane_merge.py)." % (
         merge_gate.clock(), text, oid[:8], detail)
-    state_dir = os.path.expanduser(STATE_DIR)
     os.makedirs(state_dir, exist_ok=True)
     path = os.path.join(state_dir, "merge-rollup-%s.md" % datetime.date.today().isoformat())
     with open(path, "a", encoding="utf-8") as f:
@@ -956,7 +1058,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         return run(a.pr, a.repo, a.check)
-    except Refused as e:
+    except (Refused, narrow_lock.Stop) as e:
         print("REFUSED: %s" % e)
         return 1
 

@@ -85,6 +85,24 @@ assert_contains "$(head -n 1 "$HAND/report.md")" "FAILED | opencode exit 75 | fr
 assert_contains "$(head -n 1 "$HAND/report.md")" "cannot start: claude is blocked for 900 more seconds" "dry-run failure says why"
 [ "$(wc -l <"$FAKE_CALLS")" = 1 ] || fail "a start followed a failed dry run"; ok
 
+# 6b. issue 542: opencode_lane.sh ends with "no free model started" when every model died at its start (not a quota problem): the same fall-back, its own words.
+NOSTART="opencode: no free model started (g r z); failed at start or recorded as failed: g r z"
+NOSTART75="FAILED | opencode exit 75 | no free model started (g r z); failed at start: g r z"
+newlane "$NOSTART75" "$NOSTART"; run 75
+assert_contains "$(head -n 1 "$HAND/report.md")" "WORKING | engine switch: opencode could not start a free model (g r z); this lane continues on Claude Sonnet" "dead-start line 1"
+assert_lacks "$(head -n 1 "$HAND/report.md")" "out of free quota" "a dead model is not called a quota problem"
+assert_contains "$(cat "$HAND/out.log")" "engine switch: opencode could not start a free model" "dead-start out.log line"
+assert_contains "$(cat "$FAKE_CALLS")" "--next-engine alpha" "dead-start restart"
+newlane "$NOSTART75" "$NOSTART"; FAKE_DRY_FAIL=1 run 75
+assert_contains "$(head -n 1 "$HAND/report.md")" "FAILED | opencode exit 75 | no free model started (g r z)" "dead-start dry-run failure keeps its own FAILED words"
+assert_contains "$(head -n 1 "$HAND/report.md")" "cannot start: claude is blocked for 900 more seconds" "dead-start dry-run failure says why"
+newlane "$NOSTART75" "$NOSTART"; FAKE_START_FAIL=1 run 75
+assert_contains "$(head -n 1 "$HAND/report.md")" "FAILED | opencode exit 75 | no free model started (g r z)" "dead-start failed start restores FAILED"
+assert_contains "$(head -n 1 "$HAND/report.md")" "did not start: could not open the window" "dead-start failed start says why"
+newlane "WORKING | engine switch: opencode could not start a free model (x); this lane continues on Claude Sonnet" "$NOSTART"
+bash "$SCRIPT" --put-failed "$HAND" "later"
+assert_contains "$(head -n 1 "$HAND/report.md")" "FAILED | opencode exit 75 | later" "restore over our own dead-start line"
+
 # 7. the dry run is fine but the real start fails: the FAILED line is put back over our WORKING line.
 newlane "$FAILED75" "$LINE"; FAKE_START_FAIL=1 run 75
 assert_contains "$(head -n 1 "$HAND/report.md")" "FAILED | opencode exit 75 | free quota exhausted on every provider" "failed start restores FAILED"

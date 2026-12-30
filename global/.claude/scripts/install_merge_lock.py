@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the root-owned merge folder /usr/local/lib/afa-merge: five files in it, owned by root, nothing else. No model.
+"""Make the root-owned merge folder /usr/local/lib/afa-merge: six files in it, owned by root, nothing else. No model.
 Use when: a person puts the merge lock on a machine that has none (NX-01), or refreshes it. Until the folder exists, lane_merge.py,
 merge_gate.py and sound_yes.py run from the old home paths, own-review-merge-guard.py and sound-gate-guard.py fall back to them too,
 and the one lane merge command the allow rule names (python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO) cannot run.
@@ -11,13 +11,13 @@ A person runs it once, in a terminal, from a checkout of this repo (a session ne
 
 What it does, in this order:
   1. checks every source first and stops with nothing changed if one is missing, is a link rather than a plain file, or is too big:
-     lane_merge.py, merge_gate.py and sound_yes.py from the folder this script sits in, and merge-repos.txt and own-review-repos.txt from
+     lane_merge.py, merge_gate.py, sound_yes.py and narrow_lock.py from the folder this script sits in, and merge-repos.txt and own-review-repos.txt from
      ~/.config/afa of the person who ran sudo (read from SUDO_USER; root's own home is never used);
   2. creates /usr/local/lib/afa-merge owned by root, mode 0755 (an existing folder is put right, a link in its place is refused);
   3. writes each file to a temporary name beside it, then renames it over the final name: root-owned, mode 0644, so a half-written file
      is never the one a merge reads;
   4. reads every file back and compares its sha256 with the source.
-Before step 2 it also compares the three scripts with the committed copies (git HEAD of the checkout) and stops if any differs, so an
+Before step 2 it also compares the four scripts with the committed copies (git HEAD of the checkout) and stops if any differs, so an
 edit nobody committed cannot ride in as root; it prints the commit id. Run it from a checkout at a commit you have reviewed or merged:
 the installer file itself comes from that checkout too. --no-git-check skips the comparison (tests, or files you read yourself).
 The two lists are 0644 on purpose: lane_merge.py and the two guards read them as an ordinary user. They hold repo names, not secrets.
@@ -38,7 +38,7 @@ import sys
 
 LOCK_DIR = "/usr/local/lib/afa-merge"
 HERE = os.path.dirname(os.path.realpath(__file__))
-SCRIPT_FILES = ("lane_merge.py", "merge_gate.py", "sound_yes.py")
+SCRIPT_FILES = ("lane_merge.py", "merge_gate.py", "sound_yes.py", "narrow_lock.py")
 LIST_FILES = ("merge-repos.txt", "own-review-repos.txt")
 MAX_BYTES = 2 * 1024 * 1024  # a source bigger than this is not one of ours
 
@@ -104,7 +104,7 @@ def lists_dir_default():
 
 
 def collect(scripts_dir, lists_dir):
-    """[(name, bytes, is_private)] for all five, read before anything is written."""
+    """[(name, bytes, is_private)] for all six, read before anything is written."""
     out = []
     for name in SCRIPT_FILES:
         out.append((name, read_plain(os.path.join(scripts_dir, name)), False))
@@ -172,8 +172,8 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="check every source and say what would be written; write nothing")
     ap.add_argument("--root", default="/", help="prefix for the folder (tests only; the real run uses /)")
     ap.add_argument("--lists-from", default=None, help="folder holding merge-repos.txt and own-review-repos.txt (default: ~/.config/afa of SUDO_USER)")
-    ap.add_argument("--scripts-from", default=HERE, help="folder holding the three scripts (default: the folder this file is in)")
-    ap.add_argument("--no-git-check", action="store_true", help="skip the check that the three scripts equal git HEAD (tests, or files you reviewed yourself)")
+    ap.add_argument("--scripts-from", default=HERE, help="folder holding the four scripts (default: the folder this file is in)")
+    ap.add_argument("--no-git-check", action="store_true", help="skip the check that the four scripts equal git HEAD (tests, or files you reviewed yourself)")
     ap.add_argument("--owner-uid", type=int, default=0, help="owner of the files (tests only; the real run is root, 0)")
     ap.add_argument("--owner-gid", type=int, default=0)
     a = ap.parse_args(argv)

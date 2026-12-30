@@ -111,6 +111,10 @@ done
 for m in ${OPENCODE_LOOP_MODELS:-}; do
   [ "$m" = "$model" ] && { printf 'Error: 429 RESOURCE_EXHAUSTED\n'; exec /bin/sleep 30; }
 done
+# OPENCODE_DEAD_MODELS: the vendor no longer serves the model (issue 542): an error at once that is not a quota line.
+for m in ${OPENCODE_DEAD_MODELS:-}; do
+  [ "$m" = "$model" ] && { printf '\033[91m\033[1mError: \033[0m[Vendor] Function id '"'"'abc'"'"' version '"'"'null'"'"': Specified function in account '"'"'ACCT-77'"'"' is not found\n'; exit 1; }
+done
 printf 'tests ran: this text says rate limit and quota but is not an Error line\n'
 STUB
 # curl stub for the local engine's server check: logs the arguments; LOCAL_STUB_DOWN=1 fails like a refused connection; LOCAL_STUB_TAGS is the model list it answers.
@@ -147,7 +151,7 @@ run_lane() {
   (cd "$TMP" && HOME="$HOME_TEST" PATH="$BIN:$PATH" TMUX_CALLS="$TMP/tmux-calls" TMUX_SENT="$sent" \
     TMUX_HAS_SESSION="${TMUX_HAS_SESSION:-0}" TMUX_WINDOWS="${TMUX_WINDOWS:-}" TMUX_PANE_FILE="${TMUX_PANE_FILE:-}" \
     CODEX_CALLS="$TMP/codex-calls" COPILOT_CALLS="$TMP/copilot-calls" AGY_CALLS="$TMP/agy-calls" \
-    CURL_CALLS="$TMP/curl-calls" OPENCODE_CALLS="$TMP/opencode-calls" OPENCODE_QUOTA_MODELS="${OPENCODE_QUOTA_MODELS:-}" OPENCODE_LOOP_MODELS="${OPENCODE_LOOP_MODELS:-}" OPENCODE_LANE_POLL=1 \
+    CURL_CALLS="$TMP/curl-calls" OPENCODE_CALLS="$TMP/opencode-calls" OPENCODE_QUOTA_MODELS="${OPENCODE_QUOTA_MODELS:-}" OPENCODE_LOOP_MODELS="${OPENCODE_LOOP_MODELS:-}" OPENCODE_DEAD_MODELS="${OPENCODE_DEAD_MODELS:-}" OPENCODE_LANE_POLL=1 \
     TEST_CWD="$REPO" RUN_LANE_COMMANDS=1 \
     bash "$SCRIPT" --claude-because "engines test fixture" "$@") >"$output" 2>&1
   status=$?
@@ -427,7 +431,7 @@ assert_not_contains "$(cat "$OC_HAND/out.log")" 'free quota exhausted' 'a lane w
 case "$(grep -P '\toc-lane\t' "$HOME_TEST/.claude/state/lanes/index.tsv")" in *$'\topencode\t'*) checks=$((checks + 1)) ;; *) fail 'the index row says billing opencode' ;; esac
 
 # Model mapping: provider/model names on a provider whose key the wrapper loads pass through, anything else is the free default.
-for pair in opencode/big-pickle=opencode/big-pickle google/gemini-3.8-flash=google/gemini-3.8-flash openrouter/nvidia/nemotron-3-ultra-550b-a55b:free=openrouter/nvidia/nemotron-3-ultra-550b-a55b:free groq/openai/gpt-oss-120b=google/gemini-3-flash-preview opus=google/gemini-3-flash-preview; do
+for pair in opencode/big-pickle=opencode/big-pickle google/gemini-3.8-flash=google/gemini-3.8-flash openrouter/recursive/flint-v1.1:free=openrouter/recursive/flint-v1.1:free groq/openai/gpt-oss-120b=google/gemini-3-flash-preview opus=google/gemini-3-flash-preview; do
   run_lane --dry-run --engine opencode "oc-map" "$REPO" "${pair%%=*}" "$PROMPT"
   assert_exit 0 "$LAST_STATUS" "opencode accepts model ${pair%%=*}"
   case "$LAST_OUTPUT" in *"$(printf %q "${pair#*=}")"*) checks=$((checks + 1)) ;; *) fail "opencode model ${pair%%=*} should map to ${pair#*=}: $LAST_OUTPUT" ;; esac
@@ -438,7 +442,7 @@ done
 GEM_KEY="$HOME_TEST/.config/gemini/api-key"; OR_KEY="$HOME_TEST/.config/openrouter/api-key"
 mv "$GEM_KEY" "$GEM_KEY.off"
 run_lane --dry-run --engine opencode oc-nokey "$REPO" sonnet "$PROMPT"
-assert_contains "$LAST_OUTPUT" "$(printf %q openrouter/nvidia/nemotron-3-ultra-550b-a55b:free)" 'no Gemini key: the default becomes the OpenRouter free model'
+assert_contains "$LAST_OUTPUT" "$(printf %q openrouter/recursive/flint-v1.1:free)" 'no Gemini key: the default becomes the OpenRouter free model'
 assert_not_contains "$LAST_OUTPUT" 'google/gemini' 'no Gemini key: no Gemini model is passed'
 mv "$OR_KEY" "$OR_KEY.off"
 run_lane --dry-run --engine opencode oc-nokey "$REPO" sonnet "$PROMPT"
@@ -458,13 +462,13 @@ OPENCODE_QUOTA_MODELS="google/gemini-3-flash-preview" run_lane --engine opencode
 assert_exit 0 "$LAST_STATUS" 'opencode fallback lane starts'
 OC_FB="$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-oc-fallback/out.log")"
 assert_contains "$OC_FB" 'google/gemini-3-flash-preview is out of free quota or rate limit; trying the next provider' 'the first provider out of quota is named'
-assert_contains "$OC_FB" 'opencode: model openrouter/nvidia/nemotron-3-ultra-550b-a55b:free' 'the second provider takes over'
+assert_contains "$OC_FB" 'opencode: model openrouter/recursive/flint-v1.1:free' 'the second provider takes over'
 assert_contains "$OC_FB" 'tests ran' 'the second provider ran the prompt'
 assert_not_contains "$OC_FB" 'free quota exhausted' 'one provider left means not exhausted'
 assert_contains "$OC_FB" 'exit 0' 'the fallback run ends with exit 0'
 [ "$(grep -c '' "$TMP/opencode-calls")" = 2 ] || fail 'the fallback calls opencode twice'
 : >"$TMP/opencode-calls"
-OPENCODE_QUOTA_MODELS="google/gemini-3-flash-preview openrouter/nvidia/nemotron-3-ultra-550b-a55b:free opencode/big-pickle" run_lane --engine opencode oc-exhausted "$REPO" sonnet "$PROMPT"
+OPENCODE_QUOTA_MODELS="google/gemini-3-flash-preview openrouter/recursive/flint-v1.1:free opencode/big-pickle" run_lane --engine opencode oc-exhausted "$REPO" sonnet "$PROMPT"
 OC_EX="$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-oc-exhausted/out.log")"
 assert_contains "$OC_EX" 'opencode: free quota exhausted on every provider' 'both providers out ends with the line the dispatcher reads'
 assert_not_contains "$OC_EX" 'exit 0' 'an exhausted opencode lane does not exit 0'
@@ -475,6 +479,42 @@ OPENCODE_LOOP_MODELS="google/gemini-3-flash-preview" run_lane --engine opencode 
 OC_LP="$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-oc-loop/out.log")"
 assert_contains "$OC_LP" 'google/gemini-3-flash-preview is out of free quota or rate limit' 'a looping provider is caught while it runs'
 assert_contains "$OC_LP" 'opencode: model openrouter/' 'a looping provider falls through to the next'
+# Issue 542 (21 Dec 2026): a model that dies at its start on an error that is not a quota line (the vendor no longer serves it) is recorded, the lane
+# goes on to the next model with the reason printed, the next start skips the recorded model, and when every model is dead the lane ends with
+# "no free model started" and exit 75 (lane_quota_fallback.sh then moves it to Claude).
+BAD_REC="$HOME_TEST/.claude/state/opencode-bad-models"; rm -rf -- "$BAD_REC"
+: >"$TMP/opencode-calls"
+OPENCODE_DEAD_MODELS="google/gemini-3-flash-preview" run_lane --engine opencode oc-dead "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a lane whose first model is dead still starts'
+OC_DD="$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-oc-dead/out.log")"
+assert_contains "$OC_DD" 'opencode: google/gemini-3-flash-preview failed at its start (' 'a dead model is named with its reason'
+assert_contains "$OC_DD" 'is not found' 'the reason is printed'
+assert_not_contains "$(grep '^opencode:' <<<"$OC_DD")" 'ACCT-77' 'the account text is not copied into the one-line reason'
+assert_contains "$OC_DD" 'opencode: model openrouter/recursive/flint-v1.1:free' 'the next model takes over'
+assert_contains "$OC_DD" 'tests ran' 'the next model ran the prompt'
+assert_not_contains "$OC_DD" 'no free model started' 'one model left means a start'
+[ "$(ls "$BAD_REC" 2>/dev/null | wc -l)" = 1 ] || fail "one record for the dead model: $(ls "$BAD_REC" 2>/dev/null)"
+checks=$((checks + 1))
+# the next start does not begin on the recorded model, and says why in one line
+run_lane --dry-run --engine opencode oc-dead2 "$REPO" google/gemini-3-flash-preview "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'opencode dry run with a recorded model'
+assert_contains "$LAST_OUTPUT" 'note: opencode skips the model "google/gemini-3-flash-preview" because it failed its last start (' 'the skip is told in one line'
+assert_contains "$LAST_OUTPUT" "$(printf %q openrouter/recursive/flint-v1.1:free)" 'the lane starts on the next model'
+assert_not_contains "$(grep 'send-keys' <<<"$LAST_OUTPUT")" "$(printf %q google/gemini-3-flash-preview)" 'the recorded model is not passed'
+# a record past the time limit does not count
+OPENCODE_BAD_MODEL_TTL=0 run_lane --dry-run --engine opencode oc-dead3 "$REPO" google/gemini-3-flash-preview "$PROMPT"
+assert_contains "$(grep 'send-keys' <<<"$LAST_OUTPUT")" "$(printf %q google/gemini-3-flash-preview)" 'an expired record is ignored'
+# every model dead: no free model started, exit 75
+rm -rf -- "$BAD_REC"; : >"$TMP/opencode-calls"
+OPENCODE_DEAD_MODELS="google/gemini-3-flash-preview openrouter/recursive/flint-v1.1:free opencode/big-pickle" run_lane --engine opencode oc-alldead "$REPO" sonnet "$PROMPT"
+OC_AD="$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-oc-alldead/out.log")"
+assert_contains "$OC_AD" 'opencode: no free model started' 'every model dead ends with its own line'
+assert_not_contains "$OC_AD" 'free quota exhausted' 'a dead model is not a quota problem'
+assert_contains "$OC_AD" 'exit 75' 'an all-dead opencode lane exits 75'
+# and the start after that: all three recorded, the lane still starts (dry run) on the first default and opencode_lane.sh will say why
+run_lane --dry-run --engine opencode oc-alldead2 "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a start with every model recorded still goes ahead and the engine explains'
+rm -rf -- "$BAD_REC"
 
 # The client guard covers opencode like the other engines, and ~/repos itself is refused too (the free APIs train on input).
 # A client repository no longer refuses opencode (codex stays refused: no real container run finished); (10 Dec 2026, Jonathan's "yes"): opencode runs inside lane_container.sh, which shows it only

@@ -2594,6 +2594,8 @@ class TestGreenPRsSection(unittest.TestCase):
         self.green = set()
         self.gates = []
         self.listed = []
+        self.searches = []
+        self.down = False
         for patcher in (mock.patch.object(hd, "MERGE_REPOS_PATH", str(self.merge)), mock.patch.object(hd, "OWN_REVIEW_REPOS_PATH", str(self.own)),
                         mock.patch.object(hd, "GREEN_PR_CACHE", self.d / "cache.json"),
                         mock.patch.object(hd, "_gh_json", self.fake_gh), mock.patch.object(hd, "_pr_green", self.fake_gate)):
@@ -2605,17 +2607,53 @@ class TestGreenPRsSection(unittest.TestCase):
         if args[:2] == ["repo", "list"]:
             self.listed.append(args[2])
             return [{"nameWithOwner": "Coop/site"}]
-        if args[:2] == ["pr", "list"]:
-            return self.prs.get(args[3], [])
+        if args[:2] == ["api", "graphql"]:
+            self.searches.append([a for a in args if a.startswith("q=")][0])
+            if self.down:
+                return None
+            nodes = [dict(pr, repository={"nameWithOwner": repo}) for repo, prs in self.prs.items() for pr in prs]
+            return {"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}
         return None
 
     def fake_gate(self, repo, number, gh):
         self.gates.append((repo, number))
         return (repo, number) in self.green
 
-    def pr(self, repo, number, hours, title="A change", draft=False):
+    def pr(self, repo, number, hours, title="A change", draft=False, checks="SUCCESS", head=None):
         created = (self.NOW - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
-        self.prs.setdefault(repo, []).append({"number": number, "title": title, "createdAt": created, "isDraft": draft})
+        rollup = {"state": checks} if checks else None
+        self.prs.setdefault(repo, []).append({"number": number, "title": title, "createdAt": created, "isDraft": draft, "headRefOid": head,
+                                              "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}})
+
+    def test_one_search_covers_every_repo_and_failing_or_running_checks_skip_the_gate(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 20, 10, checks="FAILURE")
+        self.pr("TortoiseWolfe/Claude_Commandz", 21, 10, checks="PENDING")
+        self.pr("Coop/site", 22, 10, checks=None)
+        self.pr("TortoiseWolfe/not-on-the-list", 23, 10)
+        hd.green_pr_rows(self.now_ts)
+        self.assertEqual(self.searches, ["q=is:pr is:open draft:false user:Coop user:TortoiseWolfe"])
+        self.assertEqual(self.gates, [("Coop/site", 22)])
+
+    def test_the_gate_is_asked_again_only_when_the_pull_request_changed_or_the_verdict_is_old(self):
+        repo = "TortoiseWolfe/Claude_Commandz"
+        self.pr(repo, 25, 10, head="aaa")
+        self.green.add((repo, 25))
+        hd.green_pr_rows(self.now_ts)
+        self.assertEqual([r[1] for r in hd.green_pr_rows(self.now_ts + 1800)], [25])
+        self.assertEqual(len(self.gates), 1)
+        self.prs[repo][0]["headRefOid"] = "bbb"
+        self.green.clear()
+        self.assertEqual(hd.green_pr_rows(self.now_ts + 3600), [])
+        self.assertEqual(len(self.gates), 2)
+        hd.green_pr_rows(self.now_ts + 3600 + hd.NOT_GREEN_VERDICT_KEEP)
+        self.assertEqual(len(self.gates), 3)
+
+    def test_a_failed_search_keeps_the_last_sweep(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 24, 10)
+        self.green.add(("TortoiseWolfe/Claude_Commandz", 24))
+        hd.green_pr_rows(self.now_ts)
+        self.down = True
+        self.assertEqual([r[1] for r in hd.green_pr_rows(self.now_ts + 3600)], [24])
 
     def test_lists_a_green_pr_open_over_two_hours_with_its_merge_command(self):
         self.pr("TortoiseWolfe/Claude_Commandz", 674, 50, "Harmonic Egg fix")

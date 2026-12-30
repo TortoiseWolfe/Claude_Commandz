@@ -59,6 +59,14 @@ class RetryLines(unittest.TestCase):
                 "   run the parts as separate Bash calls.\n- Next: item 2\n")
         self.assertEqual([n for n, _ in hrc.retry_lines(text)], [2])
 
+    def test_the_command_names_every_line_of_a_wrapped_instruction(self):
+        d = fresh_dir()
+        f = Path(d) / "handoff.md"
+        f.write_text("# handoff\n- If the wall refuses a command, rerun the parts\n   as simple separate commands.\n- Next: item 2\n")
+        got = subprocess.run([sys.executable, "-I", str(HERE / "handoff_retry_check.py"), str(f)], capture_output=True, text=True)
+        self.assertEqual(got.returncode, 1)
+        self.assertTrue(got.stdout.startswith("2-3: "), got.stdout)
+
     def test_a_wrapped_do_not_and_a_new_list_item_are_kept_apart(self):
         wrapped = "- If the wall refuses a command, never\n   run it as separate commands.\n"
         self.assertEqual(hrc.retry_lines(wrapped), [])

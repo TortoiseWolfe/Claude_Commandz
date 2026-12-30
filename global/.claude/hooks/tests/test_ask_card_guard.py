@@ -354,6 +354,60 @@ class LaneCards(Base):
         self.allowed([card()], env={"AFA_LANE": "1", "ASK_CARD_GUARD": "off"})
 
 
+class AnswerNote(Base):
+    """Plan step 1d: an answered card comes back with the line that says a click is not his word (PostToolUse)."""
+
+    NOTE = "PICK (not approved): a card answer is not Jonathan's word; nothing that needs his yes runs on it until he types it."
+
+    def post(self, questions, answers, env=None):
+        payload = {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion",
+                   "tool_input": {"questions": questions},
+                   "tool_response": {"questions": questions, "answers": answers, "annotations": {}}}
+        e = dict(os.environ)
+        e.pop("ASK_CARD_GUARD", None)
+        e.update(env or {})
+        r = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, env=e)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else None
+
+    def test_a_click_on_an_option_gets_the_pick_line(self):
+        out = self.post([card()], {LONG_Q: "Apply it (Recommended)"})
+        self.assertEqual(out["hookEventName"], "PostToolUse")
+        self.assertEqual(out["additionalContext"], self.NOTE)
+
+    def test_hold_gets_the_pick_line_too(self):
+        out = self.post([card()], {LONG_Q: "Hold, ask me again"})
+        self.assertEqual(out["additionalContext"], self.NOTE)
+
+    def test_a_multi_select_answer_of_clicks_is_not_typed_text(self):
+        out = self.post([card()], {LONG_Q: "Apply it (Recommended), Skip it"})
+        self.assertEqual(out["additionalContext"], self.NOTE)
+        out = self.post([card()], {LONG_Q: "apply it  "})
+        self.assertEqual(out["additionalContext"], self.NOTE)
+
+    def test_text_typed_into_other_counts_as_his_words(self):
+        out = self.post([card()], {LONG_Q: "Apply it but only to the staging copy"})
+        self.assertTrue(out["additionalContext"].startswith(self.NOTE))
+        self.assertIn("typed into Other", out["additionalContext"])
+        self.assertIn("his own words", out["additionalContext"])
+
+    def test_a_blast_radius_card_gets_no_note(self):
+        blast = {"question": "Blast Radius stopped a command before it ran: rm x", "header": "Blast",
+                 "multiSelect": False, "options": [{"label": "Hold, ask me again", "description": ""},
+                                                   {"label": "2 - Run it", "description": ""}]}
+        self.assertIsNone(self.post([blast], {blast["question"]: "2 - Run it"}))
+
+    def test_the_kill_switch_silences_the_note(self):
+        self.assertIsNone(self.post([card()], {LONG_Q: "Skip it"}, env={"ASK_CARD_GUARD": "off"}))
+
+    def test_a_card_before_the_answer_is_not_touched_by_the_note(self):
+        code, err = self.run_hook([card()])
+        self.assertEqual((code, err), (0, ""))
+
+    def test_a_post_event_never_refuses_a_bad_card(self):
+        self.assertIsNotNone(self.post([card(), card()], {LONG_Q: "Skip it"}))
+
+
 class Allowed(Base):
     def test_kill_switch(self):
         self.allowed([card(), card()], env={"ASK_CARD_GUARD": "off"})

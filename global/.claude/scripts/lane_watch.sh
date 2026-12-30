@@ -93,7 +93,7 @@
 # in thousand tokens: set at start with --recycle-at, else the default for its kind of work), the poll starts `lane.sh --recycle <lane>` in
 # the background, mid-turn if need be (the lane finishes the step in hand, writes handoff.md, gets /clear and a re-prime message) and logs it
 # to ~/.claude/state/lanes/recycle.log. It does not wait for the turn to end: a long turn outruns Claude Code's backstop (21 Oct: one
-# 15-minute turn went 120K to 168K and compacted). That wakes nobody. What wakes the hub is a FAILED recycle, a failed update, a dead recycle lock, a lane that thrashes and the recycle stop. The check runs on every poll, whatever the lane's last turn did. A lane is tried again after
+# 15-minute turn went 120K to 168K and compacted). That wakes nobody. What wakes the hub is a FAILED recycle, a failed update, a recycle or update lock held over LANE_WATCH_SLOW_SECS (default 120), a dead recycle lock, a lane that thrashes and the recycle stop. The check runs on every poll, whatever the lane's last turn did. A lane is tried again after
 # LANE_RECYCLE_RETRY_SECS (default 300), counted across re-armed watchers (.recycle-<lane>.tried). LANE_RECYCLE_K, when set, overrides every lane's line (tests, emergencies).
 # A lane that keeps refilling its line is not recycled forever: when it has been recycled LANE_THRASH_COUNT (default 3) times inside LANE_THRASH_SECS
 # (default 1800), the watcher stops recycling it and wakes the hub ONCE per episode with one line (lane, count, times). 25-26 Oct: pokeys-site
@@ -122,7 +122,7 @@
 # Every wake prints WAKE-REASON <code> as its first line (the existing lines follow unchanged) and appends one tab-separated row (ISO time from
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
-# turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
+# turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, slow-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
 # client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
@@ -150,6 +150,7 @@ wake_code() {
     capture-end) echo capture-ended ;;
     handoff) echo handoff-orphan ;;  step-url) echo step-no-link ;;   done-proof) echo done-no-proof ;;
     stamp) echo stamp-ahead ;;       dead) echo pane-dead ;;          lock) echo stale-lock ;;
+    slowlock) echo slow-lock ;;
     ctx) echo context-unknown ;;     thrash) echo recycle-thrash ;;   recycle-failed) echo recycle-failed ;;
     start-load) echo start-load ;;
     update-failed) echo update-failed ;; tier) echo tier ;;           green) echo green-pr ;;
@@ -185,6 +186,7 @@ wake_classify() {
     "stamp ahead: "*) kind=stamp; re='^stamp ahead: ([^ ]+) ' ;;
     "dead: "*) kind=dead; re='^dead: ([^ ]+) ' ;;
     "stale recycle lock: "*) kind=lock; re='^stale recycle lock: ([^ ]+) ' ;;
+    "slow recycle lock: "*) kind=slowlock; re='^slow recycle lock: ([^ ]+) ' ;;
     "context unknown: "*) kind=ctx; re='^context unknown: ([^ ]+) ' ;;
     "start load: "*) kind=start-load; re='^start load: ([^ ]+) ' ;;
     "thrash: lane "*) kind=thrash; re='^thrash: lane ([^ ]+) ' ;;
@@ -288,7 +290,7 @@ dialog_waiting() {
 
 # The dialog text lane.sh reads for `--status`, --send, --recycle and lane_screen_state (its LANE_DIALOG_RE): Claude Code's own dialogs plus the
 # Blast Radius "Run it?" dialog, which dialog_waiting does not match. tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
-GUARD_DIALOG_RE='Enter to select|Do you want to proceed|Esc to cancel|Blast Radius stopped a command|Hold, ask me again'
+GUARD_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 
 # dialog_stuck_check <lane> <pane>: a lane whose last 15 screen lines show one of those dialogs for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10;
 # 0 turns it off) wakes the hub once. 16 Dec 2026: a Blast Radius dialog sat on a lane's screen for about two hours and nobody was told.
@@ -369,6 +371,24 @@ stale_lock_check() {
   [ "$(cat "$mark" 2>/dev/null)" = "$t" ] && return 0
   printf '%s' "$t" > "$mark" 2>/dev/null
   echo "stale recycle lock: $l (its recycle lock is $age min old, so that recycle died; the watcher checks the lane again from now; lane.sh --recycle $l clears the lock, or says why it did not)"
+  hit=1; other=1
+}
+# slow_lock_check <lane> (no subshell, as above): a lock not yet dead but held over LANE_WATCH_SLOW_SECS seconds (default 120; 0 = off) is a lane
+# standing still behind a recycle or an update. Named once per lock; the mark .slowlock-<lane> holds the lock's modification time.
+slow_secs=${LANE_WATCH_SLOW_SECS:-120}
+[[ "$slow_secs" =~ ^[0-9]+$ ]] || slow_secs=120
+slow_lock_check() {
+  local l=$1 lock="$recycle_dir/.recycle-$1.lock" t age mark="$recycle_dir/.slowlock-$1"
+  [ -d "$lock" ] || { [ -e "$mark" ] && rm -f "$mark"; return 0; }
+  [ "$slow_secs" -gt 0 ] || return 0
+  t=$(stat -c %Y "$lock" 2>/dev/null) || return 0
+  [[ "$t" =~ ^[0-9]+$ ]] || return 0
+  age=$(( $(date +%s) - t ))
+  [ "$age" -gt "$slow_secs" ] || return 0
+  [ $(( age / 60 )) -le "$lock_max_min" ] || return 0   # dead: stale_lock_check names it
+  [ "$(cat "$mark" 2>/dev/null)" = "$t" ] && return 0
+  printf '%s' "$t" > "$mark" 2>/dev/null
+  echo "slow recycle lock: $l (its recycle or update lock has been held $age s, over the $slow_secs s limit; the lane waits until it ends; $recycle_log may say why)"
   hit=1; other=1
 }
 # Seconds since the watcher (this one or an earlier one the hub re-armed) last started a recycle for the lane; big if never. Kept in a
@@ -469,7 +489,7 @@ start_load_check() {
 # Thrash guard. recycle_thrash <lane> (no subshell: it sets hit and other) is true, and says so once per episode, when the lane has been
 # recycled thrash_count times within thrash_secs by the rows of the recycle log. The marker (.thrash-<lane>) holds the newest recycled stamp
 # of the episode it named, so the same episode is not named twice but a later one is. A lane whose stop marker (.recycle-stop-<lane>, written by
-# lane.sh when the third recycle in the window succeeded, or a recycle was held three times by running subagents) stands is never recycled by
+# lane.sh when the third recycle in the window succeeded) stands is never recycled by
 # the watcher, however old its rows are: it returns 0 at once and says nothing, because the FAILED row lane.sh wrote has told the hub already.
 thrash_count=${LANE_THRASH_COUNT:-3}
 thrash_secs=${LANE_THRASH_SECS:-1800}
@@ -1119,7 +1139,7 @@ memhold_check() {
   need=$(printf '%s\n' "$first" | command grep -oiE '[0-9]+(\.[0-9]+)?( *(to|-|or) *(about |around |~)?[0-9]+(\.[0-9]+)?)? *GB' | command grep -oE '[0-9]+(\.[0-9]+)?' | sort -n | head -1)
   key=$(printf '%s' "$first" | sed -E 's/ [0-9]{1,2}:[0-9]{2}( [AP]M)? \|/ |/' | cksum | cut -d' ' -f1)  # line 1's text without its time stamp
   [ "$(cut -d' ' -f1 "$mark" 2>/dev/null)" != "$key" ] || return 0  # one unchanged line 1 is nudged once, not once per reply
-  list=$(timeout 20 bash -c "${LANE_WATCH_HEAVY_LIST:-$_lw_dir/docker-heavy.sh --list}" 2>/dev/null) || return 0
+  list=$(timeout -k 5 20 bash -c "${LANE_WATCH_HEAVY_LIST:-$_lw_dir/docker-heavy.sh --list}" 2>/dev/null) || return 0
   printf '%s\n' "$list" | command grep -q '^heavy slot: free' || return 0
   printf '%s\n' "$list" | command grep '^waiting:' | command grep -q 'heavy slot' && return 0
   kb=$(sed -nE 's/^MemAvailable:[[:space:]]*([0-9]+) kB.*/\1/p' "${LANE_WATCH_MEMINFO:-/proc/meminfo}" 2>/dev/null | head -1)
@@ -1276,6 +1296,8 @@ green_pr_check() {
     mark="$recycle_dir/.green-$l-${repo//\//-}-$pr"
     [ -e "$mark" ] && continue
     green_last=$now
+    # skip this turn when GitHub's hourly requests are low or the release is going out (gh_room.py says 75; anything else goes on)
+    python3 "$_lw_dir/gh_room.py" check --quiet >/dev/null 2>&1; [ $? -eq 75 ] && continue
     [ "$(timeout 30 gh pr view "$pr" -R "$repo" --json state -q .state 2>/dev/null)" = OPEN ] || continue
     out=$(timeout 30 gh pr checks "$pr" -R "$repo" 2>/dev/null) || true
     [ -n "$out" ] || continue
@@ -1304,7 +1326,9 @@ recycle_pass() {
   recycle_due "$l" <<<"$pane" || return 1
   recycle_thrash "$l" "$quiet" && return 0   # a lane recycled again and again is named to the hub instead
   date +%s > "$recycle_dir/.recycle-$l.tried"
-  setsid nohup timeout 1500 "$lane_sh" --recycle "$l" >>"$recycle_dir/recycle.out" 2>&1 </dev/null 3>&- 4<&- &
+  # The subshell hands the recycle to init: stopping this watcher's Monitor (the hub does at every re-arm) kills all that descends from it,
+  # setsid or not, and on 23 Dec that killed value-stop's recycle half way ("Terminated", no log row, the lane sat 21 minutes).
+  ( setsid nohup timeout 1500 "$lane_sh" --recycle "$l" >>"$recycle_dir/recycle.out" 2>&1 </dev/null 3>&- 4<&- & )
   return 0
 }
 
@@ -2001,7 +2025,7 @@ check_memory() {
   mkdir -p "$recycle_dir" 2>/dev/null; : > "$mark"
   stats_cmd=${LANE_WATCH_DOCKER_STATS:-}   # (the default holds braces, so it is set apart: a } inside ${..:-..} would end the expansion)
   [ -n "$stats_cmd" ] || stats_cmd="docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'"
-  top=$(timeout 10 bash -c "$stats_cmd" 2>/dev/null | awk '
+  top=$(timeout -k 5 10 bash -c "$stats_cmd" 2>/dev/null | awk '
     { v = $2; u = v; gsub(/[0-9.]+/, "", u); sub(/[A-Za-z]+$/, "", v); m = v + 0
       if (u ~ /^GiB|^GB/) m *= 1024; else if (u ~ /^KiB|^kB|^KB/) m /= 1024; else if (u !~ /^MiB|^MB/) m = 0
       printf "%d %s\n", m, $1 }' | sort -rn | head -3 | awk '{ printf "%s%s %d MB", (NR > 1 ? ", " : ""), $2, $1 }') || top=""
@@ -2113,6 +2137,7 @@ while :; do
   unanswered_check
   for l in "${lanes[@]}"; do
     stale_lock_check "$l"
+    slow_lock_check "$l"
     s=$(stamp "$l")
     if [ "$s" != "${seen[$l]}" ] && [ "$s" != none ] && routine_report "$(report_of "$l")"; then
       seen[$l]=$s; seen_stamp_write "$l" "$s"   # HOURLY / STATUS on line 1: routine, wakes nobody

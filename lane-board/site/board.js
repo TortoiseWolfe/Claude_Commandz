@@ -545,6 +545,7 @@ function angleFor(percent) { return Math.round((-135 + Math.max(0, Math.min(perc
 function whole(n) { return String(Math.round(n)); }
 function dollars(n) { return "$" + Math.round(n); }
 function niceMax(v) { for (const s of SCALE_STEPS) if (v <= s) return s; return Math.ceil(v / 1000) * 1000; }
+const SPEND_SCALE = 1000;   // "Spent today" keeps this full scale however little is spent, so the needle means the same from day to day
 function fillColor(polarity, zoned, pct) {
   if (polarity === "high") return GOOD;
   return zoned && pct >= 85 ? BAD : WARN;   // keep low: the part used is amber, red from 85, and the room left is the green side
@@ -734,7 +735,7 @@ function gauges(model, working, needs) {
   const rest = all - hub - lanes.slice(0, 5).reduce((s, l) => s + l.usd, 0);
   if (rest > 0.5) top.push(["other lanes", rest, SPEND_PALETTE[5]]);
   const none = !!spend.no_spend || !(all > 0);
-  const spendMax = niceMax(all);
+  const spendMax = niceMax(Math.max(all, SPEND_SCALE));
   const spendLabel = none ? "Spent today: none yet"
     : "Spent today: " + dollars(all) + " in all, hub " + dollars(hub) + ", lanes " + dollars(all - hub)
       + (top.length ? ", top: " + top.slice(0, 3).map(t => t[0] + " " + dollars(t[1])).join(", ") : "");

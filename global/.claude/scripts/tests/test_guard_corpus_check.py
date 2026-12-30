@@ -1,6 +1,8 @@
 """test_guard_corpus_check.py: the installer gate passes on the real guards and fails, naming the case, when a guard stops refusing, crashes, or the corpus is gone.
 
-Each failing run works on a small copy of the global/.claude folder (the hooks, the wall and the corpus), so the real files are never changed."""
+Each failing run works on a small copy of the global/.claude folder (the hooks, the wall and the corpus), so the real files are never changed.
+The copy keeps only a few cases of each kind: those runs test the checker, and every case costs three hook processes. All cases against the
+real guards: CheckTests.test_passes_on_the_real_root and test_the_runners_own_path_does_not_change_the_verdict."""
 import json
 import os
 import shutil
@@ -13,6 +15,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "guard_corpus_check.py"
 REAL_ROOT = HERE.parents[1]
+REAL_CASES = REAL_ROOT / "hooks" / "tests" / "corpus" / "cases"
+KEPT_PER_KIND = 2
+
+
+def trim_cases(cases_dir):
+    """Keep the first KEPT_PER_KIND cases (by file name) of each (guard, expect), and wall-direct, which a locked-wall test names."""
+    seen = {}
+    for p in sorted(cases_dir.glob("*.json")):
+        c = json.loads(p.read_text(encoding="utf-8"))
+        kind = (c["guard"], c["expect"])
+        seen[kind] = seen.get(kind, 0) + 1
+        if seen[kind] > KEPT_PER_KIND and c["id"] != "wall-direct":
+            p.unlink()
 
 
 def run(root):
@@ -31,6 +46,7 @@ class Base(unittest.TestCase):
             shutil.copy2(REAL_ROOT / "hooks" / name, self.root / "hooks" / name)
         shutil.copytree(REAL_ROOT / "hooks" / "tests" / "corpus", self.root / "hooks" / "tests" / "corpus")
         self.corpus = self.root / "hooks" / "tests" / "corpus"
+        trim_cases(self.corpus / "cases")
 
     def must_refuse_docker_case(self):
         for p in sorted((self.corpus / "cases").glob("*.json")):
@@ -147,7 +163,7 @@ class LockedWallTests(Base):
         return r.returncode, r.stdout
 
     def test_the_kernel_list_names_cases_that_exist(self):
-        ids = {json.loads(p.read_text(encoding="utf-8"))["id"] for p in (self.corpus / "cases").glob("*.json")}
+        ids = {json.loads(p.read_text(encoding="utf-8"))["id"] for p in REAL_CASES.glob("*.json")}  # all cases, not the trimmed copy
         listed = [ln.strip() for ln in (self.corpus / "locked-kernel.txt").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
         for cid in listed:
             self.assertIn(cid, ids)
