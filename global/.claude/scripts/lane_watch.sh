@@ -39,6 +39,7 @@
 #     once per distinct line 1) (11 Dec 2026: "piling up 23 as blocked isn't progressed")
 #   - a BLOCKED lane's Re-check date has passed, or, with none, its report is 2 days old (check_blocked_recheck; blocked_lanes.py recheck-due; one wake line, code
 #     blocked-recheck, once per lane per date)
+#   - any lane has waited on the hub over 1 h: line 1 says so, or merge_gate.py says GREEN for a pull request under "Hub merges" (check_hub_waits; once per wait)
 #   - a watched lane's report.md line 1 says PARKED until <date> (parked_wake_check; the date goes into the hub's deadlines list through
 #     muse_poll_record.sh deadline add, so it wakes the hub)
 #   - a watched lane's report.md line 1 says the work is finished (DONE, QUEUE EMPTY) without "items N" and one proof line per item under
@@ -124,7 +125,7 @@
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, slow-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
-# client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
+# client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, hub-wait, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
 # A watcher parses what it reads: no child of it may send long output to a file (big_output.py reads this).
@@ -162,6 +163,7 @@ wake_code() {
     memory) echo memory ;;
     unsent) echo unsent-input ;;
     blocked-recheck) echo blocked-recheck ;;
+    hub-wait) echo hub-wait ;;
     filler) echo filler ;;
     rootcheck) echo rootcheck ;;
     green-pr-sweep) echo green-pr-sweep ;;
@@ -212,6 +214,7 @@ wake_classify() {
     "docker: "*) kind=docker ;;
     "memory: "*) kind=memory ;;
     "blocked re-check: "*) kind=blocked-recheck ;;
+    "waiting on the hub: "*) kind=hub-wait ;;
     "filler: "*) kind=filler ;;
     "rootcheck: "*) kind=rootcheck ;;
     "green-pr-sweep: "*) kind=green-pr-sweep ;;
@@ -2066,6 +2069,22 @@ check_blocked_recheck() {
   printf '%s\n' "$d"
   wake_exit
 }
+# A lane waiting on a word from the hub (27 Dec 2026: "QUEUE EMPTY ..., waiting on the hub: say no wait" sat a day unseen): blocked_lanes.py waits-due
+# prints one "waiting on the hub: ..." line for waits (line 1 words, or a pull request under "Hub merges" that merge_gate.py calls GREEN) that just passed 1 hour, and marks
+# each so it wakes the hub once. Same spacing and same silent failure as check_blocked_recheck.
+hub_waits_last=0
+check_hub_waits() {
+  local now d helper=${HUB_WAITS_PY:-$_lw_dir/blocked_lanes.py} every=${LANE_WATCH_RECHECK_SEC:-600}
+  [[ "$every" =~ ^[0-9]+$ ]] || every=600
+  now=$(date +%s)
+  [ $(( now - hub_waits_last )) -ge "$every" ] || return 0
+  hub_waits_last=$now
+  [ -f "$helper" ] || return 0
+  d=$(timeout 120 python3 -I "$helper" waits-due 2>/dev/null | grep '^waiting on the hub: ') || return 0
+  [ -n "$d" ] || return 0
+  printf '%s\n' "$d"
+  wake_exit
+}
 # A pull request that merge_gate.py calls GREEN and that has been open more than 6 hours wakes the hub (17 Dec 2026: harmonic-egg #674 and #679 sat green
 # from 15 to 17 Dec because their merge ask lived only in one aged-out lane report). hub_digest.py --green-prs 6 does the looking: the repos we merge in,
 # minus the own-review list and Dr. Emily Hill's organizations, the gate's own GREEN call, its cache; it prints repo, number, hours open and the merge command
@@ -2098,6 +2117,7 @@ check_deadlines
 check_docker
 check_memory
 check_blocked_recheck
+check_hub_waits
 check_outbox
 check_undelivered
 check_open_questions
@@ -2126,6 +2146,7 @@ while :; do
   check_rootcheck
   check_memory
   check_blocked_recheck
+  check_hub_waits
   check_green_sweep
   check_outbox
   check_undelivered
