@@ -37,7 +37,7 @@ def made_up_board():
             "stacks": [{"id": 2, "title": "Done", "sortKey": "b", "role": 5, "archived": False},
                        {"id": 1, "title": "To do", "sortKey": "a", "role": 0, "archived": False},
                        {"id": 3, "title": "Gone", "sortKey": "c", "archived": True}],
-            "cards": [card(12, 1, "n", labelIds=[5], assignees=["bo"], duedate=1798300800, description="Next: call"),
+            "cards": [card(12, 1, "n", labelIds=[5], assignees=["bo"], duedate=1798646400, description="Next: call"),
                       card(11, 1, "c"), card(13, 1, "d", archived=True), card(14, 2, "a", doneAt=1790000000)]}
 
 
@@ -89,7 +89,7 @@ class Shape(unittest.TestCase):
 
     def test_an_all_day_date_stays_on_its_day(self):
         board = made_up_board()
-        board["cards"][0].update(duedate=1798329600, allDay=True)   # midnight UTC, the evening before in Eastern
+        board["cards"][0].update(duedate=1798675200, allDay=True)   # midnight UTC, the evening before in Eastern
         _, stacks = kanso_api.parse_export(export_zip(board))
         self.assertEqual(stacks[0]["cards"][1]["duedate"], "2026-12-31")
 
