@@ -68,7 +68,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from deck_board import NoRedirect, read_env  # noqa: E402
+from deck_board import APPS, NoRedirect, app_of, board_for, read_env  # noqa: E402
 
 API = "/index.php/apps/deck/api/v1.0"
 EASTERN = ZoneInfo("America/New_York")
@@ -186,7 +186,10 @@ def show_due(value):
     return when.astimezone(EASTERN).strftime("%a %-d %b %Y %-I:%M %p")
 
 
-def call(c, method, path, body=None, api=API):
+def call(c, method, path, body=None, api=API, raw=False):
+    if c.get("APP") == "kanso" and "/apps/kanso/" not in api:   # a Deck request, answered by Kanso
+        import kanso_api
+        return kanso_api.as_deck(lambda m, p, b=None, raw=False: call(c, m, p, b, api=kanso_api.API, raw=raw), method, path, body)
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(c["URL"].rstrip("/") + api + path, data=data, method=method, headers={
         "OCS-APIRequest": "true", "Accept": "application/json", "Content-Type": "application/json",
@@ -194,8 +197,10 @@ def call(c, method, path, body=None, api=API):
     opener = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=30) as r:
-            raw = r.read()
-            return json.loads(raw) if raw else None
+            got = r.read()
+            if raw:
+                return got
+            return json.loads(got) if got else None
     except urllib.error.HTTPError as e:
         if method != "GET" and e.code in MAYBE_TAKEN:
             raise MaybeTaken(f"{method} {path}: HTTP {e.code}") from None
@@ -218,6 +223,8 @@ def find_stack(c, board, title):
 
 
 def save(c, board, stack_id, cd, **changes):
+    if c.get("APP") == "kanso":   # Kanso takes only what changes
+        return call(c, "PATCH", f"/cards/{cd['id']}", changes)
     owner = cd["owner"]["uid"] if isinstance(cd.get("owner"), dict) else cd["owner"]
     body = {"title": cd["title"], "description": cd.get("description") or "", "type": cd.get("type", "plain"),
             "owner": owner, "order": cd.get("order", 0), "duedate": cd.get("duedate")}
@@ -377,6 +384,7 @@ def cmd_queue(argv):
     ap = argparse.ArgumentParser(prog="deck_write.py queue")
     ap.add_argument("--env", default=str(DEFAULT_ENV))
     ap.add_argument("--prefix", default=DEFAULT_PREFIX)
+    ap.add_argument("--app", choices=APPS)
     ap.add_argument("board", type=int)
     ap.add_argument("action_args", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
@@ -390,6 +398,10 @@ def cmd_queue(argv):
         prepare(op)   # the same checks as posting now (voice check on a comment, bad date, empty title), so a bad write never waits in the queue
     entry = {"id": uuid.uuid4().hex[:8], "queued_at": now().isoformat(timespec="seconds"), "board": a.board,
              "env": a.env, "prefix": a.prefix, "argv": rest, "status": "queued", "attempts": 0, "not_before": None}
+    app = app_of(a.app)
+    board_for(app, a.board)   # a board with no Kanso number is refused now, not in the drain
+    if app != "deck":   # card numbers differ between the apps, so a queued write stays with the one it was written for
+        entry["app"] = app
     with QueueLock():
         entries = load_queue()
         entries.append(entry)
@@ -491,7 +503,7 @@ def cmd_drain(argv):
         error = unproven = None
         _queue_id = entry["id"]
         try:
-            main(["--env", entry["env"], "--prefix", entry["prefix"], "--board", str(entry["board"]), *entry["argv"]])
+            main(["--app", entry.get("app") or "deck", "--env", entry["env"], "--prefix", entry["prefix"], "--board", str(entry["board"]), *entry["argv"]])
         except SystemExit as stop:
             if stop.code == EXIT_WAIT:   # lost a race with a direct write; try again later
                 entry["status"] = "queued"
@@ -682,6 +694,7 @@ def cmd_reorder(argv):
     common.add_argument("--env", default=str(DEFAULT_ENV))
     common.add_argument("--prefix", default=DEFAULT_PREFIX)
     common.add_argument("--board", type=int, required=True)
+    common.add_argument("--app", choices=APPS)
     sub = ap.add_subparsers(dest="what", required=True)
     p = sub.add_parser("snapshot", parents=[common], help="record each column's card ids in order (GET only)")
     p.add_argument("--out", required=True)
@@ -693,8 +706,8 @@ def cmd_reorder(argv):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--snapshot-out")
     a = ap.parse_args(argv)
-    board = a.board
     c = read_env(a.env, a.prefix)
+    board = use_app(c, a.app, a.board)
     columns = read_columns(c, board)
     if a.what == "snapshot":
         write_snapshot(a.out, board, columns)
@@ -779,8 +792,17 @@ def apply_reorder(c, board, columns, wanted, steps, snapshot_out):
 SUBCOMMANDS = {"queue": cmd_queue, "queue-status": cmd_queue_status, "drain": cmd_drain, "log": cmd_log, "bump": cmd_bump, "reorder": cmd_reorder}
 
 
+def use_app(c, flag, board):
+    """Marks the settings for the app picked and returns the board number to ask it for."""
+    app = app_of(flag)
+    if app == "kanso":
+        c["APP"] = app
+    return board_for(app, board)
+
+
 def build_parser():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--app", choices=APPS, help="which board app (default: DECK_APP, then the switch file, then deck)")
     ap.add_argument("--env", required=True)
     ap.add_argument("--prefix", default=DEFAULT_PREFIX)
     ap.add_argument("--board", type=int, required=True)
@@ -825,7 +847,8 @@ def parse_ops(argv):
     first = ap.parse_args(segs[0])
     ops = [first]
     for seg in segs[1:]:
-        ops.append(ap.parse_args(["--env", first.env, "--prefix", first.prefix, "--board", str(first.board), *seg]))
+        app = ["--app", first.app] if first.app else []
+        ops.append(ap.parse_args([*app, "--env", first.env, "--prefix", first.prefix, "--board", str(first.board), *seg]))
     if len(ops) > 1:
         cards = {getattr(op, "card", None) for op in ops}
         if None in cards or len(cards) != 1 or any(op.action == "show" for op in ops):
@@ -991,11 +1014,12 @@ def main(argv=None):
     result, reason = "posted", ""
     try:
         c = read_env(first.env, first.prefix)
+        board = use_app(c, first.app, first.board)
         wrote = False
         try:
             for a, due in zip(ops, dues):
                 wrote = wrote or a.action != "show"   # counted before the request: a half-done write still happened
-                run_one(c, first.board, a, due)
+                run_one(c, board, a, due)
         finally:
             if wrote:
                 record_write()   # one visit = one write for the wait, even if a later part of it failed
