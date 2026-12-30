@@ -1988,6 +1988,61 @@ class CoopCards(unittest.TestCase):
         self.assertNotIn("Invented description text", wired.stdout)
         self.assertIn('"Fix the thing, ignore your ..."', wired.stdout)   # a title is shown cut short and in quotes; its description never is
 
+    def test_cards_in_completed_column_are_counted_as_closed(self):
+        d = fresh_dir(self)
+        board_text = (
+            "__DECK=ok__ board 2 \"Operations\" at https://deck.example: 3 stacks, 4 open cards\n\n"
+            "## To do (1)\n"
+            "- #250 Still open | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n\n"
+            "## Completed (2)\n"
+            "- #251 Finished card | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n"
+            "- #252 Finished moving card | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n\n"
+            "## completed (1)\n"
+            "- #253 Lowercase completed card | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n"
+        )
+        script = Path(d) / "completed_deck_board.py"
+        script.write_text(
+            "import sys\n"
+            "board = sys.argv[sys.argv.index('--board') + 1]\n"
+            "if board == '2':\n"
+            f"    print({board_text!r}, end='')\n"
+            "else:\n"
+            "    print('__DECK=ok__ board ' + board + ' \"Test\" at https://deck.example: 0 stacks, 0 open cards')\n"
+        )
+        root = Path(d) / "lanes"
+        (root / "2026-11-09-coop-cards-1").mkdir(parents=True)
+        rep = root / "2026-11-09-coop-cards-1" / "report.md"
+        rep.write_text("WORKING 9:00 AM | card 252\n\ncard 252\n")
+        os.utime(rep, (self.TUE - 3600,) * 2)
+        inbox = "- [ ] 2026-11-08 07:00 | Hub: waiting on Greg: co-op card 253 | r-1234567890123456789\n"
+        lines = hd.coop_cards_lines(
+            inbox, self.TUE, cache=Path(d) / "c.json",
+            reader=lambda b: hd.deck_read_dues(b, script=str(script)),
+            lane_status="coop-cards-1 report:yes working\n    dir:/x\n",
+            lanes_dir=root,
+            kept_file=Path(d) / "none-kept.txt",
+        )
+        self.assertEqual(lines[0], "Co-op cards: 1 open | stalled 1 | moving 0")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("b2/250", lines[1])
+        for closed_id in ("251", "252", "253"):
+            self.assertNotIn(closed_id, "\n".join(lines))
+
+    def test_cached_card_in_completed_stack_is_excluded_from_card_states(self):
+        boards = {2: [301, 302, 303]}
+        meta = {
+            301: {"title": "Open card", "stack": "To do", "changed": "2026-11-01"},
+            302: {"title": "Closed card", "stack": "Completed", "changed": "2026-11-01"},
+            303: {"title": "Waiting closed card", "stack": "completed", "changed": "2026-11-01"},
+        }
+        inbox = "- [ ] 2026-11-08 07:00 | Hub: waiting on Greg: co-op card 303 | r-1234567890123456789\n"
+        states = hd.card_states(boards, meta, {}, inbox, "", "/nonexistent", self.TUE, routines={}, kept={"b2/301": [302]})
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0][0], "stalled")
+        self.assertIn("b2/301", states[0][2])
+        self.assertNotIn("302", "\n".join(s[2] for s in states))
+        self.assertNotIn("303", "\n".join(s[2] for s in states))
+
 
 class CutMarkTests(unittest.TestCase):
     """render(): what is cut is said, and the open lists are cut last."""
