@@ -1782,7 +1782,9 @@ deny_rules() {  # <lane folder> [write]
   if [ -s "$f" ]; then
     while IFS= read -r r; do
       [ -z "$r" ] && continue
-      [[ "$r" =~ ^[A-Za-z][A-Za-z0-9_]*(\([^[:space:],]+\))?$ ]] || { echo "WARNING: $f holds a line that is not a permission rule ($r); starting the lane with Bash, Write and Edit withheld" >&2; printf 'Bash,Write,Edit'; return 0; }
+      [[ "$r" =~ ^[A-Za-z][A-Za-z0-9_]*(\([^[:space:],]+\))?$ ]] || { echo "WARNING: $f holds a line that is not a permission rule ($r); starting the lane with Bash, Write and Edit withheld" >&2; printf 'Bash,Write,Edit'
+        [ ! -e "$(dirname "$1")/.no-github-$(basename "$1")" ] || printf ',WebFetch(domain:github.com),WebFetch(domain:api.github.com)'
+        return 0; }
       all+=("$r")
     done <"$f"
   fi

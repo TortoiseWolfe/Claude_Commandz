@@ -379,6 +379,11 @@ assert_contains "$LAST_OUTPUT" 'copilot cannot keep' 'the refusal names copilot'
 run_lane --dry-run marked-lane "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'a marked lane starts on claude'
 assert_contains "$LAST_OUTPUT" 'api.github.com' 'a marked claude lane is denied GitHub reads'
+mkdir -p "$HOME_TEST/.claude/state/lanes/.deny"
+printf 'not a rule\n' >"$HOME_TEST/.claude/state/lanes/.deny/$(date +%F)-marked-lane.txt"
+run_lane --dry-run marked-lane "$REPO" sonnet "$PROMPT"
+assert_contains "$LAST_OUTPUT" 'api.github.com' 'a damaged rule file still denies GitHub web reads'
+rm -f "$HOME_TEST/.claude/state/lanes/.deny/$(date +%F)-marked-lane.txt"
 run_lane --dry-run unmarked-claude "$REPO" sonnet "$PROMPT"
 assert_not_contains "$LAST_OUTPUT" 'api.github.com' 'an unmarked claude lane is not'
 run_lane --dry-run --no-github claude-nogh "$REPO" sonnet "$PROMPT"
