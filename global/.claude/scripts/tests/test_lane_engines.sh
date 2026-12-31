@@ -359,15 +359,22 @@ assert_contains "$LAST_OUTPUT" 'agy\ -p\ ' 'agy dry run prints the command'
 assert_not_contains "$LAST_OUTPUT" 'dangerously-skip-permissions' 'agy dry run never skips permissions'
 assert_not_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB' 'a hand start keeps its GitHub access'
 
-# --no-github (the filler's free-engine lanes): the wrapper is told to hide the GitHub sign-in. Copilot signs in with it, so it is denied gh instead.
+# --no-github (the filler's free-engine lanes): the wrapper is told to hide the GitHub sign-in. Copilot signs in to GitHub to run, so it is refused.
 run_lane --dry-run --no-github --engine agy agy-nogh "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'agy --no-github dry run works'
 assert_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB=1' 'agy --no-github tells the wrapper to hide the sign-in'
 run_lane --dry-run --no-github --engine copilot copilot-nogh "$REPO" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'copilot --no-github dry run works'
-assert_contains "$LAST_OUTPUT" '--disable-builtin-mcps' 'copilot --no-github turns off the GitHub tools'
-assert_contains "$LAST_OUTPUT" 'shell\(gh' 'copilot --no-github denies the gh command'
-assert_not_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB' 'copilot keeps the sign-in file it needs to run'
+assert_exit 1 "$LAST_STATUS" 'copilot refuses --no-github'
+assert_contains "$LAST_OUTPUT" 'cannot be kept for copilot' 'the refusal says why'
+# The marker is kept beside the lane's folder: a later start of the same lane keeps no GitHub access, whatever it asks for.
+mkdir -p "$HOME_TEST/.claude/state/lanes"
+: >"$HOME_TEST/.claude/state/lanes/.no-github-$(date +%F)-marked-lane"
+run_lane --dry-run --engine agy marked-lane "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a marked lane starts on agy'
+assert_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB=1' 'a marked lane still hides the sign-in'
+run_lane --dry-run --engine copilot marked-lane "$REPO" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'a marked lane refuses copilot'
+assert_contains "$LAST_OUTPUT" 'copilot cannot keep' 'the refusal names copilot'
 run_lane --dry-run --no-github claude-nogh "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'a claude lane refuses --no-github'
 

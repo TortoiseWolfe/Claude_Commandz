@@ -172,11 +172,15 @@ for r in ${extra[@]+"${extra[@]}"}; do [ -n "$r" ] && roots+=("$r"); done
 python3 -I "$SCRIPT_DIR/lane_secret_paths.py" hide "${roots[@]}" >"$listfile" || die "could not list the settings files; the lane is not started"
 # A lane started with --no-github (LANE_NO_GITHUB=1) is also kept from the sign-ins that reach GitHub. The push and pull request run outside.
 if [ -n "${LANE_NO_GITHUB:-}" ]; then
-  for gh_path in "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}" "$HOME/.ssh"; do
+  for gh_path in "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}" "$HOME/.ssh" "$HOME/.git-credential-cache" "${XDG_CACHE_HOME:-$HOME/.cache}/git/credential"; do
     [ ! -d "$gh_path" ] || printf 'D%s\0' "$(realpath -- "$gh_path")" >>"$listfile"
   done
   for gh_path in "$HOME/.git-credentials" "$HOME/.netrc"; do
     [ ! -f "$gh_path" ] || printf 'F%s\0' "$(realpath -- "$gh_path")" >>"$listfile"
+  done
+  # A running ssh agent signs for anyone who reaches its socket, with or without the variable: hide every socket of ours.
+  for gh_path in "${SSH_AUTH_SOCK:-}" "${SSH_AGENT_SCAN_DIR:-/tmp}"/ssh-*/agent.*; do
+    if [ -S "$gh_path" ] && [ -O "$gh_path" ]; then printf 'F%s\0' "$(realpath -- "$gh_path")" >>"$listfile"; fi
   done
   unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN COPILOT_GITHUB_TOKEN GH_CONFIG_DIR SSH_AUTH_SOCK
 fi

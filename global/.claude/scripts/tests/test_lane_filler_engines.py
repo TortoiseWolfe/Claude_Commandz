@@ -111,7 +111,7 @@ def test_a_client_or_coop_job_only_ever_gets_claude(world, source, tickets):
 
 def test_the_engines_come_in_his_order_without_the_ones_that_are_out(world):
     rules = {"sources": [SOURCES["own-tool"]]}
-    assert intake._source_engine("own-tool", rules, [], world.now)[0] == ["agy", "codex", "copilot", "opencode"]
+    assert intake._source_engine("own-tool", rules, [], world.now)[0] == ["agy", "codex", "opencode"]
     world.block("agy", "copilot")
     assert intake._source_engine("own-tool", rules, [], world.now)[0] == ["codex", "opencode"]
     world.block(*intake.FREE_ENGINES)

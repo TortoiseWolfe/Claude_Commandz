@@ -7,6 +7,8 @@
 # Does the provider train on what we send? Checked 31 Dec 2026. "Not sure" counts as trains, so this
 # list applies to all four.
 #
+# copilot gets no automatic work for now: it signs in to GitHub to run, and a free lane starts with no GitHub access.
+#
 #   agy       not sure   the setting on the account is not known
 #             https://antigravity.google/terms
 #   codex     not sure   a consumer ChatGPT plan trains unless the account setting is off; setting not known

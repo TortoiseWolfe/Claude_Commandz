@@ -713,6 +713,7 @@ fi
 if [ "$no_github" = 1 ]; then
   case "$mode" in start|resume) ;; *) echo "--no-github only applies when starting or resuming a lane" >&2; exit 1 ;; esac
   [ "$engine" != claude ] || { echo "--no-github is for the free engines; a Claude lane takes --deny rules instead" >&2; exit 1; }
+  [ "$engine" != copilot ] || { echo "--no-github cannot be kept for copilot: it signs in to GitHub to run. Use another free engine" >&2; exit 1; }
 fi
 [ -z "$ask_id" ] || [[ "$ask_id" =~ ^oc-[0-9a-f]{8}$ ]] || { echo "--ask needs an id like oc-1a2b3c4d, got: $ask_id" >&2; exit 1; }
 [ -z "$ask_id" ] || [ "$mode" = start ] || { echo "--ask only applies when starting a lane" >&2; exit 1; }
@@ -3959,10 +3960,12 @@ if [ "$engine" != claude ]; then
   out="$hand/out.log"
   # A link left at out.log (the engine can write in the hand-off folder) would send the truncation below to its target: remove the link first.
   [ "$dry" = 1 ] || { [ ! -L "$out" ] || rm -f -- "$out"; : >"$out"; }
-  # --no-github is kept in the hand-off folder, so a restart or a switch to another engine (lane_next_engine.py) keeps it.
-  # The lane can write in that folder: a link there counts as the marker, and nothing is ever written through it.
-  if [ -e "$hand/no-github" ] || [ -L "$hand/no-github" ]; then no_github=1
-  elif [ "$no_github" = 1 ] && [ "$dry" = 0 ]; then : >"$hand/no-github"; fi
+  # --no-github is kept beside the hand-off folder, not in it (the lane can write in its own folder), so a restart or a switch to
+  # another engine (lane_next_engine.py, which skips copilot for such a lane) keeps it.
+  ngf="$(dirname "$hand")/.no-github-$(basename "$hand")"
+  if [ -e "$ngf" ]; then no_github=1
+  elif [ "$no_github" = 1 ] && [ "$dry" = 0 ]; then : >"$ngf"; fi
+  [ "$no_github" = 0 ] || [ "$engine" != copilot ] || { echo "this lane was started with no GitHub access, which copilot cannot keep" >&2; exit 1; }
   prompt_cmd="\$(cat -- $(printf %q "$lprompt"))"
   out_cmd="$(printf %q "$out")"
   if [ "$container_run" = 1 ]; then
@@ -4005,8 +4008,6 @@ if [ "$engine" != claude ]; then
     mkdir -p "$HOME/.cache/docker-heavy"
     cmd="cd $(printf %q "$dir") && copilot -p \"$prompt_cmd\" --allow-all-tools --log-dir $(printf %q "$hand") --add-dir $(printf %q "$hand") --add-dir $(printf %q "$HOME/.cache/docker-heavy") ${adsf%% }"
     if ! is_claude_model "$model"; then cmd+=" --model $(printf %q "$model")"; fi
-    # Copilot signs in with the gh token, so that file cannot be hidden from it: deny gh and its built-in GitHub tools instead.
-    [ "$no_github" = 0 ] || cmd+=" --disable-builtin-mcps --deny-tool 'shell(gh)' 'shell(gh:*)' 'shell(git push)'"
     cmd+=" >$out_cmd 2>&1"
   fi
   # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), a local run that exits 0 without
@@ -4024,7 +4025,7 @@ if [ "$engine" != claude ]; then
   [ -z "$launch_path_dir" ] || cmd="export PATH=\$PATH:$(printf %q "$launch_path_dir"); $cmd"
   hide_roots="$(ad_merge "${ad_start:--}")"; hide_roots="${hide_roots#-}"
   hide_prefix=""; sq="'\\''"  # a single quote inside a single-quoted string
-  [ "$no_github" = 0 ] || [ "$engine" = copilot ] || hide_prefix+="LANE_NO_GITHUB=1 "
+  [ "$no_github" = 0 ] || hide_prefix+="LANE_NO_GITHUB=1 "
   [ -z "$hide_roots" ] || hide_prefix+="LANE_HIDE_EXTRA_ROOTS=$(printf %q "$hide_roots") "
   [ -z "${LANE_SECRET_ENV:-}" ] || hide_prefix+="LANE_SECRET_ENV=$(printf %q "$LANE_SECRET_ENV") "
   [ -z "${LANE_SCAN_REPOS:-}" ] || hide_prefix+="LANE_SCAN_REPOS=$(printf %q "$LANE_SCAN_REPOS") "

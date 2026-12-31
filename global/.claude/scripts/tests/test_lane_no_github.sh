@@ -27,17 +27,41 @@ printf 'fixture-gh-sign-in\n' >"$HOME_TEST/.config/gh/hosts.yml"
 printf 'fixture-ssh-config\n' >"$HOME_TEST/.ssh/config"
 printf 'fixture-git-credential\n' >"$HOME_TEST/.git-credentials"
 
+# Live stand-ins for a running ssh agent (one named by SSH_AUTH_SOCK, one only findable by looking) and git's password cache.
+AGENT_NAMED="$TMP/named.sock"
+AGENT_FOUND="$TMP/scan/ssh-fixture/agent.1"
+CACHE_SOCK="$HOME_TEST/.cache/git/credential/socket"
+mkdir -p "$TMP/scan/ssh-fixture" "$HOME_TEST/.cache/git/credential"
+python3 -c '
+import socket, sys, time
+kept = []
+for path in sys.argv[2:]:
+    s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(16); kept.append(s)
+open(sys.argv[1], "w").close()
+time.sleep(600)
+' "$TMP/sockets-ready" "$AGENT_NAMED" "$AGENT_FOUND" "$CACHE_SOCK" &
+AGENT_PID=$!
+trap 'kill "$AGENT_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+for _ in $(seq 50); do [ -e "$TMP/sockets-ready" ] && break; sleep 0.1; done
+[ -e "$TMP/sockets-ready" ] || fail 'the stand-in sockets did not come up'
+
 # The stand-in engine prints whatever it can reach.
 cat >"$TMP/engine.sh" <<'STUB'
 #!/usr/bin/env bash
 cat "$HOME/.config/gh/hosts.yml" "$HOME/.ssh/config" "$HOME/.git-credentials" 2>/dev/null
 echo "token=${GH_TOKEN:-none} other=${GITHUB_TOKEN:-none}"
+for sock in "$AGENT_NAMED" "$AGENT_FOUND" "$CACHE_SOCK"; do
+  python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' "$sock" 2>/dev/null && echo "socket-reached ${sock##*/}"
+done
+true
 STUB
+sed -i "1a AGENT_NAMED='$AGENT_NAMED' AGENT_FOUND='$AGENT_FOUND' CACHE_SOCK='$CACHE_SOCK'" "$TMP/engine.sh"
 chmod +x "$TMP/engine.sh"
 
 run() {  # run <value of LANE_NO_GITHUB>
   env HOME="$HOME_TEST" LANE_NO_GITHUB="$1" GH_TOKEN=fixture-token GITHUB_TOKEN=fixture-token-two LANE_SCAN_REPOS="$HOME_TEST/repos" \
-    LANE_HIDE_REPOS="$HOME_TEST/repos" bash "$SCRIPT" "$REPO" "$HAND" "$PROMPT" -- bash "$TMP/engine.sh" >"$TMP/run.out" 2>&1
+    LANE_HIDE_REPOS="$HOME_TEST/repos" \
+    SSH_AUTH_SOCK="$AGENT_NAMED" SSH_AGENT_SCAN_DIR="$TMP/scan" bash "$SCRIPT" "$REPO" "$HAND" "$PROMPT" -- bash "$TMP/engine.sh" >"$TMP/run.out" 2>&1
 }
 
 # Control: without the switch the stand-in reaches all of it, so the test below can tell the difference.
@@ -47,7 +71,14 @@ for want in fixture-gh-sign-in fixture-ssh-config fixture-git-credential token=f
   ok
 done
 
+for want in 'socket-reached named.sock' 'socket-reached agent.1' 'socket-reached socket'; do
+  grep -qxF -- "$want" "$TMP/run.out" || fail "without the switch the stand-in should reach: $want: $(cat "$TMP/run.out")"
+  ok
+done
+
 run 1 || fail "the lane did not run with the switch: $(cat "$TMP/run.out")"
+if grep -q '^socket-reached' "$TMP/run.out"; then fail "a live agent or password cache still answered the lane: $(cat "$TMP/run.out")"; fi
+ok
 if grep -qF fixture "$TMP/run.out"; then fail "a GitHub or ssh sign-in still reached the lane: $(cat "$TMP/run.out")"; fi
 ok
 grep -qxF 'token=none other=none' "$TMP/run.out" || fail "the token variables were not dropped: $(cat "$TMP/run.out")"

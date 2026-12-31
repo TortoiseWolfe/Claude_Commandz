@@ -1949,7 +1949,8 @@ def _open_free_engines(now_ts):
             break
         engine = step[0]
         found.append(engine)
-    return [e for e in found if not _engine_out(e, now_ts)]
+    # Copilot signs in to GitHub to run, so it cannot be started with no GitHub access (lane.sh --no-github refuses it).
+    return [e for e in found if e != "copilot" and not _engine_out(e, now_ts)]
 
 
 def _is_claudes_job(source_key, tickets, rules):
