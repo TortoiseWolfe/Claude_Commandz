@@ -1672,7 +1672,7 @@ DISK_FLOOR_BYTES = 25 * 1024 ** 3
 # How long a source stays claimed after a start was accepted (or its outcome is unknown): long enough for the board to show the new lane.
 CLAIM_SECONDS = 600
 
-# At most one filler line of a kind on the hub's list in this many seconds; the same reasons for empty slots are not repeated for longer.
+# At most one "slots left empty" line on the hub's list in this many seconds; the same reasons for them are not repeated for longer.
 HUB_LINE_SECONDS = 3600
 HUB_SAME_REASON_SECONDS = 6 * 3600
 
@@ -2263,14 +2263,45 @@ def _tell_hub_unfilled(unfilled, slots, reasons, now_ts):
         _log_filler("NOTE: the hub line was not written: %s" % _first_line(str(e)))
 
 
-def _tell_hub(failures, now_ts):
-    """One plain line on the hub's list when every start in a run failed, at most once an hour."""
-    stamp_path = FILLER_LOG_PATH.with_name("lane-filler-hub-line")
+def _failure_reason(message):
+    """Why a start failed, without what changes from job to job or run to run (folders, lane names, figures)."""
+    text = re.sub(r"\S*/\S+", "PATH", " ".join(str(message).split()))
+    text = re.sub(r"\S*-backlog[\w-]*", "LANE", text)
+    return re.sub(r"\d+(\.\d+)?", "N", text)
+
+
+def _hub_line_stamp():
+    """(path, what the hub has been told: {"why": [reasons], "sources": [jobs they stopped]})."""
+    path = FILLER_LOG_PATH.with_name("lane-filler-hub-line")
     try:
-        if 0 <= now_ts - float(stamp_path.read_text(encoding="utf-8")) < HUB_LINE_SECONDS:
-            return
-    except (OSError, ValueError):
-        pass
+        told = json.loads(path.read_text(encoding="utf-8"))
+        return path, {"why": list(told["why"]), "sources": list(told["sources"])}
+    except (OSError, ValueError, KeyError, TypeError):      # none yet, or the older stamp that held only a time
+        return path, {"why": [], "sources": []}
+
+
+def _forget_hub_line(started):
+    """A job the hub was told could not start has started: the next failure is news again."""
+    path, told = _hub_line_stamp()
+    if set(started) & set(told["sources"]):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _tell_hub(failures, now_ts):
+    """One plain line on the hub's list when every start in a run failed: once for each reason, and not again until a job it stopped
+    has started (30 Dec 2026: the same line came every hour while one engine was out of usage, 61 copies left open)."""
+    stamp_path, told = _hub_line_stamp()
+    why = {_failure_reason(m) for _s, _a, m in failures}
+    sources = sorted(set(told["sources"]) | {s for s, _a, _m in failures})
+    fresh = why - set(told["why"])
+    stamp = json.dumps({"why": sorted(why | set(told["why"])), "sources": sources})
+    if not fresh:
+        if sources != told["sources"]:
+            stamp_path.write_text(stamp, encoding="utf-8")
+        return
     when = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M")
     what = "; ".join("%s: %s" % (s, m) for s, _a, m in failures)
     what = " ".join(what.split()).replace("|", "/")[:300]
@@ -2279,7 +2310,7 @@ def _tell_hub(failures, now_ts):
     try:
         import openclaw_dispatch as dispatch
         dispatch.inbox_append(HUB_INBOX_PATH, line)
-        stamp_path.write_text(str(now_ts), encoding="utf-8")
+        stamp_path.write_text(stamp, encoding="utf-8")
     except Exception as e:  # noqa: BLE001 - the log still has it
         _log_filler("NOTE: the hub line was not written: %s" % _first_line(str(e)))
 
@@ -2516,6 +2547,8 @@ def _start_now(intake_block, rules, lanes, now_ts, dry_run, runner):
                     _claim(source_key, now_ts, extra=HELD_CLAIM_EXTRA)
                 working_sources.add(source_key)  # Mark as working for subsequent slots
 
+    if not dry_run:
+        _forget_hub_line([s for s, _a, _m, success in attempts if success])
     if attempts and not dry_run and all(success is False for *_x, success in attempts):
         _tell_hub([a[:3] for a in attempts], now_ts)
     elif not dry_run:
