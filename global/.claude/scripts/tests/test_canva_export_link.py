@@ -71,6 +71,19 @@ class Scrubber(unittest.TestCase):
         self.assertEqual(out.split("\n")[0], LINK)
         self.assertNotIn(KEY, out.split("\n")[1])
 
+    def test_a_password_or_api_key_beside_or_inside_the_link_stays_blanked(self):
+        password = "Hunter2-" + "not-a-real-one-93xQ"
+        key = "sk-" + "ant-api03-" + "Qw7eRt9yUi2oPa4sDf6gHj8kLz1xCv3bNm5" * 3
+        for label, text, secret in (("a password line", LINK + "\npassword: " + password, password),
+                                    ("an API key line", LINK + "\n" + key, key),
+                                    ("a password added to the link", LINK + "&password=" + password, password),
+                                    ("an API key added to the link", LINK + "&key=" + key, key)):
+            with self.subTest(label):
+                out, n = self.scrub(text)
+                self.assertEqual(n, 1)
+                self.assertNotIn(secret, out)
+                self.assertIn(TOKEN, out)     # the link's own signing values still pass
+
     def test_look_alikes_stay_blanked(self):
         for label, text in NOT_THE_LINK.items():
             with self.subTest(label):
