@@ -170,6 +170,16 @@ IFS=: read -r -a extra <<<"${LANE_HIDE_EXTRA_ROOTS:-}"
 for r in ${extra[@]+"${extra[@]}"}; do [ -n "$r" ] && roots+=("$r"); done
 [ -d "${LANE_HIDE_REPOS:-$HOME/repos}" ] && roots+=("${LANE_HIDE_REPOS:-$HOME/repos}")
 python3 -I "$SCRIPT_DIR/lane_secret_paths.py" hide "${roots[@]}" >"$listfile" || die "could not list the settings files; the lane is not started"
+# A lane started with --no-github (LANE_NO_GITHUB=1) is also kept from the sign-ins that reach GitHub. The push and pull request run outside.
+if [ -n "${LANE_NO_GITHUB:-}" ]; then
+  for gh_path in "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}" "$HOME/.ssh"; do
+    [ ! -d "$gh_path" ] || printf 'D%s\0' "$(realpath -- "$gh_path")" >>"$listfile"
+  done
+  for gh_path in "$HOME/.git-credentials" "$HOME/.netrc"; do
+    [ ! -f "$gh_path" ] || printf 'F%s\0' "$(realpath -- "$gh_path")" >>"$listfile"
+  done
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN COPILOT_GITHUB_TOKEN GH_CONFIG_DIR SSH_AUTH_SOCK
+fi
 
 # 3. Secrets the lane is granted by name, read before anything is hidden.
 if [ -n "${LANE_SECRET_ENV:-}" ]; then

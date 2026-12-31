@@ -944,7 +944,7 @@ def parse_budget(line):
     m = re.fullmatch(
         r"(?:(?P<week>Week resets .+?): )?used (?P<used>\d+(?:\.\d+)?)%, "
         r"burn (?P<burn>\d+(?:\.\d+)?% per day|\?), "
-        r"projected (?P<projected>\d+(?:\.\d+)?%|\?) \(24 h rate\)",
+        r"projected (?P<projected>\d+(?:\.\d+)?%|\?) \((?:24 h rate|rate since the reset)\)",
         text,
     )
     if not m:
@@ -1057,12 +1057,60 @@ def floor_budget(budget, cal_file, now_ts):
     return out
 
 
+EARLY_WEEK = 2 * 86400   # younger than this, "the last 24 hours" is mostly last week's use
+EARLY_MIN = 3600         # and in the first hour there is not enough to draw a line through
+
+
+def early_week_pace(budget, now_ts):
+    """The budget line with its pace and projection measured from the weekly reset while the week is under two days old. 31 Dec 2026:
+    17% had gone in the 18 hours since the reset, a pace past 150%, and the page projected 45.8% from the last 24 hours. Later in the
+    week, or for a line this cannot read, it comes back as it was."""
+    parsed = parse_budget(budget)
+    start = week_start_ts(budget, now_ts)
+    if not parsed or start is None or not 0 <= now_ts - start < EARLY_WEEK:
+        return budget
+    gone = now_ts - start
+    if gone < EARLY_MIN:
+        burn = projected = "?"
+    else:
+        burn = "%.1f%% per day" % (parsed["used"] * 86400 / gone)
+        projected = "%.1f%%" % (parsed["used"] * 7 * 86400 / gone)
+    out = re.sub(r"burn (?:\d+(?:\.\d+)?% per day|\?)", "burn " + burn, budget, count=1)
+    out = re.sub(r"projected (?:\d+(?:\.\d+)?%|\?)", "projected " + projected, out, count=1)
+    return out.replace("(24 h rate)", "(rate since the reset)")
+
+
+START_ENGINES = ("claude", "agy", "codex", "copilot", "opencode")
+
+
+def lane_starts_line(index_file, budget, now_ts):
+    """This week's lane starts by engine, from lane.sh's index (column 5 is how it was billed, column 9 when it started), and how much
+    of the week is used. None when there is no index to count."""
+    start = week_start_ts(budget, now_ts)
+    try:
+        rows = Path(index_file).read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    if start is None:
+        return None
+    counts = dict.fromkeys(START_ENGINES, 0)
+    for row in rows:
+        cells = row.split("\t")
+        if len(cells) < 9 or not cells[8].isdigit() or not start <= int(cells[8]) <= now_ts:
+            continue
+        engine = "claude" if cells[4] in ("console", "subscription") else cells[4]
+        counts[engine] = counts.get(engine, 0) + 1
+    used = None if (budget or "").startswith(STALE_BUDGET) else re.search(r"\bused (\d+(?:\.\d+)?)%", budget or "")
+    return "- Lane starts since the weekly reset: %s. Week used: %s" % (
+        ", ".join("%s %d" % (engine, n) for engine, n in counts.items()), used.group(1) + "%" if used else "unknown")
+
+
 def with_calibration(budget, cal_file, now_ts):
     """The calibration suffix goes only on a fresh figure: it reports the calibration's own time, so on a STALE or missing line it would
     make an old number read as freshly measured (issue 303). The figure itself is raised to the calibration reading when it is lower."""
     if budget == NO_BUDGET or budget.startswith(STALE_BUDGET):
         return budget
-    return floor_budget(budget, cal_file, now_ts) + calibration_note(cal_file, now_ts)
+    return early_week_pace(floor_budget(budget, cal_file, now_ts), now_ts) + calibration_note(cal_file, now_ts)
 
 
 def budget_published_value(budget, phase_line, now):
@@ -2295,6 +2343,9 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
     phase_line = phase_note(now)
     if phase_line:
         bl.append(phase_line)
+    starts = lane_starts_line(Path(lanes_dir) / "index.tsv", budget, now.timestamp())
+    if starts:
+        bl.append(starts)
     sections.append(("Budget this week", bl))
     gl = [one_line(x, 88) for x in (git_log or "").splitlines() if x.strip()][:10]
     sections.append(("~/repos, last 10 commits", [f"- {g}" for g in gl] or ["- git log unavailable"]))
