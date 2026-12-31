@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Read-only view of a Nextcloud Deck board: stacks and cards, never credentials.
 
-    deck_board.py --env <repo>/.env --prefix NEXTCLOUD_PROD --board <id> [--url URL]
+    deck_board.py --env <repo>/.env --prefix NEXTCLOUD_PROD --board <id> [--url URL] [--app deck|kanso]
+
+The same output comes from the Kanso app when the switch says so (see app_of); deck_write.py follows the same switch.
 
 Reads <PREFIX>_URL, <PREFIX>_USER and <PREFIX>_PASS from the env file inside this process; the
 password is never printed, logged or put on a command line. GET requests only. Prints the board
@@ -108,6 +110,44 @@ def next_line(description):
     return ""
 
 
+APPS = ("deck", "kanso")
+
+
+def read_switch():
+    """The one switch every board tool reads: ~/.claude/state/board-app.json, e.g. {"app": "kanso", "boards": {"2": 1}}.
+    No file means Deck. A file that cannot be read stops the run, so a write never goes to the old app by accident."""
+    path = os.environ.get("BOARD_APP_FILE") or os.path.join(os.path.expanduser("~"), ".claude", "state", "board-app.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            switch = json.load(f)
+        if not isinstance(switch, dict):
+            raise ValueError("not an object")
+        return switch
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"board switch {path} cannot be read ({type(e).__name__}); fix or remove it")
+
+
+def app_of(flag=None):
+    """Which board app: --app, then DECK_APP, then the switch file, then deck."""
+    app = flag or os.environ.get("DECK_APP") or read_switch().get("app") or "deck"
+    if app not in APPS:
+        sys.exit(f"unknown board app {app!r}; use deck or kanso")
+    return app
+
+
+def board_for(app, board):
+    """The board number to ask the app for. The switch file's "boards" maps a Deck board number to its Kanso board, so callers
+    keep the numbers they know. With no list, the number is Kanso's own."""
+    boards = read_switch().get("boards") if app == "kanso" else None
+    if not boards:
+        return board
+    if str(board) not in boards:
+        sys.exit(f"board {board} has no Kanso board in the switch file's \"boards\" list")
+    return int(boards[str(board)])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", required=True)
@@ -115,17 +155,27 @@ def main(argv=None):
     ap.add_argument("--board", type=int, required=True)
     ap.add_argument("--url", help="override the base URL (e.g. a staging host)")
     ap.add_argument("--punch", action="store_true", help="print only the parsed Punch list steps under each card")
+    ap.add_argument("--app", choices=APPS, help="which board app (default: DECK_APP, then the switch file, then deck)")
     a = ap.parse_args(argv)
+    app = app_of(a.app)
+    number = board_for(app, a.board)
     c = read_env(a.env, a.prefix)
     base = a.url or c["URL"]
-    st, board = get(base, c["USER"], c["PASS"], f"/index.php/apps/deck/api/v1.1/boards/{a.board}")
-    if st != 200:
-        print(f"__DECK=error__ board {a.board} at {base}: HTTP {st}")
-        return 1
-    st, stacks = get(base, c["USER"], c["PASS"], f"/index.php/apps/deck/api/v1.1/boards/{a.board}/stacks")
-    if st != 200:
-        print(f"__DECK=error__ stacks: HTTP {st}")
-        return 1
+    if app == "kanso":
+        import kanso_api   # only when asked for, so Deck runs never depend on it
+        st, board, stacks = kanso_api.read_board(base, c["USER"], c["PASS"], number)
+        if st != 200:
+            print(f"__DECK=error__ board {a.board} at {base}: HTTP {st}")
+            return 1
+    else:
+        st, board = get(base, c["USER"], c["PASS"], f"/index.php/apps/deck/api/v1.1/boards/{number}")
+        if st != 200:
+            print(f"__DECK=error__ board {a.board} at {base}: HTTP {st}")
+            return 1
+        st, stacks = get(base, c["USER"], c["PASS"], f"/index.php/apps/deck/api/v1.1/boards/{number}/stacks")
+        if st != 200:
+            print(f"__DECK=error__ stacks: HTTP {st}")
+            return 1
     n = sum(len(s.get("cards") or []) for s in stacks)
     print(f"__DECK=ok__ board {a.board} \"{board.get('title')}\" at {base}: {len(stacks)} stacks, {n} open cards")
     for s in sorted(stacks, key=lambda s: s.get("order", 0)):
