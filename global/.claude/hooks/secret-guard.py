@@ -772,14 +772,15 @@ CANVA_HOST = "export-download.canva.com"
 CANVA_LINK = re.compile(r"""https://export-download\.canva\.com/(?:[^\s"'`<>\\]|\\u0026)*""")
 SIGNED_PAIR = re.compile(r"((?:(?<=[?&])|(?<=&amp;)|(?<=\\u0026))X-Amz-[A-Za-z0-9-]+=[A-Za-z0-9%._~/+=-]+)")
 _SLASH = r"(?:%2[Ff]|/)"
+_HEADER = r"(?:host|content-type|content-md5|range|x-amz-[a-z]{1,20}(?:-[a-z0-9]{1,20}){0,3})"
 SIGNED_SHAPES = {   # the signing parameters and what each value looks like; another name or another shape is judged like any other text
-    "X-Amz-Algorithm": r"AWS4-[A-Z0-9-]+",
+    "X-Amz-Algorithm": r"AWS4-(?:HMAC|ECDSA-P256)-SHA256",
     "X-Amz-Credential": r"A[KS]IA[A-Z0-9]{16}" + _SLASH + r"\d{8}" + _SLASH + r"[a-z0-9-]+" + _SLASH + "s3" + _SLASH + "aws4_request",
     "X-Amz-Date": r"\d{8}T\d{6}Z",
     "X-Amz-Expires": r"\d{1,7}",
     "X-Amz-Security-Token": r"[A-Za-z0-9%._~/+=-]+",     # opaque, so it is also run past the token rules
     "X-Amz-Signature": r"[0-9a-f]{64}",
-    "X-Amz-SignedHeaders": r"[A-Za-z0-9%;-]+",
+    "X-Amz-SignedHeaders": _HEADER + r"(?:(?:%3[Bb]|;)" + _HEADER + r")*",
 }
 
 

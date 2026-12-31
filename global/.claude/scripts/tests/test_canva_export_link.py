@@ -93,11 +93,16 @@ class Scrubber(unittest.TestCase):
 
     def test_only_the_signing_parameters_with_their_own_shape_pass(self):
         other = "sk-" + "ant-api03-" + "Qw7eRt9yUi2oPa4sDf6gHj8kLz1xCv3bNm5" * 3
-        for name in ("X-Amz-Note", "X-Amz-Signature", "X-Amz-Security-Token", "X-Amz-Date"):
+        for name in ("X-Amz-Note", "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires", "X-Amz-Security-Token",
+                     "X-Amz-Signature", "X-Amz-SignedHeaders"):
             with self.subTest(name):
                 out, n = self.scrub("https://%s/a.png?%s=%s" % (HOST, name, other))
                 self.assertGreater(n, 0)
                 self.assertNotIn(other, out)
+
+    def test_a_link_that_signs_more_than_the_host_passes(self):
+        text = LINK.replace("SignedHeaders=host", "SignedHeaders=content-type%3Bhost%3Bx-amz-content-sha256")
+        self.assertEqual(self.scrub(text), (text, 0))
 
     def test_another_parameter_or_the_path_of_the_link_stays_blanked(self):
         for label, text in {"another parameter": LINK + "&note=" + KEY, "the path": LINK.replace("abc", KEY),
