@@ -4,6 +4,7 @@
 The rule under test: client and co-op jobs stay on Claude; an engine that trains on what it is sent gets only repos that are on
 free_engine_repos.txt AND public on GitHub. Real start_now, fake lane.sh, fake GitHub, temp home: no lane is ever started."""
 
+import re
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -215,3 +216,9 @@ def test_a_dry_run_writes_nothing(world):
     assert [s for s, _a, _m in results] == ["own-tool"]
     assert world.real() == [] and list(world.lanes_dir.iterdir()) == []
     assert not (world.state / "lane-filler-paused.json").exists()
+
+
+def test_lane_sh_denies_the_same_github_reads():
+    text = (Path(intake.__file__).with_name("lane.sh")).read_text()
+    block = text.split("\nGITHUB_READS_OFF=(", 1)[1].split(")\ndeny_rules()", 1)[0] + ")"
+    assert tuple(re.findall(r"'([^']*)'", block)) == intake.GITHUB_READS_OFF

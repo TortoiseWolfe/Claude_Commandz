@@ -26,6 +26,11 @@ printf 'Do the ticket.\n' >"$PROMPT"
 printf 'fixture-gh-sign-in\n' >"$HOME_TEST/.config/gh/hosts.yml"
 printf 'fixture-ssh-config\n' >"$HOME_TEST/.ssh/config"
 printf 'fixture-git-credential\n' >"$HOME_TEST/.git-credentials"
+mkdir -p "$HOME_TEST/.config/git" "$HOME_TEST/.copilot"
+printf 'fixture-xdg-git-credential\n' >"$HOME_TEST/.config/git/credentials"
+printf 'fixture-copilot-sign-in\n' >"$HOME_TEST/.copilot/config.json"
+MARK="$TMP/.no-github-hand"
+: >"$MARK"
 
 # Live stand-ins for a running ssh agent (one named by SSH_AUTH_SOCK, one only findable by looking) and git's password cache.
 AGENT_NAMED="$TMP/named.sock"
@@ -48,7 +53,11 @@ for _ in $(seq 50); do [ -e "$TMP/sockets-ready" ] && break; sleep 0.1; done
 # The stand-in engine prints whatever it can reach.
 cat >"$TMP/engine.sh" <<'STUB'
 #!/usr/bin/env bash
-cat "$HOME/.config/gh/hosts.yml" "$HOME/.ssh/config" "$HOME/.git-credentials" 2>/dev/null
+cat "$HOME/.config/gh/hosts.yml" "$HOME/.ssh/config" "$HOME/.git-credentials" "$HOME/.config/git/credentials" "$HOME/.copilot/config.json" 2>/dev/null
+if [ -n "${LANE_NO_GITHUB_MARK:-}" ]; then
+  rm -f "$LANE_NO_GITHUB_MARK" 2>/dev/null && echo mark-removed
+  { echo x >"$LANE_NO_GITHUB_MARK"; } 2>/dev/null && echo mark-written
+fi
 echo "token=${GH_TOKEN:-none} other=${GITHUB_TOKEN:-none}"
 for sock in "$AGENT_NAMED" "$AGENT_FOUND" "$CACHE_SOCK"; do
   python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' "$sock" 2>/dev/null && echo "socket-reached ${sock##*/}"
@@ -59,14 +68,14 @@ sed -i "1a AGENT_NAMED='$AGENT_NAMED' AGENT_FOUND='$AGENT_FOUND' CACHE_SOCK='$CA
 chmod +x "$TMP/engine.sh"
 
 run() {  # run <value of LANE_NO_GITHUB>
-  env HOME="$HOME_TEST" LANE_NO_GITHUB="$1" GH_TOKEN=fixture-token GITHUB_TOKEN=fixture-token-two LANE_SCAN_REPOS="$HOME_TEST/repos" \
+  env HOME="$HOME_TEST" LANE_NO_GITHUB="$1" LANE_NO_GITHUB_MARK="${1:+$MARK}" GH_TOKEN=fixture-token GITHUB_TOKEN=fixture-token-two LANE_SCAN_REPOS="$HOME_TEST/repos" \
     LANE_HIDE_REPOS="$HOME_TEST/repos" \
     SSH_AUTH_SOCK="$AGENT_NAMED" SSH_AGENT_SCAN_DIR="$TMP/scan" bash "$SCRIPT" "$REPO" "$HAND" "$PROMPT" -- bash "$TMP/engine.sh" >"$TMP/run.out" 2>&1
 }
 
 # Control: without the switch the stand-in reaches all of it, so the test below can tell the difference.
 run '' || fail "the lane did not run: $(cat "$TMP/run.out")"
-for want in fixture-gh-sign-in fixture-ssh-config fixture-git-credential token=fixture-token other=fixture-token-two; do
+for want in fixture-gh-sign-in fixture-ssh-config fixture-git-credential fixture-xdg-git-credential fixture-copilot-sign-in token=fixture-token other=fixture-token-two; do
   grep -qF -- "$want" "$TMP/run.out" || fail "without the switch the stand-in should reach $want: $(cat "$TMP/run.out")"
   ok
 done
@@ -84,6 +93,11 @@ ok
 grep -qxF 'token=none other=none' "$TMP/run.out" || fail "the token variables were not dropped: $(cat "$TMP/run.out")"
 ok
 [ "$(cat "$HOME_TEST/.config/gh/hosts.yml")" = fixture-gh-sign-in ] || fail 'the real sign-in file changed'
+ok
+
+if grep -q '^mark-' "$TMP/run.out"; then fail "the lane changed its no-GitHub marker: $(cat "$TMP/run.out")"; fi
+ok
+{ [ -f "$MARK" ] && [ ! -s "$MARK" ]; } || fail 'the no-GitHub marker did not survive the run'
 ok
 
 printf 'ok: %d checks\n' "$checks"

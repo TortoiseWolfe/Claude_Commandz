@@ -375,6 +375,12 @@ assert_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB=1' 'a marked lane still hides the
 run_lane --dry-run --engine copilot marked-lane "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'a marked lane refuses copilot'
 assert_contains "$LAST_OUTPUT" 'copilot cannot keep' 'the refusal names copilot'
+# Moved on to Claude, the marked lane gets the same GitHub read denies the filler gives its Claude lanes.
+run_lane --dry-run marked-lane "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a marked lane starts on claude'
+assert_contains "$LAST_OUTPUT" 'api.github.com' 'a marked claude lane is denied GitHub reads'
+run_lane --dry-run unmarked-claude "$REPO" sonnet "$PROMPT"
+assert_not_contains "$LAST_OUTPUT" 'api.github.com' 'an unmarked claude lane is not'
 run_lane --dry-run --no-github claude-nogh "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'a claude lane refuses --no-github'
 

@@ -1772,6 +1772,11 @@ print(json.dumps(off, separators=(",", ":")))
 # there, so a rule file in it could be emptied by the very text it guards against). Each line is checked again on read with the shape --deny
 # demands; a bad line withholds Bash, Write and Edit from the lane (fail closed) and warns. This prints the comma list a start or resume should pass: the rules given now, added to the
 # file's, or just the file's; "-" when there are none. A start (not a dry run) writes the file.
+# The GitHub reads a lane started with --no-github loses when it moves to Claude: the list lane_board_intake.py gives its own Claude lanes
+# (GITHUB_READS_OFF there; a test keeps the two the same).
+GITHUB_READS_OFF=('Bash(gh*issue*view*)' 'Bash(gh*issue*list*)' 'Bash(gh*issue*status*)' 'Bash(gh*api*)' 'Bash(gh*search*)' 'Bash(gh*pr*view*)'
+  'Bash(gh*pr*list*)' 'Bash(gh*pr*status*)' 'Bash(gh*pr*diff*)' 'Bash(*curl*github*)' 'Bash(*wget*github*)' 'WebFetch(domain:github.com)'
+  'WebFetch(domain:api.github.com)')
 deny_rules() {  # <lane folder> [write]
   local f="$HOME/.claude/state/lanes/.deny/$(basename "$1").txt" r; local -a all=()
   if [ -s "$f" ]; then
@@ -1784,6 +1789,11 @@ deny_rules() {  # <lane folder> [write]
   for r in ${deny_opt[@]+"${deny_opt[@]}"}; do
     case " ${all[*]:-} " in *" $r "*) ;; *) all+=("$r") ;; esac
   done
+  if [ -e "$(dirname "$1")/.no-github-$(basename "$1")" ]; then
+    for r in "${GITHUB_READS_OFF[@]}"; do
+      case " ${all[*]:-} " in *" $r "*) ;; *) all+=("$r") ;; esac
+    done
+  fi
   if [ "${#all[@]}" -eq 0 ]; then printf -- '-'; return 0; fi
   if [ "${2:-}" = write ] && [ "${#deny_opt[@]}" -gt 0 ] && [ "$dry" = 0 ]; then mkdir -p "$(dirname "$f")"; printf '%s\n' "${all[@]}" >"$f"; fi
   local IFS=,; printf '%s' "${all[*]}"
@@ -4025,7 +4035,7 @@ if [ "$engine" != claude ]; then
   [ -z "$launch_path_dir" ] || cmd="export PATH=\$PATH:$(printf %q "$launch_path_dir"); $cmd"
   hide_roots="$(ad_merge "${ad_start:--}")"; hide_roots="${hide_roots#-}"
   hide_prefix=""; sq="'\\''"  # a single quote inside a single-quoted string
-  [ "$no_github" = 0 ] || hide_prefix+="LANE_NO_GITHUB=1 "
+  [ "$no_github" = 0 ] || hide_prefix+="LANE_NO_GITHUB=1 LANE_NO_GITHUB_MARK=$(printf %q "$ngf") "
   [ -z "$hide_roots" ] || hide_prefix+="LANE_HIDE_EXTRA_ROOTS=$(printf %q "$hide_roots") "
   [ -z "${LANE_SECRET_ENV:-}" ] || hide_prefix+="LANE_SECRET_ENV=$(printf %q "$LANE_SECRET_ENV") "
   [ -z "${LANE_SCAN_REPOS:-}" ] || hide_prefix+="LANE_SCAN_REPOS=$(printf %q "$LANE_SCAN_REPOS") "
