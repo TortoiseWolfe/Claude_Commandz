@@ -764,7 +764,71 @@ def find_token(text):
     return None
 
 
+# Canva's export links (Jonathan, 30 Dec 2026, asked whether Canva's download links may pass the safety filter: "absolutely, pissed that it thinks it
+# has to baby sit everything"). The signing parameters of an https link whose host is exactly export-download.canva.com belong to a link that opens one
+# file and runs out within hours. Nothing else is let through: not a look-alike host, not that address as a path or a query value of another link, not
+# the same key id anywhere else in the text. The host, the link, the pair and the value shapes are also in scripts/secret_scrubber.py; a test holds them equal.
+CANVA_HOST = "export-download.canva.com"
+CANVA_LINK = re.compile(r"""https://export-download\.canva\.com/(?:[^\s"'`<>\\]|\\u0026)*""")
+SIGNED_PAIR = re.compile(r"((?:(?<=[?&])|(?<=&amp;)|(?<=\\u0026))X-Amz-[A-Za-z0-9-]+=[A-Za-z0-9%._~/+=-]+)")
+_SLASH = r"(?:%2[Ff]|/)"
+_HEADER = r"(?:host|content-type|content-md5|range|x-amz-[a-z]{1,20}(?:-[a-z0-9]{1,20}){0,3})"
+SIGNED_SHAPES = {   # the signing parameters and what each value looks like; another name or another shape is judged like any other text
+    "X-Amz-Algorithm": r"AWS4-(?:HMAC|ECDSA-P256)-SHA256",
+    "X-Amz-Credential": r"A[KS]IA[A-Z0-9]{16}" + _SLASH + r"\d{8}" + _SLASH + r"[a-z0-9-]+" + _SLASH + "s3" + _SLASH + "aws4_request",
+    "X-Amz-Date": r"\d{8}T\d{6}Z",
+    "X-Amz-Expires": r"\d{1,7}",
+    "X-Amz-Security-Token": r"[A-Za-z0-9%._~/+=-]+",     # opaque, so it is also run past the token rules
+    "X-Amz-Signature": r"[0-9a-f]{64}",
+    "X-Amz-SignedHeaders": _HEADER + r"(?:(?:%3[Bb]|;)" + _HEADER + r")*",
+}
+
+
+def _is_signed(pair):
+    name, _, value = pair.partition("=")
+    shape = SIGNED_SHAPES.get(name)
+    return bool(shape and re.fullmatch(shape, value)) and (name != "X-Amz-Security-Token" or not find_token(value))
+
+
+def _canva_words(cmd):
+    """The words of a command that are a Canva link and nothing else, as the shell reads them: quotes removed, so a link glued onto another address is
+    not one. NAME=<link> counts only as an assignment at the start of a command, never as an argument (form data)."""
+    text = re.sub(r"(?m)^[ \t]*#.*$", "", cmd.replace("\\\n", ""))
+    lex = shlex.shlex(text, posix=True, punctuation_chars="();<>|&\n")
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    words, start = [], True
+    for word in lex:
+        if word and not word.strip("();<>|&\n"):
+            start = "<" not in word and ">" not in word
+            continue
+        assigned = re.match(r"[A-Za-z_]\w*=", word) if start else None
+        if assigned:
+            value = word[assigned.end():]
+        else:
+            value = word[6:] if word.startswith("--url=") else word
+            start = word in ("export", "local", "readonly")
+        if CANVA_LINK.fullmatch(value):
+            words.append(value)
+    return words
+
+
+def _signed_in_command(cmd):
+    """cmd with the signed NAME=value pairs of its Canva links masked. A pair that also stands anywhere else in the command stays everywhere."""
+    if CANVA_HOST not in cmd:
+        return cmd
+    try:
+        words = _canva_words(cmd)
+    except ValueError:      # quoting the shell reader cannot follow: judge the command as it is
+        return cmd
+    pairs = [p for w in words for p in SIGNED_PAIR.findall("?" + w.partition("#")[0].partition("?")[2]) if _is_signed(p)]
+    for pair in sorted(set(pairs), key=len, reverse=True):
+        if cmd.count(pair) == pairs.count(pair):
+            cmd = cmd.replace(pair, "x")
+    return cmd
+
+
 def find_secret(cmd):
+    cmd = _signed_in_command(cmd)      # the way back: a curl of an export link
     label = find_token(cmd)
     if label:
         return label
