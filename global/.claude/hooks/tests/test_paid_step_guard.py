@@ -361,6 +361,49 @@ class PaidStep(unittest.TestCase):
         self.assertEqual(hook.returncode, 2)
         self.assertIn("matches no account", hook.stderr)
 
+    def test_python_code_given_to_docker_is_read(self):
+        code = "boto3.client('ce').get_" + "cost_and_usage()"
+        self.refused_each(
+            f'docker run --rm img python -c "{code}"', f'docker exec c python3 -c "{code}"',
+            f'docker run --rm python python -c "{code}"', f'docker run --rm node:20 node -e "new GetCost' +
+            'ForecastCommand({})"', f"docker run --rm --entrypoint bash img -c '{OPEN}'")
+
+    def test_what_follows_a_wrapper_is_read(self):
+        self.put("tools/heavy.sh", '#!/bin/sh\nshift 2\nexec "$@"\n')
+        self.refused_each(
+            "../tools/heavy.sh --light -- docker run --rm amazon/aws-cli ce get-" + "cost-and-usage",
+            f"bash ../tools/heavy.sh --light -- {OPEN}")
+
+    def test_a_loop_inside_quotes_is_still_a_loop(self):
+        for command in (f"bash -c 'while true; do {COST}; sleep 60; done'",
+                        f"ssh host 'for i in 1 2 3; do {COST}; done'",
+                        f'docker run --rm img sh -c "until false; do {COST}; done"',
+                        f"bash -c 'f() {{ {COST}; }}; f; f'"):
+            with self.subTest(command=command):
+                self.refused(command, "cannot be counted")
+        self.assertEqual(self.used(), 0)
+
+    def test_a_mounted_script_run_by_its_own_name_is_read(self):
+        self.put("client-repo/s/session.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.refused_each(
+            'docker run --rm -v "$PWD":/w -w /w img ./s/session.sh open',
+            f"docker run --rm --mount type=bind,source={self.work},target=/w img /w/s/session.sh open")
+        self.allowed("docker run --rm img cat ./s/session.sh")
+
+    def test_a_script_sent_over_ssh_or_to_a_shell_with_arguments(self):
+        self.put("client-repo/s/session.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.refused_each(
+            "ssh host 'bash -s' < s/session.sh", "ssh -i k host 'bash -s' 2>&1 < s/session.sh",
+            "cat s/session.sh | ssh host sh", "cat s/session.sh | bash -s open", "bash -s open < s/session.sh",
+            "timeout 60 ssh host 'bash -s' <<<'" + OPEN + "'")
+        self.allowed("ssh host uptime < /dev/null")
+        self.allowed("true || ssh host uptime")
+
+    def test_other_kinds_of_script_named_by_a_script_are_followed(self):
+        self.put("client-repo/cost.js", "new GetCost" + "ForecastCommand({})\n")
+        self.put("client-repo/run.sh", "#!/bin/sh\nnode cost.js\n")
+        self.refused_each("bash run.sh")
+
 
 if __name__ == "__main__":
     unittest.main()

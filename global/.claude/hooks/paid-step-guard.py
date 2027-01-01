@@ -30,8 +30,10 @@ requests and metric-data requests. Every other billed action (a new server, a qu
 It reads command text and the script files a command runs. It cannot see: a person's own terminal,
 other engines that run no hooks, CI workflows and server timers, a web console, a call built from
 pieces at run time, a script written and run inside one command, a script inside a container that
-the command does not mount, a step deeper in scripts than it could read in time, or a session that
-rewrites the record or the answers.
+the command does not mount, a script already on another computer (ssh host ./x.sh), what a program
+imports, a module run with -m, a task runner's tasks (make, npm run, uv run), a step in a script
+called by one that already names a different paid step, a step deeper in scripts than it could read
+in time, or a session that rewrites the record or the answers.
 
 A paid call a script repeats (a loop, several calls) is counted once per kind for each run of the
 script. A step is booked before it runs, so one that another check then stops is still on the record:
@@ -74,18 +76,31 @@ REPEATER_VALUED = frozenset("-n --interval -I -P -j -L -d -a -E -s".split())
 ALWAYS_FREE = frozenset("close help --help -h".split())  # closing ends the spending: never in its way
 ON_OPEN_SESSION = frozenset("ssh send tunnel shut22 status watch".split())  # free if the script counts itself
 WHOLE_ASSIGNMENT = re.compile(r"\s*(?:export\s+|local\s+)?[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]*)\s*;?\s*$")
-LOOP = re.compile(r"(?:^|[;&|\n({]|\bdo\b|\bthen\b)\s*(?:for|while|until|watch)\s|\b(?:xargs|parallel)\b|-exec(?:dir)?\b"
-                  r"|(?:^|[;&|\n])\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{")
+LOOP = re.compile(r"(?:^|[;&|\n({'\"]|\bdo\b|\bthen\b)\s*(?:for|while|until|watch)\s|\b(?:xargs|parallel)\b|-exec(?:dir)?\b"
+                  r"|(?:^|[;&|\n'\"])\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{")  # quotes: bash -c 'while ...'
 FUNCTION_BODY = re.compile(r"(\w\s*\(\s*\))\s*\{")
-# A shell or interpreter that takes what it runs from a pipe or a redirect.
-FED = re.compile(r"\|\s*(?:(?:sudo|env|nohup|timeout\s+\S+)\s+)*(?:\S*/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|node)"
-                 r"(?:\s+-[a-z]+)*(?:\s+-)?(?:\s+--(?:\s+[^\s;&|]+)*)?(?:\s+\d*>[^\s;|]*)*[ \t]*(?=$|[\n;&|)])"
-                 r"|(?<![\w./-])(?:(?:ba|z|da|k)?sh|python[\d.]*|node)(?:\s+-[a-z]+)*(?:\s+-)?\s*<(?!<(?!<))")
+# A shell, interpreter or ssh that takes what it runs from a pipe or a redirect.
+_WRAPPED = r"(?:(?:sudo|env|nohup|timeout\s+\S+)\s+)*"
+_PIPE = r"(?<!\|)\|(?!\|)\s*" + _WRAPPED
+_SH = r"(?:ba|z|da|k)?sh"
+_PROGRAM = r"(?:" + _SH + r"|python[\d.]*|node)"
+_TAKES_STDIN = _SH + r"(?:\s+-[a-z]+)*?\s+-[a-z]*s\b"  # bash -s, whatever arguments follow
+_REST = r"(?:\d*>&\d+|[^\n;&|])*"
+_IN = r"(?<!<)<(?!<(?!<))"  # < or <<<, not a heredoc
+FED = re.compile("|".join((
+    _PIPE + r"(?:\S*/)?" + _PROGRAM + r"(?:\s+-[a-z]+)*(?:\s+-)?(?:\s+--(?:\s+[^\s;&|]+)*)?"
+    r"(?:\s+\d*>[^\s;|]*)*[ \t]*(?=$|[\n;&|)])",
+    _PIPE + r"(?:\S*/)?" + _TAKES_STDIN,
+    _PIPE + r"ssh\s",
+    r"(?<![\w./-])" + _PROGRAM + r"(?:\s+-[a-z]+)*(?:\s+-)?\s*" + _IN,
+    r"(?<![\w./-])" + _TAKES_STDIN + _REST + _IN,
+    r"(?:^|[;&|\n(])[ \t]*" + _WRAPPED + r"ssh\s" + _REST + _IN)))
 ASSIGN = re.compile(r"(?:^|[;&|\n]|\bexport\s)\s*([A-Za-z_]\w*)=(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]*)")
 VARIABLE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
 DEFAULTED = re.compile(r"\$\{([A-Za-z_]\w*):?[-=]([^{}]*)\}")  # ${NAME:-word}
-SCRIPT_EXT = re.compile(r"\.(?:sh|bash|py|mjs|cjs|js|ts|ps1)$", re.I)
-SCRIPT_REF = re.compile(r"(?<![\w./${}~-])[\w./${}~-]+\.(?:sh|py|mjs|ps1)\b(?:\"?[ \t]+([\w-]+))?")
+EXTENSIONS = r"\.(?:sh|bash|py|mjs|cjs|js|ts|ps1)"
+SCRIPT_EXT = re.compile(EXTENSIONS + "$", re.I)
+SCRIPT_REF = re.compile(r"(?<![\w./${}~-])[\w./${}~-]+" + EXTENSIONS + r"\b(?:\"?[ \t]+([\w-]+))?")
 MAX_SCRIPT = 400_000
 MAX_VALUE = 1000  # a longer value is no path or server name, and x="$x$x" lines would grow without end
 MAX_LINE = 4000  # a longer line names no script, and searching one for names can take minutes
@@ -226,7 +241,7 @@ def aws_kinds(words):
 
 
 def docker_mounts(args, cwd):
-    """(folder inside, folder here) for each -v, and the working folder inside."""
+    """(folder inside, folder here) for each -v or --mount, and the working folder inside."""
     mounts, workdir = [], "/"
     for at, word in enumerate(args):
         flag, equals, value = word.partition("=")
@@ -234,11 +249,21 @@ def docker_mounts(args, cwd):
             value = args[at + 1] if at + 1 < len(args) else ""
         if flag in ("-w", "--workdir"):
             workdir = value
-        elif flag in ("-v", "--volume"):
+            continue
+        if flag in ("-v", "--volume"):
             parts = value.split(":")
-            if len(parts) >= 2 and parts[0].startswith(("/", ".", "~")):
-                here = os.path.normpath(os.path.join(cwd, os.path.expanduser(parts[0])))
-                mounts.append((os.path.normpath(parts[1]), here))
+        elif flag == "--mount":
+            spec = {}
+            for pair in str(value).split(","):
+                key, _, part = pair.partition("=")
+                spec[key] = part
+            parts = [spec.get("source") or spec.get("src") or "",
+                     spec.get("target") or spec.get("dst") or spec.get("destination") or ""]
+        else:
+            continue
+        if len(parts) >= 2 and parts[0].startswith(("/", ".", "~")) and parts[1]:
+            here = os.path.normpath(os.path.join(cwd, os.path.expanduser(parts[0])))
+            mounts.append((os.path.normpath(parts[1]), here))
     return mounts, workdir
 
 
@@ -371,18 +396,26 @@ class Reader:
             self.script(path, args, depth)
 
     def container(self, args, kinds, depth):
-        """What docker runs: a shell's -c text, or an interpreter and the script it is given."""
+        """What docker runs: an interpreter and what it is given, a shell's -c text, or a mounted script."""
         outer = self.mounts, self.workdir
         self.mounts, self.workdir = docker_mounts([expand(a, self.names) for a in args], self.cwd)
+        names = [interpreter_name(a) for a in args]
+        runs = [n in INTERPRETERS and n != "." for n in names]
+        at = None if kinds else next((i for i in range(len(args)) if runs[i]
+                                      and (i == 0 or args[i - 1] not in ("--name", "-e", "-v"))), None)
+        while at is not None and at + 1 < len(args) and runs[at + 1]:
+            at += 1  # an image called python, then python
         inner = self.parser.shell_inner_command(args)
-        if inner is not None:
+        if at is not None and (inner is None or names[at] not in SHELLS):
+            self.segment(args[at:], depth + 1)
+        elif inner is not None:
             self.command(inner, depth + 1)
-        elif not kinds:
-            for at, word in enumerate(args):
-                name = interpreter_name(word)
-                if name in INTERPRETERS and name != "." and (at == 0 or args[at - 1] not in ("--name", "-e", "-v")):
-                    self.segment(args[at:], depth + 1)
+        elif not kinds and ("run" in args or "exec" in args):
+            for i, word in enumerate(args):  # a mounted script run by its own name
+                if os.path.basename(word) in TALK:
                     break
+                if "/" in word and ":" not in word and not word.startswith("-"):
+                    self.script(word, args[i + 1:], depth)
         self.mounts, self.workdir = outer
 
     def interpreter(self, base, args, depth):
@@ -441,6 +474,8 @@ class Reader:
 
     def script(self, path, args, depth):
         """Read a script that a command runs; one that names a paid step is a paid step."""
+        if "--" in args:  # a wrapper that runs what follows: docker-heavy.sh --light -- docker run ...
+            self.segment(args[args.index("--") + 1:], depth + 1)
         full = self.resolve(path)
         if os.path.basename(full) == "aws.sh" or (args and args[0] in ALWAYS_FREE):
             return
