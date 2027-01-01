@@ -504,8 +504,8 @@ def _split_list_line(text):
     return name, "\n".join(line for i, line in enumerate(lines) if i not in dropped)
 
 
-def _lanes_file(name):
-    """The text of "L/<...>.md", a .md file inside the lanes folder, or None: a path that leads out, a file too big, or unreadable."""
+def _lanes_path(name):
+    """Where "L/<...>.md" is, when it is a .md file inside the lanes folder; else None: a path that leads out, or no such file."""
     try:
         parts = Path(name).parts
         if not name.startswith("L/") or not name.endswith(".md") or ".." in parts:
@@ -514,6 +514,17 @@ def _lanes_file(name):
         path = (root / name[2:]).resolve()
         if not path.is_relative_to(root) or path.suffix != ".md" or not path.is_file():
             return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path
+
+
+def _lanes_file(name):
+    """The text of that file, or None when there is no such file, it is too big or it cannot be read."""
+    path = _lanes_path(name)
+    if path is None:
+        return None
+    try:
         with path.open("rb") as handle:
             data = handle.read(LIST_LIMIT + 1)
     except (OSError, ValueError, RuntimeError):
@@ -589,6 +600,52 @@ def _file_parts(text):
 
 def _written(words):
     return bool(words) and not NOT_WRITTEN.match(words.strip())
+
+
+ANSWERED = "Answered"
+
+
+def _item_file(item):
+    words = _labelled_parts(item.get("text") or "").get("Item", "").split()
+    return words[0].strip("`") if words else ""
+
+
+def was_answered(item):
+    """His answer to the question the item's file asks now is recorded in it (see record_answer). A file whose title has
+    changed since asks a new question."""
+    title, sections = _file_parts(_lanes_file(_item_file(item)) or "")
+    asked = [line.split(" | ")[1] for line in sections.get(ANSWERED.lower(), "").splitlines() if line.count(" | ") >= 2]
+    return bool(title) and _plain_field(title) in asked
+
+
+def _plain_field(words):
+    return " ".join(str(words).replace("|", "/").split())
+
+
+def record_answer(name, words, doing, line=None, now=None):
+    """He answered: note it in the ask file, so the item leaves the list, and rewrite the lane's report line 1 so the lane
+    leaves the boards' waiting side. The old report stays below. Returns the new line 1, or raises ValueError."""
+    path = _lanes_path(name)
+    words, doing = _plain_field(words), _plain_field(doing)
+    if path is None:
+        raise ValueError(f"no ask file at {name} (write it as L/<lane folder>/<file>.md)")
+    if not words or not doing:
+        raise ValueError("say his words and what we are doing about them")
+    text = path.read_text(encoding="utf-8")
+    title = _file_parts(text)[0]
+    if not title:
+        raise ValueError(f"{name} has no '# ' title to answer")
+    day = datetime.fromtimestamp(now_epoch(now), ZoneInfo("America/New_York")).strftime("%-d %B %Y")
+    head = "" if re.search(rf"(?m)^## {ANSWERED}\s*$", text) else f"\n## {ANSWERED}\n"
+    _atomic_write(path, f"{text.rstrip()}\n{head}{day} | {_plain_field(title)} | {words} | {doing}\n")
+    first = " ".join((line or f"WORKING | Jonathan answered on {day}: {words.rstrip('.')}. Now: {doing}").split())
+    report = path.parent / "report.md"
+    if report.is_file():
+        old = report.read_text(encoding="utf-8", errors="replace")
+        _atomic_write(report, f"{first}\n\nBefore his answer: {old}")
+    else:
+        _atomic_write(report, f"{first}\n")
+    return first
 
 
 def check_item(item):
@@ -695,6 +752,8 @@ def sift_needs(items, lanes, pressed=()):
     a lane's line alone never makes an item."""
     ready, writing = [], []
     for item in items:
+        if was_answered(item):   # answered: it leaves the list, and nobody has to write it again
+            continue
         headline, missing, typed = ("", [], "") if item.get("text") == LIST_UNREAD else check_item(item)
         if not missing:
             if typed:
@@ -1863,6 +1922,12 @@ def main(argv=None):
     export_parser.add_argument("--out")
     sub.add_parser("open")
     sub.add_parser("model")
+    said = sub.add_parser("answered", help="he answered an item: take it off both boards (run by whoever records his answer)")
+    said.add_argument("ask", help="the item's file, L/<lane folder>/<file>.md")
+    said.add_argument("--words", required=True, help="what he answered, in his words")
+    said.add_argument("--doing", required=True, help="what we are doing about it")
+    said.add_argument("--line", help="the lane's new report line 1, when the one written from the two above will not do")
+    said.add_argument("--no-rebuild", action="store_true", help="leave the board files for their next turn")
     args = parser.parse_args(argv)
     if args.command == "tick":
         return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True, keep_github=args.keep_github)
@@ -1873,6 +1938,18 @@ def main(argv=None):
         else:
             sys.stdout.write(text)
         return 0
+    if args.command == "answered":
+        try:
+            print(record_answer(args.ask, args.words, args.doing, args.line))
+        except (OSError, ValueError) as err:
+            print(f"lane_board: {err}", file=sys.stderr)
+            return 1
+        if args.no_rebuild:
+            return 0
+        done = subprocess.run([sys.executable, str(Path(__file__).with_name("lane_board_task.py")), "refresh"], timeout=600)
+        if done.returncode != 0:
+            print("lane_board: recorded, but the board files were not rebuilt", file=sys.stderr)
+        return done.returncode
     if args.command == "deck-refresh":
         return deck_refresh(args.boards)
     if args.command == "open":

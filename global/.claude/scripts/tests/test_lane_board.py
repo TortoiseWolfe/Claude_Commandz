@@ -1,5 +1,7 @@
 """The lane board is built only from made-up files and a fake tmux."""
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -840,6 +842,33 @@ class RealQuestionTests(unittest.TestCase):
         report = lane_board.writing_report([], pressed=pressed)
         self.assertIn("- a-silent (Yes): Another?", report)
         self.assertNotIn("a-doing", report)
+
+    def test_a_recorded_answer_takes_the_item_off_and_changes_the_lane_line(self):
+        item = {**self.item(), "lane": "made-up-lane"}
+        folder = self.fx["home"] / ".claude" / "state" / "lanes" / "made-up-lane"
+        (folder / "report.md").write_text("STEP-FOR-JONATHAN: choose what to delete\n\nThe rest of it.\n")
+        name = "L/made-up-lane/ask-images.md"
+        ran = mock.Mock(return_value=mock.Mock(returncode=0))
+        with mock.patch.object(lane_board.subprocess, "run", ran), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(lane_board.main(["answered", name, "--words", "yes | all of it", "--doing", "deleting them"]), 0)
+        self.assertEqual(ran.call_args[0][0][-1], "refresh")   # the board files are rebuilt in the same command
+        report = (folder / "report.md").read_text().splitlines()
+        self.assertTrue(report[0].startswith("WORKING | Jonathan answered on "))
+        self.assertTrue(report[0].endswith("yes / all of it. Now: deleting them"))
+        self.assertIn("Before his answer: STEP-FOR-JONATHAN: choose what to delete", report)
+        lanes = [{"name": "made-up-lane", "group": "working", "report_line1": report[0]}]
+        self.assertEqual(lane_board.sift_needs([item], lanes), ([], []))
+        self.assertTrue(lanes[0]["no_item"])
+        # a new question in the same file is asked again
+        ask = folder / "ask-images.md"
+        ask.write_text(ask.read_text().replace(GOOD_ASK["title"], "Should the made-up sign move again?", 1))   # the title only
+        self.assertEqual(lane_board.was_answered(item), False)
+
+    def test_an_answer_needs_a_real_file_and_what_we_are_doing(self):
+        self.item()
+        for name, doing in (("L/made-up-lane/ask-gone.md", "x"), ("L/../outside.md", "x"), ("L/made-up-lane/ask-images.md", " ")):
+            with self.subTest(name=name, doing=doing), self.assertRaises(ValueError):
+                lane_board.record_answer(name, "yes", doing)
 
     def test_a_press_that_could_not_be_done_is_not_an_answer_and_the_newest_one_counts(self):
         press = {"question": GOOD_ASK["title"], "answer": "Yes", "act": "pick"}
