@@ -15,7 +15,7 @@ A fresh session reads prompt.md and handoff.md before any work, so a long hand-o
                                     for a hub file, because each hub hand-off is a new dated file; cut it and check again.
                                     The numbered question lines under "Waiting on Jonathan, in order" and their "Item:" lines do
                                     not count towards the 6 KB, and a hand-off with none of them is refused when the one before it
-                                    had some, unless that section says "empty on purpose" (issue 792).
+                                    had some, unless a line in that section starts "Empty on purpose" (issue 792).
 
 Headings it wants (any markdown level, any capitalisation): one starting "Done", one starting "Next", one starting "Re-arm".
 Exit codes: 0 = ok (or rotated); 1 = too big; 2 = a heading missing; 3 = both; 4 = file unreadable; 5 = --hub with --rotate;
@@ -274,7 +274,7 @@ QUESTION_START = re.compile(r"^\s*(?:[-*]\s+)?\d+[.)]\s")
 ITEM_LINE = re.compile(r"^\s*(?:[-*]\s+)?Item:")
 LATER_LINE = re.compile(r"\s*[*_`]*later\b[^:\n]{0,40}:", re.I)
 DONE_ITEM = re.compile(r"[(\[]\s*done\b", re.I)
-EMPTY_ON_PURPOSE = re.compile(r"\bempty\s+on\s+purpose\b", re.I)
+EMPTY_ON_PURPOSE = re.compile(r"\s*(?:[-*]\s+)?[*_(]*empty\s+on\s+purpose\b", re.I)  # only opening a line, so a note about the phrase is not it
 HUB_NAME = re.compile(r"hub-handoff-\d{4}-\d{2}-\d{2}-\d{4}\.md")
 
 
@@ -319,10 +319,12 @@ def without_questions(text):
             break
         if QUESTION_START.match(line):
             in_question = not DONE_ITEM.match(QUESTION_START.sub("", line, count=1).strip(" \t-*_"))
-        elif not ITEM_LINE.match(line):
-            in_question = False
-        if in_question:
+            if in_question:
+                skip.add(n)
+        elif in_question and ITEM_LINE.match(line):
             skip.add(n)
+        elif line.strip() and not line[0].isspace():  # a wrapped or blank line is counted but keeps its Item: line with it
+            in_question = False
     return "".join(line for n, line in enumerate(text.splitlines(True)) if n not in skip)
 
 
@@ -337,7 +339,7 @@ def previous_hand_off(path):
 
 def dropped_questions(text, path=None, before=None):
     """The refusal when every question is gone, else None. before is the text this file holds now, if it exists."""
-    if count_questions(text) or any(EMPTY_ON_PURPOSE.search(line) for _, line in waiting_lines(text)):
+    if count_questions(text) or any(EMPTY_ON_PURPOSE.match(line) for _, line in waiting_lines(text)):
         return None
     earlier = []
     if before is not None:
@@ -353,7 +355,7 @@ def dropped_questions(text, path=None, before=None):
         if had:
             return ('no numbered question lines under "Waiting on Jonathan, in order", but %s had %d. The office and the lane board '
                     'read only those lines: copy every unanswered one into that section ("23. Ask: ..." with its "Item:" line; they '
-                    'do not count towards the size limit). If nothing is waiting on him, write "empty on purpose" in that section'
+                    'do not count towards the size limit). If nothing is waiting on him, start a line in that section with "Empty on purpose"'
                     % (name, had))
     return None
 

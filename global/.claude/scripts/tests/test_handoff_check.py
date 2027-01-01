@@ -212,7 +212,20 @@ class HubQuestionLines(unittest.TestCase):
         r = self.run_check()
         self.assertEqual(r.returncode, 32)
         self.assertIn("hub-handoff-2026-01-01-0900.md had 28", r.stdout)
-        self.assertIn('write "empty on purpose"', r.stdout)
+        self.assertIn('start a line in that section with "Empty on purpose"', r.stdout)
+
+    def test_a_note_that_only_mentions_the_phrase_does_not_empty_the_list(self):
+        self.old.write_text(made_up_hand_off(2))
+        self.f.write_text(made_up_hand_off(0, note='(Keep these lines; if none are left write "empty on purpose".)\n'))
+        self.assertEqual(self.run_check().returncode, 32)
+
+    def test_an_item_line_after_a_wrapped_question_is_still_not_counted(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import handoff_check
+        text = made_up_hand_off(0, note="1. Ask: invented?\n   wrapped onto a second line\n\n   Item: L/invented.md\n")
+        counted = handoff_check.without_questions(text)
+        self.assertNotIn("Item: L/invented.md", counted)
+        self.assertIn("wrapped onto a second line", counted)
 
     def test_a_list_emptied_on_purpose_passes(self):
         self.old.write_text(made_up_hand_off(28))

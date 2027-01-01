@@ -99,6 +99,20 @@ class Guard(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("this file as it is now had 1", r.stderr)
 
+    def test_marking_a_question_done_may_not_push_a_good_file_over(self):
+        question = "2. Ask: " + "an invented question " * 30
+        text = ASKED.replace("1. Ask: invented?", "1. Ask: invented?\n" + question) + "x" * 6000 + "\n"
+        self.target.write_text(text, encoding="utf-8")
+        r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": question,
+                                   "new_string": "2. (Done: " + "an invented answer " * 20 + ")"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_adding_a_question_to_an_over_size_file_passes(self):
+        self.target.write_text(ASKED + "x" * 7000 + "\n", encoding="utf-8")
+        r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": "1. Ask: invented?",
+                                   "new_string": "1. Ask: invented?\n2. Ask: also invented?"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_an_older_live_check_keeps_the_size_limit_on(self):
         (self.home / ".claude/scripts/handoff_check.py").write_text(
             "HUB_MAX_BYTES = 10\ndef problems(text, limit, hub=False):\n"

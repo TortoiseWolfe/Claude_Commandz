@@ -34,8 +34,8 @@ due-by; then read `date`). Line 1 names the machine and which file it supersedes
 lesson written in one reaches a single later session). Run `python3 ~/.claude/scripts/handoff_check.py --hub FILE`; it
 prints "ok" or what is wrong (too big, a heading missing, a Lessons heading, the questions gone). The numbered question
 lines under "Waiting on Jonathan, in order" and their "Item:" lines don't count towards the 6 KB: never move them out to
-make room, since the office and the lane board read only those lines. If nothing is waiting on him, write "empty on
-purpose" in that section. A lesson becomes a hub-list job the same day:
+make room, since the office and the lane board read only those lines. Items marked "(Done" do count. If nothing is
+waiting on him, start a line in that section with "Empty on purpose". A lesson becomes a hub-list job the same day:
 `~/.claude/scripts/muse_poll_record.sh inbox-self "Job: <the check or rule it should become>"`; a leftover gets a job line too
 (feedback_leftovers_get_a_job_line_not_a_handoff_note.md). Cut finished work to one line each; the pull request or ticket
 link carries the rest. Fix the file until the check prints "ok" before step 3.
