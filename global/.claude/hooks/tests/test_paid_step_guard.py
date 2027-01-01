@@ -30,6 +30,12 @@ class PaidStep(unittest.TestCase):
         self.config({"accounts": [{"name": "a client", "markers": ["client-repo"], "record": "~/yes.json"}],
                      "own": ["my-own-profile"], "books_itself": ["paid.sh"]})
         self.yes()
+        self.answers = self.home / ".config/afa/paid-free-way.json"
+        self.answer("a client", False)  # the tests about money start with the free-way question answered
+
+    def answer(self, account, free, why="looked, nothing free does this"):
+        kinds = ("ssm:start-session", "ssm:send-command", "ce")
+        self.answers.write_text(json.dumps({account: {k: {"free": free, "why": why} for k in kinds}}))
 
     def put(self, name, text):
         path = self.home / name
@@ -105,6 +111,48 @@ class PaidStep(unittest.TestCase):
         self.refused(OPEN, "not in the client's quoted words")
         self.yes(closed={"by": "hub"})
         self.refused(OPEN, "closed")
+
+    def test_only_our_own_owner_saying_yes_to_a_clients_money_is_refused(self):
+        for record in ({"from": "Jonathan"}, {"from": None}):  # None: the project's own older record shape
+            self.yes(words="Jonathan, not the client: just run the tests, up to $1.", allowed_usd=1.0, **record)
+            self.refused(OPEN, "not the client's own")
+        self.assertEqual(self.used(), 0)
+
+    def test_the_second_time_asks_for_a_free_way_and_waits_for_a_written_answer(self):
+        self.answers.unlink()
+        self.allowed(OPEN)
+        self.refused(OPEN, "is there a free way?")
+        self.refused(OPEN, "is there a free way?")  # asking again is not an answer
+        self.assertEqual(self.used(), 0.05)
+        for unwritten in ({"free": False}, {"free": False, "why": " "}, {"why": "no idea"}):
+            self.answers.write_text(json.dumps({"a client": {"ssm:start-session": dict(unwritten, times=1)}}))
+            self.refused(OPEN, "is there a free way?")
+        self.answers.write_text(json.dumps({"a client": {"ssm:start-session": {
+            "times": 1, "free": False, "why": "port 22 is shut and this server has no other door"}}}))
+        self.allowed(OPEN)
+        self.allowed(OPEN)
+        self.refused(OPEN, "allows $0.150")  # the answer never raises the client's amount
+
+    def test_a_free_way_on_record_keeps_it_refused(self):
+        self.answer("a client", True, "ssh with port 22 open to one address")
+        self.allowed(OPEN)
+        self.refused(OPEN, "free way for ssm:start-session, on record: ssh with port 22")
+
+    def test_money_already_spent_makes_the_next_one_a_repeat(self):
+        self.answers.unlink()
+        self.yes(used_usd=0.05)
+        self.refused(OPEN, "is there a free way?")
+        self.refused(f"{SEND} && {SEND}", "is there a free way?")
+
+    def test_our_own_money_is_asked_too(self):
+        self.answers.unlink()
+        mine = f"AWS_PROFILE=my-own-profile {COST}"
+        self.allowed(mine, cwd=self.home)
+        self.refused(mine, "is there a free way?", cwd=self.home)
+        self.answer("own", False)
+        self.allowed(mine, cwd=self.home)
+        self.answers.write_text("{not json")
+        self.refused(mine, "cannot be read", cwd=self.home)
 
     def test_config_missing_or_account_unknown(self):
         self.refused(OPEN, "matches no account", cwd=self.home)

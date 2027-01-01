@@ -8,6 +8,11 @@ Reads the command before it runs. A paid step is allowed only while the client's
 record, still covers it; each one allowed is counted into that record first. No record, a record it
 cannot read, or a yes in anyone's words but the client's: refused (exit 2).
 
+From the second time a kind of paid step runs, on a client's account or our own, it also needs a
+written answer to "is there a free way?" (exit 2 until then), in ~/.config/afa/paid-free-way.json:
+  {"<account name, or own>": {"ssm:start-session": {"free": false, "why": "what was looked at"}}}
+"free": true keeps it refused: use the free way.
+
 Private config, ~/.config/afa/paid-guard.json (no client name or figure belongs in this file):
   {"accounts": [{"name": "...", "markers": ["text in the command, folder or AWS_PROFILE"],
                  "record": "~/.config/<x>/paid-yes.json"}],
@@ -32,6 +37,7 @@ import sys
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = "~/.config/afa/paid-guard.json"
+ANSWERS = "~/.config/afa/paid-free-way.json"
 PRICES = {"ssm:start-session": 0.05, "ssm:send-command": 0.002, "ce": 0.01,
           "cloudwatch:get-metric-data": 0.01}
 SDK = {"start_session": "ssm:start-session", "startsession": "ssm:start-session",
@@ -287,8 +293,49 @@ class Refused(Exception):
     pass
 
 
+class Question(Refused):
+    pass
+
+
+def repeats(account, kinds, spent_before, book):
+    """From a kind's second time on, refuse until "is there a free way?" is answered in writing."""
+    path = os.path.expanduser(ANSWERS)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            answers = {}
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as handle:
+                    answers = json.load(handle)
+            mine = answers.setdefault(account, {})
+            untracked = not mine and spent_before  # money already spent before anything was counted here
+            for kind in sorted(set(kinds)):
+                entry = mine.setdefault(kind, {})
+                times = entry.get("times", 1 if untracked else 0) + kinds.count(kind)
+                if times > 1:
+                    free, why = entry.get("free"), entry.get("why")
+                    if not (isinstance(free, bool) and isinstance(why, str) and why.strip()):
+                        raise Question(
+                            f"{kind} costs money and this is not the first time: is there a free way? Look, "
+                            f'then answer in writing in {ANSWERS}: {{"{account}": {{"{kind}": {{"free": false, '
+                            f'"why": "what you looked at"}}}}}}. If there is one, write true and use it')
+                    if free:
+                        raise Refused(f"there is a free way for {kind}, on record: {why.strip()}. Use it")
+                entry["times"] = times
+        except (OSError, ValueError, AttributeError, TypeError):
+            raise Refused(f"the free-way answers in {ANSWERS} cannot be read")
+        if book:
+            with open(path + ".new", "w", encoding="utf-8") as handle:
+                os.chmod(path + ".new", 0o600)
+                json.dump(answers, handle, indent=1)
+            os.replace(path + ".new", path)
+
+
 def spend(record_path, cost, what, book):
-    """Refuse unless the client's yes covers cost (thousandths); when book, count it first."""
+    """Refuse unless the client's yes covers cost (thousandths); when book, count it first.
+
+    Returns what was used before this step."""
     path = os.path.expanduser(record_path)
     if not os.path.isfile(path):
         raise Refused("no client yes is on record")
@@ -326,6 +373,7 @@ def spend(record_path, cost, what, book):
                 os.chmod(path + ".new", 0o600)
                 json.dump(record, handle, indent=1)
             os.replace(path + ".new", path)
+        return used
 
 
 def check(command, cwd, tool="Bash"):
@@ -350,23 +398,32 @@ def check(command, cwd, tool="Bash"):
         return "the private list of client accounts is missing or unreadable, so no client yes can be found"
     haystack = " ".join([command, cwd, os.environ.get("AWS_PROFILE", ""), *reader.seen])
     clients = [a for a in config.get("accounts", []) if any(m in haystack for m in a["markers"])]
-    if not clients:
-        if any(m in haystack for m in config.get("own") or []):
-            return None
-        return "this paid step matches no account on the private list, so no client yes is on record for it"
-    if LOOP.search(command):
-        return "a paid step inside a loop or xargs cannot be counted: run each one as its own command"
-    cost = sum(milli(PRICES[kind]) for kind, _ in reader.hits)
-    booked = sum(milli(PRICES[kind]) for kind, own_count in reader.hits if not own_count)
-    what = ", ".join(sorted(kind for kind, _ in reader.hits))
+    kinds = [kind for kind, _ in reader.hits]
     try:
+        if not clients:
+            if not any(m in haystack for m in config.get("own") or []):
+                return ("this paid step matches no account on the private list, so no client yes is on "
+                        "record for it")
+            if LOOP.search(command):
+                kinds += kinds  # a loop is a repeat
+            repeats("own", kinds, False, False)
+            repeats("own", kinds, False, True)
+            return None
+        if LOOP.search(command):
+            return "a paid step inside a loop or xargs cannot be counted: run each one as its own command"
+        cost = sum(milli(PRICES[kind]) for kind in kinds)
+        booked = sum(milli(PRICES[kind]) for kind, own_count in reader.hits if not own_count)
+        what = ", ".join(sorted(kinds))
+        before = {}
         for account in clients:  # check every one before counting any
-            spend(account["record"], cost, what, False)
+            before[account["name"]] = spend(account["record"], cost, what, False) > 0
+            repeats(account["name"], kinds, before[account["name"]], False)
         for account in clients:
+            repeats(account["name"], kinds, before[account["name"]], True)
             if booked:
                 spend(account["record"], booked, what, True)
     except Refused as refusal:
-        return str(refusal)
+        return refusal if isinstance(refusal, Question) else str(refusal)
     return None
 
 
@@ -393,8 +450,10 @@ def main():
         load("guard_log").record_hook("paid-step-guard", "paid-step", payload)
     except Exception:
         pass
-    print(f"paid-step-guard: refused, {reason}. Nothing ran. Only the client's own quoted words raise the "
-          "amount. Do not try another route: report BLOCKED with these words.", file=sys.stderr)
+    tail = ("Then run it again." if isinstance(reason, Question) else
+            "Only the client's own quoted words raise the amount. Do not try another route: report BLOCKED "
+            "with these words.")
+    print(f"paid-step-guard: refused, {reason}. Nothing ran. {tail}", file=sys.stderr)
     return 2
 
 
