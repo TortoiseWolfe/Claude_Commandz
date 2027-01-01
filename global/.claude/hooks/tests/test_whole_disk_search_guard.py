@@ -325,5 +325,13 @@ class GrepTool(Base):
                 self.assertEqual(self.grep(path, cwd, **more), (0, ""))
 
 
+class SourceText(unittest.TestCase):
+    def test_no_raw_private_use_characters(self):
+        # They are invisible in an editor and a diff, so a reviewer cannot read the line they are on.
+        raw = [(n, ascii(c)) for n, line in enumerate(HOOK.read_text(encoding="utf-8").splitlines(), 1)
+               for c in line if "\ue000" <= c <= "\uf8ff"]
+        self.assertEqual(raw, [], "write these as \\uXXXX escapes")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,7 @@ import os
 import re
 import sys
 
-PRIV = {"$": "", "~": "", "*": "", "?": "", "[": "", "<": "", ">": "", "{": ""}
+PRIV = {"$": "\ue000", "~": "\ue001", "*": "\ue002", "?": "\ue003", "[": "\ue004", "<": "\ue005", ">": "\ue006", "{": "\ue007"}
 UNPRIV = {v: k for k, v in PRIV.items()}
 ALL_SPECIAL = "$~*?[<>{"
 MAX_DEPTH = 8
@@ -152,7 +152,7 @@ def lex(text):
         elif c in "<>" and text[i + 1:i + 2] == "(":
             j = find_close(text, i + 2)
             subs.append(text[i + 2:j])
-            word.append("")
+            word.append("\ue010")
             in_word = True
             i = j + 1
         elif c == "`":
@@ -387,8 +387,8 @@ class Scanner:
         s = w
         if s == "~" or s.startswith("~/"):
             s = self.home + s[1:]
-        s = re.sub("\\(\\s*pwd\\s*\\)|`\\s*pwd\\s*`", lambda m: st.cwd, s)
-        s = re.sub("\\(\\s*(?:echo|printf)\\s+([^()]*)\\)|`\\s*(?:echo|printf)\\s+([^`]*)`",
+        s = re.sub("\ue000\\(\\s*pwd\\s*\\)|`\\s*pwd\\s*`", lambda m: st.cwd, s)
+        s = re.sub("\ue000\\(\\s*(?:echo|printf)\\s+([^()]*)\\)|`\\s*(?:echo|printf)\\s+([^`]*)`",
                    lambda m: (m.group(1) or m.group(2)).strip().strip("'\""), s)
 
         def var(m):
