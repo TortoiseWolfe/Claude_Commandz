@@ -8,6 +8,7 @@ set -euo pipefail
 
 rp() { # rp <command shown>: a live prompt
   printf '%s\n' \
+    '  │ - an older line quoted higher up' \
     '● Bash(./ship.sh --prod)' \
     '  ⎿  Running…' \
     '────────────────────────────────────────' \
@@ -61,6 +62,7 @@ ri_watch "$first_pane" "$TMP/ri-1" 20
 ri_ok "a live prompt wakes the watcher and names the lane" woke "$TMP/ri-1"
 ri_ok "the wake has a reason of its own" grep -qx 'WAKE-REASON run-it' "$TMP/ri-1"
 ri_ok "the wake says why the command is held" grep -q '^  held: production deploy ships to the live production site' "$TMP/ri-1"
+ri_ok "only the live box gives reasons" bash -c '! grep -q "older line" "$1"' _ "$TMP/ri-1"
 ri_ok "the wake does not repeat the command" bash -c '! grep -q "ship.sh" "$1"' _ "$TMP/ri-1"
 ri_ok "it is not also named as a plain dialog" bash -c '! grep -q "^waiting on a dialog" "$1"' _ "$TMP/ri-1"
 ri_ok "the prompt is marked" test -s "$mark"

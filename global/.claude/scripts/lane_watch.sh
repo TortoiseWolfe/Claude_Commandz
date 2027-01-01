@@ -50,7 +50,7 @@
 #   - a watched lane's screen has shown a dialog for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10; 0 = off), the Blast Radius "Run it?" dialog
 #     included (dialog_stuck_check): named once per dialog with the screen's last lines, the clock restarts with the next dialog.
 #   - a watched lane sits at a live Blast Radius "Run it?" prompt (blast_prompt_check, issue 789): named at once, with the lane and the reasons
-#     the command is held, once per prompt. The watcher never answers it. The prompt counts only while its footer is the last line on the pane.
+#     the command is held, once per prompt. The watcher never answers it. The prompt counts only while its footer is the last line on the pane. The same prompt raised again before a pass saw it gone is not named again.
 #   - a watched lane's tmux window disappears
 #   - a watched lane's window is still there but its pane is a bare shell (lane.sh --pane says "dead <cmd>"): the claude process is gone.
 #     Named once per death ("dead: <lane> (pane shows <cmd>); restart it fresh from its handoff.md"); the mark is cleared when the pane runs
@@ -301,16 +301,15 @@ dialog_waiting() {
   local text
   text=$(cat)
   tail -15 <<<"$text" | grep -qE 'Enter to select|Do you want to proceed|Esc to cancel' && return 0
-  blast_prompt_key <<<"$text" >/dev/null   # its footer is lower case, so the words above never matched it (issue 789)
+  blast_prompt_box <<<"$text" >/dev/null   # its footer is lower case, so the words above never matched it (issue 789)
 }
 
-# blast_prompt_key: reads a pane on stdin. When the Blast Radius "Run it?" prompt is LIVE on it, prints a checksum of the prompt and returns 0.
+# blast_prompt_box: reads a pane on stdin. When the Blast Radius "Run it?" prompt is LIVE on it, prints the prompt's boxed lines and returns 0.
 # Live means its footer is the last non-blank line, because the prompt takes the input box's place. Dim suggestion text sits inside the input box
 # (capture-pane drops the dim styling, so its words look real) and a report that quotes the prompt scrolls above it: both have the box and
 # status lines below them. The option words are HOLD and RUN_IT in mods/afa-mods/src/index.tsx.
-blast_prompt_key() {
-  local box
-  box=$(awk '
+blast_prompt_box() {
+  awk '
     NF { line[++n] = $0 }
     END {
       if (n < 4 || tolower(line[n]) !~ /enter to select.*esc to cancel/) exit 1
@@ -320,33 +319,33 @@ blast_prompt_key() {
       }
       if (!hold || !run) exit 1
       first = hold < run ? hold : run
-      if (line[first - 1] !~ /^[ \t]*(│[ \t]*)?Run it\?[ \t]*$/) exit 1
+      if (line[first - 1] !~ /^[ \t]*│[ \t]*Run it\?[ \t]*$/) exit 1
       top = first - 1
       while (top > 1 && line[top - 1] ~ /^[ \t]*│/) top--
       for (i = top; i < first; i++) print line[i]
-    }') || return 1
-  printf '%s\n' "$box" | cksum | cut -d' ' -f1
+    }'
 }
 
 # blast_prompt_check <lane> <pane>: returns 0 while the pane shows the live prompt, and wakes the hub once for each one. .runit-<lane> holds the
 # checksum of the prompt already named; it is removed when a pane that was read shows no prompt. It reads and names only: never a key sent.
 blast_prompt_check() {
-  local l=$1 pane=$2 mark="$recycle_dir/.runit-$1" key
+  local l=$1 pane=$2 mark="$recycle_dir/.runit-$1" box key
   [ -n "$pane" ] || return 1
-  if ! key=$(printf '%s\n' "$pane" | blast_prompt_key); then rm -f "$mark"; return 1; fi
+  if ! box=$(printf '%s\n' "$pane" | blast_prompt_box); then rm -f "$mark"; return 1; fi
+  key=$(printf '%s\n' "$box" | cksum | cut -d' ' -f1)
   [ "$(cat "$mark" 2>/dev/null)" != "$key" ] || return 0
   mkdir -p "$recycle_dir" 2>/dev/null
   printf '%s\n' "$key" > "$mark" 2>/dev/null || true
   echo "run-it prompt: $l (a command is held at the Blast Radius \"Run it?\" question and does not run until it is answered; look at its window)"
   # only the plain reasons, never the command lines under them
-  printf '%s\n' "$pane" | sed -nE 's/^[[:space:]]*│[[:space:]]*- /  held: /p' | head -n 3 | cut -c1-200
+  printf '%s\n' "$box" | sed -nE 's/^[[:space:]]*│[[:space:]]*- /  held: /p' | head -n 3 | cut -c1-200
   hit=1; other=1
   board_tick --lane "$l"
   return 0
 }
 
 # The dialog text lane.sh reads for `--status`, --send, --recycle and lane_screen_state (its LANE_DIALOG_RE): Claude Code's own dialogs plus the
-# Blast Radius "Run it?" dialog, which dialog_waiting does not match. tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
+# Blast Radius "Run it?" dialog, which dialog_waiting matches only while the prompt is live (blast_prompt_box). tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
 GUARD_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 
 # dialog_stuck_check <lane> <pane>: a lane whose last 15 screen lines show one of those dialogs for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10;
