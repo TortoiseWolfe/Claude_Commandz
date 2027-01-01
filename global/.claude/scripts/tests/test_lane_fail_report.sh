@@ -199,6 +199,10 @@ lane --dry-run --engine agy fr-back "$OWN" sonnet "$P"
 assert_eq "$LAST_RC" 0 'an expired marker is ignored'
 
 # #260: a headless Claude lane waits up to an hour for a background job, not Claude Code's 10 minutes, and the helper runs on every exit.
+# What a Console start needs (console_gate.py): a daily cap, a client list with an entry and a transcript folder.
+mkdir -p "$HOME_T/.config/afa" "$HOME_T/.claude/projects"
+printf '50\n' >"$HOME_T/.config/afa/console-daily-cap"
+printf '~/repos/client-app\n' >>"$HOME_T/repos/hub/client-repos.txt"
 lane --claude-because "fail report test" --dry-run --console --headless fr-hl "$OWN" sonnet "$P"
 assert_eq "$LAST_RC" 0 'a headless Claude lane starts'
 assert_contains "$LAST_OUT" 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=3600000' 'a headless lane waits an hour for a background job'

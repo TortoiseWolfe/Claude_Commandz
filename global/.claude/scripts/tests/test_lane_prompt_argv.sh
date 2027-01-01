@@ -11,6 +11,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-argv.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; WORK="$HOME_T/repos/proj"; LANES="$HOME_T/.claude/state/lanes"
 mkdir -p "$BIN" "$WORK" "$LANES"
+# What a Console start needs (console_gate.py): a daily cap, the client list and a transcript folder.
+mkdir -p "$HOME_T/.config/afa" "$HOME_T/repos/hub" "$HOME_T/.claude/projects"
+printf '50\n' >"$HOME_T/.config/afa/console-daily-cap"
+printf '~/repos/some-client\n' >"$HOME_T/repos/hub/client-repos.txt"
 printf '#!/usr/bin/env bash\ncase "$1" in has-session) exit 0 ;; esac\nexit 0\n' >"$BIN/tmux"; chmod +x "$BIN/tmux"
 
 checks=0

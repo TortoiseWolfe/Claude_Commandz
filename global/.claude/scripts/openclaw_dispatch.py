@@ -81,6 +81,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import connector_need  # noqa: E402  does a job sign in to Gmail, Calendar or Drive (lane.sh asks it too)
 import openclaw_gateway as gw  # noqa: E402  the one way to reach OpenClaw's gateway
 import engine_blocks as eb  # noqa: E402  the one file of engine usage blocks, shared with lane.sh
 import week_reset as wr  # noqa: E402  the one owner of the weekly reset (issue 32)
@@ -90,6 +91,7 @@ STATE = HOME / ".claude/state"
 REPOS = HOME / "repos"
 LANE_SH = HOME / ".claude/scripts/lane.sh"
 CONSOLE_PROBE = HOME / ".claude/scripts/console_probe.py"
+CONSOLE_GATE = HOME / ".claude/scripts/console_gate.py"
 CONSOLE_ROUTE_ENV = "AFA_CONSOLE_ROUTE"  # "off" or "0" never routes to the Console; anything else lets the probe decide
 CONSOLE_PROBE_TTL = 300  # reuse one probe answer across a burst of starts (5 minutes)
 _CONSOLE_CACHE = {"at": 0.0, "ok": False}
@@ -230,8 +232,6 @@ HIGH_TIER = ("opus", "fable")  # the models a mail lane never runs on (lane.sh r
 ABSORB_HEAD_RE = re.compile(r"^#\s*absorb lane:", re.I | re.M)
 MAIL_PROMPT_RE = re.compile(r"\b(?:draft|redraft|answer|reply|respond|proof-?\s?read|polish)[a-z]*\b[^.?!\n]{0,60}\be-?mails?\b"
                             r"|\be-?mails?\b[^.?!\n]{0,30}\b(?:draft|reply|replies|thread)\b", re.I)
-# lane.sh's own connector test: a prompt naming these stays on the subscription so connectors can load.
-CONSOLE_CONNECTOR_RE = re.compile(r"\b(gmail|calendar|drive)\b|get_thread|create_draft|list_drafts", re.I)
 DOCKER_RE = re.compile(r"docker|compose|container|wsl\.exe|powershell", re.I)
 # 3D fitting, photo matching and site-model work is judgment, never execution (his rule, 19 Oct; lane.sh refuses Sonnet and Haiku on it).
 # A superset of lane.sh's own test ('data/sites/|site-model' in the prompt file), so the dispatcher moves a lane up before lane.sh refuses.
@@ -791,6 +791,12 @@ class LaneHost:
         _CONSOLE_CACHE["ok"] = ok
         return ok
 
+    def console_allowed(self, name, dirpath, prompt_path):
+        """console_gate.py's answer for this lane (co-op, mail, client secrets, the daily cap). Asked here because lane.sh refuses an
+        explicit --console the gate turns down, and a refused start would lose the lane instead of putting it on the subscription."""
+        r = self._run(["python3", "-I", str(CONSOLE_GATE), "start", "--name", name, "--dir", str(dirpath), "--prompt", str(prompt_path)], 120)
+        return bool(r is not None and r.returncode == 0)
+
     def start_lane(self, name, dirpath, engine, model, prompt_path, ask=None):
         argv = [str(LANE_SH)] + (["--engine", engine] if engine != "claude" else [])
         connectors_on = bool(getattr(self, "force_connectors_on", False))
@@ -817,7 +823,8 @@ class LaneHost:
                 not connectors_on
                 and not str(name or "").endswith("-mail")
                 and not mail_lane(name, text, False)
-                and not CONSOLE_CONNECTOR_RE.search(text)
+                and not connector_need.need(connector_need.mission(text))  # lane.sh's own connector test
+                and self.console_allowed(name, dirpath, prompt_path)
                 and self.console_ready()
             )
             if console_route:
