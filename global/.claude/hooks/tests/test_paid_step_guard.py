@@ -1,0 +1,179 @@
+"""paid-step-guard: a paid step stops at the amount in the client's own words, with a stand-in for aws.
+
+The paid commands are built from pieces so that running this file is not itself read as a paid step.
+Every run has its own HOME, so no real record or config is touched and nothing is ever billed.
+"""
+import json
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HOOK = Path(__file__).resolve().parents[1] / "paid-step-guard.py"
+OPEN = "aws " + "ssm start-" + "session --target mi-0123456789abcdef0"
+SEND = "aws " + "ssm send-" + "command --instance-ids mi-0123456789abcdef0"
+COST = "aws " + "ce get-" + "cost-and-usage"
+
+
+class PaidStep(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.work = self.home / "client-repo"
+        self.work.mkdir()
+        self.calls = self.home / "calls.log"
+        self.put("bin/aws", f'#!/bin/sh\necho "$@" >>"{self.calls}"\n')
+        self.record = self.home / "yes.json"
+        self.config({"accounts": [{"name": "a client", "markers": ["client-repo"], "record": "~/yes.json"}],
+                     "own": ["my-own-profile"], "books_itself": ["paid.sh"]})
+        self.yes()
+
+    def put(self, name, text):
+        path = self.home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def config(self, value):
+        self.put(".config/afa/paid-guard.json", json.dumps(value))
+
+    def yes(self, **changes):
+        record = {"from": "client", "words": "Yes, up to 15 cents.", "date": "1 Jan", "place": "email",
+                  "allowed_usd": 0.15, "used_usd": 0, "uses": []}
+        record.update(changes)
+        self.record.write_text(json.dumps({k: v for k, v in record.items() if v is not None}))
+
+    def run_step(self, command, cwd=None, tool="Bash"):
+        """What a session does: ask the hook, and run the command only if it says yes."""
+        env = {"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"}
+        payload = {"tool_name": tool, "cwd": str(cwd or self.work), "tool_input": {"command": command}}
+        hook = subprocess.run([sys.executable, "-I", str(HOOK)], input=json.dumps(payload), env=env,
+                              capture_output=True, text=True, timeout=30)
+        self.said = hook.stderr
+        if hook.returncode == 0 and tool == "Bash":
+            subprocess.run(["bash", "-c", command], cwd=cwd or self.work, env=env, capture_output=True, timeout=30)
+        return hook.returncode
+
+    def called(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def used(self):
+        return json.loads(self.record.read_text())["used_usd"]
+
+    def refused(self, command, words="", **kw):
+        before = len(self.called())
+        self.assertEqual(self.run_step(command, **kw), 2, f"allowed: {command}\n{self.said}")
+        self.assertIn(words, self.said)
+        self.assertEqual(len(self.called()), before, "the stand-in ran for a refused step")
+
+    def allowed(self, command, **kw):
+        self.assertEqual(self.run_step(command, **kw), 0, f"{command}\n{self.said}")
+
+    def test_allows_up_to_the_amount_then_stops_and_never_calls_the_stand_in(self):
+        for _ in range(3):
+            self.allowed(OPEN)
+        self.refused(OPEN, "allows $0.150, $0.150 is used")
+        self.assertEqual(len(self.called()), 3)
+        self.assertEqual(self.used(), 0.15)
+
+    def test_counts_every_step_in_one_command_before_any_runs(self):
+        self.yes(used_usd=0.1)
+        self.refused(f"{OPEN} && {OPEN}", "costs $0.100")
+        self.assertEqual(self.used(), 0.1)
+
+    def test_no_yes_and_unreadable_records(self):
+        self.record.unlink()
+        self.refused(OPEN, "no client yes is on record")
+        self.record.write_text("{not json")
+        self.refused(OPEN, "cannot be read")
+        for missing in ("words", "date", "place", "allowed_usd", "used_usd"):
+            self.yes(**{missing: None})
+            self.refused(OPEN, "cannot be read")
+
+    def test_only_the_clients_own_words_and_figure(self):
+        self.yes(**{"from": "owner"})
+        self.refused(OPEN, "not the client's own")
+        self.yes(**{"from": None})
+        self.refused(OPEN, "not the client's own")
+        self.yes(allowed_usd=1.0)
+        self.refused(OPEN, "not in the client's quoted words")
+        self.yes(words="go ahead")
+        self.refused(OPEN, "not in the client's quoted words")
+        self.yes(closed={"by": "hub"})
+        self.refused(OPEN, "closed")
+
+    def test_config_missing_or_account_unknown(self):
+        self.refused(OPEN, "matches no account", cwd=self.home)
+        (self.home / ".config/afa/paid-guard.json").unlink()
+        self.refused(OPEN, "missing or unreadable")
+
+    def test_our_own_account_and_ec2_are_not_held(self):
+        self.allowed(f"AWS_PROFILE=my-own-profile {COST}", cwd=self.home)
+        self.allowed("aws " + "ssm start-" + "session --target i-0123456789abcdef0")
+        self.assertEqual(self.used(), 0)
+
+    def test_other_spellings_of_the_same_step(self):
+        self.yes(used_usd=0.15)
+        for command in (
+            SEND, COST, f"cd . && timeout 60 {OPEN}", f"bash -c '{OPEN}'", f"x=$({SEND}); echo $x",
+            f"flock -w 5 lock {OPEN}", f"nohup {OPEN} &", f"bash <<'EOF'\n{OPEN}\nEOF",
+            "python3 - <<'EOF'\nboto3.client('x').send_" + "command(a=1)\nEOF",
+            "docker run --rm img aws " + "ssm start-" + "session --target mi-0a",
+            f"ssh host '{COST}'", 'T=mi-0123456789abcdef0; aws --region r ' + "ssm start-" + 'session --target "$T"',
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
+        self.refused(OPEN, tool="PowerShell")
+
+    def test_scripts_are_read_through(self):
+        self.yes(used_usd=0.15)
+        self.put("client-repo/s/session.sh", f'#!/bin/sh\ncase $1 in open) {OPEN};; esac\n')
+        self.put("client-repo/lane.sh", '#!/bin/sh\nS=s/session.sh\n"$S" open\n')
+        for command in ("bash s/session.sh open", "./s/session.sh ssh dir", "S=s/session.sh; d=$($S open)",
+                        "bash lane.sh", "timeout 60 bash lane.sh"):
+            with self.subTest(command=command):
+                self.refused(command)
+        self.allowed("bash s/session.sh close dir")
+
+    def test_a_script_is_found_however_the_command_gets_to_it(self):
+        self.yes(used_usd=0.15)
+        self.put("client-repo/s/session.sh", f'#!/bin/sh\ncase $1 in open) {OPEN};; esac\n')
+        self.put("client-repo/s/put.sh", '#!/bin/sh\nW=${W:-$HOME/client-repo/s}\nd=$("$W/session.sh" open | tail -1)\n'
+                                         '"$W/session.sh" ssh "$d" ls\n')
+        for command in (
+            'flock -w 5 lock -c "bash s/session.sh open"',
+            "cd s && d=$(./session.sh open)",
+            f"A={self.work}/s; (cd $A && timeout 60 bash put.sh >put.log 2>&1)",
+            "bash s/put.sh",
+            "S=${S:-s/session.sh}; $S open",
+        ):
+            with self.subTest(command=command):
+                self.refused(command, cwd=self.work)
+
+    def test_a_script_that_counts_itself_is_checked_and_not_counted_twice(self):
+        self.put("client-repo/s/session.sh", f'#!/bin/sh\n# uses paid.sh\nPAID=./paid.sh\n{OPEN}\n')
+        self.allowed("bash s/session.sh open")
+        self.assertEqual(self.used(), 0)
+        self.yes(used_usd=0.15)
+        self.refused("bash s/session.sh open")
+        self.allowed("bash s/session.sh ssh dir")
+
+    def test_a_loop_cannot_be_counted(self):
+        self.refused(f"for n in 1 2 3 4 5; do {OPEN}; done", "loop")
+
+    def test_talking_about_a_paid_step_is_free(self):
+        self.yes(used_usd=0.15)
+        for command in (f'echo "{OPEN}"', f"grep -rn '{COST}' .", f'git commit -q -m "{SEND}"',
+                        "aws " + "lightsail get-instances", "aws " + "ssm describe-sessions --state Active",
+                        f"cat > note.txt <<'EOF'\n{OPEN}\nEOF"):
+            with self.subTest(command=command):
+                self.allowed(command)
+        self.assertEqual(self.used(), 0.15)
+
+
+if __name__ == "__main__":
+    unittest.main()
