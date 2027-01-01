@@ -405,7 +405,7 @@ def check_segment(tokens, current_cwd, exemptions):
     if base_cmd in SHELL_INTERPRETERS:
         inner = shell_inner_command(args)
         if inner is not None:
-            return check_command_text(inner, current_cwd, exemptions)
+            return check_command(inner, current_cwd, exemptions)  # both readings, as for the command itself
         return None
 
     # find ... -exec CMD ... ; runs CMD
@@ -940,18 +940,288 @@ def _blank_leading_echo_lines(text):
     return re.sub(r"[^\n]", " ", text[:pos]) + text[pos:]
 
 
+# Text bash never reads as code (issue 663 and the refusals of 25 Dec 2026): a [ , (( or ${ in a comment, a quoted heredoc body
+# or a message string counted as arithmetic for a later << , so next(...) in a python heredoc refused a command that ran no
+# project code. _blank_inert_brackets turns the three opening brackets into _ in such text only; every other quoted string is
+# read past but keeps its brackets. It reads left to right and, at the first shape it does not model (a paren, a bracket that
+# opens no test, an expansion, $'...', a delimiter it cannot read, a heredoc with no closing row), returns everything
+# from there unchanged, which is the strict reading. A command that can change how later lines are read (an alias, shopt, eval,
+# a sourced file) is left unchanged from the start.
+_OPENERS = str.maketrans("[({", "___")
+_SAFE_SUBSTITUTION = re.compile(r"\$\([A-Za-z0-9_ \t./:=,+%@-]*\)")  # $(id -u): plain words only, nothing that nests or quotes
+_OPENS_CODE = re.compile(r"[()`]")  # in the unread rest: a substitution or group that can hand a heredoc body to a shell
+_SHELL_NAMED = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|su|sudo|eval|source)(?![\w.-])|\$\{?(?:SHELL|BASH)\b")
+_RUNS_ITS_INPUT = frozenset({"parallel", "at", "batch", "trap", "coproc"})
+_PIECE_END = re.compile(r"[;|()`\n]|(?<![<>])&(?![<>])")  # where one command ends and another can begin
+_QUOTED_SEPARATORS = str.maketrans(";&|()<>`\n", "_________")
+_PLAIN_DELIMITER = re.compile(r"""'[^'\n]*'|"[^"\\$`\n]*"|\\.|[A-Za-z0-9_.-]+""")
+_ALIAS_WORD = re.compile(r"(?<![\w-])(?:alias|shopt|BASH_ALIASES)(?![\w-])")  # an alias can change how every later line is read
+# eval, source or . where a command name stands: what they run can define an alias
+_RUNS_TEXT = re.compile(r"(?:^|[;&|({\n])[ \t]*(?:(?:then|do|else|elif|if|while|until|time|command|builtin|!|\{|\w+=\S*|\d*[<>]+&?[ \t]*[^\s<>&]\S*)[ \t]+)*"
+                        r"(?:eval|source|\.)(?=[ \t]+[^ \t\n=])")  # with an argument: iter(source) and source = x are Python
+_PLAIN_EXPANSION = re.compile(r"\$\{\w+\}")  # ${HOME}: a name only
+_MESSAGE_OPEN = re.compile(r"""["]\$\(cat[ \t]+<<(-?)[ \t]*(?:'(\w+)'|"(\w+)"|\\(\w+))[ \t]*\n""")
+_MESSAGE_CLOSE = re.compile(r"""[ \t]*\)["]""")
+_AFTER_MESSAGE_FLAG = re.compile(r"(?:^|[ \t])(?:-m|-b|-t|--message|--body|--title)(?:=|[ \t]+)$")  # a cheap test before message_owner
+
+
+def _is_message(text, i):
+    """True when the quoted string opening at text[i] is the message of a command that never runs it (see message_owner)."""
+    return bool(_AFTER_MESSAGE_FLAG.search(text[max(0, i - 16):i])) and message_owner(text[:i].replace("\\\n", ""))
+
+
+def _closing_row(text, pos, delim, dash):
+    """(start, end) of the row that closes a heredoc body beginning at pos, end past its newline, or None."""
+    while pos < len(text):
+        eol = text.find("\n", pos)
+        eol = len(text) if eol == -1 else eol
+        row = text[pos:eol]
+        if (row.lstrip("\t") if dash else row) == delim:
+            return pos, min(eol + 1, len(text))
+        pos = eol + 1
+    return None
+
+
+def _message_body(text, i):
+    """(start, stop, next) when the double quote at text[i] opens "$(cat <<'D' ... D )" as the message of a command that never
+    runs it (see message_owner): the body is text[start:stop] and reading goes on at next. None otherwise."""
+    m = _MESSAGE_OPEN.match(text, i)
+    if not m or not message_owner(text[:i].replace("\\\n", "")):
+        return None
+    dash = m.group(1) == "-"
+    delim = m.group(2) or m.group(3) or m.group(4)
+    row = _closing_row(text, m.end(), delim, dash)
+    if row is None:
+        return None
+    for line in text[m.end():row[0]].split("\n"):
+        if (line.lstrip("\t") if dash else line).startswith(delim):
+            return None  # inside $( ) bash can end the body at DELIM) : where it ends is unclear
+    close = _MESSAGE_CLOSE.match(text, row[1])
+    return (m.end(), row[0], close.end()) if close else None
+
+
+def _may_redefine_words(text):
+    """True when the command names an alias, shopt, eval or a sourced file, however the word is quoted: al''ias, \\alias, eval "..."."""
+    return any(_ALIAS_WORD.search(t) or _RUNS_TEXT.search(t) for t in (re.sub(r"""\\\n|['"\\]""", "", text), joined_view(text)))
+
+
+def _comment_free(command):
+    """The command with its comments cut out, or None unless it is a shape read here without any doubt: words, quoted strings,
+    plain $( ) , ${name} and [ ] tests. A heredoc, a paren, any other bracket or expansion, an alias: None. The guard then keeps
+    the strict answer for an apostrophe in a comment (issue 663), so this never guesses whether a # starts a comment."""
+    if _may_redefine_words(command):
+        return None
+    tests = {m.end(1) for m in TEST_COMMAND.finditer(command)}
+    out, kept, i, n = [], 0, 0, len(command)
+    no_comment = -1
+
+    def plain_expansion(j):
+        return _SAFE_SUBSTITUTION.match(command, j) or _PLAIN_EXPANSION.match(command, j)
+
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            if command[i + 1:i + 2] == "\n":
+                if i == 0 or command[i - 1] not in " \t" or i == no_comment:
+                    return None
+            else:
+                no_comment = i + 2
+            i += 2
+        elif c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and command[j] != '"':
+                if command[j] == "\\":
+                    if command[j + 1:j + 2] == "\n":
+                        return None
+                    j += 2
+                elif command.startswith(("$(", "${", "$["), j):
+                    m = plain_expansion(j)
+                    if not m:
+                        return None
+                    j = m.end()
+                elif command[j] == "`":
+                    return None
+                else:
+                    j += 1
+            if j >= n:
+                return None
+            i = j + 1
+        elif c == "#" and i != no_comment and (i == 0 or command[i - 1] in " \t\n;&|"):
+            j = command.find("\n", i)
+            out.append(command[kept:i])
+            i = kept = n if j < 0 else j
+        elif c == "$":
+            m = plain_expansion(i)
+            if m:
+                i = no_comment = m.end()
+            elif command[i + 1:i + 2] and command[i + 1] in "#$?!*@-0123456789":
+                i += 2
+            elif command[i + 1:i + 2] and command[i + 1] in "'\"({[":
+                return None
+            else:
+                i += 1
+        elif c in "()`" or (c == "[" and i not in tests) or command.startswith("<<", i):
+            return None
+        else:
+            i += 1
+    out.append(command[kept:])
+    return "".join(out)
+
+
+def _names_a_shell(text):
+    return bool(_SHELL_NAMED.search(re.sub(r"""['"\\]""", "", text)))
+
+
+def _could_run_input(piece):
+    """True when this one command could run text it is handed: it names a shell, its command word is an expansion ($line,
+    "${cmds[@]}"), or it is a program that runs what it is given. A docker command runs it in a container."""
+    tokens = get_tokens(piece)
+    if is_docker_command(tokens):
+        return False
+    i = command_start(tokens)
+    word = tokens[i] if i < len(tokens) else ""
+    return word.startswith("$") or os.path.basename(word) in _RUNS_ITS_INPUT or _names_a_shell(piece)
+
+
+def _shell_may_read(skeleton):
+    """True when a command outside inert text could run a heredoc body on this host (see _could_run_input), through a pipe, a group,
+    a later line or a variable that fed_to_shell does not follow."""
+    joined = skeleton.replace("\\\n", "")
+    joined = _SAFE_SUBSTITUTION.sub(lambda m: m.group(0) if _names_a_shell(m.group(0)) else "$_", joined)  # $_ : as a command word it stays an expansion
+    return any(_could_run_input(p) for p in _PIECE_END.split(joined))
+
+
+def _blank_inert_brackets(text):
+    """text (same length) with [ ( { written as _ inside comments, quoted heredoc bodies and plain quoted message strings.
+    Unchanged when a command outside docker could run text it is handed (see _could_run_input): a heredoc body may then be code."""
+    if _may_redefine_words(text):
+        return text
+    out = list(text)
+    skeleton = list(text)  # inert text spaced out and separators inside quotes hidden, to see which commands are named
+    n = len(text)
+    tests = {m.end(1) for m in TEST_COMMAND.finditer(text)}  # where a [ that is a test command stands
+    pending = []  # heredocs opened on this line: (delimiter, quoted, strip_tabs)
+    no_comment = -1  # a # at this index does not start a comment: the character before it was escaped or ended a $( )
+
+    def blank(start, stop):
+        out[start:stop] = text[start:stop].translate(_OPENERS)
+        skeleton[start:stop] = re.sub(r"[^\n]", " ", text[start:stop])
+
+    def quoted_text(start, stop):
+        skeleton[start:stop] = text[start:stop].translate(_QUOTED_SEPARATORS)
+
+    i = 0
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            if text[i + 1:i + 2] == "\n":
+                if i == 0 or text[i - 1] not in " \t" or i == no_comment:
+                    break  # a continuation inside a word
+                i += 2  # bash drops both characters, so a # here still starts a comment
+                continue
+            i += 2
+            no_comment = i
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                break
+            quoted_text(i + 1, j)
+            if _is_message(text, i):
+                blank(i + 1, j)
+            i = j + 1
+        elif c == '"':
+            message = _message_body(text, i)
+            if message:
+                blank(message[0], message[1])
+                i = message[2]
+                continue
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] == "`" or text.startswith(("$(", "${", "$[", "\\\n"), j):
+                    j = n  # code runs inside this string, or a continued line can join a $ to its (
+                else:
+                    j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                break
+            quoted_text(i + 1, j)
+            if _is_message(text, i):
+                blank(i + 1, j)
+            i = j + 1
+        elif c == "#" and i != no_comment and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif c == "$":
+            m = _SAFE_SUBSTITUTION.match(text, i)
+            if m:
+                i = m.end()
+                no_comment = i
+            elif text[i + 1:i + 2] and text[i + 1] in "#$?!*@-0123456789":
+                i += 2
+            elif text[i + 1:i + 2] and text[i + 1] in "'\"({[":
+                break
+            else:
+                i += 1
+        elif c in "()`" or (c == "[" and i not in tests):
+            break
+        elif text.startswith("<<<", i):
+            i += 3
+        elif text.startswith("<<", i):
+            j = i + 2
+            dash = text[j:j + 1] == "-"
+            j += dash
+            while text[j:j + 1] in (" ", "\t"):
+                j += 1
+            start = j
+            m = _PLAIN_DELIMITER.match(text, j)
+            while m:
+                j = m.end()
+                m = _PLAIN_DELIMITER.match(text, j)
+            raw = text[start:j]
+            if not raw or (j < n and text[j] not in " \t\n;&|<>"):
+                break
+            pending.append((re.sub(r"""['"\\]""", "", raw), any(q in raw for q in "'\"\\"), dash))
+            i = j
+        elif c == "\n" and pending:
+            pos = i + 1
+            for delim, quoted, dash in pending:
+                row = _closing_row(text, pos, delim, dash)
+                if row is None:
+                    return text
+                if quoted:
+                    blank(pos, row[0])
+                elif any(line.endswith("\\") for line in text[pos:row[0]].split("\n")):
+                    return text  # a continued line in an expanding body can move where the body ends
+                pos = row[1]
+            pending = []
+            i = pos
+        else:
+            i += 1
+    # Stopped early with a heredoc still open or ahead: if the unread rest opens code, keep every bracket (the strict reading)
+    if i < n and (pending or "<<" in text[i:]) and _OPENS_CODE.search(_SAFE_SUBSTITUTION.sub("", text[i:])):
+        return text
+    return text if _shell_may_read("".join(skeleton)) else "".join(out)
+
+
 def shift_ambiguous(text):
     """True when a << stands after a $[ , ${ or (( that is not closed on its own line: bash may read it as a
     shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
     would be hidden or read wrongly."""
-    # Finding a context must blank strictly less than bash does: a context hidden here lets a strip happen. So no comment and no
-    # arithmetic is blanked (bash reads $(true)#$(( as a word, not a comment). Bash drops a backslash-newline before it reads a word,
-    # so $(\<NL>( is $(( : the text is read with each one taken out. The only text ever blanked is the complete plain strings of a
-    # message command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
+    # Finding a context must blank strictly less than bash does: a context hidden here lets a strip happen. So arithmetic is never
+    # blanked, and a comment or a quoted text only where _blank_inert_brackets is sure of it (bash reads $(true)#$(( as a word,
+    # not a comment). Bash drops a backslash-newline before it reads a word,
+    # so $(\<NL>( is $(( : the text is read with each one taken out. Also blanked: the complete plain strings of a message
+    # command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
     # command state (message_owner and simple_prefix), so a quote cannot belong to an alias, a comment or a string left open.
-    text = text.replace("\\\n", "")
-    if "<<" not in text:
-        return False  # no << to read as a shift or a heredoc: nothing is ambiguous (and the echo reading below never runs on an ordinary command)
+    if "<<" not in text.replace("\\\n", ""):
+        return False  # no << to read as a shift or a heredoc: nothing is ambiguous (and the readings below never run on an ordinary command)
+    text = _blank_inert_brackets(text).replace("\\\n", "")
     text = _blank_leading_echo_lines(text)
     head, newline, rest = text.partition("\n")
     p = head.find("$(")
@@ -990,6 +1260,15 @@ class _Lexer:
         self.i = 0
         self.depth = depth
         self.extra = [] if extra is None else extra  # code found in unquoted heredoc bodies, appended to the end of the view
+        self.continued = set()  # the index after each backslash-newline that code() dropped
+        self.fed = []  # (body, text up to its line) of each heredoc that gives a shell its script
+        self.frames = []  # the view so far, one list for each level of code() now open
+
+    def _inner(self, text):
+        """A reader for code found inside this one, which shares what is collected."""
+        sub = _Lexer(text, self.depth + 1, self.extra)
+        sub.fed, sub.frames = self.fed, self.frames
+        return sub
 
     def view(self):
         text = self.code(False)
@@ -999,27 +1278,40 @@ class _Lexer:
 
     def _comment_starts(self):
         s, i = self.s, self.i
-        if i == 0:
-            return True
-        if s[i - 1] not in " \t\n;&|(":
+        while i in self.continued:
+            i -= 2  # bash drops a backslash-newline: what stands before it decides
+        if i == 0 or s[i - 1] == "\n":
+            return True  # every continuation is stepped over above, so this newline ends a line
+        if s[i - 1] not in " \t;&|(":
             return False
         k, slashes = i - 2, 0
         while k >= 0 and s[k] == "\\":
             slashes += 1
             k -= 1
-        return slashes % 2 == 0  # an odd run escapes the space (one word) or the newline (a continuation, the word goes on)
+        return slashes % 2 == 0  # an odd run escapes the space (one word)
 
     def code(self, closer):
         s, n = self.s, self.n
         out = []
         pending = []  # heredocs opened on this line: (delimiter, quoted, strip_tabs)
         parens = 0
+        line_start = 0  # index in out where the line being read began
+        self.frames.append(out)
         while self.i < n:
             c = s[self.i]
-            if c == "\\":
+            if c == "$" and s.startswith("$$", self.i):
+                out.append("$$")  # the process id: a { or a quote after it is not part of an expansion
+                self.i += 2
+            elif c == "$" and s.startswith("${", self.i):
+                if pending and "\n" in s[self.i:s.find("}", self.i) + 1]:
+                    raise _Irregular("heredoc open inside a brace expansion")
+                out.append(self.braces())
+            elif c == "\\":
                 nxt = s[self.i + 1] if self.i + 1 < n else ""
                 self.i += 2 if nxt else 1
-                if nxt and nxt != "\n":
+                if nxt == "\n":
+                    self.continued.add(self.i)
+                elif nxt:
                     out.append("\\" + nxt if _ESCAPABLE.match(nxt) else "_")
             elif c == "'":
                 j = s.find("'", self.i + 1)
@@ -1050,8 +1342,9 @@ class _Lexer:
                 out.append("\n")
                 self.i += 1
                 if pending:
-                    out.append(self.bodies(pending))
+                    out.append(self.bodies(pending, "".join(out[line_start:-1])))
                     pending = []
+                line_start = len(out)
             elif c == "<" and s.startswith("<<<", self.i):
                 out.append("<<<")  # a here-string, one operator: its second < is not the start of a heredoc
                 self.i += 3
@@ -1066,6 +1359,7 @@ class _Lexer:
                     if pending:
                         raise _Irregular("heredoc open at the end of a substitution")
                     self.i += 1
+                    self.frames.pop()
                     return "".join(out)
                 parens -= 1
                 out.append(c)
@@ -1075,6 +1369,57 @@ class _Lexer:
                 self.i += 1
         if closer:
             raise _Irregular("substitution not closed")
+        self.frames.pop()
+        return "".join(out)
+
+    def braces(self):
+        """Read an unquoted ${...} as one group, ended by the first } outside quotes: a bare { does not nest. A # in it starts no
+        comment and a ; or << in it is a letter, so those are written as _ for the readers of the view."""
+        s, n = self.s, self.n
+        self.i += 2
+        if self.i < n and s[self.i] in " \t\n|":
+            raise _Irregular("command inside a brace expansion")  # ${ cmd; } runs cmd in bash 5.3
+        out, depth = ["${"], 1
+        while depth:
+            if self.i >= n:
+                raise _Irregular("open brace")
+            c = s[self.i]
+            if c == "\\":
+                nxt = s[self.i + 1] if self.i + 1 < n else ""
+                self.i += 2 if nxt else 1
+                if nxt and nxt != "\n":
+                    out.append("\\" + nxt if _ESCAPABLE.match(nxt) else "_")
+            elif c == "'":
+                j = s.find("'", self.i + 1)
+                if j < 0:
+                    raise _Irregular("open quote")
+                out.append(s[self.i:j + 1])
+                self.i = j + 1
+            elif c == '"':
+                out.append(self.dquote())
+            elif s.startswith("$'", self.i):
+                j = self.i + 2
+                while j < n and s[j] != "'":
+                    j += 2 if s[j] == "\\" else 1
+                if j >= n:
+                    raise _Irregular("open quote")
+                out.append("'" + s[self.i + 2:j].replace("'", "_") + "'")
+                self.i = j + 1
+            elif s.startswith("$(", self.i):
+                out.append(self.paren())
+            elif c == "`":
+                out.append(self.backtick())
+            elif s.startswith("${", self.i):
+                out.append("${")
+                depth += 1
+                self.i += 2
+            elif s.startswith("$$", self.i):
+                out.append("$$")
+                self.i += 2
+            else:
+                depth -= c == "}"
+                out.append("_" if c in "#;&|<>()\n" else c)
+                self.i += 1
         return "".join(out)
 
     def heredoc_operator(self, pending):
@@ -1113,20 +1458,26 @@ class _Lexer:
         self.i = j
         return "<<" + ("-" if strip else "") + "'" + re.sub(r"\W", "_", word) + "'"
 
-    def bodies(self, pending):
-        """Read the bodies of the heredocs opened on the line that just ended. Returns what stands in the view: the closing rows."""
+    def bodies(self, pending, line):
+        """Read the bodies of the heredocs opened on the line that just ended. Returns what stands in the view: the closing rows.
+        A body that gives a shell its script is code, not text: it is kept in self.fed to be checked on its own."""
         s, n = self.s, self.n
         out = []
+        shell = fed_to_shell(line)
         for word, quoted, strip in pending:
             lines, found = [], False
             while self.i < n:
                 j = s.find("\n", self.i)
-                line = s[self.i:j] if j >= 0 else s[self.i:]
+                text = s[self.i:j] if j >= 0 else s[self.i:]
                 self.i = j + 1 if j >= 0 else n
-                if (line.lstrip("\t") if strip else line) == word:
+                if (text.lstrip("\t") if strip else text) == word:
                     found = True
                     break
-                lines.append(line)
+                lines.append(text)
+            if shell:
+                body = "\n".join(row.lstrip("\t") if strip else row for row in lines)
+                head = "".join("".join(frame) for frame in self.frames)
+                self.fed.append((body if quoted else body.replace("\\\n", ""), head))
             if not quoted:
                 self.extra.extend(self.expansions("\n".join(lines).replace("\\\n", "")))
             if found:
@@ -1135,8 +1486,7 @@ class _Lexer:
 
     def expansions(self, text):
         """The $( ) and backtick code in text that bash expands (an unquoted heredoc body), as $( ) strings."""
-        sub = _Lexer(text, self.depth + 1, self.extra)
-        parts = sub.dq_parts(heredoc=True)
+        parts = self._inner(text).dq_parts(heredoc=True)
         return [p for p in parts if p.startswith("$(")]
 
     def dquote(self):
@@ -1234,16 +1584,19 @@ class _Lexer:
         if j >= n:
             raise _Irregular("backtick not closed")
         self.i = j + 1
-        return "$(" + _Lexer("".join(buf), self.depth + 1, self.extra).code(False) + ")"
+        return "$(" + self._inner("".join(buf)).code(False) + ")"
 
 
 def faithful_view(command):
-    return _Lexer(command).view()
+    """(view, fed): the command as bash reads it (see _Lexer) and the heredoc bodies it gives to a shell."""
+    lexer = _Lexer(command)
+    return lexer.view(), lexer.fed
 
 
 def check_command(command, cwd, exemptions):
     """The guard's decision: the command is read as it stands and, when a watched word is in it, once more as bash reads it
-    (faithful_view). Allowed only when both readings allow it, so this is never looser than check_command_text alone."""
+    (faithful_view), and each heredoc body that reading hands to a shell is checked the same way. Allowed only when every
+    reading allows it, so this is never looser than check_command_text alone."""
     global _QUIET
     reason = check_command_text(command, cwd, exemptions)
     if reason or not command or not isinstance(command, str):
@@ -1251,17 +1604,20 @@ def check_command(command, cwd, exemptions):
     if not any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", command).lower())):
         return None
     try:
-        view = faithful_view(command)
+        view, fed = faithful_view(command)
     except (_Irregular, RecursionError):
         log_decision(_first_watched_word(command), "refused", cwd)
         return REFUSAL_MESSAGE  # a shape the faithful reader will not guess at, with a watched word in it
-    if view == command:
-        return None
-    _QUIET = True
+    was_quiet, _QUIET = _QUIET, True
     try:
-        reason = check_command_text(view, cwd, exemptions)
+        for body, head in fed:
+            reason = check_command(body, cwd_after(head, cwd), exemptions)
+            if reason:
+                break
+        if not reason and view != command:
+            reason = check_command_text(view, cwd, exemptions)
     finally:
-        _QUIET = False
+        _QUIET = was_quiet
     if reason:  # only this reading refused: the quiet pass wrote nothing, so the log gets the one line here
         log_decision(_first_watched_word(command), "refused", cwd)
     return reason
@@ -1314,13 +1670,16 @@ def _skip_group(text, i, opener, closer):
     return len(text)
 
 
-def joined_reading(text):
+def joined_reading(text, skip_comments=False):
     """(joined, balanced): the text with every quote and backslash taken out, every $'...' string decoded, and every expansion (${...}, $name,
     $(...), a backtick pair) dropped, so the letters on either side of it touch, as they would if the expansion came out empty: n$''pm,
     $'\\x6e'pm, n${E}pm are all npm. Inside double quotes a ' is a letter and $' is two letters, as in the shell. balanced is False when a
-    quote never closes. Only for finding a watched word that something is hiding; never for deciding what a command does (issue 42)."""
+    quote never closes. Only for finding a watched word that something is hiding; never for deciding what a command does (issue 42).
+    With skip_comments a # that starts a word outside quotes is dropped with the rest of its line, so an apostrophe in a comment
+    opens no quote (issue 663)."""
     out, i, n = [], 0, len(text)
     single = double = False
+    escaped = -1  # the index after a backslash pair, or after a continuation inside a word: a # there is part of a word
     while i < n:
         c = text[i]
         if single:
@@ -1332,7 +1691,13 @@ def joined_reading(text):
         elif c == "\\":
             if i + 1 < n and text[i + 1] != "\n":
                 out.append(text[i + 1])
+                escaped = i + 2
+            elif i == escaped or (i > 0 and text[i - 1] not in " \t\n;&|("):
+                escaped = i + 2  # the word goes on across the continuation
             i += 2
+        elif skip_comments and c == "#" and not double and i != escaped and (i == 0 or text[i - 1] in " \t\n;&|("):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
         elif c == '"':
             double = not double
             i += 1
@@ -1383,19 +1748,41 @@ def hides_watched_word(command):
     expansions (n$''pm, $'\\x6e'pm, $'\\156pm', n${E}pm), and not in the plain reading the rest of the guard uses. Such a spelling is
     irregular: the guard cannot tell what the expansion holds, so the command is refused (issue 42). The words are counted, so a word
     that also stands plainly in the command (echo npm; n$''pm test) does not cover for a hidden one. A watched word next to a quote that
-    never closes is refused too: the shell would read on, and the reading here cannot say where the word ends."""
+    never closes is refused too: the shell would read on, and the reading here cannot say where the word ends.
+    Two readings are taken, as the text stands and with comments dropped: a hidden word in either one refuses (dropping what only
+    looks like a comment, [[ x =~ (#) ]], must not hide a word), and whether the quotes close is asked of the second, where an
+    apostrophe in a comment opens nothing, but only where _comment_free is sure what the comments are; otherwise it is asked of
+    the text as it stands."""
     plain = _watched_counts(re.sub(r"['\"\\]", "", command))
-    joined_text, balanced = joined_reading(command)
-    joined = _watched_counts(joined_text)
-    if not balanced and (plain or joined):
+    whole_text, balanced = joined_reading(command)
+    whole = _watched_counts(whole_text)
+    uncommented = _watched_counts(joined_reading(command, skip_comments=True)[0])
+    free = _comment_free(command)
+    if free is not None:
+        balanced = joined_reading(free)[1]
+    if not balanced and (plain or uncommented):
         return True
-    return any(count > plain.get(w, 0) for w, count in joined.items())
+    return any(count > plain.get(w, 0) for joined in (whole, uncommented) for w, count in joined.items())
 
 
 def check_command_text(command, cwd, exemptions):
     """Check a command line for host runs. Returns a refusal reason or None."""
+    global _QUIET
     if not command or not isinstance(command, str):
         return None
+
+    # A quote in a comment can pair with a later one and mask the lines between (the readers below pair quotes first), so a
+    # command whose comments are certain is also checked without them. This only ever adds a refusal.
+    free = _comment_free(command)
+    if free is not None and free != command:
+        was_quiet, _QUIET = _QUIET, True
+        try:
+            reason = check_command_text(free, cwd, exemptions)
+        finally:
+            _QUIET = was_quiet
+        if reason:
+            log_decision(_first_watched_word(command), "refused", cwd)
+            return reason
 
     # The words are read with quotes and backslashes taken out, as the shell joins them (n""pm, \npm), in lower case.
     if shift_ambiguous(command) and any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", command).lower())):

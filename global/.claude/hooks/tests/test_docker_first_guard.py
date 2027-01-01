@@ -1530,5 +1530,23 @@ class WatchedWordHiddenByQuotingOrExpansion(Base):
         self.allowed("echo 'unfinished")
 
 
+INERT_CASES = json.loads((Path(__file__).resolve().parent / "fixtures" / "docker_first_inert_text_cases.json").read_text())
+
+
+class TextBashNeverReadsAsCode(Base):
+    """Issue 663 and the refusals of 25 Dec: a bracket, an apostrophe or a << in a comment, a quoted string or a quoted
+    heredoc body is text. The cases are data in fixtures/docker_first_inert_text_cases.json."""
+
+    def test_harmless_commands_are_allowed(self):
+        for name, lines in INERT_CASES["allowed"].items():
+            with self.subTest(case=name):
+                self.allowed("\n".join(lines))
+
+    def test_host_runs_are_still_refused(self):
+        for name, lines in INERT_CASES["refused"].items():
+            with self.subTest(case=name):
+                self.refused("\n".join(lines))
+
+
 if __name__ == "__main__":
     unittest.main()
