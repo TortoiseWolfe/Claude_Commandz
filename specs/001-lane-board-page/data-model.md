@@ -12,7 +12,7 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 | `machine` | string | from `hub_digest.this_machine()` |
 | `summary` | string | the plain top line of the page |
 | `lanes` | Lane[] | in group order, newest report first inside a group |
-| `needs` | Need[] | the ordered list from the newest `~/.claude/state/hub-handoff-*.md`; `[]` when no hand-off exists |
+| `needs` | Need[] | the ordered list from the newest `~/.claude/state/hub-handoff-*.md`; `[]` when no hand-off exists; a `List:` line in that section reads them from the named file in the lanes folder instead |
 | `gauges` | Gauges | see below |
 | `intake` | Intake | the waiting work as job tickets, see "Intake" |
 | `cards` | Card[] | open cards assigned to the Deck user, boards 2, 8, 11 and 12 |

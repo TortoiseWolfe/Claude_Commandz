@@ -481,7 +481,8 @@ def match_needs(items, lanes):
 
 # The hand-off has a size limit and the list can outgrow it, so the waiting section may name a list file instead of holding the
 # items: a line "List: L/<lane folder>/<file>.md", L being the lanes folder. The file is written like the section, heading included.
-LIST_LINE = re.compile(r"^\s*List:\s*`?([^\s`]*(?:/|\.md)[^\s`]*)`?\s*$")
+# a file name starts L/ or ends .md and is never an address: "List: https://..." under an item is that item's own text
+LIST_LINE = re.compile(r"^\s*(?:[-*]\s+)?[*_`]*List[*_`]*:[*_`\s]*(?!\S*://)(L/[^\s`*]+|[^\s`*]+\.md)[*_`]*\s*$")
 LIST_LIMIT = 100_000   # bytes; a longer file is refused whole, never cut short
 LIST_UNREAD = "The list file named in the hub hand-off could not be read. Only the items written in the hand-off itself are shown."
 
@@ -504,8 +505,8 @@ def _split_list_line(text):
 
 
 def _listed_needs(name):
-    """The items of the list file, or None when it is refused (not a .md inside the lanes folder, too big, no waiting heading)
-    or cannot be read."""
+    """The items of the list file, or None when it is refused (not a .md inside the lanes folder, too big, no waiting heading,
+    nothing numbered under it) or cannot be read."""
     if not name.startswith("L/") or not name.endswith(".md") or ".." in name.split("/"):
         return None
     try:
@@ -515,12 +516,14 @@ def _listed_needs(name):
             return None
         with path.open("rb") as handle:
             data = handle.read(LIST_LIMIT + 1)
+        text = data.decode("utf-8", errors="replace")
+        if len(data) > LIST_LIMIT or not any(_needs_heading(line) for line in text.splitlines()):
+            return None
+        items = _parse_needs(text)
     except (OSError, ValueError, RuntimeError):
         return None
-    text = data.decode("utf-8", errors="replace")
-    if len(data) > LIST_LIMIT or not any(_needs_heading(line) for line in text.splitlines()):
-        return None
-    return _parse_needs(text)
+    # no items and no numbers at all is a list written some other way (bullets, say), not one with everything done
+    return items if items or NEEDS_NUMBER.search(text) else None
 
 
 def collect_needs(lanes=None):

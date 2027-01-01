@@ -271,6 +271,30 @@ class LaneBoardTests(unittest.TestCase):
         self.list_file(text="1. An item with no heading\n")
         self.assert_list_refused("L/made-up-lane/list.md")
 
+    def test_an_address_after_list_stays_the_items_own_text(self):
+        self.list_file()
+        self.hand_off("1. Pick from the made-up list", "   List: https://example.test/vendors")
+        self.assertEqual(lane_board.collect_needs(), [{
+            "n": 1, "text": "Pick from the made-up list List: https://example.test/vendors",
+            "url": "https://example.test/vendors"}])
+        self.hand_off("List: https://example.test/notes.md", "List: red/blue", "List: L/made-up-lane/list.md")
+        self.assertEqual([i["n"] for i in lane_board.collect_needs()], [3, 1])
+
+    def test_a_list_line_may_be_a_bullet_or_bold(self):
+        self.list_file()
+        for line in ("- List: L/made-up-lane/list.md", "**List:** L/made-up-lane/list.md",
+                     "**List**: `L/made-up-lane/list.md`"):
+            with self.subTest(line=line):
+                self.hand_off(line)
+                self.assertEqual([i["n"] for i in lane_board.collect_needs()], [3, 1])
+
+    def test_a_list_file_with_nothing_numbered_is_refused_and_one_all_done_is_empty(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n- A bulleted fixture item\n")
+        self.assert_list_refused("L/made-up-lane/list.md")
+        self.list_file(text="## Waiting on Jonathan, in order\n1. (Done: fixture) old text\n")
+        self.hand_off("List: L/made-up-lane/list.md", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [])
+
     def test_without_a_list_line_the_hand_off_reads_as_before(self):
         self.list_file()
         self.hand_off("1. List: the made-up groceries", "List: nothing to name", "2. Read L/made-up-lane/list.md")
