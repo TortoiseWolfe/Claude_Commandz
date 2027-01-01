@@ -695,5 +695,138 @@ class LaneBoardTests(unittest.TestCase):
         self.assertNotRegex(source, r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|sk-[a-z0-9]{20,}|bearer\s+\S+)")
 
 
+GOOD_ASK = {
+    "title": "May I delete the old fixture images from this machine?",
+    "What it's about": "Old copies of a made-up program take room on this machine.",
+    "What changes": "| What | Before | After |\n| --- | --- | --- |\n| Old images | 12 GB | 0 GB |",
+    "Recommendation": "Yes, because nothing has used them for a month.",
+    "What yes does": "They are deleted. You'd lose: nothing that cannot be built again.",
+    "How to undo": "It can't be undone.",
+}
+
+
+class RealQuestionTests(unittest.TestCase):
+    """An item reaches the list only when its headline is the question and the parts needed to answer it are there."""
+
+    def setUp(self):
+        self.fx = fixture_home(self)
+        self.env = mock.patch.dict(os.environ, board_env(self.fx))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def item(self, drop=(), name="made-up-lane/ask-images.md", text=None, extra="Copy: Your typed yes | Yes: delete the old fixture images.", **changed):
+        parts = {key: value for key, value in {**GOOD_ASK, **changed}.items() if key not in drop}
+        body = [f"# {parts.pop('title', '')}", ""]
+        for heading, words in parts.items():
+            body += [f"## {heading}", words, ""]
+        body.append(extra)
+        path = self.fx["home"] / ".claude" / "state" / "lanes" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(body))
+        return {"n": 1, "text": text if text is not None else f"Item: L/{name}"}
+
+    def missing(self, item):
+        return lane_board.check_item(item)[1]
+
+    def test_a_good_item_passes_from_its_file_and_from_labelled_lines(self):
+        self.assertEqual(lane_board.check_item(self.item()), (GOOD_ASK["title"], [], "Yes: delete the old fixture images."))
+        line = ("Ask: Should the made-up sign move above the door? About: A caller could not find the sign. "
+                "Changes: sign: beside the door -> above it Pick: yes Why: two callers asked "
+                "Yes does: the sign moves, and you'd lose nothing Undo: move it back")
+        self.assertEqual(self.missing({"n": 2, "text": line}), [])
+
+    def test_a_line_that_only_says_to_look_or_remove_is_refused(self):
+        for line in ("look at the leftovers list", "Look at it", "A person removes the folder", "Review the new page?",
+                     "Will you look over the fixture page?", "Is the next step clear?", "Did you see the fixture page?"):
+            with self.subTest(line=line):
+                self.assertIn("a headline that is one plain question", self.missing({"n": 1, "text": line}))
+                self.assertIn("a headline that is one plain question",
+                              self.missing(self.item(title=line, text="Item: L/made-up-lane/ask-images.md")))
+
+    def test_a_headline_is_one_question_without_file_names(self):
+        for title in ("The list is ready. May I delete it?", "May I delete L/made-up-lane/leftovers.md?",
+                      "May I delete everything in /home/someone?"):
+            with self.subTest(title=title):
+                self.assertIn("a headline that is one plain question", self.missing(self.item(title=title)))
+        self.assertEqual(self.missing(self.item(title="May I send Dr. Example the 1.5 GB fixture file?")), [])
+
+    def test_an_item_missing_any_one_part_is_refused_and_the_part_is_named(self):
+        cases = (("title", "a headline that is one plain question"), ("What it's about", "what it is, in words for him"),
+                 ("What changes", "what changes"), ("Recommendation", "a pick"), ("How to undo", "whether it can be undone"))
+        for heading, named in cases:
+            with self.subTest(heading=heading):
+                self.assertEqual(self.missing(self.item(drop=(heading,))), [named])
+        self.assertEqual(self.missing(self.item(**{"What yes does": "They are deleted."})), ["what he would lose"])
+        self.assertEqual(self.missing(self.item(Recommendation="Yes.")), ["the reason for the pick"])
+        self.assertEqual(self.missing(self.item(**{"What changes": "TBD"})), ["what changes"])
+        for about in ("You are a lane. Read report.md first.", "The list is in L/made-up-lane/leftovers.md."):
+            self.assertEqual(self.missing(self.item(**{"What it's about": about})), ["what it is, in words for him"])
+
+    def test_an_item_file_that_cannot_be_read_is_named(self):
+        missing = self.missing({"n": 1, "text": "Ask: May I delete the fixture? Item: L/made-up-lane/ask-gone.md"})
+        self.assertEqual(missing[0], "its ask file (it cannot be read)")
+
+    def test_what_fails_goes_to_the_hub_and_a_lane_line_alone_makes_nothing(self):
+        lanes = [{"name": "good-lane", "group": "waiting"},
+                 {"name": "thin-lane", "group": "waiting"},
+                 {"name": "line-only", "group": "waiting", "report_line1": "STEP-FOR-JONATHAN: look at the leftovers list"},
+                 {"name": "busy-lane", "group": "working"},
+                 {"name": "stalled-lane", "group": "waiting", "state": "dialog"}]
+        good = {**self.item(), "lane": "good-lane"}
+        thin = {"n": 2, "text": "look at the leftovers list", "lane": "thin-lane"}
+        notice = {"n": 3, "text": lane_board.LIST_UNREAD}
+        ready, writing = lane_board.sift_needs([good, thin, notice], lanes)
+        self.assertEqual(ready, [good, notice])
+        self.assertEqual([(w.get("n"), w.get("lane")) for w in writing], [(2, "thin-lane"), (None, "line-only")])
+        self.assertEqual(writing[1]["missing"], ["an ask file on the list"])
+        self.assertEqual([lane["no_item"] for lane in lanes], [False, True, True, True, False])
+        report = lane_board.writing_report(writing)
+        self.assertTrue(report.startswith("# Needs writing: 2\n"))
+        self.assertIn("- item 2 thin-lane: missing ", report)
+
+    def test_a_yes_that_acts_needs_the_line_to_type(self):
+        named = ["the exact line for him to type (Copy: Your typed yes | ...)"]
+        self.assertEqual(self.missing(self.item(extra="")), named)
+        self.assertEqual(self.missing(self.item(extra="Copy: The command | ls")), named)
+        # only he can do it: there is no yes to type
+        self.assertEqual(self.missing(self.item(extra="Yours: yes")), [])
+        sign = {"title": "Should the made-up sign move above the door?", "What yes does": "It moves. You'd lose nothing."}
+        self.assertEqual(self.missing(self.item(extra="", **sign)), [])
+        self.assertEqual(self.missing(self.item(extra="Risk: live", **sign)), named)
+        ready, _ = lane_board.sift_needs([self.item()], [])
+        self.assertEqual(ready[0]["typed_yes"], "Yes: delete the old fixture images.")
+
+    def test_a_blocked_line_says_who_what_and_how_or_the_hub_is_told(self):
+        line = ("BLOCKED: the made-up check is refusing this change. Takes it: the hub. Moves it: run it once more. "
+                "Link: https://example.com/pull/1. Re-check: 2 Jan.")
+        self.assertEqual(lane_board.lane_blocker(line), ({"waits_on": "the hub", "stuck": "the made-up check is refusing this change",
+                                                          "frees": "run it once more"}, []))
+        self.assertEqual(lane_board.lane_blocker("BLOCKED")[1], ["who it waits on", "what is stuck, in plain words", "what frees it"])
+        blocker, missing = lane_board.lane_blocker("BLOCKED | the sign is not painted yet, parked until 5 Jan | Moves it: paint it")
+        self.assertEqual((blocker["waits_on"], missing), ("until 5 Jan", []))
+        report = lane_board.writing_report([], [{"lane": "thin-lane", "missing": ["what frees it"], "headline": "BLOCKED"}])
+        self.assertIn("## Blocked lanes that do not say why: 1", report)
+
+    def test_a_press_is_marked_answered_with_what_we_are_doing(self):
+        root = self.fx["home"] / "office"
+        (root / "answers").mkdir(parents=True)
+        (root / "marks").mkdir()
+        press = {"question": GOOD_ASK["title"], "answer": "Yes", "at": "2027-01-01T12:00:00Z", "act": "pick"}
+        (root / "answers" / "answers.json").write_text(json.dumps({"answers": [
+            {**press, "id": "a-typed", "act": "needs your typed yes"}, {**press, "id": "a-silent", "question": "Another?"},
+            {**press, "id": "a-doing", "question": "A third?"}, {**press, "id": "a-done", "question": "A fourth?"}]}))
+        (root / "marks" / "marks.json").write_text(json.dumps({"marks": {
+            "a-doing": {"state": "picked up", "why": "moving the sign today"}, "a-done": {"state": "done", "why": "moved"}}}))
+        with mock.patch.dict(os.environ, {"HEX_OFFICE_HOME": str(root)}):
+            pressed = lane_board.pressed_answers()
+        self.assertEqual([p["id"] for p in pressed], ["a-typed", "a-silent", "a-doing"])
+        self.assertEqual([bool(p["doing"]) for p in pressed], [True, False, True])
+        ready, _ = lane_board.sift_needs([self.item()], [], pressed)
+        self.assertEqual(ready[0]["answered"]["id"], "a-typed")
+        report = lane_board.writing_report([], pressed=pressed)
+        self.assertIn("- a-silent (Yes): Another?", report)
+        self.assertNotIn("a-doing", report)
+
+
 if __name__ == "__main__":
     unittest.main()

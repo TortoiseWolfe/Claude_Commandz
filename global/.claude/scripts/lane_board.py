@@ -504,26 +504,215 @@ def _split_list_line(text):
     return name, "\n".join(line for i, line in enumerate(lines) if i not in dropped)
 
 
-def _listed_needs(name):
-    """The items of the list file, or None when it is refused (not a .md inside the lanes folder, too big, no waiting heading,
-    nothing numbered under it) or cannot be read."""
-    if not name.startswith("L/") or not name.endswith(".md") or ".." in name.split("/"):
-        return None
+def _lanes_file(name):
+    """The text of "L/<...>.md", a .md file inside the lanes folder, or None: a path that leads out, a file too big, or unreadable."""
     try:
-        lanes_dir = (state_dir() / "lanes").resolve()
-        path = (lanes_dir / name[2:]).resolve()   # a symlink is judged by what it points at
-        if not path.is_relative_to(lanes_dir) or path.suffix != ".md" or not path.is_file():
+        parts = Path(name).parts
+        if not name.startswith("L/") or not name.endswith(".md") or ".." in parts:
+            return None
+        root = (state_dir() / "lanes").resolve()
+        path = (root / name[2:]).resolve()
+        if not path.is_relative_to(root) or path.suffix != ".md" or not path.is_file():
             return None
         with path.open("rb") as handle:
             data = handle.read(LIST_LIMIT + 1)
-        text = data.decode("utf-8", errors="replace")
-        if len(data) > LIST_LIMIT or not any(_needs_heading(line) for line in text.splitlines()):
-            return None
-        items = _parse_needs(text)
     except (OSError, ValueError, RuntimeError):
+        return None
+    return None if len(data) > LIST_LIMIT else data.decode("utf-8", errors="replace")
+
+
+def _listed_needs(name):
+    """The items of the list file, or None when it is refused (not a .md inside the lanes folder, too big, no waiting heading,
+    nothing numbered under it) or cannot be read."""
+    text = _lanes_file(name)
+    if text is None or not any(_needs_heading(line) for line in text.splitlines()):
+        return None
+    try:
+        items = _parse_needs(text)
+    except ValueError:
         return None
     # no items and no numbers at all is a list written some other way (bullets, say), not one with everything done
     return items if items or NEEDS_NUMBER.search(text) else None
+
+
+# An item reaches Jonathan only when its headline is the question and he can answer it from what is there (his order, 1 Jan 2027).
+# The parts come from the item's own file (headings) or from labelled lines in the item. What fails is the hub's to write.
+ITEM_LABEL = re.compile(r"(?:^|\s)[*_]{0,2}(Ask|About|Changes|Checked|Not checked|Council|Undo|Item|Yes does|No does|Pick|Why|Risk"
+                        r"|Link|File|Copy|Choice|Yours):[*_]{0,2}\s+")
+# a headline that asks him to look at something is no question
+ONLY_TO_SEE = re.compile(r"^(?:(?:will|would|can|could|may|do|did|have) (?:you|i|we)\s+(?:please\s+)?)?(?:look(?:ed)?|review|see|seen)\b"
+                         r"|\b(?:look (?:at|over)|take a look|next step)\b", re.I)
+SECOND_SENTENCE = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bSt)(?<!\bNo)(?<!\bvs)[.!?]\s+(?=[A-Z])")
+FILE_PATH = re.compile(r"(?<![\w.])(?:~|L)/[\w.-]+|(?<![\w.])/(?:home|mnt|etc|var|usr|tmp|opt|srv)/|\b[A-Za-z]:\\"
+                       r"|\b[\w-]+/[\w./-]*\.(?:md|py|json|tsv|ts|js|sh|txt|ya?ml|log)\b")
+LANE_BRIEF = re.compile(r"^(?:you are\b|job\b)|\b(?:report|prompt|handoff|cards)\.md\b", re.I)
+REASON = re.compile(r"\b(?:because|since|so|as)\b", re.I)
+LOSS = re.compile(r"\byou(?:'d| would| will|'ll)? lose\b", re.I)
+NOT_WRITTEN = re.compile(r"^[\W_]*(?:tbd|todo|unknown|not known|n/?a)?[\W_]*$", re.I)
+# A yes to any of these needs his typed words. The words mirror EFFECTS and NOTHING in ask.js, which the boards read the same item with.
+ACT_WORDS = ("pay|pays|paying|paid|payment|buy|buys|buying|bought|purchase|purchases|order|orders|subscribe|renew|renews|renewal|upgrade the plan|top up|refund|spend|spends|invoice"
+             "|delete|deletes|deleting|deleted|deletion|remove|removes|removing|erase|erases|wipe|wipes|purge|purges|drop the|overwrite|overwrites|force-push|force push|discard|discards|cancel|cancels|cancelling|close the account"
+             "|access|permission|permissions|invite|invites|inviting|grant|grants|revoke|revokes|password|passwords|passphrase|credential|credentials|api key|api keys|token|tokens|secret|secrets|sso|two-factor|2fa|admin rights|make it public|public repo|share|shares|sharing"
+             "|live|production|publish|publishes|publishing|published|deploy|deploys|deploying|deployment|release|releases|launch|launches|cutover|cut over|dns|unlist|make public"
+             "|send|sends|sending|email|emails|emailing|e-mail|mail|mails|reply|replies|replying|post|posts|posting|message|messages|text them|tweet|submit|submits|submitting|file it|forward|forwards|notify|notifies|announce|announces|contact|contacts|comment on")
+ACTS = re.compile(r"\b(?:" + ACT_WORDS + r")\b", re.I)
+NO_ACT = re.compile(r"\b(?:nothing|never|without|not|no|don't|doesn't|isn't|wasn't|won't|cannot|can't)\s+(?:(?:is|was|gets|be|been|being|yet|any|goes|has been)\s+){0,2}(?:" + ACT_WORDS + r")\b", re.I)
+TYPED_LINE = re.compile(r"^[^|\n]*\btyped\b[^|\n]*\|[ \t]*(\S.*)$", re.I)
+
+
+def _labelled_parts(text):
+    """{label: words} for the labelled lines of an item, which _parse_needs has joined into one."""
+    found = list(ITEM_LABEL.finditer(text))
+    parts = {}
+    for index, match in enumerate(found):
+        stop = found[index + 1].start() if index + 1 < len(found) else len(text)
+        label, words = match.group(1), text[match.end():stop].strip()
+        parts[label] = f"{parts[label]}\n{words}" if label in parts else words
+    return parts
+
+
+def _file_parts(text):
+    """(title, {heading: words}) of an ask file."""
+    title, sections, heading = "", {}, None
+    for line in text.splitlines():
+        if line.startswith("# ") and not title:
+            title = line[2:].strip()
+        elif line.startswith("## "):
+            heading = line[3:].strip().lower().replace("\u2019", "'")
+            sections[heading] = ""
+        elif heading is not None:
+            sections[heading] = f"{sections[heading]}\n{line}".strip()
+    return title, sections
+
+
+def _written(words):
+    return bool(words) and not NOT_WRITTEN.match(words.strip())
+
+
+def check_item(item):
+    """(headline, [what is missing], the line he types for a yes or ""). Nothing missing means the item may reach Jonathan."""
+    text = item.get("text") or ""
+    inline = _labelled_parts(text)
+    missing, title, sections, filed = [], "", {}, ""
+    if "Item" in inline:
+        filed = _lanes_file(inline["Item"].split()[0].strip("`")) if inline["Item"].split() else None
+        if filed is None:
+            missing.append("its ask file (it cannot be read)")
+            filed = ""
+        title, sections = _file_parts(filed)
+    headline = (inline.get("Ask") or title or ITEM_LABEL.split(text)[0]).strip()
+    plain = NEEDS_URL.sub(" ", headline)
+    if (not plain.strip().endswith("?") or SECOND_SENTENCE.search(plain) or ONLY_TO_SEE.search(plain)
+            or FILE_PATH.search(plain)):
+        missing.append("a headline that is one plain question")
+    pick = sections.get("recommendation") or " ".join(filter(None, (inline.get("Pick"), inline.get("Why"))))
+    if not _written(pick):
+        missing.append("a pick")
+    elif not (inline.get("Why") or REASON.search(pick) or len(pick.split()) >= 8):
+        missing.append("the reason for the pick")
+    about = sections.get("what it's about") or inline.get("About") or ""
+    if not _written(about) or LANE_BRIEF.search(about) or FILE_PATH.search(NEEDS_URL.sub(" ", about)):
+        missing.append("what it is, in words for him")
+    choices = [line for line in filed.splitlines() if line.startswith("Choice:")] or (inline.get("Choice") or "").splitlines()
+    if not (_written(sections.get("what changes") or inline.get("Changes")) or (choices and all("|" in c for c in choices))):
+        missing.append("what changes")
+    if not LOSS.search(f"{filed}\n{text}".replace("\u2019", "'")):
+        missing.append("what he would lose")
+    if not _written(sections.get("how to undo") or inline.get("Undo")):
+        missing.append("whether it can be undone")
+    risk = re.search(r"(?m)^Risk:[ \t]*(send|live|access|delete|pay)\b", f"{filed}\nRisk: {inline.get('Risk', '')}", re.I)
+    says = NEEDS_URL.sub(" ", " ".join(filter(None, (headline, sections.get("what yes does") or inline.get("Yes does")))))
+    his_only = re.search(r"(?m)^Yours:[ \t]*yes\b", f"{filed}\nYours: {inline.get('Yours', '')}", re.I)
+    typed = ""
+    if not his_only and (risk or ACTS.search(NO_ACT.sub(" ", says.replace("\u2019", "'")))):
+        lines = re.findall(r"(?m)^Copy:[ \t]*(.+)$", filed) + (inline.get("Copy") or "").splitlines()
+        typed = next((found.group(1).strip().strip("`") for line in lines if (found := TYPED_LINE.match(line))), "")
+        if not typed:
+            missing.append("the exact line for him to type (Copy: Your typed yes | ...)")
+    return headline, missing, typed
+
+
+def lane_blocker(line1):
+    """({"waits_on", "stuck", "frees"}, [what is missing]) of a blocked lane, read from its report's line 1."""
+    line1 = line1 or ""
+    fields = lbn.line1_fields(line1)
+    parked = re.search(r"\bparked until ([^.|;]+)", line1, re.I)
+    waits_on = fields.get("takes") or (f"until {parked.group(1).strip()}" if parked else "")
+    stuck = re.sub(r"^[\s>*_`#-]*(?:BLOCKED|FAILED)\b", "", lbn.FIELD.sub(" ", line1))
+    stuck = re.sub(r"\s+", " ", stuck).strip(" :|.,;*_-")
+    plain = NEEDS_URL.sub(" ", stuck)
+    if len(stuck.split()) < 3 or FILE_PATH.search(plain) or LANE_BRIEF.search(stuck):
+        stuck = ""
+    blocker = {"waits_on": waits_on, "stuck": stuck[:200], "frees": fields.get("moves", "")}
+    named = (("waits_on", "who it waits on"), ("stuck", "what is stuck, in plain words"), ("frees", "what frees it"))
+    return blocker, [words for key, words in named if not blocker[key]]
+
+
+def pressed_answers():
+    """His presses on the boards that are not done yet, each with what we are doing about it ("" when nothing says so)."""
+    root = Path(os.environ.get("HEX_OFFICE_HOME") or Path.home() / ".hex-office")
+    saved = _load_json(root / "answers" / "answers.json", {})
+    noted = _load_json(root / "marks" / "marks.json", {})
+    saved = saved.get("answers") if isinstance(saved, dict) else None
+    noted = noted.get("marks") if isinstance(noted, dict) else None
+    noted = noted if isinstance(noted, dict) else {}
+    pressed = []
+    for answer in saved if isinstance(saved, list) else []:
+        if not isinstance(answer, dict) or not answer.get("id"):
+            continue
+        mark = noted.get(answer["id"]) or {}
+        if mark.get("state") == "done":
+            continue
+        doing = mark.get("why") or ""
+        if not doing and answer.get("act") != "pick":
+            doing = "Your press is saved. It needs your typed yes before anything happens."
+        pressed.append({"id": answer["id"], "question": answer.get("question", ""), "answer": answer.get("answer", ""),
+                        "at": answer.get("at", ""), "state": mark.get("state") or "saved", "doing": doing})
+    return pressed
+
+
+def sift_needs(items, lanes, pressed=()):
+    """(the items that may reach Jonathan, what needs writing first). Marks each lane no_item when no item on his list is about it:
+    a lane's line alone never makes an item."""
+    ready, writing = [], []
+    for item in items:
+        headline, missing, typed = ("", [], "") if item.get("text") == LIST_UNREAD else check_item(item)
+        if not missing:
+            if typed:
+                item["typed_yes"] = typed
+            answered = next((answer for answer in pressed if headline and answer["question"] == headline), None)
+            if answered:
+                item["answered"] = answered
+            ready.append(item)
+            continue
+        writing.append({"n": item["n"], "headline": headline[:160], "missing": missing,
+                        **({"lane": item["lane"]} if item.get("lane") else {})})
+    listed = {item["lane"] for item in ready if item.get("lane")}
+    held = {entry.get("lane") for entry in writing}
+    for lane in lanes:
+        lane["no_item"] = lane.get("name") not in listed and lane.get("state") != "dialog"
+        if lane["no_item"] and lane.get("group") == "waiting" and lane.get("name") not in held:
+            writing.append({"lane": lane.get("name"), "headline": (lane.get("report_line1") or "")[:160],
+                            "missing": ["an ask file on the list"]})
+    return ready, writing
+
+
+def writing_report(writing, blocked=(), pressed=()):
+    """The hub's file: how many waiting things are not written well enough to be shown, and what each one lacks; then the
+    blocked lanes that do not say why, and his presses that nothing answers."""
+    head = f"# Needs writing: {len(writing)}\n\nNone of these is on Jonathan's list. How to write one: hub/live-office/ITEMS.md.\n\n"
+    rows = []
+    for entry in writing:
+        name = " ".join(filter(None, (f"item {entry['n']}" if "n" in entry else "", entry.get("lane"))))
+        rows.append(f"- {name}: missing {', '.join(entry['missing'])}. Now reads: {entry['headline']}\n")
+    if blocked:
+        rows.append(f"\n## Blocked lanes that do not say why: {len(blocked)}\n\n")
+        rows += [f"- {entry['lane']}: missing {', '.join(entry['missing'])}. Line 1: {entry['headline']}\n" for entry in blocked]
+    silent = [answer for answer in pressed if not answer["doing"]]
+    if silent:
+        rows.append(f"\n## He pressed, and nothing says what we are doing: {len(silent)}\n\n")
+        rows += [f"- {answer['id']} ({answer['answer']}): {answer['question']}\n" for answer in silent]
+    return head + "".join(rows)
 
 
 def collect_needs(lanes=None):
@@ -840,6 +1029,14 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
             record = dict(old_record)
 
         record["group"] = _aged_group(record, now_ts)
+        marked = record["group"] == "failed" or (_line1_word(record.get("report_line1")) == "BLOCKED" and record["group"] != "idle")
+        record.pop("blocker", None)
+        record.pop("blocker_missing", None)
+        if marked:
+            line = (lb.first_line(report_path) if report_path else "") or record.get("report_line1")
+            record["blocker"], missing_why = lane_blocker(line)
+            if missing_why:
+                record["blocker_missing"] = missing_why
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
         record["window"] = None if window_problem else name in windows
@@ -1582,8 +1779,13 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         old_model = _load_json(model_path, {})
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         history = record_history(target / "history.tsv", counts, now_ts)
+        pressed = pressed_answers()
+        needs, needs_writing = sift_needs(collect_needs(lanes), lanes, pressed)
+        unexplained = [{"lane": lane.get("name"), "missing": lane["blocker_missing"], "headline": (lane.get("report_line1") or "")[:160]}
+                       for lane in lanes if lane.get("blocker_missing")]
+        _atomic_write(target / "needs-writing.md", writing_report(needs_writing, unexplained, pressed))
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
+                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": needs, "needs_writing": needs_writing, "blocked_unexplained": unexplained, "pressed": pressed,
                  "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
