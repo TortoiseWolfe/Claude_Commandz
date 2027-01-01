@@ -129,6 +129,14 @@ def doing(status_text):
     return cut(found)
 
 
+def older_than_report(folder):
+    """A status.md written before the report is no longer what the lane is doing: its report's line 1 is newer."""
+    try:
+        return (Path(folder) / "status.md").stat().st_mtime < (Path(folder) / "report.md").stat().st_mtime
+    except OSError:
+        return False
+
+
 def hands(prompt_text):
     lines = prompt_text.splitlines()
     for i, line in enumerate(lines):
@@ -623,7 +631,7 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
                         pass
         entry = {
             "for": title or "does not say",
-            "now": doing(read(Path(folder) / "status.md")) if folder and not gate.listed(Path(folder) / "status.md") else "",
+            "now": doing(read(Path(folder) / "status.md")) if folder and not gate.listed(Path(folder) / "status.md") and not older_than_report(folder) else "",
             "started": started_at(folder, row[0] if row else ""),
             "hands": hands(prompt_text) or "does not say",
             "repo_full": repo,

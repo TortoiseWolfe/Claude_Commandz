@@ -210,13 +210,15 @@ def refresh():
     os.close(fd)
     shutil.copyfile(source, tmp)
     os.chmod(tmp, 0o644)
+    # The side files repeat each lane's line, so they are rebuilt from the new model before it is published: a board never
+    # reads a new line beside words built from the old one (Jonathan, 1 Jan 2027).
+    add_next(web, source)
     os.replace(tmp, web / "model.json")
-    add_next(web)
     return 0
 
 
-def add_next(web):
-    """Write next.json (what moves each blocked lane forward), about.json and search.json (every open item, for the search box) beside model.json. The page works without it, so a failure here is only reported."""
+def add_next(web, model):
+    """Write next.json (what moves each blocked lane forward), about.json and search.json (every open item, for the search box) beside model.json. The page works without them, so a failure here is only reported, and the file that could not be rebuilt is removed: old words are worse than none."""
     import importlib.util
 
     def load(name):
@@ -228,15 +230,17 @@ def add_next(web):
         spec.loader.exec_module(mod)
         return mod
 
-    for name, args in (("lane_board_next", lambda m: m.write(web / "model.json", web / "next.json", home())),
-                       ("lane_board_about", lambda m: m.write(web / "model.json", web, home())),
-                       ("lane_board_search", lambda m: m.write(web / "model.json", web))):   # after about: it links the lane reports about copied
+    for name, args in (("lane_board_next", lambda m: m.write(model, web / "next.json", home())),
+                       ("lane_board_about", lambda m: m.write(model, web, home())),
+                       ("lane_board_search", lambda m: m.write(model, web))):   # after about: it links the lane reports about copied
         try:
             mod = load(name)
             if mod:
                 args(mod)
         except Exception as err:  # noqa: BLE001 - reported, never fatal
-            print("lane_board_task: %s.json not written: %s" % (name.rsplit("_", 1)[1], err), file=sys.stderr)
+            side = name.rsplit("_", 1)[1] + ".json"
+            (web / side).unlink(missing_ok=True)
+            print("lane_board_task: %s not written: %s" % (side, err), file=sys.stderr)
 
 
 def run():
