@@ -468,7 +468,7 @@ class StartWake(unittest.TestCase):
         with TemporaryDirectory() as folder:
             state = Path(folder) / "filler.json"
             line = li.start_wake(self.block(), state, NOW, built_at=NOW)
-            self.assertTrue(line.startswith("filler: 4 lane slot(s) free (1 of 5 working) and 2 ready job(s) have no lane: P0 harmonic-egg x1, P2 harmonic-egg x1."))
+            self.assertTrue(line.startswith("filler: 4 lane slot(s) free (1 of 5 taken) and 2 ready job(s) have no lane: P0 harmonic-egg x1, P2 harmonic-egg x1."))
             self.assertNotIn("fixture outage", line)   # a title is outside text: counts only
             self.assertIsNone(li.start_wake(self.block(), state, NOW + 7200, built_at=NOW + 7200))   # the same list is named once
 
@@ -1334,7 +1334,7 @@ class HeldRows(unittest.TestCase):
     def test_a_busy_lane_with_an_old_blocked_line_takes_a_slot(self):
         busy = {"name": "a", "group": "failed", "state": "working", "window": True}
         out = build(issues=[issue(1)], lanes=[busy, {"name": "b", "group": "failed", "state": "idle", "window": True}])
-        self.assertEqual((out["working"], out["opening"]), (1, 4))
+        self.assertEqual((out["working"], out["busy_elsewhere"], out["opening"]), (0, 1, 4))
 
     def test_start_list_prints_nothing_when_the_only_dated_row_is_owned_by_jonathan(self):
         out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Call them")], [])

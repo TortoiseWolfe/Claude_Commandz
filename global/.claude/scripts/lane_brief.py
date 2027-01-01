@@ -531,6 +531,10 @@ def brief(name, n_lines=12, now=None, light=False, recycle=True):
             code = m.group(1) if m else ""
         done = bool(tail) and code != ""
         b["status"] = ("done" if code == "0" else f"exit{code}") if done else "working"
+        # a run that wrote no out.log has no exit line and no log to go quiet: a report that says it is finished settles it, or it
+        # would read "working" for ever
+        if not (out_log and out_log.exists()) and re.match(r"\s*(DONE|SUPERSEDED|CLOSED)\b", line1 or ""):
+            done, b["status"] = True, "done"
         b["stopped_since"] = None
         if not done and out_log:
             # no exit line is not proof of life: a log that has been quiet for 30 minutes with no process holding it open is a dead lane

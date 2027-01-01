@@ -19,6 +19,8 @@ import re
 import subprocess
 import sys
 
+import lane_board_next as lbn
+
 SCHEMA = "lanes-1"
 REMOTE = {"name": "NCC-74656", "repo": "TortoiseWolfe/workspace", "dir": "hub/tower"}
 LIST_PATH = "hub/tower/lanes.json"
@@ -197,11 +199,13 @@ def merge_lanes(local, remote, local_name):
     return out
 
 
-def machine_rows(local_name, local_lanes, remote):
+def machine_rows(local_name, local_lanes, remote, nxt=None):
     """The two entries of model.machines the page draws as the machine strip."""
+    nxt = nxt or {}
+
     def counts(rows):
-        return {"lanes": len(rows), "working": sum(1 for r in rows if r.get("group") == "working"),
-                "waiting": sum(1 for r in rows if r.get("group") == "waiting"), "failed": sum(1 for r in rows if r.get("group") == "failed")}
+        buckets = [lbn.bucket(r, (nxt.get(r.get("name")) or {}).get("ended")) for r in rows]
+        return dict({"lanes": len(rows)}, **{b: buckets.count(b) for b in ("working", "waiting", "failed", "blocked")})
     rows = [dict(name=local_name, this=True, state="fresh", **counts(local_lanes))]
     tower = dict(name=REMOTE["name"], this=False, state=remote["state"], list_age=remote["list_age"],
                  heartbeat_age=remote["heartbeat_age"], **counts(remote["lanes"]))
