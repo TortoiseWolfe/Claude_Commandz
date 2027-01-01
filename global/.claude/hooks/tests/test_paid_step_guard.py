@@ -402,6 +402,7 @@ class PaidStep(unittest.TestCase):
             f"docker run --rm -itu node img gosu app bash -c '{OPEN}'",
             f"docker exec c gosu node bash -c '{OPEN}'",
             f"docker run --rm -u $(id -u):$(id -g) img bash -c '{OPEN}'",
+            f"x=$(date; {OPEN})", f"x=$(date && {OPEN})",
             'docker run --rm -v "$PWD":/code -w /code img ./s/session.sh open',
             'docker run --name test --rm -v "$PWD":/w -w /w img ./s/session.sh open',
             'docker compose run --rm -v "$PWD":/w -w /w test ./s/session.sh open',

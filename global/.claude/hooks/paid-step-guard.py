@@ -91,7 +91,7 @@ LOOP = re.compile(r"(?:^|[;&|\n({]|\bdo\b|\bthen\b)\s*(?:for|while|until|watch)\
                   r"|['\"]\s*(?:for\s+(?:\w+\s+in\b|\(\()|(?:while|until)\s[\s\S]*?[;\n]\s*do\b|watch\s+(?:-|\S*aws\b))"
                   r"|(?:^|[;&|\n'\"])\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{")
 FUNCTION_BODY = re.compile(r"(\w\s*\(\s*\))\s*\{")
-LOOKUP = re.compile(r"\$\(\s*(?:id|whoami|hostname|date)\b[^()`]*\)")  # substitutions that cannot spend
+LOOKUP = re.compile(r"\$\(\s*(?:id|whoami|hostname|date)\b[^()`;&|\n]*\)")  # substitutions that cannot spend
 # A shell, interpreter or ssh that takes what it runs from a pipe or a redirect.
 _WRAPPED = r"(?:(?:sudo|env|nohup|timeout\s+\S+)\s+)*"
 _PIPE = r"(?<!\|)\|(?!\|)\s*" + _WRAPPED
