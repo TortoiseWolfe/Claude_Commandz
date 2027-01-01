@@ -38,11 +38,11 @@ def engine_of(row):
     return b if b in CHAIN[:-1] else "claude"
 
 
-def next_engine(current, at_reset, now):
+def next_engine(current, at_reset, now, skip=()):
     """-> (engine, wait seconds) or None when the lane is on Claude already."""
     if current not in CHAIN or current == "claude":
         return None
-    after = CHAIN[CHAIN.index(current) + 1:]
+    after = [e for e in CHAIN[CHAIN.index(current) + 1:] if e not in skip]
     if at_reset:
         e = after[0]
         until = eb.until(e, now)
@@ -98,7 +98,9 @@ def main(argv=None):
         return 1
     now = time.time()
     current = engine_of(row)
-    nxt = next_engine(current, a.at_reset, now)
+    # A lane started with no GitHub access (lane.sh --no-github leaves this marker) never moves to copilot, which signs in to GitHub to run.
+    no_github = folder is not None and (folder.parent / (".no-github-" + folder.name)).exists()
+    nxt = next_engine(current, a.at_reset, now, ("copilot",) if no_github else ())
     if nxt is None:
         sys.stderr.write("lane_next_engine.py: %s already runs on Claude; nothing comes after it\n" % a.lane)
         return 3

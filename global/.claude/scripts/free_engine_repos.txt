@@ -1,0 +1,34 @@
+# Which repos a free engine may be given work from. lane_board_intake.py reads this.
+#
+# A repo needs BOTH: an "allow" line here, AND GitHub answering PUBLIC when the lane is started.
+# A "hold" line keeps a repo off even though GitHub shows it public.
+# A repo that is not listed, or cannot be checked, is refused.
+#
+# Does the provider train on what we send? Checked 31 Dec 2026. "Not sure" counts as trains, so this
+# list applies to all four.
+#
+# copilot gets no automatic work for now: it signs in to GitHub to run, and a free lane starts with no GitHub access.
+#
+#   agy       not sure   the setting on the account is not known
+#             https://antigravity.google/terms
+#   codex     not sure   a consumer ChatGPT plan trains unless the account setting is off; setting not known
+#             https://help.openai.com/en/articles/5722486-data-controls-faq
+#   copilot   not sure   Copilot Free trains unless the account opts out; setting not known
+#             https://blog.github.com/news-insights/company-news/updates-to-github-copilot-interaction-data-usage-policy/
+#   opencode  trains     unpaid Gemini key: https://aistudio.google.com/docs/terms
+#                        OpenCode Zen free model: https://opencode.ai/docs/zen
+#             not sure   OpenRouter free models: https://openrouter.ai/docs/guides/privacy/provider-logging
+
+hold TortoiseWolfe/Claude_Commandz
+
+allow TortoiseWolfe/ScriptHammer
+allow TortoiseWolfe/SpokeToWork
+allow TortoiseWolfe/geolarp
+allow TortoiseWolfe/plumbpics
+allow TortoiseWolfe/runit
+allow TortoiseWolfe/First_Frame
+allow TortoiseWolfe/AI_Workflow
+allow TortoiseWolfe/HogBall
+allow TortoiseWolfe/chat-table
+allow TortoiseWolfe/ScanDo
+allow TortoiseWolfe/spec-kit-extension-wireframe

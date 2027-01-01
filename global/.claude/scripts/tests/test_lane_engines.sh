@@ -357,6 +357,37 @@ run_lane --dry-run --engine agy agy-dry "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'agy dry run works'
 assert_contains "$LAST_OUTPUT" 'agy\ -p\ ' 'agy dry run prints the command'
 assert_not_contains "$LAST_OUTPUT" 'dangerously-skip-permissions' 'agy dry run never skips permissions'
+assert_not_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB' 'a hand start keeps its GitHub access'
+
+# --no-github (the filler's free-engine lanes): the wrapper is told to hide the GitHub sign-in. Copilot signs in to GitHub to run, so it is refused.
+run_lane --dry-run --no-github --engine agy agy-nogh "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'agy --no-github dry run works'
+assert_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB=1' 'agy --no-github tells the wrapper to hide the sign-in'
+run_lane --dry-run --no-github --engine copilot copilot-nogh "$REPO" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'copilot refuses --no-github'
+assert_contains "$LAST_OUTPUT" 'cannot be kept for copilot' 'the refusal says why'
+# The marker is kept beside the lane's folder: a later start of the same lane keeps no GitHub access, whatever it asks for.
+mkdir -p "$HOME_TEST/.claude/state/lanes"
+: >"$HOME_TEST/.claude/state/lanes/.no-github-$(date +%F)-marked-lane"
+run_lane --dry-run --engine agy marked-lane "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a marked lane starts on agy'
+assert_contains "$LAST_OUTPUT" 'LANE_NO_GITHUB=1' 'a marked lane still hides the sign-in'
+run_lane --dry-run --engine copilot marked-lane "$REPO" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'a marked lane refuses copilot'
+assert_contains "$LAST_OUTPUT" 'copilot cannot keep' 'the refusal names copilot'
+# Moved on to Claude, the marked lane gets the same GitHub read denies the filler gives its Claude lanes.
+run_lane --dry-run marked-lane "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a marked lane starts on claude'
+assert_contains "$LAST_OUTPUT" 'api.github.com' 'a marked claude lane is denied GitHub reads'
+mkdir -p "$HOME_TEST/.claude/state/lanes/.deny"
+printf 'not a rule\n' >"$HOME_TEST/.claude/state/lanes/.deny/$(date +%F)-marked-lane.txt"
+run_lane --dry-run marked-lane "$REPO" sonnet "$PROMPT"
+assert_contains "$LAST_OUTPUT" 'api.github.com' 'a damaged rule file still denies GitHub web reads'
+rm -f "$HOME_TEST/.claude/state/lanes/.deny/$(date +%F)-marked-lane.txt"
+run_lane --dry-run unmarked-claude "$REPO" sonnet "$PROMPT"
+assert_not_contains "$LAST_OUTPUT" 'api.github.com' 'an unmarked claude lane is not'
+run_lane --dry-run --no-github claude-nogh "$REPO" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'a claude lane refuses --no-github'
 
 # 6 Nov 2026: every lane is told the standing rule at start (start the next queue item at once; end a turn only with QUEUE EMPTY or BLOCKED).
 run_lane --dry-run claude-rule-lane "$REPO" sonnet "$PROMPT"

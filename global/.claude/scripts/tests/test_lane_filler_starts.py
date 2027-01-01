@@ -132,6 +132,10 @@ class World:
         monkeypatch.setattr(intake, "HUB_INBOX_PATH", self.inbox, raising=False)
         monkeypatch.setattr(intake, "DISK_PATH", self.root / "disk", raising=False)
         monkeypatch.setattr(intake, "_this_machine", lambda: intake.TARGET_MACHINE)
+        # These tests are about how a Claude lane is started, typed into and restarted, whichever source it is for.
+        # Which engine a source gets is test_lane_filler_engines.py, which puts the real functions back.
+        monkeypatch.setattr(intake, "_source_engine", lambda *a, **k: (["claude"], ""))
+        monkeypatch.setattr(intake, "_paused_own_repo", lambda rules: False)
         self.monkeypatch = monkeypatch
         self.github = FakeGitHub()
         monkeypatch.setattr(trusted_issue, "RUN", self.github)
