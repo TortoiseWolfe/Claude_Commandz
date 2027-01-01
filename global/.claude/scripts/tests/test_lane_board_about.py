@@ -326,8 +326,9 @@ class BuildTest(unittest.TestCase):
         shot = self.folder / "shot.png"
         shot.write_bytes(b"\x89PNG\r\n\x1a\n fake")
         (self.folder / "prompt.md").write_text("# Lane demo: tidy the demo repo\n\n## Proof\nA merged PR link. More.\n")
-        (self.folder / "status.md").write_text("- Doing: running the tests\n")
         (self.folder / "report.md").write_text("WORKING | PR 85 open, see %s\n" % shot)
+        # after the report: a status written even a moment before it counts as stale
+        (self.folder / "status.md").write_text("- Doing: running the tests\n")
         repo = self.root / "repos" / "demo"
         repo.mkdir(parents=True)
         listed_nothing(self, self.root)
