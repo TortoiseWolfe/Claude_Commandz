@@ -390,11 +390,43 @@ class PaidStep(unittest.TestCase):
             f"docker run --rm --mount type=bind,source={self.work},target=/w img /w/s/session.sh open")
         self.allowed("docker run --rm img cat ./s/session.sh")
 
+    def test_dockers_own_options_are_not_taken_for_the_program(self):
+        self.put("client-repo/s/session.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.refused_each(
+            f"docker exec -u node c sh -c '{OPEN}'",
+            f"docker compose exec -u node app bash -c '{OPEN}'",
+            f"docker run --rm -w /app/node img sh -c '{OPEN}'",
+            f"docker run --rm -itu node img gosu app bash -c '{OPEN}'",
+            'docker run --rm -v "$PWD":/code -w /code img ./s/session.sh open',
+            'docker run --name test --rm -v "$PWD":/w -w /w img ./s/session.sh open',
+            'docker compose run --rm -v "$PWD":/w -w /w test ./s/session.sh open',
+            'docker-compose run --rm -v "$PWD":/w -w /w tools bash s/session.sh open',
+            'docker run --rm -v "$PWD":/w img sh -c "cd /w && bash s/session.sh open"',
+            f'docker run --rm --entrypoint python img -c "new GetCost' + 'ForecastCommand({})"',
+            'docker run --rm -v "$PWD":/w -w /w --entrypoint /w/s/session.sh img open')
+
+    def test_checking_a_script_in_docker_does_not_run_it(self):
+        self.put("client-repo/s/session.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.put("client-repo/tests/test_cost.py", f"STEP = '{OPEN}'\n")
+        for command in ('docker run --rm -v "$PWD":/mnt koalaman/shellcheck:stable s/session.sh',
+                        'docker run --rm -v "$PWD":/w -w /w img pytest tests/test_cost.py',
+                        'docker run --rm -v "$PWD":/w -w /w img chmod +x s/session.sh',
+                        'docker run --rm -v "$PWD":/w -w /w img bash -n s/session.sh'):
+            with self.subTest(command=command):
+                self.allowed(command)
+        self.assertEqual(self.used(), 0)
+
+    def test_the_word_for_in_a_quoted_note_is_not_a_loop(self):
+        self.answer("client", False)
+        self.yes(allowed_usd=0.15)
+        self.allowed('aws ssm send-' + 'command --comment "for the client" --document-name d')
+
     def test_a_script_sent_over_ssh_or_to_a_shell_with_arguments(self):
         self.put("client-repo/s/session.sh", f"#!/bin/sh\n{OPEN}\n")
         self.refused_each(
             "ssh host 'bash -s' < s/session.sh", "ssh -i k host 'bash -s' 2>&1 < s/session.sh",
             "cat s/session.sh | ssh host sh", "cat s/session.sh | bash -s open", "bash -s open < s/session.sh",
+            "if ssh host 'bash -s' < s/session.sh; then :; fi",
             "timeout 60 ssh host 'bash -s' <<<'" + OPEN + "'")
         self.allowed("ssh host uptime < /dev/null")
         self.allowed("true || ssh host uptime")

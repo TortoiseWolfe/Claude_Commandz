@@ -73,11 +73,23 @@ INTERPRETERS = SHELLS | frozenset("python node source . pwsh powershell tsx".spl
 VALUED = {"python": {"-W", "-X"}, "node": {"-r", "--require", "--import", "--loader", "--env-file"}}
 REPEATERS = frozenset("watch parallel xargs".split())
 REPEATER_VALUED = frozenset("-n --interval -I -P -j -L -d -a -E -s".split())
+# docker run and exec options that take the next word as their value; every other option is a switch.
+DOCKER_VALUED = frozenset(
+    "--add-host --attach --cap-add --cap-drop --cgroup-parent --cgroupns --cidfile --cpu-shares --cpus "
+    "--cpuset-cpus --detach-keys --device --dns --entrypoint --env --env-file --env-from-file --expose --gpus "
+    "--group-add --health-cmd --hostname --index --ipc --label --link --log-driver --log-opt --memory "
+    "--memory-swap --mount --name --net --network --pid --platform --publish --pull --restart --runtime "
+    "--security-opt --shm-size --stop-signal --stop-timeout --tmpfs --ulimit --user --userns --uts --volume "
+    "--workdir".split())
+DOCKER_SHORT = "acehlmpuvw"  # the one-letter ones
+LINTERS = frozenset("shellcheck shfmt ruff hadolint".split())  # images that only read what they are given
 ALWAYS_FREE = frozenset("close help --help -h".split())  # closing ends the spending: never in its way
 ON_OPEN_SESSION = frozenset("ssh send tunnel shut22 status watch".split())  # free if the script counts itself
 WHOLE_ASSIGNMENT = re.compile(r"\s*(?:export\s+|local\s+)?[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]*)\s*;?\s*$")
-LOOP = re.compile(r"(?:^|[;&|\n({'\"]|\bdo\b|\bthen\b)\s*(?:for|while|until|watch)\s|\b(?:xargs|parallel)\b|-exec(?:dir)?\b"
-                  r"|(?:^|[;&|\n'\"])\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{")  # quotes: bash -c 'while ...'
+LOOP = re.compile(r"(?:^|[;&|\n({]|\bdo\b|\bthen\b)\s*(?:for|while|until|watch)\s|\b(?:xargs|parallel)\b|-exec(?:dir)?\b"
+                  # Just inside quotes (bash -c 'while ...') only a loop's own shape counts, not "for the client".
+                  r"|['\"]\s*(?:for\s+(?:\w+\s+in\b|\(\()|(?:while|until)\s[^'\"\n]*;\s*do\b|watch\s+(?:-|\S*aws\b))"
+                  r"|(?:^|[;&|\n'\"])\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{")
 FUNCTION_BODY = re.compile(r"(\w\s*\(\s*\))\s*\{")
 # A shell, interpreter or ssh that takes what it runs from a pipe or a redirect.
 _WRAPPED = r"(?:(?:sudo|env|nohup|timeout\s+\S+)\s+)*"
@@ -85,7 +97,7 @@ _PIPE = r"(?<!\|)\|(?!\|)\s*" + _WRAPPED
 _SH = r"(?:ba|z|da|k)?sh"
 _PROGRAM = r"(?:" + _SH + r"|python[\d.]*|node)"
 _TAKES_STDIN = _SH + r"(?:\s+-[a-z]+)*?\s+-[a-z]*s\b"  # bash -s, whatever arguments follow
-_REST = r"(?:\d*>&\d+|[^\n;&|])*"
+_REST = r"(?:>&\d+(?!\d)|[^\n;&|])*"  # one way only to read 2>&1
 _IN = r"(?<!<)<(?!<(?!<))"  # < or <<<, not a heredoc
 FED = re.compile("|".join((
     _PIPE + r"(?:\S*/)?" + _PROGRAM + r"(?:\s+-[a-z]+)*(?:\s+-)?(?:\s+--(?:\s+[^\s;&|]+)*)?"
@@ -94,7 +106,7 @@ FED = re.compile("|".join((
     _PIPE + r"ssh\s",
     r"(?<![\w./-])" + _PROGRAM + r"(?:\s+-[a-z]+)*(?:\s+-)?\s*" + _IN,
     r"(?<![\w./-])" + _TAKES_STDIN + _REST + _IN,
-    r"(?:^|[;&|\n(])[ \t]*" + _WRAPPED + r"ssh\s" + _REST + _IN)))
+    r"(?:^|[;&|\n(]|\b(?:do|then|else|if)\b)[ \t]*" + _WRAPPED + r"ssh\s" + _REST + _IN)))
 ASSIGN = re.compile(r"(?:^|[;&|\n]|\bexport\s)\s*([A-Za-z_]\w*)=(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|]*)")
 VARIABLE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
 DEFAULTED = re.compile(r"\$\{([A-Za-z_]\w*):?[-=]([^{}]*)\}")  # ${NAME:-word}
@@ -240,6 +252,27 @@ def aws_kinds(words):
     return []
 
 
+def docker_command(args):
+    """(image, container or service; what it is told to run) for docker run and exec, else (None, [])."""
+    start = next((i for i, a in enumerate(args) if a in ("run", "exec")), None)
+    if start is None:
+        return None, []
+    entrypoint, at = [], start + 1
+    while at < len(args) and args[at].startswith("-"):
+        flag, equals, value = args[at].partition("=")
+        if flag.startswith("--"):
+            takes = not equals and flag in DOCKER_VALUED
+        else:  # -it, -itu root, -uroot: only a value letter at the end takes the next word
+            valued = next((i for i, c in enumerate(flag) if i and c in DOCKER_SHORT), None)
+            takes = not equals and valued == len(flag) - 1
+        if flag == "--entrypoint":
+            entrypoint = [w for w in ([value] if equals else args[at + 1:at + 2]) if w]
+        at += 2 if takes else 1
+    if at >= len(args):
+        return None, []
+    return args[at], entrypoint + args[at + 1:]
+
+
 def docker_mounts(args, cwd):
     """(folder inside, folder here) for each -v or --mount, and the working folder inside."""
     mounts, workdir = [], "/"
@@ -382,10 +415,11 @@ class Reader:
                 if word.lower() in ("-file", "-f"):
                     self.script(args[at + 1].replace("\\", "/"), args[at + 2:], depth)
             return
-        if base in ("aws", "aws.sh", "docker", "podman") or re.fullmatch(r"\$\{?\w*AWS\w*\}?|AWS", head, re.I):
+        docker = base in ("docker", "podman", "docker-compose")
+        if docker or base in ("aws", "aws.sh") or re.fullmatch(r"\$\{?\w*AWS\w*\}?|AWS", head, re.I):
             kinds = aws_kinds([expand(a, self.names) for a in args])
             self.hits += [(k, False) for k in kinds]
-            if base in ("docker", "podman"):
+            if docker:
                 return self.container(args, kinds, depth)
             if base != "aws.sh":
                 return
@@ -396,26 +430,23 @@ class Reader:
             self.script(path, args, depth)
 
     def container(self, args, kinds, depth):
-        """What docker runs: an interpreter and what it is given, a shell's -c text, or a mounted script."""
+        """What docker run or exec starts, read the way a command here is read. Docker's own options
+        and the image, container or service name are never taken for part of it."""
+        image, command = docker_command(args)
+        if kinds or image is None:
+            return  # a paid step in docker's own words is counted already
+        name = interpreter_name(os.path.basename(image).split("@")[0].split(":")[0])
+        if name in LINTERS:
+            return
+        if command and command[0].startswith("-") and name in INTERPRETERS:
+            command = [name] + command  # the image is the interpreter: python:3 -c ...
         outer = self.mounts, self.workdir
         self.mounts, self.workdir = docker_mounts([expand(a, self.names) for a in args], self.cwd)
-        names = [interpreter_name(a) for a in args]
-        runs = [n in INTERPRETERS and n != "." for n in names]
-        at = None if kinds else next((i for i in range(len(args)) if runs[i]
-                                      and (i == 0 or args[i - 1] not in ("--name", "-e", "-v"))), None)
-        while at is not None and at + 1 < len(args) and runs[at + 1]:
-            at += 1  # an image called python, then python
-        inner = self.parser.shell_inner_command(args)
-        if at is not None and (inner is None or names[at] not in SHELLS):
-            self.segment(args[at:], depth + 1)
-        elif inner is not None:
-            self.command(inner, depth + 1)
-        elif not kinds and ("run" in args or "exec" in args):
-            for i, word in enumerate(args):  # a mounted script run by its own name
-                if os.path.basename(word) in TALK:
-                    break
-                if "/" in word and ":" not in word and not word.startswith("-"):
-                    self.script(word, args[i + 1:], depth)
+        if command and interpreter_name(command[0]) not in TALK and not os.path.isfile(self.resolve(command[0])):
+            # gosu, tini, xvfb-run and the like stand in front of the shell
+            command = command[next((i for i, w in enumerate(command)
+                                    if interpreter_name(w) in INTERPRETERS - {"."}), 0):]
+        self.segment(command, depth + 1)
         self.mounts, self.workdir = outer
 
     def interpreter(self, base, args, depth):
@@ -452,11 +483,13 @@ class Reader:
 
     def resolve(self, path):
         path = expand(path, self.names)
-        inside = os.path.normpath(os.path.join(self.workdir, path))
-        for there, here in self.mounts:
-            if inside == there or inside.startswith(there.rstrip("/") + "/"):
-                return os.path.normpath(here + "/" + inside[len(there):])
-        return os.path.normpath(os.path.join(self.cwd, path))
+        here = os.path.normpath(os.path.join(self.cwd, path))
+        # In a container: a cd inside it has moved self.cwd; without one its working folder counts.
+        for inside in (here, os.path.normpath(os.path.join(self.workdir, path))):
+            for there, source in self.mounts:
+                if inside == there or inside.startswith(there.rstrip("/") + "/"):
+                    return os.path.normpath(source + "/" + inside[len(there):])
+        return here
 
     def read(self, full):
         if full not in self.files:
