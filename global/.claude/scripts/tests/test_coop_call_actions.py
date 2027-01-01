@@ -323,7 +323,7 @@ GOOD_ANSWER = {
 
 
 @contextlib.contextmanager
-def stub_ollama(replies=None, count=900, status=200):
+def stub_ollama(replies=None, count=900, status=200, models=None):
     """A stub Ollama on 127.0.0.1. replies: the message contents handed out in order (the last repeats). count None: no prompt_eval_count."""
     replies = list(replies or [json.dumps(GOOD_ANSWER)])
     seen = []
@@ -340,7 +340,7 @@ def stub_ollama(replies=None, count=900, status=200):
             self.wfile.write(data)
 
         def do_GET(self):
-            self.send({"models": [{"name": cca.DEFAULT_MODEL}]})
+            self.send({"models": models or [{"name": cca.DEFAULT_MODEL}]})
 
         def do_POST(self):
             seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -500,3 +500,18 @@ def test_ask_refuses_a_non_local_url_and_an_out_dir_in_a_call_folder(tmp_path):
     assert sorted(p.name for p in call.iterdir()) == ["transcript-clean.md"]
     with pytest.raises(SystemExit):
         cca.main(["--dir", str(call), "--dir", str(other), "--dry-run"])  # only --ask takes several
+
+
+@pytest.mark.parametrize("entry", [
+    {"name": "made-up:cloud"},
+    {"name": "made-up:20b-cloud"},
+    {"name": "made-up:latest", "remote_host": "https://ollama.invalid:443"},
+    {"name": "made-up:latest", "remote_model": "made-up:20b"},
+])
+def test_ask_never_sends_a_call_to_a_cloud_model(tmp_path, entry):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    name = entry["name"].removesuffix(":latest")
+    with stub_ollama(models=[entry]) as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, call) + ["--model", name]) == 3
+    assert seen == []
+    assert report_of(tmp_path).startswith("BLOCKED model %s runs on Ollama's cloud" % name)
