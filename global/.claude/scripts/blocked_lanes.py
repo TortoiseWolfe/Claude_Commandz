@@ -313,7 +313,7 @@ DEFAULT_HOUR = 9
 def parked_due(line1, now):
     """The due time (aware, Eastern) of a park, or None. line1 is 'PARKED until <date>' or a BLOCKED line saying 'parked until <date>'. Date forms: 2026-12-09,
     '9 Dec', 'Dec 9' (a weekday name before them is ignored); a clock '11 AM' or '11:30 AM' after the date; with no clock, 9:00 AM. A date more than half a year
-    past rolls to next year ('until 5 Jan' written in December); a date just past stays past, so the row wakes the hub at once."""
+    past rolls to next year ('until 5 Jan' written in December), one more than half a year ahead was last year ('9 Dec' read in January); a date just past stays past, so the row wakes the hub at once."""
     first = lbn.first_word(line1)
     if first not in ("PARKED", "BLOCKED"):
         return None
@@ -368,8 +368,8 @@ def date_due(rest, now):
         return _unreadable_clock(after)
     try:
         due = datetime(y or now.year, mo, d, hour, minute, tzinfo=ET)
-        if y is None and (now - due) > timedelta(days=183):
-            due = due.replace(year=due.year + 1)
+        if y is None and abs(now - due) > timedelta(days=183):
+            due = due.replace(year=due.year + (1 if due < now else -1))
     except ValueError:
         return None
     return due
