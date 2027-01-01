@@ -1816,6 +1816,8 @@ watch_lane() { # watch_lane <name> [fresh]: remember its report stamp and last f
   seen[$l]=$(stamp "$l")
   shown=$(seen_stamp_read "$l")   # what the hub was last shown, when that was minutes ago: a report since then is still news
   [ -z "$shown" ] || seen[$l]=$shown
+  # No report on disk now: whatever is written next is news, even the words a report that is gone once said.
+  [ "$(stamp "$l")" != none ] || rm -f "$recycle_dir/.reportkey-$l"
   # No stamp and a report written since a hand-off hold began: the hub was never shown it, so it is still news (a lane that began in the hold).
   if [ -z "$shown" ] && f=$(hold_since) && [ -n "$f" ] && [[ "${seen[$l]}" =~ ^[0-9]+$ ]] && [ "${seen[$l]}" -ge "$f" ]; then seen[$l]=none; fi
   if [ "${2:-}" = fresh ] && f=$(report_of "$l") && [ -n "$f" ] && [ "$(stat -c %Y "$f")" -ge "$start_ts" ]; then

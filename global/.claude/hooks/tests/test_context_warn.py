@@ -372,19 +372,19 @@ class ContextWarnTests(unittest.TestCase):
     def test_gate_closes_at_35_percent_free_of_the_usable_window_and_not_before(self):
         shipped = {"AFA_HANDOFF_GATE_K": ""}
         self.write_transcript((238000, 0, 0))   # 367K usable, 65% used is 238,550
-        result = self.call_hook(extra_env=shipped, real_defaults=True)
-        self.assertNotIn("GATE IS CLOSED", result.stdout)
+        output = self.call_hook(extra_env=shipped, real_defaults=True)
+        self.assertNotIn("GATE IS CLOSED", output)
         self.assertFalse(self.gate_marker().exists())
         self.write_transcript((239000, 0, 0))
-        result = self.call_hook(event="PostToolUse", extra_env=shipped, real_defaults=True)
-        self.assertIn("THE GATE IS CLOSED", result.stdout)
-        self.assertIn("/clear and /prep", result.stdout)
+        output = self.call_hook(event="PostToolUse", extra_env=shipped, real_defaults=True)
+        self.assertIn("THE GATE IS CLOSED", output)
+        self.assertIn("/clear and /prep", output)
         self.assertTrue(self.gate_marker().exists())
 
     def test_a_low_gate_line_speaks_even_under_every_other_line(self):
         self.write_transcript((30000, 0, 0))
-        result = self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": "20"})
-        self.assertIn("THE GATE IS CLOSED", result.stdout)
+        output = self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": "20"})
+        self.assertIn("THE GATE IS CLOSED", output)
         self.assertTrue(self.gate_marker().exists())
 
     def test_gate_opens_again_when_the_context_drops(self):

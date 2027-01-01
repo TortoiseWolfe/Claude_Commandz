@@ -64,6 +64,7 @@ report 'STEP-FOR-JONATHAN open the page'; bump; sleep 2
 printf 's2\n' > "$state/hub-current-session"; touch -d '+1 min' "$state/hub-current-session"
 rc=1; ends && [ ! -s "$TMP/o5" ] && rc=0
 check $rc "a new hub session ends the held watcher without a wake" "$(cat "$TMP/o5")"; stop
+rm -f "$state/hub-current-session"   # dated ahead on purpose above: left there it would also release the held watchers of the later cases
 # however long the hub was away, the next session's watcher names what waited
 touch -d '-2 hour' "$state/lanes/.reportseen-rl"
 start "$TMP/o6" s2
