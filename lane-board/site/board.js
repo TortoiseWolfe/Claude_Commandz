@@ -2,7 +2,7 @@
 // Draws the lane board from data/model.json (written by lane_board.py tick, copied in by lane_board_task.py) and
 // data/next.json (what moves each blocked lane forward, read from the lane's report by lane_board_next.py).
 // Every string from the data goes in with textContent, never as markup; a link is used only if it is an https address.
-const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", parked: "Parked", idle: "Idle", past: "Past run"};
+const LABELS = {blocked: "Blocked", ready: "Handed over", working: "Working", done: "Done", parked: "Parked", idle: "Idle", past: "Past run"};
 const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", parked: "#8b5cf6", idle: "#6b7280", past: "#4b5563"};
 // A headless engine's lane is one run: it exits and cannot be talked to again. Only a lane with a live window can be reused.
 const HEADLESS_ENGINES = ["codex", "copilot", "agy", "opencode", "local"];
@@ -197,26 +197,16 @@ function lampNode(kind) {
   d.append(bulb, el("span", null, kind === "lit" ? "BLOCKED" : "blocked, no window"));
   return d;
 }
-function renderEngine(entries) {
-  const lit = [], dim = [];
-  for (const [row, state] of entries) {
-    const kind = lampFor(row, state);
-    if (kind === "lit") lit.push(row); else if (kind === "dim") dim.push(row);
-  }
-  const client = lit.filter(isClient).length;
+// One number for blocked, the same as the Blocked count; how many of them have a window to go to is said beside it.
+function renderEngine(rows) {
+  const all = rows.length, open = rows.filter(hasWindow).length, client = rows.filter(isClient).length;
   const node = document.getElementById("engine");
-  const kind = lit.length ? "lit" : dim.length ? "dim" : "off";
-  node.className = "engine " + kind;
-  setText(document.getElementById("engine-n"), String(lit.length || dim.length));
-  let words = "nothing blocked";
-  if (lit.length) {
-    words = (lit.length === 1 ? "lane blocked" : "lanes blocked") + (client ? " · " + client + " client or co-op" : "") + (dim.length ? " · " + dim.length + " more with no window" : "");
-  } else if (dim.length) {
-    words = (dim.length === 1 ? "lane blocked, no window" : "lanes blocked, no window");
-  }
+  node.className = "engine " + (open ? "lit" : all ? "dim" : "off");
+  setText(document.getElementById("engine-n"), String(all));
+  const words = !all ? "nothing blocked" : (all === 1 ? "lane" : "lanes") + " blocked" + (open === all ? "" : open ? ": " + open + " with an open window, " + (all - open) + " without" : ", none with an open window") + (client ? " · " + client + " client or co-op" : "");
   setText(document.getElementById("engine-t"), words);
-  node.setAttribute("aria-label", "Check engine light: " + (lit.length || dim.length) + " " + words + ". Opens the Blocked list.");
-  document.title = (lit.length ? "(" + lit.length + " blocked) " : "") + "Lane board";
+  node.setAttribute("aria-label", "Check engine light: " + all + " " + words + ". Opens the Blocked list.");
+  document.title = (all ? "(" + all + " blocked) " : "") + "Lane board";
 }
 
 function cut(line, max) {
@@ -294,9 +284,9 @@ function isFar(row) { return !!(row.machine && lastModel && lastModel.machine &&
 function machineText(m) {
   const n = (k, w) => m[k] + " " + w;
   const parts = [m.lanes + (m.lanes === 1 ? " lane" : " lanes")];
-  if (m.working) parts.push(n("working", "working"));
-  if (m.waiting) parts.push(n("waiting", "waiting"));
-  if (m.failed) parts.push(n("failed", "failed"));
+  // the page's own piles, so that the machines add up to the counts above
+  if (m.pile) for (const [k, w] of [["working", "working"], ["blocked", "blocked"], ["ready", "handed over"]]) if (m.pile[k]) parts.push(m.pile[k] + " " + w);
+  if (!m.pile) for (const k of ["working", "waiting", "failed"]) if (m[k]) parts.push(n(k, k));
   const secs = s => ageText(Date.now() / 1000 - s);
   if (m.this) return parts.join(" · ");
   if (m.state === "fresh") return parts.join(" · ") + " · list " + secs(m.list_age);
@@ -334,12 +324,16 @@ function tile(row, state, asked) {
   meta.append(document.createTextNode([row.repo, row.model].filter(Boolean).join(" · ")));
   t.append(meta);
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
-  for (const item of asked || []) t.append(askLine(item));
+  for (const item of asked || []) t.append(...askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
   const links = linkRow(about);
   const step = state === "ready" || /^STEP-FOR-JONATHAN/.test(row.report_line1 || "");
   if (step) t.classList.add("step");
   if (links && step) t.append(links);
+  if (window.LaneAsks && asked && !asked.length) {
+    const line = el("div", "line ask-line");
+    t.append(line, ...LaneAsks.draw(line, LaneAsks.ofLane(row.name, nextData[row.name], row.report_line1, state === "blocked")));
+  }
   if (state !== "working") t.append(addSegs(el("div", "line"), about && about.line1, cut(row.report_line1, LINE_MAX)));
   if (state === "working") {
     // plain words: what the lane is for, what it is doing, how long it has worked, what it hands over
@@ -393,10 +387,11 @@ function tile(row, state, asked) {
   return t;
 }
 
-// One hub hand-off item as a line on a lane's card: its number and its words, linked when it carries a link.
+// One hub hand-off item on a lane's card: its number and its words, and under them what can be opened, copied or answered (asks.js).
 function askLine(item) {
   const line = el("div", "line ask-line");
   line.append(el("b", null, "Hub hand-off #" + String(item.n) + ": "));
+  if (window.LaneAsks) return [line, ...LaneAsks.fill(line, item)];
   const link = safeLink(item.url);
   if (link) {
     const a = el("a", null, item.text || "");
@@ -405,7 +400,19 @@ function askLine(item) {
   } else {
     line.append(document.createTextNode(item.text || ""));
   }
-  return line;
+  return [line];
+}
+
+// A session that waits for his OK in its own window: who, and for how long. He answers it there.
+function windowNode(w) {
+  const t = el("article", "tile s-need need-handoff"), top = el("div", "top"), line = el("div", "line");
+  t.dataset.key = "window:" + w.name;
+  t.tabIndex = 0;
+  const min = Math.floor((Date.now() - w.since) / 60000);
+  top.append(el("span", "name", w.name), el("span", "badge", "waited " + (min < 1 ? "under a minute" : min < 60 ? min + " min" : Math.floor(min / 60) + " h " + min % 60 + " min")));
+  const under = LaneAsks.draw(line, w.list);
+  t.append(top, line, ...under);
+  return t;
 }
 
 function handoffNeedNode(item, lane) {
@@ -416,14 +423,17 @@ function handoffNeedNode(item, lane) {
   top.append(el("span", "name", "#" + String(item.n)), el("span", "badge", "Hub hand-off"));
   const line = el("div", "line");
   const link = safeLink(item.url);
-  if (link) {
+  let under = [];
+  if (window.LaneAsks) {
+    under = LaneAsks.fill(line, item);
+  } else if (link) {
     const a = el("a", null, item.text || "");
     a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
     line.append(a);
   } else {
     line.textContent = item.text || "";
   }
-  t.append(top, line);
+  t.append(top, line, ...under);
   // an item that names a lane which is not itself waiting on him carries that lane's links, so he can act from this card
   const links = lane ? linkRow(aboutFor(lane)) : null;
   if (links) t.append(links);
@@ -687,7 +697,7 @@ function arranged(list) {
   });
 }
 
-function gauges(model, working, needs) {
+function gauges(model, working, needs, apart) {
   const G = model.gauges || {};
   const list = [];
 
@@ -771,7 +781,7 @@ function gauges(model, working, needs) {
 
   for (const e of engineGauges(G.engines)) list.push(e);
   const nextJobs = model.intake && Array.isArray(model.intake.next_jobs) ? model.intake.next_jobs : [];
-  for (const e of loadGauges(working, needs, nextJobs)) list.push(e);
+  for (const e of loadGauges(working, needs, nextJobs, apart)) list.push(e);
   return arranged(list);
 }
 
@@ -793,7 +803,7 @@ function engineGauges(engines) {
     const resets = typeof row.resets_at === "number" ? "resets " + clockText(row.resets_at) : "";
     const sub = out_ ? "out until " + clockText(row.out_until)
       : up ? "engine up, no lanes in " + days + " days" + (resets ? " · " + resets : "")
-      : row.lanes + (row.lanes === 1 ? " lane" : " lanes") + " in " + days + " days" + (row.working ? " · " + row.working + " working now" : "")
+      : row.lanes + (row.lanes === 1 ? " lane" : " lanes") + " in " + days + " days" + (row.working ? " · " + row.working + " busy on the last reading" : "")
         + (row.free && resets ? " · " + resets : "");
     const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
       : up ? "engine up, no lanes in " + days + " days"
@@ -813,7 +823,7 @@ function engineGauges(engines) {
 
 // Working now against a target of WORKING_TARGET (under it is room to start more: push high), needs-you against NEEDS_TARGET
 // (over it is too much on Jonathan: keep low).
-function loadGauges(working, needs, nextJobs) {
+function loadGauges(working, needs, nextJobs, apart) {
   const target = (label, n, goal, color, big, sub) => {
     const bar = el("div", "bar target");
     const fill = el("i");
@@ -830,8 +840,8 @@ function loadGauges(working, needs, nextJobs) {
   const workSub = (working >= WORKING_TARGET ? "at the target"
     : (WORKING_TARGET - working) + " more could run" + (jobs.length ? ": " + jobs.join("; ") : ""))
     + " · Measures lanes currently working. Target is " + WORKING_TARGET + ". Not a quota.";
-  const needsSub = (needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him")
-    + " · Measures lanes and hand-off items waiting on Jonathan. Target is " + NEEDS_TARGET + ". Not a quota.";
+  const needsSub = (needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "each with its question") + (apart ? " · apart from it: " + apart : "")
+    + " · Measures questions for Jonathan that have no answer yet. Target is " + NEEDS_TARGET + ". Not a quota.";
   const w = target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
     workSub);
   w.dataset.low = "0";
@@ -916,10 +926,10 @@ function intakeNodes(intake, model) {
   const lead = open > 0
     ? plural(open, "opening", "openings") + (readyJobs ? ": " + plural(readyJobs, "ready job is", "ready jobs are") + " waiting to fill " + (open === 1 ? "it" : "them") : "")
     : working > slots
-      ? "No opening: " + working + " lanes are working, " + (working - slots) + " more than the " + slots + " slots"
+      ? "No opening: " + working + " windows were busy on the last reading, " + (working - slots) + " more than the " + slots + " slots"
       : "No opening: all " + slots + " lane slots are in use";
   // ready jobs wait for a slot; they never use one up, so they are not part of the subtraction
-  const sub = slots + " slots − " + working + " working = " + open + " open" + (working > slots ? " (" + (working - slots) + " over)" : "") + "; " + plural(readyJobs, "ready job", "ready jobs") + " waiting (" + readyClient + " client, " + readyNon + " non-client)";
+  const sub = slots + " slots − " + working + " busy windows = " + open + " open" + (working > slots ? " (" + (working - slots) + " over)" : "") + "; " + plural(readyJobs, "ready job", "ready jobs") + " waiting (" + readyClient + " client, " + readyNon + " non-client)";
   const sources = (intake.sources || []).map(s => sourceNode(s, model));
   const columns = FLAG_ORDER.map(flag => {
     const mine = (intake.tickets || []).filter(t => t.flag === flag);
@@ -1107,7 +1117,7 @@ function countCard(key, n, sub, alarm, trend) {
   }
   b.addEventListener("click", () => {
     const d = document.getElementById("d-" + (key === "ready" ? "blocked" : key));
-    if (key === "ready") { document.getElementById("needs-wrap").scrollIntoView({behavior: "smooth", block: "nearest"}); return; }
+    if (key === "ready" || key === "needs") { document.getElementById("needs-wrap").scrollIntoView({behavior: "smooth", block: "nearest"}); return; }
     d.open = true;
     d.scrollIntoView({behavior: "smooth", block: "nearest"});
   });
@@ -1149,10 +1159,6 @@ function render(model) {
   lastModel = model;
   const scrollY = window.scrollY;
   setText(document.getElementById("machine"), model.machine || "");
-  const strip = document.getElementById("machines");
-  const ms = (model.machines || []).filter(m => m && typeof m.name === "string");
-  strip.hidden = ms.length < 2;
-  reconcile(strip, ms.map(machineChip));
   const by = {blocked: [], ready: [], working: [], done: [], parked: [], idle: []};
   const past = [];   // finished or dead headless runs: not reusable, so counted and listed, not drawn as tiles
   for (const row of model.lanes || []) {
@@ -1170,25 +1176,21 @@ function render(model) {
   past.sort(newest);
   by.blocked.sort((a, b) => newest(b, a));   // blocked: oldest first, the longest-waiting at the top
 
-  renderEngine([...by.blocked.map(([r]) => [r, "blocked"]), ...by.working.map(([r]) => [r, "working"]), ...by.ready.map(([r]) => [r, "ready"])]);
+  const strip = document.getElementById("machines");
+  const here = model.machine || ((model.machines || []).find(m => m && m.this) || {}).name;
+  const ms = (model.machines || []).filter(m => m && typeof m.name === "string")
+    .map(m => ({...m, pile: Object.fromEntries(["working", "blocked", "ready"].map(k => [k, by[k].filter(([r]) => (r.machine || here) === m.name).length]))}));
+  strip.hidden = ms.length < 2;
+  reconcile(strip, ms.map(machineChip));
+  renderEngine(by.blocked.map(([r]) => r));
   const out = model.intake && model.intake.out && Array.isArray(model.intake.out.kinds) ? model.intake.out : null;
   const olderBlocked = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && firstWord(r.report_line1) === "BLOCKED").length;
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
-  reconcile(document.getElementById("counts"), [
-    countCard("blocked", by.blocked.length,
-      redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0,
-      trendFor(model, "blocked", "Blocked", by.blocked.length, olderBlocked)),
-    countCard("ready", by.ready.length, "ready for Jonathan", false, trendFor(model, "waiting", "Waiting on you", by.ready.length, 0)),
-    countCard("working", by.working.length, "working"),
-    out ? countCard("done", out.week_total, "jobs finished in 7 days (" + out.today_total + " today) · " + by.done.length + " lanes done" + (out.partial ? " · some kinds still learning" : ""))
-        : countCard("done", by.done.length, "lanes done, not tickets"),
-    countCard("parked", by.parked.length, "parked, waiting for a date"),
-    countCard("idle", by.idle.length, "idle, reusable"),
-    countCard("past", past.length, "past runs, finished and gone"),
-  ]);
-  // Needs you now combines live lane hand-offs with the hub's ordered list.
-  const needs = document.getElementById("needs");
+  // who works at this moment by their own sessions, when the office says so: named beside the count, which stays as it is
+  const placed = [].concat(...["blocked", "ready", "working", "done", "parked", "idle"].map(k => by[k].map(([r]) => ({name: r.name, state: k, line: r.report_line1}))), past.map(([r]) => ({name: r.name, state: "past", line: r.report_line1})));
+  const readAt = model.checked_at || model.built_at;
+  const desks = window.LaneAsks ? LaneAsks.desks(placed, readAt ? new Date(readAt * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : "") : null;
   // needs him: a lane ready for him (it asked for him by name), or a blocked lane that is still alive and whose next action is his.
   // A blocked lane that has ended (a finished headless run, no window) cannot be picked up again, so it is a record for the hub:
   // it stays in the Blocked list, where the hub starts, and never sits here.
@@ -1209,18 +1211,53 @@ function render(model) {
       alone.push(item);
     }
   }
-  const needCards = wanted.map(([row, state]) => tile(row, state, onLane.get(row.name)))
-    .concat(alone.map(item => handoffNeedNode(item, item.lane ? laneByName.get(item.lane) : null)));
+  // what each of them asks, and the one number for what needs him: questions without an answer, by the rule the office counts by too
+  const atWindows = window.LaneAsks ? LaneAsks.atWindows() : [];   // who waits for his OK in a window of their own needs him too
+  const questions = window.LaneAsks ? wanted.map(([row, state]) => onLane.has(row.name) ? onLane.get(row.name).flatMap(LaneAsks.ofItem) : LaneAsks.ofLane(row.name, nextData[row.name], row.report_line1, state === "blocked"))
+    .concat(alone.map(LaneAsks.ofItem)).concat(atWindows.map(w => w.list)) : null;
+  const standing = questions ? LaneAsks.count(questions) : {needs: wanted.length + alone.length, said: 0, noask: 0};
+  const apart = [standing.said ? standing.said + " answered" : "", standing.noask ? standing.noask + " without a question" : ""].filter(Boolean).join(", ");
+  reconcile(document.getElementById("counts"), [
+    countCard("needs", standing.needs, (standing.needs === 1 ? "needs you: a question without an answer" : "need you: questions without an answer") + (apart ? " · apart from that: " + apart : "")),
+    countCard("blocked", by.blocked.length,
+      redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0,
+      trendFor(model, "blocked", "Blocked", by.blocked.length, olderBlocked)),
+    countCard("working", by.working.length, desks ? "working on this reading · " + desks.now + " at work now" : "working"),
+    out ? countCard("done", out.week_total, "jobs finished in 7 days (" + out.today_total + " today) · " + by.done.length + " lanes done" + (out.partial ? " · some kinds still learning" : ""))
+        : countCard("done", by.done.length, "lanes done, not tickets"),
+    countCard("parked", by.parked.length, "parked, waiting for a date"),
+    countCard("idle", by.idle.length, "idle, reusable"),
+    countCard("past", past.length, "past runs, finished and gone"),
+  ]);
+  // Needs you now combines live lane hand-offs with the hub's ordered list.
+  const needs = document.getElementById("needs");
+  const needCards = wanted.map(([row, state]) => tile(row, state, onLane.get(row.name) || []))
+    .concat(alone.map(item => handoffNeedNode(item, item.lane ? laneByName.get(item.lane) : null)))
+    .concat(atWindows.map(windowNode));
   renderIntake(model);
-  reconcile(document.getElementById("gauges"), gauges(model, by.working.length, needCards.length));
+  reconcile(document.getElementById("gauges"), gauges(model, by.working.length, standing.needs, apart));
   sweepNeedles();
-  reconcile(needs, needCards);
+  // one kind at a time, with the same kinds and counts as the office
+  const kinds = questions ? LaneAsks.sort(needCards.map((card, i) => ({card, list: questions[i]}))) : null;
+  const kindBox = document.getElementById("need-kinds");
+  if (kindBox) {
+    kindBox.hidden = !kinds || needCards.length < 2;
+    const said = questions && LaneAsks.justSaid(questions);
+    reconcile(kindBox, kinds ? [keyed(kinds.row, "kinds"), ...(said ? [keyed(said, "said")] : [])] : []);
+  }
+  reconcile(needs, kinds ? kinds.cards : needCards);
+  const prompt = window.LaneAsks ? LaneAsks.next() : null, finished = window.LaneAsks ? LaneAsks.done() : null;
+  const promptBox = document.getElementById("next-prompt");
+  if (promptBox) {
+    promptBox.hidden = !prompt && !finished;
+    reconcile(promptBox, [...(finished ? [keyed(finished, "done")] : []), ...(prompt ? [keyed(prompt, "next")] : [])]);
+  }
   const wrap = document.getElementById("needs-wrap");
   wrap.hidden = needCards.length === 0;
 
   // Blocked: a dependency list. Lanes are grouped by what blocks them; the group that would free the most lanes is first
   // (then the one with the oldest lane), so the first row is where to start. Oldest lane first inside a group.
-  const bb = section("blocked", by.blocked.length, "start with the first group · each group says how many lanes it frees · older than " + BLOCKED_DAYS + " days moves to Idle");
+  const bb = section("blocked", by.blocked.length, (questions ? "by what each waits on, yours first" : "start with the first group · each group says how many lanes it frees") + " · older than " + BLOCKED_DAYS + " days moves to Idle");
   const groups = new Map();
   for (const [row] of by.blocked) {
     const why = nextFor(row).blocker || BLOCKER_UNKNOWN;
@@ -1232,6 +1269,39 @@ function render(model) {
   const hasClient = rows => rows.some(isClient) ? 1 : 0;
   const ordered = [...groups.entries()].sort((a, b) => hasClient(b[1]) - hasClient(a[1]) || b[1].length - a[1].length || oldestOf(b[1]) - oldestOf(a[1]));
   const blockedGroups = [];
+  if (questions) {
+    // each lane in one group, by the rule the office uses too; the groups add up to the count
+    const names = (model.lanes || []).map(r => r.name);
+    const askOf = new Map();
+    wanted.forEach(([row], i) => askOf.set(row.name, [questions[i], row.name]));
+    alone.forEach((item, i) => { if (item.lane && !askOf.has(item.lane)) askOf.set(item.lane, [questions[wanted.length + i], "handoff:" + String(item.n)]); });
+    const rows = by.blocked.map(([row]) => row).sort((a, b) => (isClient(b) ? 1 : 0) - (isClient(a) ? 1 : 0) || ageDays(b) - ageDays(a)).map(row => {
+      const n = nextFor(row), q = askOf.get(row.name);
+      return {row, on: LaneAsks.waitsOn({name: row.name, who: n.who, waits: n.next, blocker: n.blocker}, names, q && q[0])};
+    });
+    for (const g of LaneAsk.grouped(rows)) {
+      const box = keyed(el("div", "group"), "g:" + g.key), h = el("h3"), grid = el("div", "grid");
+      const head = {him: "Waits on you", person: "Waits on " + g.name, date: "Waits for a date", lane: "Waits on another lane", hub: "Waits on " + LaneAsks.HUB, unsaid: "Its report doesn't say what it waits on"}[g.key.split(" ")[0]];
+      h.append(el("b", null, head), document.createTextNode(" · " + g.rows.length + (g.rows.length === 1 ? " lane" : " lanes") + " · oldest " + Math.floor(oldestOf(g.rows.map(x => x.row))) + " d"));
+      for (const x of g.rows) {
+        const card = tile(x.row, "blocked"), q = askOf.get(x.row.name), moves = el("div", "line moves");
+        if (g.key === "him" && q) {
+          const to = el("button", "ask-in", x.on.moves);
+          to.type = "button";
+          to.addEventListener("click", () => {
+            LaneAsks.show(q[0]);
+            const at = Array.from(document.getElementById("needs").children).find(c => c.dataset.key === q[1]);
+            if (at) at.scrollIntoView({behavior: "smooth", block: "nearest"});
+          });
+          moves.append(to);
+        } else moves.textContent = x.on.moves;
+        card.insertBefore(moves, card.firstChild);
+        grid.append(card);
+      }
+      box.append(h, grid);
+      blockedGroups.push(box);
+    }
+  } else
   ordered.forEach(([why, rows], i) => {
     rows.sort((a, b) => (isClient(b) ? 1 : 0) - (isClient(a) ? 1 : 0) || ageDays(b) - ageDays(a));
     const g = keyed(el("div", "group"), "g:" + why);
@@ -1267,7 +1337,18 @@ function render(model) {
   const wb = section("working", by.working.length, "lanes with a live window or process");
   const wg = keyed(el("div", "grid"), "grid");
   for (const [row] of by.working) wg.append(tile(row, "working"));
-  reconcile(wb, [wg]);
+  const atNow = [];
+  if (desks) {
+    const list = keyed(el("ul", "desks"), "desks-list");
+    for (const m of desks.more) { const li = el("li"); li.append(el("b", null, m.name), document.createTextNode(": " + m.why)); list.append(li); }
+    atNow.push(keyed(el("p", "note", desks.now + " lanes are at work now, " + desks.counted + " of them in this count. At work, and not in it:"), "desks"), list);
+  }
+  const slotCount = model.intake && model.intake.working;
+  if (typeof slotCount === "number" && slotCount !== by.working.length) {
+    atNow.push(keyed(el("p", "note", "The open slots count windows that were busy at the reading: " + slotCount + ". Working counts " + by.working.length + ": " + (by.working.length > slotCount
+      ? "also a lane between two steps, when its report says WORKING." : "not a busy lane whose report puts it under Blocked or Ready.")), "slots-note"));
+  }
+  reconcile(wb, [...atNow, wg]);
 
   const parkB = section("parked", by.parked.length, "lanes whose report line 1 says PARKED · each shows the date it wakes");
   const pg = keyed(el("div", "grid"), "grid");
@@ -1398,6 +1479,7 @@ function renderSearch() {
 }
 
 async function refreshOnce() {
+  if (window.LaneAsks && lastModel) LaneAsks.load();   // answers pressed on the other board
   try {
     if (await codeChanged()) { reloadPage(); return; }
     let nextRaw = "", aboutRaw = "", searchRaw = "";
@@ -1430,11 +1512,16 @@ for (const d of document.querySelectorAll("#details details")) {
   });
 }
 // an address ending in #blocked, #working, #done, #idle or #past opens that section once the first read is drawn
+if (window.LaneAsks) {
+  LaneAsks.onChange(() => { if (lastModel) render(lastModel); });
+  LaneAsks.load();
+}
 refresh().then(() => {
   const d = document.getElementById("d-" + location.hash.slice(1));
   if (d && d.tagName === "DETAILS") d.open = true;
 });
 setInterval(refresh, REFRESH_MS);
+if (window.LaneAsks) setInterval(() => { if (!document.hidden) { if (LaneAsks.moving()) LaneAsks.load(); else LaneAsks.peek(); } }, 5000);
 // A tab that was hidden, asleep or on a laptop that slept has throttled or frozen timers: read again the moment it is looked at.
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refresh(); });
 window.addEventListener("focus", refresh);

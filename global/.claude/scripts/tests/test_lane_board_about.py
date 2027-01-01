@@ -86,6 +86,19 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(a.purpose(head + "\n\n## Why\nThe board card shows the wrong text.\n\n## Next\nx"), "The board card shows the wrong text.")
         self.assertEqual(a.purpose("# Lane he-board-2 - fix the card"), "fix the card")
 
+    def test_a_purpose_in_short_lines_is_read_to_the_end_of_its_paragraph(self):
+        text = "# Lane kites\n\n## Why\nThe shop wrote that the page is\nslow on phones, and asked for\na smaller picture.\n\n- first step\n"
+        self.assertEqual(a.purpose(text), "The shop wrote that the page is slow on phones, and asked for a smaller picture.")
+        self.assertEqual(a.purpose("Make the kite page\nquicker on phones\n- step one\n"), "Make the kite page quicker on phones")
+        self.assertEqual(a.purpose("# Lane kites: make it quick\nmore words"), "make it quick")
+
+    def test_an_order_to_read_a_file_is_not_the_job(self):
+        self.assertEqual(a.purpose("Read /home/x/lanes/kites-common.md first: it binds you.\n\nMove the kite shop to its\nnew page."), "Move the kite shop to its new page.")
+        self.assertEqual(a.purpose("Read ~/lanes/kites-common.md first: it binds you. Move the kite shop."), "Move the kite shop.")
+        self.assertEqual(a.purpose("Read L/kites/common.md first:\nit binds you.\n## Task\nMove the shop"), "Move the shop")
+        self.assertEqual(a.purpose("Read /home/x/lanes/kites-common.md first."), "Read /home/x/lanes/kites-common.md first.")
+        self.assertEqual(a.purpose("Read the two letters and answer them"), "Read the two letters and answer them")
+
     def test_doing_is_the_last_doing_line(self):
         self.assertEqual(a.doing("- Doing: first\nnoise\n- **Doing:** second one\n"), "second one")
         self.assertEqual(a.doing("nothing here"), "")

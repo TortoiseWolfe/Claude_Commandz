@@ -1,0 +1,407 @@
+"use strict";
+// What can be done with an item that waits: open its links and files, copy what is there to copy, and answer it.
+// ask.js reads the item's words; the office adds what the item's own file and its lane's papers say, so both boards show the same; the 3D office's local service keeps the answers (one file on this computer) and opens the files.
+// When that service does not run, links and copy boxes still work, and the card says why it has no buttons.
+// Words from the data go in as text, never as markup. Nothing here acts on an answer.
+const LaneAsks = (() => {
+  const OFFICE = "http://" + (location.hostname === "127.0.0.1" ? "127.0.0.1" : "localhost") + ":4327";
+  let view = null, token = "", redraw = () => {};
+  let sure = null;      // {key, button, print}: an answer that needs the second press
+  let trouble = null;   // {key, words}
+  let copied = "";
+  let last = null;      // the key of the question answered last, to name it above the list that it has left
+  const HUB = "NX-01";
+  const drafts = new Map();   // key -> his words, not saved yet
+  const ticked = new Map();   // key -> the places of the boxes he ticked
+  const files = new Map();   // "item n" -> the file's answer
+
+  const node = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  const button = (cls, text, press) => { const b = node("button", cls, text); b.type = "button"; b.addEventListener("click", press); return b; };
+  function link(url, text) {
+    let u;
+    try { u = new URL(url); } catch (e) { return null; }
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    const a = node("a", null, text);
+    a.href = u.href; a.target = "_blank"; a.rel = "noopener noreferrer"; a.title = u.href;
+    return a;
+  }
+
+  let working = null;   // the lanes whose own sessions work at this moment, or null when the office does not say
+  let windows = [];     // [{name, since}]: who waits for his OK in a window of their own, by the office's word
+  async function ask(path) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 15000);
+    try {
+      const res = await fetch(OFFICE + path, {cache: "no-store", signal: ctl.signal});
+      return await res.json();
+    } finally { clearTimeout(timer); }
+  }
+  async function load() {
+    const was = JSON.stringify([view, working, windows]);
+    const [w, v] = await Promise.all([ask("/api/atwork").catch(() => null), ask("/api/answers").catch(() => null)]);
+    readWork(w);
+    if (v) {
+      token = v.token || "";
+      delete v.token;
+      view = v.on ? v : {on: false, why: v.why || "The office keeps no answers now."};
+    } else view = {on: false, why: "The 3D office at " + OFFICE + " does not answer, and it keeps the answers."};
+    if (JSON.stringify([view, working, windows]) !== was) redraw();
+  }
+  function readWork(w) {
+    working = w && Array.isArray(w.lanes) ? w.lanes.filter(n => typeof n === "string") : null;
+    // what is settled by itself within seconds never asked him
+    windows = w && Array.isArray(w.windows) ? LaneAsk.windowsNow(w.windows.filter(x => x && typeof x.name === "string" && typeof x.since === "number"), Date.now()) : [];
+  }
+  /** Only who works and who waits, read often: a window that waits for him shows within seconds. Not asked while the office is not running. */
+  async function peek() {
+    if (!working) return;
+    const was = JSON.stringify([working, windows]);
+    readWork(await ask("/api/atwork").catch(() => null));
+    if (JSON.stringify([working, windows]) !== was) redraw();
+  }
+  const clock = iso => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleString([], {...(d.toDateString() === new Date().toDateString() ? {} : {month: "short", day: "numeric"}), hour: "numeric", minute: "2-digit"}); };
+  const savedOf = key => view && view.on && view.items[key] && view.items[key].saved || null;
+  const typedOpen = s => !!s && s.state === "saved" && s.act === LaneAsk.TYPED;
+
+  const WORDS = {
+    changed: "The question just changed, so nothing was saved. Read it again.", no_item: "This no longer waits, so nothing was saved.",
+    too_long: "That is longer than 4,000 letters, so nothing was saved. Your words are still in the box.",
+    picked_up: "NX-01 already picked this answer up, so it can no longer be changed here.", rate_limited: "Too many presses in one minute. Nothing was saved.",
+    unreadable: "The answers file cannot be read, so nothing was saved.",
+  };
+  async function press(key, choice, twice, more) {
+    const item = view && view.on && view.items[key];
+    if (!item) return;
+    trouble = null;
+    sure = null;
+    const send = () => fetch(OFFICE + "/api/answers", {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json", "X-Office-Token": token},
+      body: JSON.stringify({id: key, print: item.print, key: choice, sure: !!twice, ...(more || {})})});
+    try {
+      let res = await send();
+      if (res.status === 403) { await load(); res = await send(); }   // the office was started again and has another token
+      const v = await res.json();
+      if (v.token) token = v.token;
+      if (v.on) { const {token: _t, error: _e, ...rest} = v; view = rest; }
+      if (res.ok) { drafts.delete(key); ticked.delete(key); last = choice === null ? null : key; }
+      if (!res.ok) trouble = {key, words: WORDS[v.error] || "Nothing was saved: the office did not take the press."};
+    } catch (e) {
+      trouble = {key, words: "Nothing was saved: the office does not answer."};
+    }
+    redraw();
+  }
+
+  async function copy(text, pre) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = text;
+      redraw();
+      setTimeout(() => { copied = ""; redraw(); }, 2500);
+    } catch (e) {
+      const s = window.getSelection();
+      if (s) s.selectAllChildren(pre);
+    }
+  }
+  function copyBox(label, text) {
+    const box = node("div", "ask-copy"), bar = node("div", "bar"), pre = node("pre", null, text);
+    const b = button("ask-btn", copied === text ? "Copied" : "Copy", () => copy(text, pre));
+    b.setAttribute("aria-label", "Copy: " + label);
+    bar.append(node("span", null, label), b);
+    box.append(bar, pre);
+    return box;
+  }
+
+  async function openFile(key, n) {
+    const id = key + " " + n;
+    if (files.has(id)) { files.delete(id); redraw(); return; }
+    files.set(id, {problem: "Opening it."});
+    redraw();
+    try {
+      const res = await fetch(OFFICE + "/api/file?item=" + encodeURIComponent(key) + "&n=" + n, {cache: "no-store"});
+      files.set(id, await res.json());
+    } catch (e) {
+      files.set(id, {problem: "The 3D office at " + OFFICE + " does not answer, and it opens the files."});
+    }
+    redraw();
+  }
+
+  // the item's own words, with its addresses as short links
+  function words(box, pieces, links, open) {
+    const names = new Map(links.map(l => [l.url, l.label]));
+    for (const p of pieces) {
+      const a = p.t === "link" ? link(p.url, p.label || names.get(p.url) || LaneAsk.labelOf(p.url)) : null;
+      if (a) box.append(a);
+      else if (p.t === "code" && !p.words) box.append(node("code", null, p.code));
+      else if (p.t === "file" && open) { const b = button("ask-in", p.label || p.path.replace(/^.*\//, ""), () => open(p.path)); b.title = p.path; box.append(b); }
+      else if (p.t === "file") box.append(node("code", null, p.label || p.path));
+      else box.append(document.createTextNode(p.text));
+    }
+  }
+
+  function saidNode(key, ask, from, saved) {
+    const where = LaneAsk.whereIs(saved, HUB, clock);
+    const box = node("div", "ask-said " + (saved.state === "couldn't" ? "bad" : where.late ? "typed" : saved.state === "saved" ? "" : "ok"));
+    box.append(node("b", null, "Your answer: " + saved.answer));
+    if (saved.words && saved.words !== saved.answer) box.append(node("span", "own", "With your words: " + saved.words));
+    const line = node("span", null, where.words + " "), record = saved.link ? link(saved.link, "The record on the message board") : null;
+    if (record) line.append(record);
+    box.append(line);
+    if (saved.state === "saved") box.append(button("ask-btn", "Take it back", () => press(key, null)));
+    if (typedOpen(saved)) {
+      const more = node("details", "ask-whole");
+      more.append(node("summary", null, HUB + " doesn't ask? The whole line to type"), copyBox("Type it: " + HUB + " may not count what is pasted", LaneAsk.typedLine(from, ask, saved.answer)));
+      box.append(more);
+    }
+    return box;
+  }
+
+  // what an item's passage says: words, points, and a before beside an after
+  function passage(box, p, open) {
+    const blocks = LaneAsk.blocks(p.text), turns = blocks.filter(b => b.t === "change");
+    for (const b of blocks) {
+      if (b.t === "change") {
+        if (b !== turns[0]) continue;
+        const t = node("table", "ask-turn"), head = node("tr");
+        head.append(node("th", null, "What"), node("th", null, "Before"), node("th", null, "After"));
+        t.append(head);
+        for (const c of turns) {
+          const r = node("tr");
+          r.append(node("th", null, c.name + (c.more ? " (" + c.more + ")" : "")), node("td", null, c.before), node("td", null, c.after));
+          t.append(r);
+        }
+        box.append(t);
+      } else if (b.t === "row") box.append(node("p", null, b.cells.join(" · ")));
+      else {
+        const line = node("p", b.t === "li" ? "li" : null);
+        words(line, LaneAsk.cut(b.text), [], open);
+        box.append(line);
+      }
+    }
+    box.append(node("cite", null, "From " + p.from + (p.cut ? ". It goes on there." : "")));
+  }
+  const OWN = {"report.md": "the lane's whole report", "prompt.md": "the lane's whole brief", "council.md": "the council's whole verdict"};
+  /** Everything one question needs, in the office's order: what it is about, what changes, what was checked, what is recommended, what an answer does, where to look, and then the buttons. */
+  function parts(key, ask, named, from) {
+    const out = [], note = text => out.push(node("p", "ask-note", text));
+    if (ask.kind === "window") { note(ask.note); return out; }
+    const asks = ask.asked && (ask.kind === "yesno" || ask.kind === "choice"), which = ask.asked && ask.kind === "several";
+    const open = path => { const n = named.indexOf(path); if (n >= 0) openFile(key, n); };
+    const part = (title, list, gap) => {
+      if (!list.length && !gap) return;
+      const box = node("div", "ask-part");
+      box.append(node("h4", null, title));
+      if (list.length) for (const p of list) passage(box, p, open);
+      else box.append(node("p", gap === "No council on this one." ? null : "ask-gap", gap));
+      out.push(box);
+    };
+    const none = what => asks || which || !ask.asked ? "Nothing says " + what + "." : "";
+    const b = ask.brief;
+    if (ask.restParts.length && !ask.full && !ask.item) {
+      const p = node("p", "ask-rest");
+      p.append(node("b", null, "The item adds: "));
+      words(p, ask.restParts, ask.links);
+      out.push(p);
+    }
+    if (!ask.asked) part(ask.steps.length ? "What is written about it" : "What you would do", ask.steps, "Neither the item nor its lane's report says what you would do.");
+    part("What it's about", b.about, none("what this is about"));
+    part("What changes", b.changes, which || !ask.asked || ask.kind === "choice" && ask.choices.every(c => c.does) ? "" : none("what changes"));
+    part("What was checked", b.checked, none("what was checked"));
+    part("Not checked", b.unchecked, "");
+    part("What " + HUB + " recommends", b.pick, which && ask.groups.length ? "" : none("what " + HUB + " recommends"));
+    part("What the council recommended", b.council, asks || which ? "No council on this one." : "");
+    if (which) part("To undo it", b.undo, "Nothing says how to undo it.");
+    if (asks) {
+      const box = node("div", "ask-part"), dl = node("dl", "ask-facts");
+      const rows = ask.kind === "choice" ? ask.choices.map(c => [c.label, c.does || "Nothing says what this one does."])
+        : [["Yes", ask.yes && !ask.yes.startsWith("Yes to: ") ? ask.yes : "Nothing says what a yes does."], ["No", ask.no || "Nothing says what a no does."]];
+      for (const [k, v] of [...rows, ["To undo it", LaneAsk.flat(b.undo) || "Nothing says how to undo it."]]) dl.append(node("dt", null, k), node("dd", null, v));
+      box.append(node("h4", null, "What your answer does"), dl);
+      out.push(box);
+    }
+    for (const c of ask.copies) out.push(copyBox(c.label, c.text));
+    for (const l of ask.links) {
+      // a pull request or an issue is never the step: the hub settles those
+      const m = /\/(pull|issues)\/(\d+)/.exec(l.url), a = link(l.url, m ? (m[1] === "pull" ? "The change, pull request " : "The issue ") + m[2] : l.label);
+      const what = l.note || (m ? "nothing to do there" : "");
+      if (a) { const p = node("p", "ask-see"); p.append(a); if (what) p.append(document.createTextNode(": " + what)); out.push(p); }
+    }
+    named.forEach((f, n) => {
+      const id = key + " " + n, got = files.get(id);
+      out.push(button("ask-btn ask-file", (got ? "Close " : "Open ") + (n >= ask.files.length && OWN[f] || f), () => openFile(key, n)));
+      if (got) out.push(typeof got.text === "string" ? node("pre", "ask-text", got.text + (got.cut ? "\n\n(the rest is too long to show here)" : "")) : node("p", "ask-note", got.problem || "The office could not open it."));
+    });
+    const item = view && view.on ? view.items[key] : null, saved = item && item.saved;
+    const closed = saved && (saved.state === "picked up" || saved.state === "done"), again = !!saved && saved.state === "saved";
+    if (closed) { /* nothing is left to answer */ }
+    else if (!ask.asked) note("Nothing here asks you anything, so it is not counted with what needs you. " + HUB + " has to say what it needs.");
+    else if (ask.missing.length) note(LaneAsk.gap(ask, HUB));
+    else if (ask.kind === "yours") note("Only you can do this step: signing in, signing, accepting terms or typing a password.");
+    else if (ask.note) note(ask.note);
+    if (item && item.dropped) note("You answered \"" + item.dropped.answer + "\" before the question changed. That answer no longer counts, so it asks again.");
+    const on = ticked.get(key) || [], ticks = LaneAsk.ticks(ask, on);
+    const buttons = (ticks ? [ticks] : []).concat(LaneAsk.buttons(ask, HUB)).filter(x => !again || x.key !== saved.key);
+    if (!item) { if (view && !view.on) note("No buttons now. " + view.why); return out; }
+    const second = sure && sure.key === key && sure.print === item.print ? sure.button : null;
+    if (ticks && !closed && !second) {
+      const list = node("ul", "ask-ticks");
+      ask.groups.forEach((g, n) => {
+        const li = node("li"), label = node("label"), box = node("input"), text = node("span");
+        box.type = "checkbox";
+        if (on.includes(n)) box.setAttribute("checked", "");
+        box.addEventListener("change", () => { ticked.set(key, on.includes(n) ? on.filter(x => x !== n) : on.concat(n)); redraw(); });
+        text.append(node("b", null, g.name), node("span", null, g.fact), node("span", null, "What you'd lose: " + (g.lose || "nothing says it")), node("span", null, HUB + " recommends: " + (g.pick || "nothing says it")));
+        label.append(box, text);
+        li.append(label);
+        list.append(li);
+      });
+      out.push(list);
+    }
+    if (!saved && LaneAsk.needsTyped(buttons).length) out.push(node("p", "ask-typed", "A yes here also needs your typed yes. The press saves your answer and does nothing else. " + HUB + " then asks for it in its own window, where you type something short, like \"yes to 1\". What you write in the box is saved like a press and is not that yes."));
+    if (saved) out.push(saidNode(key, ask, from, saved));
+    const send = (x, twice) => press(key, x.key.startsWith("ticks") ? "ticks" : x.key, twice, {...(x.key.startsWith("ticks") ? {ticks: on} : {}), ...((drafts.get(key) || "").trim() ? {words: drafts.get(key)} : {})});
+    const choose = x => { if (x.effect === "none" || x.act) send(x, false); else { sure = {key, button: x, print: item.print}; redraw(); } };
+    if (second) {
+      const box = node("div", "ask-sure"), row = node("div", "ask-press");
+      row.append(button("ask-btn yes", second.key.startsWith("ticks") ? second.label : "Save: " + second.label, () => send(second, true)), button("ask-btn", "Leave it", () => { sure = null; redraw(); }));
+      box.append(node("b", null, second.answer + ": " + second.covers), node("p", null, LaneAsk.EFFECT_WORDS[second.effect].replace(/^A yes/, "This") + ". It is saved, and nothing happens until you type your yes to " + HUB + "."), row);
+      out.push(box);
+    } else if (again) {
+      const row = node("div", "ask-press");
+      for (const x of buttons) row.append(button("ask-btn back", "Change to: " + x.label, () => choose(x)));
+      out.push(row);
+    } else if (!closed) {
+      const own = node("label", "ask-own"), area = node("textarea"), row = node("div", "ask-press"), told = LaneAsk.toldIt(ask);
+      area.rows = 2; area.maxLength = 4000; area.value = drafts.get(key) || "";
+      area.setAttribute("placeholder", "By itself, or as a note to a button. No passwords here.");
+      own.append(node("span", null, "Answer in your own words"), area);
+      const fill = () => {
+        const mine = LaneAsk.inWords(ask, drafts.get(key) || ""), list = [];
+        for (const x of buttons) if (x.key !== "back") list.push(button("ask-btn" + (!mine && (x.key.startsWith("ticks") || x.key === "yes" && !ask.bare) ? " yes" : ""), x.label + (mine ? ", with my words" : ""), () => choose(x)));
+        if (mine) list.push(button("ask-btn yes", mine.label, () => choose(mine)));
+        for (const x of buttons) if (x.key === "back") list.push(button("ask-btn back", x.label, () => choose(x)));
+        if (told) list.push(button("ask-btn back", told.label, () => choose(told)));
+        row.replaceChildren(...list);
+      };
+      // only the row of buttons is drawn again, so that he can go on writing
+      area.addEventListener("input", () => { if (area.value) drafts.set(key, area.value); else drafts.delete(key); fill(); });
+      fill();
+      out.push(own, row);
+    }
+    if (trouble && trouble.key === key) note(trouble.words);
+    return out;
+  }
+
+  const line = s => typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "";
+  /** The questions of one hand-off item, or of a lane that has none, as {key, ask, files}: the office's reading when it has one. */
+  const known = (key, read) => {
+    const o = view && view.on && view.asks && view.asks[key];
+    if (o) return {key, ask: o.ask, files: o.files};
+    const ask = LaneAsk.judge(read());
+    return {key, ask, files: view && view.on ? ask.files : []};
+  };
+  function ofItem(item) {
+    const all = item.card === undefined ? LaneAsk.split(line(item.text)) : [item.text || ""];
+    return all.map((text, n) => known("hand-off " + String(item.n) + (n ? " part " + (n + 1) : ""), () => LaneAsk.read({text, url: n ? undefined : item.url, card: item.card}))).map(q => ({...q, from: "Hub hand-off #" + String(item.n)}));
+  }
+  const said = s => /^(unknown|does not say|none named|the report does not say)/i.test(line(s)) ? "" : line(s);
+  /** `next`: what data/next.json says about the lane. The same order as the office: the next step, what blocks it, its report's line. */
+  function ofLane(name, next, report, blocked) {
+    const own = line(report).replace(/^[A-Z][A-Z -]*\s*[|:]\s*/, "");
+    const waits = said(next && next.next) || (blocked ? said(next && next.blocker) || "the report does not say" : own || "your look at it");
+    return LaneAsk.ofLane(waits, line(report)).map((text, n) => ({...known(name + (n ? " part " + (n + 1) : ""), () => LaneAsk.read({text, report: true})), from: name}));
+  }
+  /** Draws questions: the first one goes into `first` as the card's headline, whole; the rest is returned. */
+  function draw(first, list) {
+    const out = [];
+    list.forEach(({key, ask, files: named, from}, n) => {
+      const at = n ? node("div", first.className + " ask-more") : first;
+      const q = node("span", "ask-q" + (ask.asked ? "" : " unclear"));
+      if (list.length > 1) q.append(document.createTextNode((n + 1) + ". "));
+      if (ask.asked) words(q, LaneAsk.cut(ask.short), ask.links);
+      else q.append(document.createTextNode(LaneAsk.unsaid(HUB)));
+      at.append(q);
+      if (n) out.push(at);
+      out.push(...parts(key, ask, named, from));
+    });
+    return out;
+  }
+  const fill = (first, item) => draw(first, ofItem(item));
+  /** Whoever waits for his OK in a window of their own: one question each, without buttons. */
+  const atWindows = () => windows.map(w => ({...w, list: [{key: "window " + w.name, ask: LaneAsk.atWindow(w.name), files: [], from: w.name}]}));
+
+  // the kinds, as in the office: each with the number of cards it shows
+  let kind = "";
+  const stands = key => { const i = view && view.on && view.items[key]; return !!(i && i.saved && i.saved.state !== "couldn't"); };
+  const standOf = list => LaneAsk.standOf(list.map(q => q.ask), list.map(q => stands(q.key)));
+  /** How many of these ask him something that has no answer, are answered, and ask nothing: the office's own three numbers. */
+  function count(lists) {
+    const n = {needs: 0, said: 0, noask: 0};
+    for (const list of lists) n[standOf(list)]++;
+    return n;
+  }
+  /** `cards`: [{card, list}], a card and its questions. Gives the row of kinds and the cards of the chosen one: first what needs him, and there what has a date or a person who waits. */
+  function sort(cards) {
+    const all = cards.map(c => ({...c, stand: standOf(c.list), kinds: LaneAsk.kindsOf(c.list.map(q => q.ask), c.list.map(q => stands(q.key))), soon: c.list.some(q => q.ask.urgent && !stands(q.key)), typed: c.list.some(q => typedOpen(savedOf(q.key)))}));
+    const of = k => all.filter(c => c.kinds.includes(k));
+    if (kind && !LaneAsk.KINDS.some(k => k.key === kind)) kind = "";
+    const row = node("div", "ask-kinds");
+    const pill = (k, name, n) => {
+      const b = button("ask-btn ask-kind" + (k === kind ? " on" : ""), name + " " + n, () => { kind = k; redraw(); });
+      b.setAttribute("aria-pressed", String(k === kind));
+      row.append(b);
+    };
+    const his = all.filter(c => c.stand === "needs");
+    pill("", "Needs you", his.length);
+    for (const k of LaneAsk.KINDS) if (k.key === kind || of(k.key).length) pill(k.key, k.name, of(k.key).length);
+    const first = kind === "said" ? (a, b) => b.typed - a.typed : (a, b) => b.kinds.includes("window") - a.kinds.includes("window") || b.soon - a.soon;
+    return {row, cards: (kind ? of(kind) : his).sort(first).map(c => c.card)};
+  }
+  /** What he just answered, above the list it has left, and how many are still open. */
+  function justSaid(lists) {
+    const q = last && lists.flat().find(x => x.key === last), saved = q && savedOf(q.key);
+    if (!saved || saved.state !== "saved") return null;
+    const left = count(lists).needs, box = node("div", "ask-said" + (typedOpen(saved) ? " typed" : ""));
+    box.append(node("b", null, "Saved: " + saved.answer), node("span", null, q.ask.short + " " + (typedOpen(saved) ? LaneAsk.TYPED_STATE + ": " + HUB + " asks for it in its own window. " : "") + "It is under Answered now. " + (left ? "Still open: " + left + "." : "That was the last one.")),
+      button("ask-btn", "Take it back", () => press(q.key, null)));
+    return box;
+  }
+  /** What one blocked lane waits on, by the rule the office uses too. `list`: its questions when it has any. */
+  function waitsOn(lane, names, list) {
+    const open = list && list.find(q => q.ask.asked && !stands(q.key));
+    const need = list && list.length ? {stand: standOf(list), words: (open || list[0]).ask.short, typed: list.some(q => typedOpen(savedOf(q.key)))} : undefined;
+    return LaneAsk.waitsOn(lane, names, need, HUB);
+  }
+  /** Shows the kind a card stands in, so that it can be scrolled to. */
+  function show(list) {
+    const stand = standOf(list);
+    kind = stand === "needs" ? "" : stand;
+    redraw();
+  }
+  /** What was done in the last day and is no longer asked. */
+  function done() {
+    if (!view || !view.on || !(view.closed || []).length) return null;
+    const box = node("details", "ask-whole"), list = node("ul");
+    for (const a of view.closed) {
+      const li = node("li", null, a.question + " You said " + a.answer.replace(/[.]$/, "") + ". Done " + clock(a.at) + (a.why ? ": " + a.why : "") + " "), record = a.link ? link(a.link, "The record") : null;
+      if (record) li.append(record);
+      list.append(li);
+    }
+    box.append(node("summary", null, "Done in the last day: " + view.closed.length), list);
+    return box;
+  }
+  // what the hub did with an answer shows within seconds; while nothing is on its way the minute is enough
+  const moving = () => !!view && view.on && Object.values(view.items).some(i => i.saved && (i.saved.state === "saved" || i.saved.state === "picked up"));
+  /** Every answer that was not picked up yet, as one block. */
+  function next() {
+    if (!view || !view.on || !view.next || !view.next.length) return null;
+    const box = node("details", "ask-whole");
+    box.append(node("summary", null, "If " + HUB + " isn't picking answers up: copy " + (view.next.length === 1 ? "the one" : "all " + view.next.length) + " by hand"), copyBox("My next prompt, for " + HUB, view.prompt));
+    return box;
+  }
+  /** Lanes that work now and are not in the board's Working count, each with the reason; null when there are none or nobody says. */
+  function desks(lanes, when) {
+    const d = working && LaneAsk.desks(working, lanes, when);
+    return d && d.more.length ? d : null;
+  }
+  return {HUB, desks, atWindows, peek, fill, draw, ofItem, ofLane, sort, count, justSaid, waitsOn, show, done, moving, next, load, onChange: fn => { redraw = fn; }};
+})();
+window.LaneAsks = LaneAsks;
