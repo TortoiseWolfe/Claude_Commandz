@@ -235,7 +235,13 @@ async function until(cond, what) {
   assert.fail("never happened: " + what);
 }
 
-async function openPage(lanes, next, extra, searchItems) {
+// a Date for the page that always says it is `at` (milliseconds); dates built from parts or a number work as usual
+const pinned = at => class extends Date {
+  constructor(...a) { super(...(a.length ? a : [at])); }
+  static now() { return at; }
+};
+
+async function openPage(lanes, next, extra, searchItems, at) {
   const world = makeWorld();
   const doc = world.parse(HTML);
   const p = {files: {}, fetches: 0, reloads: 0, timer: null, doc, world, Event: world.Event, MouseEvent: world.MouseEvent};
@@ -269,6 +275,7 @@ async function openPage(lanes, next, extra, searchItems) {
     scrollTo(x, y) { sb.scrollX = x; sb.scrollY = y; },
   };
   sb.window = sb;
+  if (at !== undefined) sb.Date = pinned(at);
   p.w = sb;
   vm.createContext(sb);
   vm.runInContext(CODE, sb, {filename: "board.js"});
@@ -1306,8 +1313,10 @@ test("37. a card sits by the first word of its report line 1: DONE and SUPERSEDE
 });
 
 test("38. PARKED has its own group with its wake date, and does not flash", async () => {
-  const parked = (n, line) => Object.assign(lane(n, "failed", line, 3600), {state: "exit1", engine: "local"});
-  const p = await openPage([blocked("alpha", 3600), parked("sleeper", "PARKED 9:00 AM | until Wed 9 Dec 11 AM reset | waiting on a card"), parked("no-date", "PARKED 9:00 AM | waiting on workspace 144"), working("real-1")]);
+  const at = new Date(2027, 0, 1, 12).getTime();
+  const fresh = row => Object.assign(row, {report_time: at / 1000 - 3600});
+  const parked = (n, line) => fresh(Object.assign(lane(n, "failed", line, 0), {state: "exit1", engine: "local"}));
+  const p = await openPage([fresh(blocked("alpha", 0)), parked("sleeper", "PARKED 9:00 AM | until Wed 9 Dec 11 AM reset | waiting on a card"), parked("no-date", "PARKED 9:00 AM | waiting on workspace 144"), fresh(working("real-1"))], {}, {}, [], at);
   assert.deepStrictEqual(p.keysIn("#b-parked"), ["no-date", "sleeper"], "Parked lists both: " + p.keysIn("#b-parked"));
   assert.strictEqual(p.count("parked"), 2, "the Parked count");
   const t = p.tile("#b-parked", "sleeper");
@@ -1317,6 +1326,33 @@ test("38. PARKED has its own group with its wake date, and does not flash", asyn
   assert.strictEqual(p.tile("#b-blocked", "sleeper"), undefined, "a parked lane is not in Blocked");
   assert(!t.querySelector(".lamp"), "a parked card has no lamp");
   assert(/\(1 blocked\)/.test(p.doc.title) || /1 blocked/.test(p.doc.title), "only the BLOCKED lane is counted in the title: " + p.doc.title);
+});
+
+test("38b. a wake date with no year takes the year that makes sense on the day it is read", async () => {
+  // [read on (year, month index, day), the words after "until", passed]
+  const cases = [
+    [[2027, 0, 1], "9 Dec", true],                  // last year
+    [[2027, 0, 1], "Wed 9 Dec 11 AM reset", true],
+    [[2026, 11, 30], "5 Jan", false],               // next year
+    [[2026, 11, 30], "Tue 5 Jan 9 AM", false],
+    [[2026, 5, 15], "10 Jun", true],                // this year, behind
+    [[2026, 5, 15], "20 Jun", false],               // this year, ahead
+    [[2026, 5, 15], "15 Jun 11 AM", true],          // the clock still counts
+    [[2026, 5, 15], "15 Jun 1 PM", false],
+    [[2027, 0, 1], "Thu 9 Dec", false],             // the weekday says 2027, though 2026 is nearer
+    [[2027, 0, 1], "Tuesday, 9 Dec", true],         // 2025
+    [[2027, 0, 1], "Mon 9 Dec", true],              // no year of the three has it: the nearest
+    [[2027, 0, 1], "9 Dec 2027", false],            // a written year wins
+    [[2026, 5, 15], "9 Dec 2025 11 AM", true],
+    [[2027, 2, 1], "29 Feb", false],                // only 2028 has it: never read as 1 March
+    [[2028, 2, 2], "29 Feb", true],
+  ];
+  for (const [[y, mo, d], words, passed] of cases) {
+    const at = new Date(y, mo, d, 12).getTime();
+    const p = await openPage([], {}, {}, [], at);
+    const got = p.w.wakeOf({report_line1: "PARKED until " + words + " | waiting"});
+    assert.deepStrictEqual([got.text, got.passed], [words, passed], words + " read on " + new Date(at).toDateString());
+  }
 });
 
 test("39. a lane whose line 1 says WORKING goes to Working only when a process of it is alive (the builder's live flag)", async () => {

@@ -64,7 +64,7 @@ try:
 except OSError:
     refuse = {}
 if name in refuse.get("all", []) or ("--restart" in flags and name in refuse.get("restart", [])):
-    die("refusing " + name)
+    die(refuse.get("why") or "refusing " + name)
 """
 
 
@@ -132,6 +132,10 @@ class World:
         monkeypatch.setattr(intake, "HUB_INBOX_PATH", self.inbox, raising=False)
         monkeypatch.setattr(intake, "DISK_PATH", self.root / "disk", raising=False)
         monkeypatch.setattr(intake, "_this_machine", lambda: intake.TARGET_MACHINE)
+        # These tests are about how a Claude lane is started, typed into and restarted, whichever source it is for.
+        # Which engine a source gets is test_lane_filler_engines.py, which puts the real functions back.
+        monkeypatch.setattr(intake, "_source_engine", lambda *a, **k: (["claude"], ""))
+        monkeypatch.setattr(intake, "_paused_own_repo", lambda rules: False)
         self.monkeypatch = monkeypatch
         self.github = FakeGitHub()
         monkeypatch.setattr(trusted_issue, "RUN", self.github)
@@ -415,14 +419,44 @@ def hub_lines(world):
         return []
 
 
-def test_every_start_failing_puts_one_line_on_the_hub_list_an_hour(world):
-    world.refuse(all=["own-tool-backlog", "other-tool-backlog"])
+def test_the_same_failure_is_told_to_the_hub_once_however_long_it_lasts(world):
+    both = ["own-tool-backlog", "other-tool-backlog"]
+    world.refuse(all=both, why="refusing: the engine is out of usage until 5")
     world.run(["own-tool", "other-tool"])
     assert len(hub_lines(world)) == 1 and hub_lines(world)[0].startswith("- [ ] ")
-    world.run(["own-tool", "other-tool"], now=world.now + 300)
+    for later in (300, 3700, 90000):
+        world.refuse(all=both, why="refusing: the engine is out of usage until %d" % later)     # a figure that moves is not a new reason
+        world.run(["own-tool", "other-tool"], now=world.now + later)
     assert len(hub_lines(world)) == 1
-    world.run(["own-tool", "other-tool"], now=world.now + 3700)
+    world.run(["own-tool"], now=world.now + 93700)          # fewer jobs failing for the same reason
+    assert len(hub_lines(world)) == 1
+
+
+def test_a_new_reason_is_told_and_one_already_told_is_not_told_again(world):
+    both = ["own-tool-backlog", "other-tool-backlog"]
+    for i, why in enumerate(["out of usage", "no such model", "out of usage", "no such model"]):
+        world.refuse(all=both, why=why)
+        world.run(["own-tool", "other-tool"], now=world.now + 3700 * i)
     assert len(hub_lines(world)) == 2
+
+
+def test_a_failure_after_the_job_has_started_again_is_news(world):
+    world.refuse(all=["own-tool-backlog"], why="out of usage")
+    world.run(["own-tool"])
+    world.refuse()
+    world.run(["own-tool"], now=world.now + 3700)
+    assert world.started()[-1] == "own-tool-backlog"
+    world.refuse(all=["own-tool-backlog"], why="out of usage")
+    before = len(hub_lines(world))
+    world.run(["own-tool"], now=world.now + 90000, tickets=[ticket("own-tool", ref="#2")])
+    assert [l for l in hub_lines(world)[before:] if "could not start any lane" in l]
+
+
+def test_the_older_stamp_holding_only_a_time_is_read_as_nothing_told(world):
+    (world.state / "lane-filler-hub-line").write_text(str(world.now))
+    world.refuse(all=["own-tool-backlog"])
+    world.run(["own-tool"])
+    assert len(hub_lines(world)) == 1
 
 
 def test_one_good_start_still_names_the_slot_it_could_not_fill(world):

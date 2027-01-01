@@ -104,19 +104,27 @@ function isDoneWord(word) { return word === "DONE" || word === "SUPERSEDED"; }
 
 // A PARKED line says when the lane wakes ("PARKED until Wed 9 Dec 11 AM reset | ..."). Returns {text, passed}: the words after "until"
 // as written, and whether a day and month in them (with a time when given) is already behind us.
+// With no year written, it is last, this or next year: one whose weekday matches the written one if any does, and of those the nearest to now.
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const DAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 function wakeOf(row) {
   const m = /\buntil\s+(.+?)(?=\s*(?:[|;(]|$))/i.exec(row.report_line1 || "");
   if (!m) return {text: "", passed: false};
   const text = m[1].trim();
-  const d = /(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+(\d{1,2})(?::(\d\d))?\s*(am|pm))?/i.exec(text);
+  const d = /(?:\b(sun|mon|tue|wed|thu|fri|sat)(?:day|sday|nesday|rsday|urday)?,?\s+)?(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:,?\s+(\d{4})\b)?(?:\s+(\d{1,2})(?::(\d\d))?\s*(am|pm))?/i.exec(text);
   let passed = false;
   if (d) {
+    const [, weekday, day, month, year, h, min, half] = d;
     const now = new Date();
     let hour = 23, minute = 59;
-    if (d[3]) { hour = Number(d[3]) % 12 + (/pm/i.test(d[5]) ? 12 : 0); minute = Number(d[4] || 0); }
-    const wake = new Date(now.getFullYear(), MONTHS.indexOf(d[2].toLowerCase()), Number(d[1]), hour, minute);
-    passed = wake.getTime() < now.getTime();
+    if (h) { hour = Number(h) % 12 + (/pm/i.test(half) ? 12 : 0); minute = Number(min || 0); }
+    const mon = MONTHS.indexOf(month.toLowerCase());
+    const years = year ? [Number(year)] : [-1, 0, 1].map(n => now.getFullYear() + n);
+    // a 29 Feb that rolls into March is not that date
+    const dates = years.map(y => new Date(y, mon, Number(day), hour, minute)).filter(t => t.getMonth() === mon);
+    const named = weekday ? dates.filter(t => t.getDay() === DAY_NAMES.indexOf(weekday.toLowerCase())) : [];
+    const [wake] = (named.length ? named : dates).sort((a, b) => Math.abs(a - now) - Math.abs(b - now));
+    passed = !!wake && wake.getTime() < now.getTime();
   }
   return {text, passed};
 }

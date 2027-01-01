@@ -269,6 +269,12 @@ class Parked(unittest.TestCase):
         self.assertEqual(self.due("PARKED until 5 Jan").year, 2027)
         self.assertEqual(self.due("PARKED until 9 Dec").year, 2026)
 
+    def test_a_date_far_ahead_with_no_year_was_last_year(self):
+        jan = datetime(2027, 1, 1, 12, 0, tzinfo=ET)
+        self.assertEqual(self.due("PARKED until 9 Dec", jan).year, 2026)
+        self.assertEqual(self.due("PARKED until 5 Jan", jan).year, 2027)
+        self.assertEqual(self.due("PARKED until 2027-12-09", jan).year, 2027)
+
     def test_not_a_park(self):
         self.assertIsNone(self.due("DONE 3 items"))
         self.assertIsNone(self.due("WORKING until 9 Dec"))

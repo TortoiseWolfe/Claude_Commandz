@@ -1844,6 +1844,70 @@ def _maybe_crash():
         raise RuntimeError("forced failure")
 
 
+# Canva's export links (Jonathan, 30 Dec 2026, asked whether Canva's download links may pass the safety filter: "absolutely, pissed that it thinks it
+# has to baby sit everything"). The signing parameters of an https link whose host is exactly export-download.canva.com belong to a link that opens one
+# file and runs out within hours. Nothing else is let through: not a look-alike host, not that address as a path or a query value of another link, not
+# the same key id anywhere else in the text. The host, the link, the pair and the value shapes are also in hooks/secret-guard.py; a test holds them equal.
+CANVA_HOST = "export-download.canva.com"
+CANVA_LINK = re.compile(r"""https://export-download\.canva\.com/(?:[^\s"'`<>\\]|\\u0026)*""")
+LINK_DELIM = re.compile(r"""[\s"'`<>]|\\[nrt"]""")           # what may stand right before a link (the last two are escapes inside a JSON text)
+LINK_OPENS = re.compile(r"[(\[{]*|[^/?&#=:]*\]\(")              # or brackets, or a markdown [label](
+QUOTED_ONTO_URL = re.compile(r"""://[^\s"'`<>]*["'`]+[(\[{]*\Z""")     # other.test/get?u="<link>" is still a query value of the other address
+SIGNED_PAIR = re.compile(r"((?:(?<=[?&])|(?<=&amp;)|(?<=\\u0026))X-Amz-[A-Za-z0-9-]+=[A-Za-z0-9%._~/+=-]+)")
+_SLASH = r"(?:%2[Ff]|/)"
+_HEADER = r"(?:host|content-type|content-md5|range|x-amz-[a-z]{1,20}(?:-[a-z0-9]{1,20}){0,3})"
+SIGNED_SHAPES = {   # the signing parameters and what each value looks like; another name or another shape is judged like any other text
+    "X-Amz-Algorithm": r"AWS4-(?:HMAC|ECDSA-P256)-SHA256",
+    "X-Amz-Credential": r"A[KS]IA[A-Z0-9]{16}" + _SLASH + r"\d{8}" + _SLASH + r"[a-z0-9-]+" + _SLASH + "s3" + _SLASH + "aws4_request",
+    "X-Amz-Date": r"\d{8}T\d{6}Z",
+    "X-Amz-Expires": r"\d{1,7}",
+    "X-Amz-Security-Token": r"[A-Za-z0-9%._~/+=-]+",     # opaque, so it is also run past the token rules
+    "X-Amz-Signature": r"[0-9a-f]{64}",
+    "X-Amz-SignedHeaders": _HEADER + r"(?:(?:%3[Bb]|;)" + _HEADER + r")*",
+}
+
+
+def _is_signed(pair):
+    name, _, value = pair.partition("=")
+    shape = SIGNED_SHAPES.get(name)
+    return bool(shape and re.fullmatch(shape, value)) and (name != "X-Amz-Security-Token" or not _tier1(value, [])[1])
+
+
+def _signed_values(text, stand_in):
+    """text with every signed NAME=value of a Canva export link replaced by stand_in(pair): the name goes too, or a rule for a field called token
+    reads what follows it as its value."""
+    def link(m):
+        head = m.string[max(0, m.start() - 300):m.start()]
+        ends = [d.end() for d in LINK_DELIM.finditer(head)]
+        if not ends and m.start() > 300 or not LINK_OPENS.fullmatch(head[ends[-1] if ends else 0:]) or QUOTED_ONTO_URL.search(head):
+            return m.group(0)
+        url, hash_, tail = m.group(0).partition("#")
+        path, mark, query = url.partition("?")
+        return path + SIGNED_PAIR.sub(lambda v: stand_in(v.group(1)) if _is_signed(v.group(1)) else v.group(0), mark + query) + hash_ + tail
+    return CANVA_LINK.sub(link, text) if CANVA_HOST in text else text
+
+
+def _hold_signed(text, needles):
+    """(text, count, held). The signed parameters of Canva export links are swapped for single private-use characters that no rule reads as anything, to be put
+    back after every rule has run. Known secret values are masked first, so one of ours is never held."""
+    if CANVA_HOST not in text:
+        return text, 0, {}
+    count = 0
+    if needles:
+        new = _rv.mask_known(text, needles)
+        count = new.count(_mask("known-secret")) - text.count(_mask("known-secret"))
+        text = new
+    held, spare = {}, (chr(c) for c in range(0xF0000, 0xFFFFE) if chr(c) not in text)
+
+    def stand_in(pair):
+        mark = next(spare, None)
+        if mark is None:
+            return pair
+        held[mark] = pair
+        return mark
+    return _signed_values(text, stand_in), count, held
+
+
 def scrub_text(text, tier=2, needles=None):
     """(new_text, count). tier 1: known values, token shapes, key blocks, URL passwords, auth headers.
     tier 2: tier 1 plus the value of secret-named fields. needles=None loads this machine's known values."""
@@ -1852,11 +1916,14 @@ def scrub_text(text, tier=2, needles=None):
         return text, 0
     if needles is None:
         needles = known_needles()
+    text, known, held = _hold_signed(text, needles)
     text, n = _tier1(text, needles)
     if tier >= 2:
         text, k = _tier2(text)
         n += k
-    return text, n
+    for mark, value in held.items():
+        text = text.replace(mark, value)
+    return text, n + known
 
 
 NAME_KEY = re.compile(r"^" + _SIDE + r"(?:name|key)$", re.I)       # name, key, option_name, meta_key, configkey, ParameterKey

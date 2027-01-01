@@ -55,6 +55,7 @@ from deadlines import contest_check_line, deadline_lines, read_deadlines  # noqa
 import board_notes as _bn  # noqa: E402  (open GitHub board notes for this machine: numbers and counts only)
 import gh_room  # noqa: E402  (background readers skip their turn when GitHub's hourly requests run low)
 import blocked_lanes as _bl  # noqa: E402  (every lane whose report.md line 1 starts BLOCKED; reads them through lane_board_next.py)
+import client_mail_today as _cm  # noqa: E402  (per client: sent today and drafts waiting, subjects only)
 from openclaw_status_digest import clock12, parse_lane_status, parse_roadmap  # noqa: E402
 
 # Load merge_gate.py by path the way lane_merge.py does, to reuse its verdict logic
@@ -943,7 +944,7 @@ def parse_budget(line):
     m = re.fullmatch(
         r"(?:(?P<week>Week resets .+?): )?used (?P<used>\d+(?:\.\d+)?)%, "
         r"burn (?P<burn>\d+(?:\.\d+)?% per day|\?), "
-        r"projected (?P<projected>\d+(?:\.\d+)?%|\?) \(24 h rate\)",
+        r"projected (?P<projected>\d+(?:\.\d+)?%|\?) \((?:24 h rate|rate since the reset)\)",
         text,
     )
     if not m:
@@ -1056,12 +1057,60 @@ def floor_budget(budget, cal_file, now_ts):
     return out
 
 
+EARLY_WEEK = 2 * 86400   # younger than this, "the last 24 hours" is mostly last week's use
+EARLY_MIN = 3600         # and in the first hour there is not enough to draw a line through
+
+
+def early_week_pace(budget, now_ts):
+    """The budget line with its pace and projection measured from the weekly reset while the week is under two days old. 31 Dec 2026:
+    17% had gone in the 18 hours since the reset, a pace past 150%, and the page projected 45.8% from the last 24 hours. Later in the
+    week, or for a line this cannot read, it comes back as it was."""
+    parsed = parse_budget(budget)
+    start = week_start_ts(budget, now_ts)
+    if not parsed or start is None or not 0 <= now_ts - start < EARLY_WEEK:
+        return budget
+    gone = now_ts - start
+    if gone < EARLY_MIN:
+        burn = projected = "?"
+    else:
+        burn = "%.1f%% per day" % (parsed["used"] * 86400 / gone)
+        projected = "%.1f%%" % (parsed["used"] * 7 * 86400 / gone)
+    out = re.sub(r"burn (?:\d+(?:\.\d+)?% per day|\?)", "burn " + burn, budget, count=1)
+    out = re.sub(r"projected (?:\d+(?:\.\d+)?%|\?)", "projected " + projected, out, count=1)
+    return out.replace("(24 h rate)", "(rate since the reset)")
+
+
+START_ENGINES = ("claude", "agy", "codex", "copilot", "opencode")
+
+
+def lane_starts_line(index_file, budget, now_ts):
+    """This week's lane starts by engine, from lane.sh's index (column 5 is how it was billed, column 9 when it started), and how much
+    of the week is used. None when there is no index to count."""
+    start = week_start_ts(budget, now_ts)
+    try:
+        rows = Path(index_file).read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    if start is None:
+        return None
+    counts = dict.fromkeys(START_ENGINES, 0)
+    for row in rows:
+        cells = row.split("\t")
+        if len(cells) < 9 or not cells[8].isdigit() or not start <= int(cells[8]) <= now_ts:
+            continue
+        engine = "claude" if cells[4] in ("console", "subscription") else cells[4]
+        counts[engine] = counts.get(engine, 0) + 1
+    used = None if (budget or "").startswith(STALE_BUDGET) else re.search(r"\bused (\d+(?:\.\d+)?)%", budget or "")
+    return "- Lane starts since the weekly reset: %s. Week used: %s" % (
+        ", ".join("%s %d" % (engine, n) for engine, n in counts.items()), used.group(1) + "%" if used else "unknown")
+
+
 def with_calibration(budget, cal_file, now_ts):
     """The calibration suffix goes only on a fresh figure: it reports the calibration's own time, so on a STALE or missing line it would
     make an old number read as freshly measured (issue 303). The figure itself is raised to the calibration reading when it is lower."""
     if budget == NO_BUDGET or budget.startswith(STALE_BUDGET):
         return budget
-    return floor_budget(budget, cal_file, now_ts) + calibration_note(cal_file, now_ts)
+    return early_week_pace(floor_budget(budget, cal_file, now_ts), now_ts) + calibration_note(cal_file, now_ts)
 
 
 def budget_published_value(budget, phase_line, now):
@@ -1539,7 +1588,7 @@ DECK_ENV = "~/repos/Chattanooga-Digital/.env"   # read by deck_board.py inside i
 DECK_CARD_LINE = re.compile(r"^- #(\d+) ")
 DECK_DUE_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DECK_STACK_LINE = re.compile(r"^## (.*) \(\d+\)( \[done column\])?$")
-DECK_DONE_STACK = re.compile(r"(?i)^(?:done|finished)\b")   # a stack of finished cards; the boards have no flag on it, only the name
+DECK_DONE_STACK = re.compile(r"(?i)^(?:done|finished|completed)\b")   # a stack of finished cards; the boards have no flag on it, only the name
 DECK_WAITING_STACK = re.compile(r"(?i)^waiting\b")   # a Waiting stack: cards here are stalled, not blocked, even if assigned to us
 DECK_REASON_LIMIT = 90
 DECK_TITLE_KEPT = 60
@@ -1561,7 +1610,7 @@ def deck_read(board, script=None, env=DECK_ENV, timeout=60):
 
 def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60, *, assigned_only=True, include_punch=True):
     """-> (ids, None, {id: 'YYYY-MM-DD' due day} for the ids that have one, {id: meta}) or (None, why it failed, {}, {}).
-    ids are the OPEN cards assigned to DECK_USER on one board. Open = not in a Done or Finished stack
+    ids are the OPEN cards assigned to DECK_USER on one board. Open = not in a Done, Completed or Finished stack
     and not marked done. The fourth value is {id: {"title", "stack", "changed"}}; a title is member-written text, so it is scrubbed and cut to
     DECK_TITLE_KEPT characters here, and the page shows it as data in quotes, never as an instruction."""
     script = script or str(HOME / ".claude/scripts/deck_board.py")
@@ -1901,10 +1950,16 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts, 
     today = _eastern_day(now_ts)
     now_dt = datetime.strptime(today, "%Y-%m-%d")
     routine_start = {k: routine_last_start(log, today) for k, log in (ROUTINE_CARDS if routines is None else routines).items()}
-    open_ids = {i for ids in boards.values() for i in ids}
+    def _is_closed_stack(card_id):
+        info = meta.get(card_id, {}) if isinstance(meta.get(card_id), dict) else {}
+        return bool(DECK_DONE_STACK.match(info.get("stack") or ""))
+
+    open_ids = {i for ids in boards.values() for i in ids if not _is_closed_stack(i)}
     out = []
     for b, ids in sorted(boards.items()):
         for i in ids:
+            if _is_closed_stack(i):
+                continue
             info = meta.get(i, {}) if isinstance(meta.get(i), dict) else {}
             title = info.get("title") or ""
             head = f'b{b}/{i}' + (f' "{plain_title(title, DECK_TITLE_SHOWN)}"' if title and DECK_TITLE_SHOWN else "")
@@ -2150,7 +2205,7 @@ BLOCKED_TITLE = "Blocked lanes (report line 1 starts BLOCKED, window or none; ev
 
 def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log, tidy_text, budget, now,
                    report_hours=24, open_questions_text="", open_questions_error=None, spend=None, internship=None, hours=None,
-                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None, green_prs=None):
+                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None, green_prs=None, client_mail=None):
     sections = []
 
     if deadlines is not None:   # the first section on the page: a date must never sit under anything else (30 Nov 2026, Hack4Hack)
@@ -2160,6 +2215,8 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
         sections.append((BLOCKED_TITLE, [scrub(l) for l in blocked]))
 
     # Green PRs waiting for a merge (after blocked lanes, before questions)
+    if client_mail is not None:
+        sections.append((_cm.TITLE, client_mail))
     if green_prs is not None:
         sections.append(("Green PRs waiting for a merge (open >2 h, all checks pass, 0 skips; merge_gate.py verdict)", green_prs))
 
@@ -2286,6 +2343,9 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
     phase_line = phase_note(now)
     if phase_line:
         bl.append(phase_line)
+    starts = lane_starts_line(Path(lanes_dir) / "index.tsv", budget, now.timestamp())
+    if starts:
+        bl.append(starts)
     sections.append(("Budget this week", bl))
     gl = [one_line(x, 88) for x in (git_log or "").splitlines() if x.strip()][:10]
     sections.append(("~/repos, last 10 commits", [f"- {g}" for g in gl] or ["- git log unavailable"]))
@@ -2299,6 +2359,12 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 HELD_LINE_WIDTHS = (170, 140, 115, 95, 80, 65, 55)  # the widths a held section's lines step down through when the page is over its cap
 HELD_FOLD_SOURCES = (("Deadlines", "hub/deadlines.tsv"), ("Co-op cards", "the Deck board"), ("Lanes running", "~/.claude/state/lanes/"), ("Blocked lanes", "blocked_lanes.py section"))  # where a folded held section's other lines live
 HELD_NARROW_ORDER = (("Lanes running", 55), ("Co-op cards", 55), ("Blocked lanes", 80), ("Deadlines", 80))  # (section, narrowest width); a deadline keeps its date and name
+# 30 Dec 2026: the sections the hub must act on get their room first. The page had cut "Jobs for the hub" and "Green PRs" to one mark
+# line and every deadline to 75 characters while the lane list kept 28 rows.
+MENU_FLOORS = (("Lanes running", 12), ("Co-op cards", 8))  # menus: narrowed, then folded to this many lines, before a deadline loses a character
+ACT_SECTIONS = ("Green PRs", _cm.TITLE, HUB_JOB_TITLE)  # lines cut only when nothing else is left to cut, in this order
+NEAR_DEADLINE = re.compile(r"- (?:PASSED|TODAY|DAY BEFORE|2 DAYS)\b")
+NEAR_DEADLINE_WIDTH = 170  # a deadline due within two days keeps its owner and next step
 
 
 def _narrow(line, limit):
@@ -2319,7 +2385,10 @@ def render(sections, now, machine, cap):
                 or t.startswith("Client mail with no reply") or t.startswith("Deadlines")
                 or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes") or t.startswith(HUB_JOB_TITLE))
 
-    def held(t):  # the size cap does not cut these sections' lines: it narrows them, and only as the last step before the byte cut folds the last line into "(N more: <file>)"
+    def act(t):
+        return t.startswith(ACT_SECTIONS)
+
+    def held(t):  # the size cap does not cut these sections' lines: it narrows them, and folds the last line into "(N more: <file>)" only late (menus first)
         return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes")
 
     # The watcher check (pid file plus two pgrep calls) runs once per page, here, and not inside text(), which reruns on every cut pass.
@@ -2356,7 +2425,7 @@ def render(sections, now, machine, cap):
         for guard in ((False, True) if guard_only is None else (guard_only,)):
             for floor in (2, 1):
                 for k in range(len(sections) - 1, -1, -1):
-                    if protected(sections[k][0]) == guard and not (guard and held(sections[k][0])) and len(sections[k][1]) > floor:
+                    if protected(sections[k][0]) == guard and not (guard and held(sections[k][0])) and not act(sections[k][0]) and len(sections[k][1]) > floor:
                         sections[k][1].pop()
                         cut[k] += 1
                         return True
@@ -2376,26 +2445,50 @@ def render(sections, now, machine, cap):
                         return True
         return False
 
-    def narrow_held():
+    def narrow_held(menus):
         # Held sections keep every line, but a long line gives up its tail (2 Dec to 5 Dec 2026: deadline names and next steps had grown
         # to 200+ characters, and with every other section at its floor the byte cut at the end took the last three headings).
         # One section at a time, the least dated first (Lanes running, then Co-op cards, then Deadlines); each steps its width down to
         # its own floor, so a deadline keeps its date and name while the co-op cards' repeated "waits on a blocker..." tails go first.
         for prefix, floor in HELD_NARROW_ORDER:
             for k, (title, lines) in enumerate(sections):
-                if not title.startswith(prefix):
+                if not title.startswith(prefix) or (prefix in dict(MENU_FLOORS)) != menus:
                     continue
-                cur = max((len(l) for l in lines), default=0)
                 for lim in HELD_LINE_WIDTHS:
-                    if lim >= floor and lim < cur:
-                        sections[k] = (title, [_narrow(l, lim) for l in lines])
+                    if lim < floor:
+                        continue
+                    shorter = [_narrow(l, max(lim, NEAR_DEADLINE_WIDTH) if prefix == "Deadlines" and NEAR_DEADLINE.match(l) else lim) for l in lines]
+                    if shorter != lines:
+                        sections[k] = (title, shorter)
                         return True
         return False
 
-    def fold_held():
+    def fold_menu(lowest=0):
+        for prefix, floor in MENU_FLOORS:
+            floor = lowest or floor
+            for k, (title, lines) in enumerate(sections):
+                if title.startswith(prefix) and len(lines) > floor:
+                    lines.pop()
+                    cut[k] += 1
+                    return True
+        return False
+
+    def pop_act(prefixes, floors):
+        for floor in floors:
+            for prefix in prefixes:
+                for k, (title, lines) in enumerate(sections):
+                    if title.startswith(prefix) and len(lines) > floor:
+                        lines.pop()
+                        cut[k] += 1
+                        return True
+        return False
+
+    def fold_held(keep_near=False):
         # Last resort before the byte cut: the held section with the most lines gives up its last line (the date furthest away, for Deadlines),
         # and the section ends with one "(N more: <file>)" line. A section is never left empty; its first line (the count or the newest row) stays.
-        best = max((k for k in range(len(sections)) if held(sections[k][0]) and len(sections[k][1]) > 1),
+        # keep_near: a deadline due within two days is not folded yet.
+        best = max((k for k in range(len(sections)) if held(sections[k][0]) and len(sections[k][1]) > 1
+                    and not (keep_near and NEAR_DEADLINE.match(sections[k][1][-1]))),
                    key=lambda k: len(sections[k][1]), default=None)
         if best is None:
             return False
@@ -2408,7 +2501,9 @@ def render(sections, now, machine, cap):
         if pop_one(False) or shorten_new_block():
             s = text()
             continue
-        if pop_one(True) or narrow_held() or fold_held():
+        # menus to 3 lines, then the green pull request rows to 3 (they can be listed again by command), then blocked lanes and far dates
+        if (pop_one(True) or narrow_held(True) or fold_menu() or narrow_held(False) or fold_menu(3) or pop_act(ACT_SECTIONS[:1], (3,))
+                or fold_held(keep_near=True) or fold_held() or pop_act(ACT_SECTIONS, (2, 1))):
             s = text()
             continue
         # Nothing is left to cut but the headings themselves (a cap below the page's own skeleton): the old byte cut, for a one-off look.
@@ -2554,7 +2649,7 @@ def main(argv=None):
                           board=None if a.roadmap_file else board_notes_line(machine),
                           coop_cards=coop_cards, machines=machine_lines(now) + [l for l in [tower_alarm_line(inbox, now) if this_machine() in ("NX-01", "unknown") else None] if l],
                           rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)],
-                          green_prs=green_prs)
+                          green_prs=green_prs, client_mail=None if a.roadmap_file else _cm.lines(now, plain_title))
     page = render(secs, now, machine, a.cap)
     # Only the default-cap build, the one that writes the live page, is checked and can file an alert. A run with any other cap, raised or
     # lowered, is a one-off look (the hub reading lines the live page cuts) and prints its page. 23 Nov: a raised cap filed a false size

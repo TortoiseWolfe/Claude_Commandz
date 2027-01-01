@@ -32,6 +32,9 @@ def _filler_log_in_a_temp_folder(monkeypatch):
     monkeypatch.setattr(intake, "_disk_hold", lambda: None)              # tests/test_lane_filler_starts.py covers the two checks
     monkeypatch.setattr(intake, "_budget_hold", lambda now_ts: None)
     monkeypatch.setattr(trusted_issue, "RUN", FakeGitHub())              # never the real gh
+    # These tests are about slots and order. Which engine a source gets is tests/test_lane_filler_engines.py.
+    monkeypatch.setattr(intake, "_source_engine", lambda *a, **k: (["claude"], ""))
+    monkeypatch.setattr(intake, "_paused_own_repo", lambda rules: False)
 
 
 def make_fake_model(intake_override=None, lanes_override=None):

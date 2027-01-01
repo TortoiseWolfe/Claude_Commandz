@@ -251,11 +251,39 @@ def _only_the_commit_check(real_dir, scope):
     return says.returncode == 0 and says.stdout == "core.hookspath\n" + os.path.join(home, "hooks") + "\0"
 
 
+GRAPHIFY_DRIVER_KEY = "merge.graphify.driver"
+
+
+def _graphify_drivers():
+    """The command lines `graphify hook install` writes: its uv tool's own python, or the bare launcher."""
+    tool = os.path.expanduser("~/.local/share/uv/tools/graphifyy/bin/")
+    tail = " merge-driver %O %A %B"
+    return (tool + "python3 -m graphify" + tail, tool + "python -m graphify" + tail, "graphify" + tail)
+
+
+def _only_the_graphify_driver(real_dir, scope):
+    """True when every merge.graphify.driver at this scope is exactly one of graphify's own command lines. graphify registers it
+    in every repo it maps (issue 634); a driver is a command git runs, so no other value and no other driver passes."""
+    got = run(["git", "-C", str(real_dir), "config", "-z", scope, "--no-includes", "--get-all", GRAPHIFY_DRIVER_KEY])
+    values = got.stdout.split("\0")[:-1]
+    return got.returncode == 0 and bool(values) and all(v in _graphify_drivers() for v in values)
+
+
+def _allowed_git_config(real_dir, scope):
+    allowed = []
+    if _only_the_commit_check(real_dir, scope):
+        allowed.append("include.path")
+    if _only_the_graphify_driver(real_dir, scope):
+        allowed.append(GRAPHIFY_DRIVER_KEY)
+    return tuple(allowed)
+
+
 def _find_unsafe_git_config_key(stdout_text, allowed=()):
     for line in (stdout_text or "").splitlines():
         raw_key = line.split("=", 1)[0] if "=" in line else line
         key = raw_key.strip().lower()
-        if not key or key in allowed:
+        # A subsection keeps its case ("merge.Graphify.driver" is another driver), so the graphify key is allowed only as written.
+        if not key or (key in allowed and (key != GRAPHIFY_DRIVER_KEY or raw_key == GRAPHIFY_DRIVER_KEY)):
             continue
         for pat in UNSAFE_GIT_CONFIG_PATTERNS:
             if fnmatch.fnmatchcase(key, pat):
@@ -267,16 +295,14 @@ def _check_repo_git_config(real_dir, git_dir, common_dir):
     local_r = run(["git", "-C", str(real_dir), "config", "--local", "--list"])
     if local_r.returncode != 0:
         return f"could not read repo-local git config: {_last_line(local_r)}"
-    allowed = ("include.path",) if _only_the_commit_check(real_dir, "--local") else ()
-    bad_key = _find_unsafe_git_config_key(local_r.stdout, allowed)
+    bad_key = _find_unsafe_git_config_key(local_r.stdout, _allowed_git_config(real_dir, "--local"))
     if bad_key:
         return f"unsafe git setting in the repo's own config: {bad_key}"
 
     wt_r = run(["git", "-C", str(real_dir), "config", "--worktree", "--list"])
     if wt_r.returncode == 0:
-        # in a repo with one checkout this scope is the local file again, so the same one value passes here
-        allowed = ("include.path",) if _only_the_commit_check(real_dir, "--worktree") else ()
-        bad_wt_key = _find_unsafe_git_config_key(wt_r.stdout, allowed)
+        # in a repo with one checkout this scope is the local file again, so the same values pass here
+        bad_wt_key = _find_unsafe_git_config_key(wt_r.stdout, _allowed_git_config(real_dir, "--worktree"))
         if bad_wt_key:
             return f"unsafe git setting in the repo's own config: {bad_wt_key}"
     elif os.path.lexists(str(common_dir / "config.worktree")) or os.path.lexists(str(git_dir / "config.worktree")):
@@ -322,7 +348,7 @@ def _check_safety(real_dir, base_ref, hand_dir, ahead_count=0):
             return f"changed file larger than 5 MB: {rel}"
 
     if shutil.which("gitleaks"):
-        gl_r = run(["gitleaks", "dir", str(real_dir), "--no-banner", "--redact", "--no-git"], timeout=120)
+        gl_r = run(["gitleaks", "dir", str(real_dir), "--no-banner", "--redact"], timeout=120)
         if gl_r.returncode != 0:
             return "gitleaks found a possible secret"
         if ahead_count > 0:

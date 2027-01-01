@@ -335,7 +335,7 @@ usage() {
   local cb; cb="$(codex_back_phrase)"; [ -z "$cb" ] || cb=" $cb"
   cat <<'USAGE' | sed "s| @CODEX_BACK@|${cb//&/\\&}|g"
 Usage:
-  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--interactive] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
+  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--no-github] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--interactive] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
   lane.sh --status
   lane.sh --send <name> <text>
   lane.sh --ready <name>
@@ -409,7 +409,7 @@ NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose
 # The vouch local_lane.sh accepts (see lane_read_dir_vouched) is written only into the start command below, never taken from the caller's environment:
 # an ambient value would let a folder skip the no-AI list check lane.sh itself makes just after this.
 unset LOCAL_LANE_READ_DIRS_CHECKED
-add_dirs_opt=(); read_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; interactive=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
+add_dirs_opt=(); read_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; interactive=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; no_github=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
@@ -479,6 +479,7 @@ while [ $# -gt 0 ]; do
     --console) console=1; shift ;;
     --headless) headless=1; shift ;;
     --interactive) interactive=1; shift ;;
+    --no-github) no_github=1; shift ;;
     --status) mode=status; shift ;;
     --full) full_out=1; shift ;;
     # --send ends the options: everything after it is the lane's name and the text. install_wall_lock.py lets "lane.sh --send *" run outside the sandbox, and a later
@@ -708,6 +709,11 @@ if [ "${#deny_opt[@]}" -gt 0 ]; then
     [[ "$_dn" =~ ^[A-Za-z][A-Za-z0-9_]*(\([^[:space:],]+\))?$ ]] \
       || { echo "--deny needs a Claude Code permission rule with no spaces or commas, like Bash(ssh:*) or Bash(*deck_write*), got: $_dn" >&2; exit 1; }
   done
+fi
+if [ "$no_github" = 1 ]; then
+  case "$mode" in start|resume) ;; *) echo "--no-github only applies when starting or resuming a lane" >&2; exit 1 ;; esac
+  [ "$engine" != claude ] || { echo "--no-github is for the free engines; a Claude lane takes --deny rules instead" >&2; exit 1; }
+  [ "$engine" != copilot ] || { echo "--no-github cannot be kept for copilot: it signs in to GitHub to run. Use another free engine" >&2; exit 1; }
 fi
 [ -z "$ask_id" ] || [[ "$ask_id" =~ ^oc-[0-9a-f]{8}$ ]] || { echo "--ask needs an id like oc-1a2b3c4d, got: $ask_id" >&2; exit 1; }
 [ -z "$ask_id" ] || [ "$mode" = start ] || { echo "--ask only applies when starting a lane" >&2; exit 1; }
@@ -1766,18 +1772,30 @@ print(json.dumps(off, separators=(",", ":")))
 # there, so a rule file in it could be emptied by the very text it guards against). Each line is checked again on read with the shape --deny
 # demands; a bad line withholds Bash, Write and Edit from the lane (fail closed) and warns. This prints the comma list a start or resume should pass: the rules given now, added to the
 # file's, or just the file's; "-" when there are none. A start (not a dry run) writes the file.
+# The GitHub reads a lane started with --no-github loses when it moves to Claude: the list lane_board_intake.py gives its own Claude lanes
+# (GITHUB_READS_OFF there; a test keeps the two the same).
+GITHUB_READS_OFF=('Bash(gh*issue*view*)' 'Bash(gh*issue*list*)' 'Bash(gh*issue*status*)' 'Bash(gh*api*)' 'Bash(gh*search*)' 'Bash(gh*pr*view*)'
+  'Bash(gh*pr*list*)' 'Bash(gh*pr*status*)' 'Bash(gh*pr*diff*)' 'Bash(*curl*github*)' 'Bash(*wget*github*)' 'WebFetch(domain:github.com)'
+  'WebFetch(domain:api.github.com)')
 deny_rules() {  # <lane folder> [write]
   local f="$HOME/.claude/state/lanes/.deny/$(basename "$1").txt" r; local -a all=()
   if [ -s "$f" ]; then
     while IFS= read -r r; do
       [ -z "$r" ] && continue
-      [[ "$r" =~ ^[A-Za-z][A-Za-z0-9_]*(\([^[:space:],]+\))?$ ]] || { echo "WARNING: $f holds a line that is not a permission rule ($r); starting the lane with Bash, Write and Edit withheld" >&2; printf 'Bash,Write,Edit'; return 0; }
+      [[ "$r" =~ ^[A-Za-z][A-Za-z0-9_]*(\([^[:space:],]+\))?$ ]] || { echo "WARNING: $f holds a line that is not a permission rule ($r); starting the lane with Bash, Write and Edit withheld" >&2; printf 'Bash,Write,Edit'
+        [ ! -e "$(dirname "$1")/.no-github-$(basename "$1")" ] || printf ',WebFetch(domain:github.com),WebFetch(domain:api.github.com)'
+        return 0; }
       all+=("$r")
     done <"$f"
   fi
   for r in ${deny_opt[@]+"${deny_opt[@]}"}; do
     case " ${all[*]:-} " in *" $r "*) ;; *) all+=("$r") ;; esac
   done
+  if [ -e "$(dirname "$1")/.no-github-$(basename "$1")" ]; then
+    for r in "${GITHUB_READS_OFF[@]}"; do
+      case " ${all[*]:-} " in *" $r "*) ;; *) all+=("$r") ;; esac
+    done
+  fi
   if [ "${#all[@]}" -eq 0 ]; then printf -- '-'; return 0; fi
   if [ "${2:-}" = write ] && [ "${#deny_opt[@]}" -gt 0 ] && [ "$dry" = 0 ]; then mkdir -p "$(dirname "$f")"; printf '%s\n' "${all[@]}" >"$f"; fi
   local IFS=,; printf '%s' "${all[*]}"
@@ -3954,6 +3972,12 @@ if [ "$engine" != claude ]; then
   out="$hand/out.log"
   # A link left at out.log (the engine can write in the hand-off folder) would send the truncation below to its target: remove the link first.
   [ "$dry" = 1 ] || { [ ! -L "$out" ] || rm -f -- "$out"; : >"$out"; }
+  # --no-github is kept beside the hand-off folder, not in it (the lane can write in its own folder), so a restart or a switch to
+  # another engine (lane_next_engine.py, which skips copilot for such a lane) keeps it.
+  ngf="$(dirname "$hand")/.no-github-$(basename "$hand")"
+  if [ -e "$ngf" ]; then no_github=1
+  elif [ "$no_github" = 1 ] && [ "$dry" = 0 ]; then : >"$ngf"; fi
+  [ "$no_github" = 0 ] || [ "$engine" != copilot ] || { echo "this lane was started with no GitHub access, which copilot cannot keep" >&2; exit 1; }
   prompt_cmd="\$(cat -- $(printf %q "$lprompt"))"
   out_cmd="$(printf %q "$out")"
   if [ "$container_run" = 1 ]; then
@@ -4013,6 +4037,7 @@ if [ "$engine" != claude ]; then
   [ -z "$launch_path_dir" ] || cmd="export PATH=\$PATH:$(printf %q "$launch_path_dir"); $cmd"
   hide_roots="$(ad_merge "${ad_start:--}")"; hide_roots="${hide_roots#-}"
   hide_prefix=""; sq="'\\''"  # a single quote inside a single-quoted string
+  [ "$no_github" = 0 ] || hide_prefix+="LANE_NO_GITHUB=1 LANE_NO_GITHUB_MARK=$(printf %q "$ngf") "
   [ -z "$hide_roots" ] || hide_prefix+="LANE_HIDE_EXTRA_ROOTS=$(printf %q "$hide_roots") "
   [ -z "${LANE_SECRET_ENV:-}" ] || hide_prefix+="LANE_SECRET_ENV=$(printf %q "$LANE_SECRET_ENV") "
   [ -z "${LANE_SCAN_REPOS:-}" ] || hide_prefix+="LANE_SCAN_REPOS=$(printf %q "$LANE_SCAN_REPOS") "
