@@ -199,6 +199,8 @@ class LaneBrief(unittest.TestCase):
         self.lane("alpha")
         self.pane("alpha", screen="  Working\n✻ Thinking… (12s · 3.1k tokens · esc to interrupt)\n")
         self.assertIn("lane alpha: working, report written", self.run_brief("alpha").stdout)
+        self.pane("alpha", screen="✻ Thinking… (1h 2m 46s · 31k tokens)\n")   # a turn that runs for more than an hour
+        self.assertIn("lane alpha: working", self.run_brief("alpha").stdout)
         self.pane("alpha", screen="  API Error: 529 overloaded\n")
         self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
 

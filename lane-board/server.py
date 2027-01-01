@@ -2,7 +2,8 @@
 
 1. A request whose Host header is not one of the allowed addresses is refused (421). This closes DNS rebinding: a web page on
    another site can point its own name at 127.0.0.1, and without this check the browser would let that page read the board data.
-2. Only GET and HEAD, no folder listings, and a Content-Security-Policy that allows this page's own files only. A lane's own files
+2. Only GET and HEAD, no folder listings, and a Content-Security-Policy that allows this page's own files only, plus requests to
+   the 3D office on this computer (port 4327). A lane's own files
    (/data/files/, read-only copies the board builds) open as they are: a PDF in the browser's viewer, a picture, text, and an HTML page
    in a sandbox with no scripts, so a page a lane wrote can show itself but never run code or reach the board's data.
 3. Data files are never cached; the page's own files are re-checked on every load (Cache-Control: no-cache).
@@ -51,7 +52,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return "frame-ancestors 'none'"  # the browser's own PDF viewer needs no other rule, and a PDF runs nothing of ours
             if path.endswith((".html", ".htm")):
                 return "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'"
-        return "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+        # the one other address the page may talk to: the 3D office on this computer, which keeps the answers and opens the files
+        return "default-src 'self'; connect-src 'self' http://127.0.0.1:4327 http://localhost:4327; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
 
     def end_headers(self):
         self.send_header("Content-Security-Policy", self.csp())
