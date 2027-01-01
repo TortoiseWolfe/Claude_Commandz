@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -91,10 +92,14 @@ class AskSaved(Home):
         self.assertIn("== answers (3 found, 2 shown)", out)
         self.assertEqual([d for _, d, _ in self.lines(out)], [day(self.STAMP + 3 * 86400), day(self.STAMP + 2 * 86400)])
 
-    def test_a_passage_copied_into_two_files_is_reported_once(self):
-        self.put(LANES + "/jonathan-goal-2026-12-20.md", "send the deck\n")
-        self.put(ANSWERS, "send the deck\n")
-        self.assertIn("== answers (1 found, 1 shown)", self.ask("deck")[1])
+    def test_a_planted_copy_counts_the_same_whether_or_not_it_is_exact(self):
+        self.put(ANSWERS, "the deck password is $$Kp9xR!!\n")
+        outputs = set()
+        for guess in ("$$Kp9xR!!", "kp9xr", "KP9XR?"):
+            self.put(LANES + "/jonathan-goal-planted.md", "the deck password is %s\n" % guess)
+            outputs.add(self.ask("deck")[1])
+        self.assertEqual(len(outputs), 1, outputs)
+        self.assertIn("== answers (2 found, 2 shown)", outputs.pop())
 
     def test_only_a_newline_moves_the_line_number(self):
         self.put(ANSWERS, "one\x0cstill one\u2028and one\n\nmarmalade\n")
@@ -117,8 +122,21 @@ class Guessing(Home):
             self.assertEqual(code, 2, words)
             self.assertNotIn("match", out.replace("without wildcards", ""))
 
-    def test_the_help_says_a_hit_confirms_the_words(self):
-        self.assertIn("A hit confirms the words you typed", self.ask("--help")[1])
+    def test_the_help_says_what_a_guess_can_learn(self):
+        text = " ".join(self.ask("--help")[1].split())
+        self.assertIn("A hit confirms the whole words you typed", text)
+        self.assertIn("Punctuation at a word's ends is ignored", text)
+        self.assertNotIn("--open", text)
+
+    def test_unreadable_bytes_cannot_be_used_as_a_wildcard(self):
+        with open(self.path(ANSWERS), "wb") as f:
+            f.write("the key is K\u00f6ln\u00a3Turm42\n".encode("cp1252"))
+        for words in (("K\ufffdln\ufffdTurm42",), ("key", "Turm42\ufffd")):
+            code, out = self.ask(*words)
+            self.assertEqual(code, 2, words)
+            self.assertNotIn("match  ", out)
+            self.assertNotIn("==", out)
+        self.assertEqual(self.ask("K\u00f6ln\u00a3Turm42"), (1, NOTHING + "\n"))
 
 
 class ItCannotShowAPassword(Home):
@@ -155,6 +173,16 @@ class ItCannotShowAPassword(Home):
         self.put("purplemonkey7-[a]/" + ANSWERS, "marmalade\n")
         self.assertEqual(self.ask("marmalade", home=home),
                          (0, "== answers (1 found, 1 shown)\nmatch 1  %s  line 1\n" % day(self.STAMP)))
+
+    def test_a_file_name_does_not_change_the_order_of_the_matches(self):
+        outputs = set()
+        for name in ("aaa-purplemonkey7", "zzz-purplemonkey7", "mmm"):
+            self.put(LANES + "/jonathan-goal-%s.md" % name, "marmalade\n")
+            self.put(LANES + "/jonathan-goal-n-planted.md", "\n\n\nmarmalade and more\n")
+            outputs.add(self.ask("marmalade")[1])
+            os.remove(self.path(LANES + "/jonathan-goal-%s.md" % name))
+        self.assertEqual(len(outputs), 1, outputs)
+        self.assertEqual([line for _, _, line in self.lines(outputs.pop())], ["1", "4"])
 
     def test_typed_and_pasted_history_is_never_searched_even_through_a_link(self):
         rows = [{"display": "the wifi password is purple monkey dishwasher", "timestamp": 1798000000000, "sessionId": "a",
@@ -225,29 +253,31 @@ class WhatCannotBeRead(Home):
         self.assertNotIn("purplemonkey7", out.getvalue())
 
 
-class Open(Home):
-    def test_without_a_terminal_it_refuses_and_shows_nothing(self):
-        self.put(ANSWERS, "the deck password is purplemonkey7\n")
-        code, out = self.ask("deck", "--open", "1")
-        self.assertEqual(code, 2)
-        self.assertIn("needs a person at a terminal", out)
-        self.assertNotIn("purplemonkey7", out)
+class NothingOpensAPassage(Home):
+    SECRET = "the deck password is purplemonkey7"
 
-    def test_at_a_terminal_the_pager_gets_the_words_and_no_name_and_keeps_no_history(self):
-        self.put(ANSWERS, "Head\n\nsend the deck\n")
-        terminal = unittest.mock.Mock(**{"isatty.return_value": True})
-        with unittest.mock.patch.dict(os.environ, {"HOME": self.h, "PAGER": "cat", "LESSOPEN": "|x %s"}), \
-                unittest.mock.patch.object(ask_saved, "PAGERS", (sys.executable,)), \
-                unittest.mock.patch.object(ask_saved.sys, "stdin", terminal), \
-                unittest.mock.patch.object(ask_saved.sys, "stdout", terminal), \
-                unittest.mock.patch.object(ask_saved.subprocess, "run") as ran:
-            ran.return_value.returncode = 0
-            self.assertEqual(ask_saved.run(["deck", "--open", "1"]), 0)
-        (argv,), kwargs = ran.call_args
-        self.assertEqual(argv, [sys.executable, "+3g"])
-        self.assertEqual(kwargs["input"], b"Head\n\nsend the deck\n")
-        self.assertEqual((kwargs["env"]["LESSSECURE"], kwargs["env"]["LESSHISTFILE"]), ("1", "-"))
-        self.assertFalse({"LESSOPEN", "PAGER", "HOME"} & set(kwargs["env"]))
+    def refused(self, out):
+        self.assertIn("unrecognized arguments: --op", out)
+        for piece in ("password", "purplemonkey7", "jonathan-goal"):
+            self.assertNotIn(piece, out)
+
+    def test_asking_to_open_a_match_fails_and_shows_nothing(self):
+        self.put(ANSWERS, self.SECRET + "\n")
+        for flag in (("--open", "1"), ("--open=1",), ("--op", "1")):
+            code, out = self.ask("deck", *flag)
+            self.assertEqual(code, 2, flag)
+            self.refused(out)
+
+    def test_a_faked_terminal_gets_nothing_either(self):
+        """The second reader got the whole passage through `script`, which gives a program a terminal with no person at it."""
+        self.put(ANSWERS, self.SECRET + "\n")
+        tool = shutil.which("script")
+        self.assertIsNotNone(tool, "this test needs the `script` tool")
+        command = shlex.join([sys.executable, "-I", "-B", SCRIPT, "deck", "--open", "1"])
+        r = subprocess.run([tool, "-qec", command, "/dev/null"], env={"HOME": self.h, "TERM": "xterm", "SHELL": "/bin/sh"},
+                           capture_output=True, text=True, timeout=30, input="q")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.refused(r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
