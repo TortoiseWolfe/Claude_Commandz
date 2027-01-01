@@ -58,6 +58,8 @@ VARIABLE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
 DEFAULTED = re.compile(r"\$\{([A-Za-z_]\w*):?[-=]([^{}]*)\}")  # ${NAME:-word}
 SCRIPT_REF = re.compile(r"[\w./${}~-]+\.(?:sh|py|mjs|ps1)\b(?:\"?[ \t]+([\w-]+))?")
 MAX_SCRIPT = 400_000
+MAX_VALUE = 1000  # a longer value is no path or server name, and x="$x$x" lines would grow without end
+MAX_LINE = 4000
 DEPTH = 4
 
 
@@ -89,9 +91,15 @@ def code_lines(text):
 
 
 def expand(word, names):
+    def value(name, default):
+        found = names.get(name)
+        return found if found and len(found) <= MAX_VALUE else default
+
     for _ in range(3):
-        word = DEFAULTED.sub(lambda m: names.get(m.group(1)) or m.group(2), word)
-        word = VARIABLE.sub(lambda m: names.get(m.group(1), m.group(0)), word)
+        if len(word) > MAX_LINE:
+            break
+        word = DEFAULTED.sub(lambda m: value(m.group(1), m.group(2)), word)
+        word = VARIABLE.sub(lambda m: value(m.group(1), m.group(0)), word)
     return os.path.expanduser(word)
 
 

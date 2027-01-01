@@ -154,6 +154,14 @@ class PaidStep(unittest.TestCase):
             with self.subTest(command=command):
                 self.refused(command, cwd=self.work)
 
+    def test_lines_that_append_to_themselves_do_not_hang_it(self):
+        grow = "if false; then\n" + 'list="$list $list $list"\n' * 40 + "fi\n"  # read by the hook, skipped by bash
+        self.put("client-repo/grow.sh", "#!/bin/sh\n" + grow)
+        self.allowed("bash grow.sh")
+        self.allowed(grow)
+        self.yes(used_usd=0.15)
+        self.refused(grow + OPEN)
+
     def test_a_script_that_counts_itself_is_checked_and_not_counted_twice(self):
         self.put("client-repo/s/session.sh", f'#!/bin/sh\n# uses paid.sh\nPAID=./paid.sh\n{OPEN}\n')
         self.allowed("bash s/session.sh open")
