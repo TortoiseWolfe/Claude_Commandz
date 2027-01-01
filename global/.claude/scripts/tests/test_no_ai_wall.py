@@ -857,7 +857,81 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1300)  # 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1360)  # 1320 until a second review of pull request 736 (the comment reading tracks quotes and starts from its own state) took about 30 lines; 1300 until the review of pull request 736 (a line is joined before << is looked for, and a # before a continuation is read both ways) took about 15 lines; 1270 until issue 557 (a registered counts-only script is refused unless its source is standard-library only, _stdlib_only) took about 25 lines; 1230 until the review of issue 52's third round (set options, shift, bundled xargs flags, written files) took about 30 lines; 1070 until issue 52's third round (a function body read at its call, set --, a script file written in the same command, xargs, output options) took about 150 lines; 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+
+
+class FindGroups(Fixture):
+    r"""26 Dec: \( and \) are words find reads, not a subshell. Read as one, they cut the command and the pattern after them was judged as a path of its own."""
+    locked = False
+    SKIP = r"""\( -name CLAUDE.md -o -name AGENTS.md \) -not -path '*/node_modules/*'"""
+    LISTED = "~/repos/hub/coop/meetings"
+
+    def setUp(self):
+        super().setUp()
+        d = os.path.join(self.home, "tool", "node_modules")
+        os.makedirs(d)
+        for i in range(300):  # more than the wall looks at one by one
+            open(os.path.join(d, "f%d" % i), "w").close()
+
+    def test_an_exclusion_after_a_group_is_not_a_path(self):
+        for cmd in (
+            "find repos -maxdepth 2 %s -printf '%%s %%p\\n' | awk '{print}'" % self.SKIP,
+            "for d in one two; do find repos/$d %s -printf '%%p\\n' | head -3; done" % self.SKIP,
+            "find repos -type f %s -print0 | xargs -0 command grep -il word" % self.SKIP,
+            "bash -c \"find repos %s\"" % self.SKIP.replace("'", "\\\"").replace("\\\\\"", "\\\""),
+        ):
+            with self.subTest(cmd):
+                self.assertIsNone(self.rule("Bash", H, dict(command=cmd)))
+
+    def test_what_names_a_listed_path_is_still_refused(self):
+        read = "cat %s/2026-12-01.txt" % self.LISTED
+        for cmd in (
+            "cat */node_modules/*",  # the word as a real argument of a reader
+            "( %s )" % read,
+            "eval \\( %s \\)" % read,  # eval reads the literal brackets as a real subshell
+            "find repos \\( -name a \\) ; %s" % read,
+            "echo \\\\\n( %s )" % read,  # security review: an escaped backslash ends the line, so the bracket after it opens a real subshell
+            "echo \\\\\\\\\n( %s )" % read,
+            "find repos \\( -name a \\) -print0 | xargs -0 %s" % read,
+            "find %s \\( -name '*.txt' \\) -exec cat {} +" % self.LISTED,  # the split let this one through
+        ):
+            with self.subTest(cmd):
+                self.assertIn(self.rule("Bash", H, dict(command=cmd)), ("W4", "W7"))
+
+    def test_a_backslash_does_not_continue_a_comment_or_hide_behind_a_heredoc(self):
+        """26 Dec security review: bash ends a comment at its newline, and joins a line before it looks for <<."""
+        read = "cat %s/2026-12-01.txt" % self.LISTED
+        for cmd in (
+            "echo ok # note \\\n%s" % read,
+            "# x \\\n%s" % read,
+            "true;# x \\\n%s" % read,
+            "echo a \\\nb # x \\\n%s" % read,
+            "cat <<X \\\n; %s\nbody\nX" % read,
+            "cat <<X \\\n&& %s\nbody\nX" % read,
+            "echo ok # note \\\ncat <<X \\\n; %s\nbody\nX" % read,
+            "cat \\\n%s/2026-12-01.txt" % self.LISTED,  # a real continuation is still joined
+            "grep -e ' # x' \\\n%s/2026-12-01.txt" % self.LISTED,  # a quoted # is not a comment
+            "echo # \\\ngrep -e ' # x' \\\n%s/2026-12-01.txt" % self.LISTED,  # a real comment and a quoted # in one command
+            "cd repos/hub; echo # \\\ncat coop/meetings/2026-12-01.txt",  # the second reading starts in the folder the first started in
+            "bash -c 'echo ok # x \\\n%s'" % read,  # single quotes keep the backslash for the inner shell
+            "echo \"a\n' b\" # \\\n%s" % read,  # an apostrophe inside double quotes opens nothing
+            "echo \\$'\\' # \\\n%s" % read,  # an escaped dollar opens a plain quote, which the next quote closes
+            "echo $$'\\' # \\\n%s" % read,  # so does the second dollar of $$
+            "bash -c 'echo # \\\ngrep -e \" # x\" \\\n%s/2026-12-01.txt'" % self.LISTED,  # the inner shell reads the quoted script itself
+            "echo '<<X # \\\n'; echo # \\\n%s" % read,  # a mark in a quote that stays open opens no heredoc
+        ):
+            with self.subTest(cmd):
+                self.assertIn(self.rule("Bash", H, dict(command=cmd)), ("W4", "W7"))
+
+    def test_a_heredoc_body_is_still_data(self):
+        read = "cat %s/2026-12-01.txt" % self.LISTED
+        for cmd in (
+            "cat > /tmp/n.md <<'EOF'\n%s \\\nmore\nEOF" % read,
+            "cat > /tmp/n.md <<\\\nEOF\n%s\nEOF" % read,
+            "cat <<EOF > /tmp/n.md # note\n%s\nEOF" % read,
+        ):
+            with self.subTest(cmd):
+                self.assertIsNone(self.rule("Bash", H, dict(command=cmd)))
 
 
 if __name__ == "__main__":
