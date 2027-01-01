@@ -20,9 +20,16 @@ fi
 
 log() { echo "$(date -u +%FT%TZ) $*" >> "$state/docker-network-prune.log"; }
 
-before=$(docker network ls -q 2>/dev/null | wc -l || echo 0)
-docker network prune -f --filter until=24h >/dev/null 2>&1 || true
-after=$(docker network ls -q 2>/dev/null | wc -l || echo 0)
+# Each call has a time limit that ends it even when it ignores the request to stop (issue 713). --foreground keeps it in the caller's process
+# group, so the refresh script's own limit on this whole file reaches it too.
+dk() { timeout --foreground -k 5 15 docker "$@"; }
+
+# No answer to the first call: stop here without the stamp, so the next run tries again.
+listed=$(dk network ls -q 2>/dev/null) || { log "docker did not answer; nothing pruned"; exit 1; }
+before=$(printf '%s' "$listed" | grep -c . || true)
+dk network prune -f --filter until=24h >/dev/null 2>&1 || true
+listed=$(dk network ls -q 2>/dev/null) || listed=""
+after=$(printf '%s' "$listed" | grep -c . || true)
 
 log "docker network prune: before=$before after=$after"
 

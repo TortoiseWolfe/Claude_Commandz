@@ -64,7 +64,7 @@ NON_SECRET_SHAPE = re.compile(
 # Allow-list: room of one repeated letter (aaaaaaaa), "roomroom", "fakefake"
 TALK_ROOM = re.compile(r"talk:([a-z0-9]{8}):\d+")
 TALK_CALL = re.compile(r"/call/([a-z0-9]{8})")
-FAKE_ROOM = re.compile(r"^(?:([a-z0-9])\1{7}|roomroom|fakefake)$")
+FAKE_ROOM = re.compile(r"^(?:([a-z0-9])\1{7}|roomroom|fakefake|room1234)$")   # room1234: the made-up id in a test fixture (#670)
 WALK_SKIP = {"node_modules", ".git", ".venv", "venv", "__pycache__"}
 LOCAL_ONLY_DIR = re.compile(r"/supabase/\.temp(?:/|$)")   # the Supabase CLI's per-machine local-stack keys
 SCAN_SKIP = WALK_SKIP | {"vendor", ".next", "dist", "build"}

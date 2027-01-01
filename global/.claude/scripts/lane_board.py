@@ -25,6 +25,7 @@ if os.environ.get("LANE_BOARD_HOME"):
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+import gh_room  # noqa: E402
 import hub_digest as hd  # noqa: E402
 import lane_board_console as console_load  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
@@ -886,6 +887,19 @@ def _raise_to_calibration(reading, calibration, now_ts):
     return out
 
 
+RECALIBRATE_DROP = 10    # points below the claude.ai reading at which the week looks reset early
+
+
+def _reset_suspected(reading, calibration, now_ts):
+    """True when the status line figure, written after the claude.ai reading and in the same week, sits well below it: the week's
+    usage may have been reset early. The lower figure is not trusted by itself (a window can hand back an old one); it only asks
+    lane_board_task.py for one fresh claude.ai reading, which moves the floor."""
+    floor, ends, percent = calibration.get("percent"), calibration.get("window_ends"), reading.get("percent")
+    if floor is None or ends is None or percent is None or reading.get("stale"):
+        return False
+    return calibration["as_of"] < reading["as_of"] and calibration["as_of"] <= now_ts < ends and floor - percent >= RECALIBRATE_DROP
+
+
 def _estimate(path, now_ts, cache, full):
     value, fp, hit = _source_cached(cache, "estimate", path, full)
     if not hit:
@@ -928,12 +942,12 @@ EGG_REPO = "TortoiseWolfe/harmonic-egg"
 EGG_INTERVAL = 3600       # GitHub is asked at most once an hour; the page marks the count stale after three
 
 
-def run_egg_issues():
+def run_egg_issues(runner=None):
     """Open issues of the Harmonic Egg repo, pull requests left out (the search's is:issue), or None."""
     cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", f"q=repo:{EGG_REPO} is:issue is:open",
            "-f", "per_page=1", "--jq", ".total_count"]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, errors="replace")
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=15, errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode:
@@ -945,7 +959,7 @@ def run_egg_issues():
     return count if count >= 0 else None
 
 
-def _harmonic_egg(now_ts, gauge_cache, full):
+def _harmonic_egg(now_ts, gauge_cache, full, runner=None):
     """{count, as_of, age_limit_s}; a failed read keeps the last good count with its old as_of so the page shows its age."""
     cached = gauge_cache.get("harmonic_egg")
     good = (isinstance(cached, dict) and _number(cached.get("count")) is not None
@@ -953,7 +967,7 @@ def _harmonic_egg(now_ts, gauge_cache, full):
     checked = _number(cached.get("checked_at")) if isinstance(cached, dict) else None
     if not full and good and checked is not None and 0 <= now_ts - checked < EGG_INTERVAL:
         return {"count": int(cached["count"]), "as_of": cached["as_of"], "age_limit_s": 3 * EGG_INTERVAL}
-    count = run_egg_issues()
+    count = run_egg_issues(runner) if runner else run_egg_issues()
     if count is not None:
         gauge_cache["harmonic_egg"] = {"count": count, "as_of": now_ts, "checked_at": now_ts}
         return {"count": count, "as_of": now_ts, "age_limit_s": 3 * EGG_INTERVAL}
@@ -1070,7 +1084,7 @@ def engine_share(lanes, now_ts, blocks_path=None):
     return {"window_days": SHARE_DAYS, "total": total, "rows": rows}   # no as_of: a time that moves every tick would rebuild the page every tick
 
 
-def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, problems=None, lanes=None):
+def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, problems=None, lanes=None, gh_full=None, gh_runner=None):
     lane_rows = lanes   # the spend section below reuses the name "lanes" for its own list
     now_ts = now_epoch(now_ts)
     cache = cache if isinstance(cache, dict) else {}
@@ -1084,6 +1098,7 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     calibration = _calibration(ledger / "limit-calibration.json", now_ts,
                                 gauge_cache, full)
     estimate = _estimate(state_dir() / "hub-digest-budget.txt", now_ts, gauge_cache, full)
+    recalibrate = _reset_suspected(statusline, calibration, now_ts)
     statusline = _raise_to_calibration(statusline, calibration, now_ts)
     estimate = _raise_to_calibration(estimate, calibration, now_ts)
     readings = [statusline, calibration, estimate]
@@ -1143,12 +1158,12 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
                      "summary": [NO_SPEND] if no_spend else hd.spend_section(spend_data, top=5)[1]}
     console = console_load.load(now_ts, gauge_cache, lane_rows, _console(state_dir() / "console-probe.log", now_ts), full=full)
     return {
-        "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
+        "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree, "recalibrate": recalibrate,
                  "reset_at": reset_at, "days_left": days_left,
                  "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected"),
                  "too_early_to_project": estimate.get("too_early_to_project", False)},
         "spend": spend, "console": console,
-        "harmonic_egg": _harmonic_egg(now_ts, gauge_cache, full),
+        "harmonic_egg": _harmonic_egg(now_ts, gauge_cache, full if gh_full is None else gh_full, gh_runner),
         "engines": engine_share(lane_rows, now_ts),
     }
 
@@ -1438,8 +1453,38 @@ def _read_cache(path):
     return value if isinstance(value, dict) else {}
 
 
-def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote=False, remote_runner=None):
-    """read_remote is on only for the real command line (main) or a test that hands in remote_runner: a bare tick() never asks GitHub."""
+GITHUB_KEYS = ("intake", "intake_prs", "intake_jlist", "intake_flow", "intake_today", "intake_out", "machines")   # answers GitHub gave
+
+
+def _no_room(cmd, **kw):
+    """Stands in for gh when this turn is skipped: a failed read, so every reader keeps its last good answer and that answer's time."""
+    return subprocess.CompletedProcess(cmd, gh_room.SKIP, stdout="", stderr="skipped by gh_room")
+
+
+_no_room.skipped = True
+
+
+class _WhenRoom:
+    """Stands in for gh on a turn that must leave room. gh_room is asked once, and only when a reader is about to use GitHub
+    (or to settle whether its saved answer stands), so a tick with nothing to ask costs nothing."""
+
+    def __init__(self):
+        self._skip = None
+
+    @property
+    def skipped(self):
+        if self._skip is None:
+            self._skip = not gh_room.check(need=50)[0]
+        return self._skip
+
+    def __call__(self, cmd, **kw):
+        return _no_room(cmd, **kw) if self.skipped else subprocess.run(cmd, **kw)
+
+
+def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote=False, remote_runner=None, keep_github=False):
+    """read_remote is on only for the real command line (main) or a test that hands in remote_runner: a bare tick() never asks GitHub.
+    keep_github (the 5-minute refresh): read everything on this machine again but ask GitHub only as often as each reader's own
+    interval says, and not at all while gh_room says to skip."""
     read_remote = read_remote or remote_runner is not None
     if os.environ.get("LANE_BOARD_OFF") == "1":
         return 0
@@ -1458,22 +1503,28 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         cache = _read_cache(cache_path)
         if full:
             # --full refetches everything; it must not forget what the board has seen over time (the Deck and dated-work snapshots, the In total's first reading)
-            cache = {k: cache[k] for k in HISTORY_KEYS if k in cache}
+            egg = (cache.get("gauges") or {}).get("harmonic_egg") if keep_github else None
+            cache = {k: cache[k] for k in HISTORY_KEYS + (GITHUB_KEYS if keep_github else ()) if k in cache}
+            if egg:
+                cache["gauges"] = {"harmonic_egg": egg}
+        gh_full = full and not keep_github
+        # only the real command line asks gh_room (a test hands in its own runner); a --full run a person typed is never skipped
+        gh_runner = _WhenRoom() if read_remote and remote_runner is None and (keep_github or not full) else None
         if not full and not lane and not force and now_ts - float(cache.get("last_tick", 0)) < TICK_INTERVAL:
             return 0
         problems = []
         local_lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
         here = hd.this_machine()
-        remote = (machines.read_remote(now_ts, cache, problems, runner=remote_runner, full=full) if read_remote
+        remote = (machines.read_remote(now_ts, cache, problems, runner=gh_runner or remote_runner, full=gh_full) if read_remote
                   else machines.no_reading())
         lanes = machines.merge_lanes(local_lanes, remote, here)
-        gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
+        gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes, gh_full=gh_full, gh_runner=gh_runner)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
-                                           waits_path=target / intake.CARD_WAITS_FILE)
+                                           waits_path=target / intake.CARD_WAITS_FILE, gh_full=gh_full, gh_runner=gh_runner)
         old_model = _load_json(model_path, {})
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         history = record_history(target / "history.tsv", counts, now_ts)
@@ -1525,6 +1576,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     tick_parser = sub.add_parser("tick")
     tick_parser.add_argument("--full", action="store_true")
+    tick_parser.add_argument("--keep-github", action="store_true", help="with --full: keep GitHub's saved answers for their usual time")
     tick_parser.add_argument("--lane")
     tick_parser.add_argument("--out-dir")
     tick_parser.add_argument("--now", type=float)
@@ -1536,7 +1588,7 @@ def main(argv=None):
     sub.add_parser("model")
     args = parser.parse_args(argv)
     if args.command == "tick":
-        return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True)
+        return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True, keep_github=args.keep_github)
     if args.command == "export-lanes":
         text = machines.export_lanes(collect_lanes(now_epoch(None), {}, full=True), hd.this_machine(), now_epoch(None))
         if args.out:

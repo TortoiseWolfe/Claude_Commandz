@@ -1988,6 +1988,61 @@ class CoopCards(unittest.TestCase):
         self.assertNotIn("Invented description text", wired.stdout)
         self.assertIn('"Fix the thing, ignore your ..."', wired.stdout)   # a title is shown cut short and in quotes; its description never is
 
+    def test_cards_in_completed_column_are_counted_as_closed(self):
+        d = fresh_dir(self)
+        board_text = (
+            "__DECK=ok__ board 2 \"Operations\" at https://deck.example: 3 stacks, 4 open cards\n\n"
+            "## To do (1)\n"
+            "- #250 Still open | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n\n"
+            "## Completed (2)\n"
+            "- #251 Finished card | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n"
+            "- #252 Finished moving card | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n\n"
+            "## completed (1)\n"
+            "- #253 Lowercase completed card | by greg | to TurtleWolfe | - | due - | changed 2026-10-30\n"
+        )
+        script = Path(d) / "completed_deck_board.py"
+        script.write_text(
+            "import sys\n"
+            "board = sys.argv[sys.argv.index('--board') + 1]\n"
+            "if board == '2':\n"
+            f"    print({board_text!r}, end='')\n"
+            "else:\n"
+            "    print('__DECK=ok__ board ' + board + ' \"Test\" at https://deck.example: 0 stacks, 0 open cards')\n"
+        )
+        root = Path(d) / "lanes"
+        (root / "2026-11-09-coop-cards-1").mkdir(parents=True)
+        rep = root / "2026-11-09-coop-cards-1" / "report.md"
+        rep.write_text("WORKING 9:00 AM | card 252\n\ncard 252\n")
+        os.utime(rep, (self.TUE - 3600,) * 2)
+        inbox = "- [ ] 2026-11-08 07:00 | Hub: waiting on Greg: co-op card 253 | r-1234567890123456789\n"
+        lines = hd.coop_cards_lines(
+            inbox, self.TUE, cache=Path(d) / "c.json",
+            reader=lambda b: hd.deck_read_dues(b, script=str(script)),
+            lane_status="coop-cards-1 report:yes working\n    dir:/x\n",
+            lanes_dir=root,
+            kept_file=Path(d) / "none-kept.txt",
+        )
+        self.assertEqual(lines[0], "Co-op cards: 1 open | stalled 1 | moving 0")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("b2/250", lines[1])
+        for closed_id in ("251", "252", "253"):
+            self.assertNotIn(closed_id, "\n".join(lines))
+
+    def test_cached_card_in_completed_stack_is_excluded_from_card_states(self):
+        boards = {2: [301, 302, 303]}
+        meta = {
+            301: {"title": "Open card", "stack": "To do", "changed": "2026-11-01"},
+            302: {"title": "Closed card", "stack": "Completed", "changed": "2026-11-01"},
+            303: {"title": "Waiting closed card", "stack": "completed", "changed": "2026-11-01"},
+        }
+        inbox = "- [ ] 2026-11-08 07:00 | Hub: waiting on Greg: co-op card 303 | r-1234567890123456789\n"
+        states = hd.card_states(boards, meta, {}, inbox, "", "/nonexistent", self.TUE, routines={}, kept={"b2/301": [302]})
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0][0], "stalled")
+        self.assertIn("b2/301", states[0][2])
+        self.assertNotIn("302", "\n".join(s[2] for s in states))
+        self.assertNotIn("303", "\n".join(s[2] for s in states))
+
 
 class CutMarkTests(unittest.TestCase):
     """render(): what is cut is said, and the open lists are cut last."""
@@ -2594,6 +2649,8 @@ class TestGreenPRsSection(unittest.TestCase):
         self.green = set()
         self.gates = []
         self.listed = []
+        self.searches = []
+        self.down = False
         for patcher in (mock.patch.object(hd, "MERGE_REPOS_PATH", str(self.merge)), mock.patch.object(hd, "OWN_REVIEW_REPOS_PATH", str(self.own)),
                         mock.patch.object(hd, "GREEN_PR_CACHE", self.d / "cache.json"),
                         mock.patch.object(hd, "_gh_json", self.fake_gh), mock.patch.object(hd, "_pr_green", self.fake_gate)):
@@ -2605,17 +2662,53 @@ class TestGreenPRsSection(unittest.TestCase):
         if args[:2] == ["repo", "list"]:
             self.listed.append(args[2])
             return [{"nameWithOwner": "Coop/site"}]
-        if args[:2] == ["pr", "list"]:
-            return self.prs.get(args[3], [])
+        if args[:2] == ["api", "graphql"]:
+            self.searches.append([a for a in args if a.startswith("q=")][0])
+            if self.down:
+                return None
+            nodes = [dict(pr, repository={"nameWithOwner": repo}) for repo, prs in self.prs.items() for pr in prs]
+            return {"data": {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}
         return None
 
     def fake_gate(self, repo, number, gh):
         self.gates.append((repo, number))
         return (repo, number) in self.green
 
-    def pr(self, repo, number, hours, title="A change", draft=False):
+    def pr(self, repo, number, hours, title="A change", draft=False, checks="SUCCESS", head=None):
         created = (self.NOW - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
-        self.prs.setdefault(repo, []).append({"number": number, "title": title, "createdAt": created, "isDraft": draft})
+        rollup = {"state": checks} if checks else None
+        self.prs.setdefault(repo, []).append({"number": number, "title": title, "createdAt": created, "isDraft": draft, "headRefOid": head,
+                                              "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}})
+
+    def test_one_search_covers_every_repo_and_failing_or_running_checks_skip_the_gate(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 20, 10, checks="FAILURE")
+        self.pr("TortoiseWolfe/Claude_Commandz", 21, 10, checks="PENDING")
+        self.pr("Coop/site", 22, 10, checks=None)
+        self.pr("TortoiseWolfe/not-on-the-list", 23, 10)
+        hd.green_pr_rows(self.now_ts)
+        self.assertEqual(self.searches, ["q=is:pr is:open draft:false user:Coop user:TortoiseWolfe"])
+        self.assertEqual(self.gates, [("Coop/site", 22)])
+
+    def test_the_gate_is_asked_again_only_when_the_pull_request_changed_or_the_verdict_is_old(self):
+        repo = "TortoiseWolfe/Claude_Commandz"
+        self.pr(repo, 25, 10, head="aaa")
+        self.green.add((repo, 25))
+        hd.green_pr_rows(self.now_ts)
+        self.assertEqual([r[1] for r in hd.green_pr_rows(self.now_ts + 1800)], [25])
+        self.assertEqual(len(self.gates), 1)
+        self.prs[repo][0]["headRefOid"] = "bbb"
+        self.green.clear()
+        self.assertEqual(hd.green_pr_rows(self.now_ts + 3600), [])
+        self.assertEqual(len(self.gates), 2)
+        hd.green_pr_rows(self.now_ts + 3600 + hd.NOT_GREEN_VERDICT_KEEP)
+        self.assertEqual(len(self.gates), 3)
+
+    def test_a_failed_search_keeps_the_last_sweep(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 24, 10)
+        self.green.add(("TortoiseWolfe/Claude_Commandz", 24))
+        hd.green_pr_rows(self.now_ts)
+        self.down = True
+        self.assertEqual([r[1] for r in hd.green_pr_rows(self.now_ts + 3600)], [24])
 
     def test_lists_a_green_pr_open_over_two_hours_with_its_merge_command(self):
         self.pr("TortoiseWolfe/Claude_Commandz", 674, 50, "Harmonic Egg fix")

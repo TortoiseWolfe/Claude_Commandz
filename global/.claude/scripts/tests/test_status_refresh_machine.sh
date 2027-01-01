@@ -50,7 +50,7 @@ run_refresh() { HOME="$H" PATH="$H/bin:$PATH" bash "$S/openclaw_status_refresh.s
 setup NCC-TEST
 run_refresh
 got="$(sort "$CALLS" | tr '\n' ' ')"
-[ "$got" = "fleet-up.sh he_runner_watch.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps (ran: $got)"; ok
+[ "$got" = "fleet-up.sh he_runner_watch.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full --keep-github lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps (ran: $got)"; ok
 
 # 1b. The runner watch runs on a keeper machine too (15 Dec 2026: the tower's runners sat offline after a WSL restart because this branch
 # exited before the watch). The watch decides per repo and per machine name what to start; here it is a stub and only its call is checked.
@@ -69,7 +69,7 @@ run_refresh
 for want in fleet-up.sh he_runner_watch.sh notes_check.py openclaw_dispatch.py openclaw_reconcile.py hub_digest.py lane_watch.sh; do
   grep -qx "$want" "$CALLS" || fail "NX-01 runs $want (ran: $(tr '\n' ' ' <"$CALLS"))"
 done
-grep -qx 'lane_board.py tick --full' "$CALLS" || fail "NX-01 runs the full lane-board tick"; ok
+grep -qx 'lane_board.py tick --full --keep-github' "$CALLS" || fail "NX-01 runs the full lane-board tick"; ok
 
 # 3. A missing machine file counts as another machine (doing less is the safe mistake).
 setup NCC-TEST

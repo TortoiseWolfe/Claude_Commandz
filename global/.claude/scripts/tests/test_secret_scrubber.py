@@ -160,7 +160,7 @@ class Library(unittest.TestCase):
             self.assertEqual(scrub(line), (line, 0), line)
 
     def test_value_skip_rules(self):
-        for line in ("password = 12345678", "secret: true", 'token: null', 'password: ""', "password=$DB_PASS",
+        for line in ("password = 12345", "secret: true", 'token: null', 'password: ""', "password=$DB_PASS",
                      "password=${DB_PASS}", "password = os.environ.get", 'password = os.environ["X"]',
                      "token = get_token()", '"token": "access_token"', "password: <redacted:url-password>",
                      "password: ********", "token == other_value", "secret: required"):

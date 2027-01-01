@@ -1,4 +1,4 @@
-"""Tests for install_merge_lock.py: a made-up root in a temporary folder, the repo's real three scripts, made-up lists."""
+"""Tests for install_merge_lock.py: a made-up root in a temporary folder, the repo's real four scripts, made-up lists."""
 import contextlib
 import hashlib
 import io
@@ -41,7 +41,7 @@ class Install(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_installs_all_five_with_modes_and_hashes(self):
+    def test_installs_all_six_with_modes_and_hashes(self):
         code, out = run(*self.base)
         self.assertEqual(code, 0, out)
         self.assertEqual(stat.S_IMODE(os.stat(self.lock).st_mode), 0o755)
@@ -56,7 +56,7 @@ class Install(unittest.TestCase):
         for name in inst.LIST_FILES:
             path = os.path.join(self.lock, name)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
-        self.assertTrue(out.strip().splitlines()[-1].startswith("PASS installed 5 files"))
+        self.assertTrue(out.strip().splitlines()[-1].startswith("PASS installed 6 files"))
 
     def test_never_prints_list_contents(self):
         code, out = run(*self.base)
@@ -174,10 +174,13 @@ class Install(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("cannot compare", out)
 
-    def test_the_three_scripts_are_what_lane_merge_loads_beside_itself(self):
+    def test_the_installed_scripts_are_what_lane_merge_loads_beside_itself(self):
         # lane_merge.py loads merge_gate.py from its own folder and merge_gate.py loads sound_yes.py the same way.
         with open(os.path.join(SCRIPTS, "lane_merge.py")) as f:
-            self.assertIn('_load_beside("merge_gate")', f.read())
+            text = f.read()
+        for name in ("merge_gate", "narrow_lock"):
+            self.assertIn('_load_beside("%s")' % name, text)
+            self.assertIn(name + ".py", inst.SCRIPT_FILES)
         with open(os.path.join(SCRIPTS, "merge_gate.py")) as f:
             self.assertIn('"sound_yes.py"', f.read())
 

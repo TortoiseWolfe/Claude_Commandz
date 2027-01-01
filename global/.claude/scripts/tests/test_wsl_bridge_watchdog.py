@@ -1,13 +1,15 @@
 """wsl_bridge_watchdog.py: the 19 Oct 2026 buddyinfo (no free block at order 7 or above) triggers a heal, the healed state does not,
 a heal that fails or a probe that fails wakes the hub (alert file), and nothing runs twice inside five minutes."""
 
+import fcntl
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -78,6 +80,11 @@ class Watchdog(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"WSL_BRIDGE_STATE": self.sd})
         self.env.start()
         self.addCleanup(self.env.stop)
+        # this machine's installed memory guard and its heartbeat are never read by a test
+        for name, value in (("GUARD_SCRIPT", os.path.join(self.sd, "no-guard")), ("GUARD_STATE", os.path.join(self.sd, "no-guard.json"))):
+            patch = mock.patch.object(wd, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.t = 1_000_000.0
 
     def go(self, box, *argv, probe=True, dt=0, churn="", statvfs=None, display=True, sleeps=None):
@@ -97,6 +104,108 @@ class Watchdog(unittest.TestCase):
     def heal_log(self):
         p = os.path.join(self.sd, "heal.log")
         return open(p).read() if os.path.exists(p) else ""
+
+    # ---- 24 Dec 2026: a cut-off heal left no line, and the memory guard must not die unseen
+    def test_a_heal_cut_off_part_way_still_leaves_a_line(self):
+        box = Box()
+
+        def killed(script):  # the run is ended while root is working: nothing after this runs
+            raise SystemExit("killed by a time limit")
+
+        box.root = killed
+        with self.assertRaises(SystemExit):
+            self.go(box)
+        self.assertIn("heal-start order7+ blocks 0", self.heal_log())
+
+    def test_the_heal_runs_before_the_disk_reader_is_named(self):
+        # naming it redacts a command line, which took 1 min 45 s on the loaded machine of 24 Dec: the heal must not wait for that
+        order, box = [], Box(effects={"compact_memory": (HEALED, HIGH_FREE)})
+        root = box.root
+        box.root = lambda script: order.append("root") or root(script)
+        with redirect_stdout(io.StringIO()):
+            wd.run([], read=box.read, root=box.root, probe=lambda: True, now=lambda: self.t, churn_of=lambda: order.append("named") or "",
+                   statvfs=self.statvfs, tmp_dir=self.tmp, sleep=lambda s: None)
+        self.assertEqual((order[0], order[-1]), ("root", "named"))
+
+    def test_a_second_run_says_it_did_nothing_instead_of_saying_nothing(self):
+        with open(os.path.join(self.sd, "watchdog.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc, out = self.go(Box())
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("holds the lock", err.getvalue())
+
+    def guard_files(self, age=None):
+        script, state = os.path.join(self.sd, "guard.py"), os.path.join(self.sd, "guard.json")
+        Path(script).write_text("")
+        os.utime(script, (self.t - 10 * wd.GUARD_QUIET_S,) * 2)  # installed long ago
+        if age is not None:
+            Path(state).write_text("{}")
+            os.utime(state, (self.t - age, self.t - age))
+        wd.GUARD_SCRIPT, wd.GUARD_STATE = script, state  # the patches of setUp restore both
+
+    def test_an_installed_guard_that_went_quiet_wakes_the_hub(self):
+        self.guard_files(age=wd.GUARD_QUIET_S)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIn("memory guard", self.alert())
+
+    def test_an_installed_guard_that_never_started_wakes_the_hub(self):
+        self.guard_files()
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIn("memory guard", self.alert())
+
+    def test_no_heartbeat_just_after_a_restart_wakes_nobody(self):
+        self.guard_files()
+        box = Box(buddy=HEALED, meminfo=HIGH_FREE)
+        box.files["/proc/uptime"] = "%d.0 1.0\n" % (wd.GUARD_QUIET_S - 1)
+        self.go(box)
+        self.assertIsNone(self.alert())
+
+    def test_no_heartbeat_just_after_the_install_wakes_nobody(self):
+        self.guard_files()
+        os.utime(wd.GUARD_SCRIPT, (self.t - 60,) * 2)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIsNone(self.alert())
+
+    def test_a_quiet_guard_never_hides_a_bridge_that_does_not_answer(self):
+        self.guard_files()
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE), "--probe", probe=False, dt=60)
+        self.assertIn("NOT answering", self.alert())
+
+    def test_two_alerts_in_one_run_are_both_kept(self):
+        self.guard_files()
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE), "--probe", probe=False)
+        self.assertIn("memory guard", self.alert())
+        self.assertIn("NOT answering", self.alert())
+
+    def test_a_line_added_in_the_same_run_moves_the_files_time_on_a_whole_second(self):
+        path, times = os.path.join(self.sd, "alert"), []
+        for name in ("one", "two", "three"):
+            wd.write_alert(self.sd, self.t, name, sent="sent-" + name)
+            times.append(int(os.stat(path).st_mtime))  # what lane_watch.sh compares (stat -c %Y)
+        self.assertEqual(times, [int(self.t), int(self.t) + 1, int(self.t) + 2])
+        self.assertEqual([line.split()[-1] for line in self.alert().splitlines()], ["one", "two", "three"])
+
+    def capped(self, seconds_ago):
+        self.guard_files(age=30)
+        Path(wd.GUARD_STATE).write_text(json.dumps({"held": int(self.t) - seconds_ago}))
+        os.utime(wd.GUARD_STATE, (self.t - 30,) * 2)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+
+    def test_a_guard_at_its_ceiling_wakes_the_hub(self):
+        self.capped(60)
+        self.assertIn("hourly ceiling", self.alert())
+
+    def test_a_ceiling_reached_over_an_hour_ago_wakes_nobody(self):
+        self.capped(3601)
+        self.assertIsNone(self.alert())
+
+    def test_a_guard_that_is_beating_wakes_nobody(self):
+        self.guard_files(age=30)
+        self.go(Box(buddy=HEALED, meminfo=HIGH_FREE))
+        self.assertIsNone(self.alert())
 
     # ---- local Alpine selection (#312: a pruned alpine:3 tag must not strand the Docker route)
     def test_run_root_uses_an_existing_alpine_tag_without_pulling(self):

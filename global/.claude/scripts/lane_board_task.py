@@ -7,7 +7,7 @@
     lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only. When the
                                         page at the installed commit differs from the one the image was built from, it rebuilds the image and
                                         replaces the container first, so a merged page change reaches the address
-    lane_board_task.py refresh          run lane_board.py tick --full, then copy model.json into ~/.claude/state/lane-board/web/
+    lane_board_task.py refresh          run lane_board.py tick --full --keep-github, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
     lane_board_task.py install          register \\AFA\\LaneBoard (idempotent, schtasks /F); xml prints the task, registers nothing
     lane_board_task.py url              print the address
@@ -20,15 +20,19 @@ folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and
 import contextlib
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import gh_room  # noqa: E402
 TASK = "\\AFA\\LaneBoard"
 CONTAINER = "lane-board"
 IMAGE = "lane-board:latest"
@@ -190,7 +194,7 @@ def _start():
 
 def refresh():
     env = dict(os.environ)
-    r = subprocess.run([sys.executable, str(HERE / "lane_board.py"), "tick", "--full"], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, str(HERE / "lane_board.py"), "tick", "--full", "--keep-github"], capture_output=True, text=True,
                        errors="replace", timeout=TICK_TIMEOUT, env=env)
     if r.returncode != 0:
         print("lane_board_task: tick failed: " + (r.stderr.strip().splitlines() or ["?"])[-1], file=sys.stderr)
@@ -239,9 +243,43 @@ def run():
     first = up()
     second = refresh()
     if first == 0 and second == 0:
-        # After successful refresh, run the lane filler to start new lanes
-        _run_filler()
+        # After successful refresh, run the lane filler to start new lanes; on a skipped turn the board's GitHub lists are old, so none start
+        _recalibrate()
+        ok, why = gh_room.check(need=50)
+        if ok:
+            _run_filler()
+        else:
+            print("lane_board_task: filler %s" % why)
     return first or second
+
+
+# One real start can take 180 s of lane.sh checks plus 300 s of starting; the scheduled task itself is cut off at 10 minutes (issue 642).
+FILLER_TIMEOUT = 480
+CALIBRATE_TIMEOUT = 60
+CALIBRATE_EVERY = 600    # seconds between two fresh readings when the first one did not move the figure
+
+
+def _recalibrate():
+    """One fresh claude.ai usage reading when the board flags that the week looks reset early. It runs the hub's own reader,
+    which takes a second reading before it accepts a lower figure. The next tick shows the result."""
+    state = home() / ".claude" / "state" / "lane-board"
+    script = home() / "repos" / "hub" / "scripts" / "usage_from_claude_code.py"
+    stamp = state / "recalibrate-at"
+    try:
+        model = json.loads((state / "model.json").read_text(encoding="utf-8"))
+        if not model["gauges"]["week"]["recalibrate"] or not script.is_file():
+            return
+        if stamp.exists() and time.time() - stamp.stat().st_mtime < CALIBRATE_EVERY:
+            return
+        stamp.touch()
+        r = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=CALIBRATE_TIMEOUT,
+                           errors="replace")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if not isinstance(exc, FileNotFoundError):
+            print("lane_board_task: recalibrate failed: %s" % str(exc)[:200])
+        return
+    lines = (r.stdout.strip() or r.stderr.strip()).splitlines()
+    print("lane_board_task: recalibrate: exit %d: %s" % (r.returncode, lines[-1][:200] if lines else ""))
 
 
 def _run_filler():
@@ -250,10 +288,10 @@ def _run_filler():
         r = subprocess.run([
             sys.executable, str(HERE / "lane_board_intake.py"), "start-now",
             "--model", str(home() / ".claude" / "state" / "lane-board" / "model.json")
-        ], capture_output=True, text=True, timeout=60, errors="replace")
+        ], capture_output=True, text=True, timeout=FILLER_TIMEOUT, errors="replace")
         if r.returncode == 0 and r.stdout.strip():
             for line in r.stdout.strip().splitlines():
-                print("lane_board_task: filler started: %s" % line.strip())
+                print("lane_board_task: filler: %s" % line.strip())
         elif r.returncode != 0:
             print("lane_board_task: filler failed: %s" % (r.stderr.strip().splitlines() or ["?"])[-1], file=sys.stderr)
     except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as e:

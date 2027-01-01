@@ -6,3 +6,7 @@ global/.claude/scripts/tests/test_redact_view.py:private-key:180
 # Reviewed 2026-12-07: dummy private-key header lines in the secret scrubber's own tests (made-up bodies "fake", "abc"), not real keys.
 global/.claude/scripts/tests/test_secret_scrubber.py:private-key:290
 global/.claude/scripts/tests/test_secret_scrubber.py:private-key:596
+# made-up passwords in the matcher tests (changeme and the like)
+global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:eee4fc5d72ae7a01
+global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:a2bb4dabbd865b5f
+global/.claude/scripts/tests/test_git_secret_hook.py:secret-check:babc674bfbd4ae06

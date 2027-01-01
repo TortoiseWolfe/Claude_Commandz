@@ -1,4 +1,5 @@
 """Tests for lane_finish.py (issue 131): real git repos, bare origin with insteadOf, fake gh on PATH."""
+import hashlib
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -463,6 +465,97 @@ class LaneFinishTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0)
                 self._refused_with("unsafe git setting in the repo's own config:")
                 self._git(self.wt, "config", "--unset-all", key)
+
+    def test_only_the_commit_checks_own_include_is_accepted(self):
+        check = self.home / ".local" / "share" / "commit-check"
+        check.mkdir(parents=True)
+        ours = check.resolve() / "override.gitconfig"
+        good = '[core]\n\thooksPath = "%s"\n' % (check.resolve() / "hooks")          # listed only if includes were followed
+        ours.write_text(good, encoding="utf-8")
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        for values in (("/tmp/evil",), (str(ours), "/tmp/evil"), ("/tmp/evil", str(ours))):
+            with self.subTest(values=values):
+                for value in values:
+                    self._git(self.wt, "config", "--add", "include.path", value)
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._run_finish().returncode, 0)
+                self._refused_with("unsafe git setting in the repo's own config: include.path")
+                self._git(self.wt, "config", "--unset-all", "include.path")
+        self._git(self.wt, "config", "include.path", str(ours))
+        for text in (good + "\tfsmonitor = /tmp/evil\n", "[core]\n\thooksPath = /tmp/evil\n", ""):
+            with self.subTest(text=text):
+                ours.write_text(text, encoding="utf-8")
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._run_finish().returncode, 0)
+                self._refused_with("unsafe git setting in the repo's own config: include.path")
+        ours.write_text(good, encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        self.assertEqual(self._run_finish().returncode, 0)
+        self.assertTrue(self._bare_has_branch("topic"), (self.hand / "report.md").read_text(encoding="utf-8"))
+
+    def test_only_graphifys_own_merge_driver_is_accepted(self):
+        tool = str(self.home / ".local" / "share" / "uv" / "tools" / "graphifyy" / "bin") + "/"
+        tail = " merge-driver %O %A %B"
+        ours = tool + "python3 -m graphify" + tail
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        refused = (
+            ("merge.graphify.driver", (ours + "; touch /tmp/x",)),
+            ("merge.graphify.driver", ("/tmp/evil/python3 -m graphify" + tail,)),
+            ("merge.graphify.driver", ("/tmp/evil", ours)),
+            ("merge.graphify.driver", (ours, "/tmp/evil")),
+            ("merge.graphify.driver", (ours + "\n/tmp/evil",)),
+            ("merge.Graphify.driver", (ours,)),
+            ("merge.union-merge.driver", (ours,)),
+        )
+        for key, values in refused:
+            with self.subTest(key=key, values=values):
+                for value in values:
+                    self._git(self.wt, "config", "--add", key, value)
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                self.assertEqual(self._run_finish().returncode, 0)
+                self._refused_with("unsafe git setting in the repo's own config: merge.")
+                self._git(self.wt, "config", "--unset-all", key)
+        # a case variant beside graphify's own line is still another driver
+        self._git(self.wt, "config", "merge.graphify.driver", ours)
+        self._git(self.wt, "config", "merge.GRAPHIFY.driver", "/tmp/evil")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        self.assertEqual(self._run_finish().returncode, 0)
+        self._refused_with("unsafe git setting in the repo's own config: merge.graphify.driver")
+        self._git(self.wt, "config", "--unset-all", "merge.GRAPHIFY.driver")
+        self._git(self.wt, "config", "merge.graphify.name", "graphify graph.json union merge")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        self.assertEqual(self._run_finish().returncode, 0)
+        self.assertTrue(self._bare_has_branch("topic"), (self.hand / "report.md").read_text(encoding="utf-8"))
+
+    def test_the_tree_scan_runs_on_the_real_gitleaks(self):
+        # CI puts the pinned release in /opt/gitleaks, off PATH so no other test changes; a machine without it fails here, never skips.
+        exe = shutil.which("gitleaks") or "/opt/gitleaks/gitleaks"
+        self.assertTrue(os.access(exe, os.X_OK), "this test needs the real gitleaks, on PATH or in /opt/gitleaks")
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        path = os.path.dirname(exe) + os.pathsep + os.environ.get("PATH", "")
+        with mock.patch.dict(os.environ, {"PATH": path, "HOME": str(self.home)}):
+            # an unknown flag makes gitleaks exit non-zero, which reads as a finding (issue 635)
+            self.assertIsNone(lane_finish._check_safety(self.wt, "origin/main", str(self.hand)))
+            made_up = "gh" + "p_" + hashlib.sha1(b"not a real token").hexdigest()[:36]     # built here so no literal sits in the repo
+            (self.wt / "settings.txt").write_text("token = %s\n" % made_up, encoding="utf-8")
+            self.assertEqual(lane_finish._check_safety(self.wt, "origin/main", str(self.hand)), "gitleaks found a possible secret")
+
+    def test_the_one_checkout_case_reads_the_same_file_twice(self):
+        lone = self.home / "lone"
+        subprocess.run(["git", "init", "-q", str(lone)], check=True)
+        ours = os.path.join(os.path.realpath(self.home), "check", "override.gitconfig")
+        os.makedirs(os.path.dirname(ours))
+        with open(ours, "w", encoding="utf-8") as fh:
+            fh.write('[core]\n\thooksPath = "%s"\n' % os.path.join(os.path.dirname(ours), "hooks"))
+        self._git(lone, "config", "include.path", ours)
+        with mock.patch.dict(os.environ, {"COMMIT_CHECK_HOME": os.path.dirname(ours), "HOME": str(self.home)}):
+            self.assertIsNone(lane_finish._check_repo_git_config(lone, lone / ".git", lone / ".git"))
+            self._git(lone, "config", "--add", "include.path", "/tmp/evil")
+            self.assertIn("include.path", lane_finish._check_repo_git_config(lone, lone / ".git", lone / ".git"))
 
     def test_benign_repo_local_git_setting_allowed(self):
         self._git(self.wt, "config", "user.name", "Lane Tester")

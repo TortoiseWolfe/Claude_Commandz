@@ -432,6 +432,79 @@ class ChannelWatch(unittest.TestCase):
         source = MUSE_POLL.read_text()
         self.assertIn("TALK_EVERY=${MUSE_TALK_EVERY:-1800}", source)
 
+    def test_the_scrubber_is_loaded_once_however_many_messages_are_cached(self):
+        folder = self.root / "copy"
+        folder.mkdir()
+        (folder / "channel_watch.py").write_text(WATCH.read_text(encoding="utf-8"), encoding="utf-8")
+        loads = self.root / "loads.log"
+        (folder / "secret_scrubber.py").write_text(
+            f"with open({str(loads)!r}, 'a') as log:\n    log.write('load\\n')\n"
+            "def scrub_text(text, tier=2):\n    return text, 0\n", encoding="utf-8")
+        (self.raw / "channel-talk-room.json").write_text(json.dumps({"messages": [
+            {"id": f"talk:room1234:{number}", "sender": "a@example.test", "plaintextBody": "synthetic"}
+            for number in range(1, 21)]}), encoding="utf-8")
+        code = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import channel_watch as c; "
+                "print(len(c.load_cache(pathlib.Path(sys.argv[2]))))")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(folder), str(self.raw)],
+                                capture_output=True, text=True, timeout=30, env=self.env())
+        self.assertEqual(result.stdout.strip(), "20", result.stderr)
+        self.assertEqual(loads.read_text().splitlines(), ["load"])
+
+    def test_the_secret_list_is_read_again_after_the_pull(self):
+        folder = self.root / "copy2"
+        folder.mkdir()
+        (folder / "channel_watch.py").write_text(WATCH.read_text(encoding="utf-8"), encoding="utf-8")
+        loads = self.root / "loads2.log"
+        (folder / "secret_scrubber.py").write_text(
+            f"import os\nwith open({str(loads)!r}, 'a') as log:\n"
+            f"    log.write('after\\n' if os.path.exists({str(self.pulls)!r}) else 'before\\n')\n"
+            "def scrub_text(text, tier=2):\n    return text, 0\n", encoding="utf-8")
+        self.write_room([self.message(1, "synthetic")])
+        result = subprocess.run([sys.executable, "-B", str(folder / "channel_watch.py")],
+                                capture_output=True, text=True, timeout=30, env=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(loads.read_text().splitlines(), ["before", "after"])
+
+    def test_failed_pull_names_the_source_and_error_type_only(self):
+        (self.raw / ".channels-pulled-at").write_text(json.dumps({"failed": {
+            "deck": "URLError: <urlopen error timed out https://private.example.test/x>"}}), encoding="utf-8")
+        self.assertEqual(channel_watch.puller_failures(self.raw, 0), " (deck: URLError, timed out)")
+        self.assertEqual(channel_watch.puller_failures(self.raw, 4102444800), "")   # a stamp from before this pull
+
+    def run_talk_block(self, watcher_exit):
+        """The poller's co-op chat block, cut from muse_poll.sh, with a watcher that exits as asked."""
+        lines = MUSE_POLL.read_text(encoding="utf-8").splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("TALK_LAST="))
+        end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
+        scripts = self.root / "scripts"
+        scripts.mkdir(exist_ok=True)
+        (scripts / "channel_watch.py").write_text(f"raise SystemExit({watcher_exit})\n", encoding="utf-8")
+        if not (scripts / "muse_poll_record.sh").exists():
+            (scripts / "muse_poll_record.sh").symlink_to(RECORD)
+        self.state.mkdir(parents=True, exist_ok=True)
+        harness = "\n".join(["set -u", 'S="$1"; STATE="$MUSE_STATE"; LOG="$STATE/muse-poll.log"; TALK_EVERY=0',
+                             "age() { echo 999999; }", "ts() { date '+%F %T'; }", *lines[start:end + 1]])
+        result = subprocess.run(["bash", "-c", harness, "talk-block", str(scripts)],
+                                capture_output=True, text=True, timeout=30, env=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        board = self.state / "hub-inbox.md"
+        return [line for line in board.read_text(encoding="utf-8").splitlines()
+                if "Talk watcher" in line] if board.exists() else []
+
+    def test_three_watcher_failures_in_a_row_tell_the_hub_once_a_day(self):
+        self.assertEqual(self.run_talk_block(124), [])
+        self.assertEqual(self.run_talk_block(1), [])
+        told = self.run_talk_block(124)
+        self.assertEqual(len(told), 1)
+        self.assertIn("3 times in a row (last exit 124)", told[0])
+        self.assertEqual(len(self.run_talk_block(124)), 1)                      # same day: not again
+        (self.state / "muse-poll-talk-told.day").write_text("2000-01-01\n")     # a new day, still broken
+        self.assertEqual(len(self.run_talk_block(124)), 2)
+
+    def test_a_good_run_resets_the_failure_count(self):
+        for code in (124, 124, 0, 124, 124):
+            self.assertEqual(self.run_talk_block(code), [])
+
 
 if __name__ == "__main__":
     unittest.main()

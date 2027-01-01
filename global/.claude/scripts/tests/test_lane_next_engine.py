@@ -70,6 +70,14 @@ class NextEngine(unittest.TestCase):
         r, f = self.run_helper("beta")
         self.assertEqual(f["engine"], "opencode")
 
+    def test_a_lane_with_no_github_access_never_moves_to_copilot(self):
+        folder = self.make_lane("zeta", "codex")
+        (self.lanes / (".no-github-" + folder.name)).write_text("")
+        r, f = self.run_helper("zeta")
+        self.assertEqual(f["engine"], "opencode", r.stderr)
+        r, f = self.run_helper("zeta", "--at-reset")
+        self.assertEqual(f["engine"], "opencode", r.stderr)
+
     def test_everything_blocked_ends_on_claude_sonnet(self):
         self.make_lane("gamma", "codex")
         self.block("copilot", 3600)

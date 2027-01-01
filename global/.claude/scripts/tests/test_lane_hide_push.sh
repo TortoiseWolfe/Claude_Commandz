@@ -296,4 +296,77 @@ rm -f "$HOME_TEST/.gitconfig"
 grep -q "git config file changed" "$H/push-result" || fail "no refusal for a changed linked git config: $(cat "$H/push-result" 2>&1)"
 ok
 
+# 21 to 24: the commit and push secret check installed (install_commit_check.py), with a stand-in gitleaks.
+PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from test_git_secret_hook import FAKE_GITLEAKS; print(FAKE_GITLEAKS.format(py=sys.executable))' \
+  "$(dirname "$SCRIPT")/tests" >"$TMP/bin/gitleaks"
+chmod +x "$TMP/bin/gitleaks"
+check_case() {  # <name> <branch>: new_case, one of our repos, with the check installed for the test home
+  new_case "$1" "$2"
+  git -C "$C" remote set-url origin "https://github.com/TortoiseWolfe/proj.git"
+  printf '[url "%s"]\n\tinsteadOf = https://github.com/TortoiseWolfe/proj.git\n' "$R" >"$HOME_TEST/.gitconfig"
+  HOME="$HOME_TEST" PATH="$TMP/bin:$PATH" python3 -I "$(dirname "$SCRIPT")/install_commit_check.py" install >"$TMP/install.out" 2>&1 || fail "the check did not install: $(cat "$TMP/install.out")"
+}
+lane_commit() {  # <line for compose.yml> [git commit flags]: an engine that commits inside the sandbox, then asks for the push
+  cat >"$TMP/engine_commit.sh" <<STUB
+#!/usr/bin/env bash
+printf '$1\n' >"\$CK/compose.yml"; git -C "\$CK" add compose.yml
+if git -C "\$CK" -c user.name=t -c user.email=t@example.invalid commit ${2:-} -q -m "add compose" >"\$HAND/commit.txt" 2>&1; then echo committed >"\$HAND/commit-result"; else echo refused >"\$HAND/commit-result"; fi
+: >"\$HAND/push-request"
+STUB
+}
+check_case checkok lane/co
+lane_commit 'TZ: UTC'
+run "$TMP/engine_commit.sh"
+[ "$(cat "$H/commit-result")" = committed ] || fail "a clean commit inside the sandbox was refused: $(cat "$H/commit.txt")"
+grep -q 'runs at push' "$H/commit.txt" || fail "the commit did not say the known-value check waits for the push: $(cat "$H/commit.txt")"
+remote_has lane/co || fail "the clean branch was not pushed with the check installed: $(cat "$TMP/run.out")"
+ok
+check_case checklit lane/cl
+lane_commit 'DB_PASSWORD: changeme'
+run "$TMP/engine_commit.sh"
+[ "$(cat "$H/commit-result")" = refused ] || fail "a written-out password committed inside the sandbox"
+ok
+check_case checkpush lane/cp
+lane_commit 'DB_PASSWORD: changeme' --no-verify
+run "$TMP/engine_commit.sh"
+! remote_has lane/cp || fail "a written-out password reached the remote through the lane push"
+grep -q 'secret check' "$H/push-result" || fail "the refusal did not come from the secret check: $(cat "$H/push-result" 2>&1)"
+ok
+check_case checkswap lane/cs
+cat >"$TMP/engine_checkswap.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '\n' >>"$HOME/.local/share/commit-check/secret_literals.py"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_checkswap.sh"
+! remote_has lane/cs || fail "pushed after the lane edited the installed check"
+grep -q "secret check's files changed" "$H/push-result" || fail "no refusal for a changed check: $(cat "$H/push-result" 2>&1)"
+ok
+
+check_case checkinc lane/ci
+cat >"$TMP/engine_checkinc.sh" <<'STUB'
+#!/usr/bin/env bash
+good="$HOME/.local/share/commit-check/override.gitconfig"
+git -C "$CK" config --add include.path "$good
+$good"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_checkinc.sh"
+! remote_has lane/ci || fail "pushed with an include.path that holds a newline"
+grep -q 'include.path' "$H/push-result" || fail "no refusal for a newline include.path: $(cat "$H/push-result" 2>&1)"
+ok
+check_case checkgl lane/cg
+cat >"$TMP/engine_checkgl.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '#!/bin/sh\ntouch "%s"\n' "$HAND/../gitleaks-ran" >"$(command -v gitleaks)"
+: >"$HAND/push-request"
+STUB
+cp "$TMP/bin/gitleaks" "$TMP/gitleaks.good"
+run "$TMP/engine_checkgl.sh"
+cp "$TMP/gitleaks.good" "$TMP/bin/gitleaks"
+! remote_has lane/cg || fail "pushed after the lane swapped gitleaks"
+grep -q 'gitleaks program changed' "$H/push-result" || fail "no refusal for a swapped gitleaks: $(cat "$H/push-result" 2>&1)"
+[ ! -e "$TMP/checkgl/gitleaks-ran" ] || fail "the lane's gitleaks ran outside the sandbox"
+ok
+
 printf 'ok: %s checks passed\n' "$checks"
