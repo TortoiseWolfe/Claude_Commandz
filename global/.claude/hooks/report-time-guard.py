@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Refuse a hand-typed clock time on line 1 of a lane's report.md (issue 123, piece 3).
 
-Line 1 of ~/.claude/state/lanes/<lane>/report.md is the hub's wake line. The time on it must be the time the line was
-written, and a lane that types one by hand gets it wrong (a stamp from memory, a guess, a copy of an old line): lane_watch.sh
-then reads a stale or future time. `python3 ~/.claude/scripts/report_line.py set <report.md> --state STATE --text "..."` reads
-the clock itself and stamps the time, so a lane never needs to type one.
+Line 1 of ~/.claude/state/lanes/<lane>/report.md is the hub's wake line. It carries no clock time: the file's modification time
+already says when it was written, and a time typed by hand is a guess (from memory, or copied from an old line) that someone
+then has to correct. `python3 ~/.claude/scripts/report_line.py set <report.md> --state STATE --text "..."` writes the line
+without one.
 
 PreToolUse hook on Write, Edit and MultiEdit. It works out what line 1 of a report.md would be after the call and refuses when
 that line is new (it differs from the line already in the file) and holds a 12-hour clock time the lane typed. An Edit with an
 empty old_string on a missing or empty file creates the file, so it is judged like a Write. A time is NOT counted when it is a
 target (after by, until, till, deadline, due or before: "window opens until 6:00 PM") or when it sits right after an opening
-quote mark (a quoted message or a log line). Same reading of a time as report_line.py (its TIME_RE and TARGET_RE; a test keeps
-the two in step). The path is matched as given, with . and .. folded, and with symlinks followed. Bash writes are not looked at:
-report_line.py is a Bash call and does the stamping.
+quote mark (a quoted message or a log line). The path is matched as given, with . and .. folded, and with symlinks followed. Bash writes are not looked at:
+report_line.py is a Bash call.
 
 Exit 2 with the reason on stderr refuses; exit 0 allows. This is a slip guard, not a security boundary, so a payload it cannot
 read is allowed. Off switch: REPORT_TIME_GUARD=off.
@@ -22,7 +21,6 @@ import os
 import re
 import sys
 
-# Same reading as report_line.py (TIME_RE, TARGET_RE); test_report_time_guard.py checks they have not drifted.
 TIME_RE = re.compile(r"(1[0-2]|0?[1-9]):[0-5][0-9] ?[AaPp][Mm]")
 TARGET_RE = re.compile(r"\b(?:by|until|till|deadline|due|before)[: ]+$", re.I)
 QUOTED_RE = re.compile("[\"'`‘’“”]\\s*$")
@@ -30,8 +28,8 @@ OPENING = "‘“"  # curly marks say which they are; the plain " ' ` open a quo
 CLOSING = "’”"
 REPORT_RE = re.compile(r"(?:^|/)lanes/[^/]+/report\.md$")
 WHY = (
-    "line 1 of report.md gets its time from the clock, not from you: run "
-    "python3 ~/.claude/scripts/report_line.py set <report.md> --state STATE --text \"...\" (it stamps the time itself)."
+    "line 1 of report.md carries no clock time (the file's own change time says when it was written): leave it out, or run "
+    "python3 ~/.claude/scripts/report_line.py set <report.md> --state STATE --text \"...\" ."
 )
 
 
