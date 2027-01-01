@@ -65,7 +65,7 @@ class TheScripts(unittest.TestCase):
     def setUp(self):
         self.home = Path(fresh_dir(self)).resolve()
         (self.home / ".claude" / "state" / "lanes").mkdir(parents=True)
-        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "REPORT_LINE_NOW": "9:05 AM"}
+        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"]}
 
     def run_py(self, script, *args):
         return subprocess.run([sys.executable, "-I", str(SCRIPTS / script), *args], capture_output=True, text=True, env=self.env, timeout=60)
@@ -89,7 +89,7 @@ class TheScripts(unittest.TestCase):
         f = self.home / ".claude" / "state" / "lanes" / "report.md"
         r = self.run_py("report_line.py", "set", str(f), "--state", "WORKING", "--text", "x")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(f.read_text(), "WORKING 9:05 AM | x\n")
+        self.assertEqual(f.read_text(), "WORKING | x\n")
 
     def test_report_line_check_is_a_read_and_has_no_such_limit(self):
         f = self.home / "elsewhere.md"

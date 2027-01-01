@@ -17,7 +17,7 @@
 #     is rewritten as another WORKING line (report_quiet; lw-quiet, 4 Dec 2026: 492 report wakes in 7 days, most of them progress notes):
 #     that is progress, not news, so it wakes nobody (the seen stamp still moves on). Every other first word still wakes (DONE, QUEUE EMPTY,
 #     BLOCKED, STEP-FOR-JONATHAN, QUESTION, READY, MERGED, FAILED and any word a lane makes up for a card), and so does a WORKING line that
-#     names STEP-FOR-JONATHAN, BLOCKED, QUESTION or NEED(S)-HUB, a stale one (stale_note) and one with a time ahead of the clock (stamp_ahead_check).
+#     names STEP-FOR-JONATHAN, BLOCKED, QUESTION or NEED(S)-HUB, or a stale one (stale_note).
 #   - a watched lane ends a turn without a new report (see turn_done_time), i.e. it may be asking the hub. Not a turn that only answered a
 #     Monitor progress event and asked nothing (lane.sh --turn says monitor): a lane watching a long download would wake the hub every tick.
 #     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
@@ -43,8 +43,6 @@
 #     muse_poll_record.sh deadline add, so it wakes the hub)
 #   - a watched lane's report.md line 1 says the work is finished (DONE, QUEUE EMPTY) without "items N" and one proof line per item under
 #     "## Proof" (done_proof_check; the lane is sent for the proof). It counts lines and checks a named file exists; it does not open a link.
-#   - a watched lane's report.md line 1 starts with a status word and a time (WORKING 3:05 PM ...) that is more than 2 minutes ahead of the
-#     file's modification time (stamp_ahead_check; the lane is sent the correction). Only that fixed place counts; times deeper in the line do not.
 #   - a watched lane's tmux window is stuck on a dialog (see dialog_waiting), i.e. it is waiting on the hub. Named ONCE per dialog: a dialog
 #     the hub was already told about is skipped by every later poll and re-armed watcher until the pane shows no dialog (then the next is named).
 #   - a watched lane's screen has shown a dialog for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10; 0 = off), the Blast Radius "Run it?" dialog
@@ -122,7 +120,7 @@
 # Every wake prints WAKE-REASON <code> as its first line (the existing lines follow unchanged) and appends one tab-separated row (ISO time from
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
-# turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, slow-lock, context-unknown, start-load, recycle-thrash,
+# turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, pane-dead, stale-lock, slow-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
 # client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
@@ -149,7 +147,7 @@ wake_code() {
     turn) echo turn-ended ;;         idle-remind) echo idle-remind ;; job-idle) echo job-idle ;;
     capture-end) echo capture-ended ;;
     handoff) echo handoff-orphan ;;  step-url) echo step-no-link ;;   done-proof) echo done-no-proof ;;
-    stamp) echo stamp-ahead ;;       dead) echo pane-dead ;;          lock) echo stale-lock ;;
+    dead) echo pane-dead ;;          lock) echo stale-lock ;;
     slowlock) echo slow-lock ;;
     ctx) echo context-unknown ;;     thrash) echo recycle-thrash ;;   recycle-failed) echo recycle-failed ;;
     start-load) echo start-load ;;
@@ -183,7 +181,6 @@ wake_classify() {
     "handoff: lane "*) kind=handoff; re='^handoff: lane ([^ ]+) ' ;;
     "step without URL: "*) kind=step-url; re='^step without URL: ([^ ]+) ' ;;
     "done without proof: "*) kind=done-proof; re='^done without proof: ([^ ]+) ' ;;
-    "stamp ahead: "*) kind=stamp; re='^stamp ahead: ([^ ]+) ' ;;
     "dead: "*) kind=dead; re='^dead: ([^ ]+) ' ;;
     "stale recycle lock: "*) kind=lock; re='^stale recycle lock: ([^ ]+) ' ;;
     "slow recycle lock: "*) kind=slowlock; re='^slow recycle lock: ([^ ]+) ' ;;
@@ -563,7 +560,7 @@ orphan_check() {
 #   parked   PARKED at the start (capitals, then a character that is not a letter, digit, underscore or hyphen, or the end): "PARKED until <date> | ...",
 #            a deliberate hold with a wake date (issue 240: a parked lane was reminded three times in an hour). Rests like BLOCKED in line1_rests;
 #            "PARKEDX", lowercase "parked" and "Hub: PARKED" stay other.
-#   done     DONE as the whole first word, unless DONE is followed by BY, UNTIL, TILL, DEADLINE, DUE, BEFORE or ETA (stamp_ahead_check's target
+#   done     DONE as the whole first word, unless DONE is followed by BY, UNTIL, TILL, DEADLINE, DUE, BEFORE or ETA (target
 #            words): that says when the lane WILL be done, so it is other. 6 Nov 2026: two finished lanes wrote DONE and were named, one after
 #            197 minutes, and the hub had to ask each to rewrite the line as QUEUE EMPTY.
 #   other    everything else (WORKING, HOURLY, STATUS, HUBRIS, DONE-ISH, "Hub: ...", lowercase "queue empty").
@@ -918,7 +915,7 @@ done_proof_counts() {
 
 # line1_done_claim <report line 1>: true when line 1 says the work is finished: QUEUE EMPTY at the start, an EMPTY form line1_rests accepts, or
 # DONE as the whole first word. BLOCKED, WORKING, HUB and JONATHAN words, HOURLY, STATUS and the rest are false. DONE followed by one of
-# stamp_ahead_check's target words in capitals (BY, UNTIL, TILL, DEADLINE, DUE, BEFORE, ETA) says when the lane WILL be done, so it is no claim.
+# the target words in capitals (BY, UNTIL, TILL, DEADLINE, DUE, BEFORE, ETA) says when the lane WILL be done, so it is no claim.
 line1_done_claim() {
   case "$(line1_class "$1")" in empty|done) return 0 ;; esac
   return 1
@@ -945,54 +942,6 @@ done_proof_check() {
   printf '%s' "$sum" > "$mark"
   echo "done without proof: $l ($reason; $rep); asked the lane for one proof line per item -- do not count it as done yet"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md says the work is finished but does not prove it ($reason). Put the words items N on line 1, where N is how many things you finished (items 0 when there was nothing to do), and add a section headed ## Proof to report.md with one line per item, each starting with a hyphen and a space and holding an https:// link or the full path of a file that exists. Read each proof back from the live thing itself (the posted card, the merged commit, the staged draft), not from what a tool answered when you sent it. Then save report.md so it is read again." >/dev/null 2>&1 || true
-  hit=1; other=1
-}
-
-# A report time that is ahead of the clock. stamp_ahead_check <lane> (no subshell: it sets hit and other) reads the report's own time from ONE fixed
-# place, the head of line 1 of the lane's report.md: 1 to 4 status words in capitals (WORKING, QUEUE EMPTY, STEP-FOR-JONATHAN), then separators
-# (space , : ; | - and the long dashes), at most one "( ... )" group and "at" or "as of", then the H:MM AM|PM. Anything else before the first time
-# (lower-case words, "until", "by", a second group, a time inside the group) means the line has no stamp and is left alone, and so does a target
-# word in capitals among the status words (BY, UNTIL, TILL, DEADLINE, DUE, BEFORE, ETA). The stamp is compared with the file's own modification time
-# (the clock when the lane wrote it). More than LANE_WATCH_STAMP_SLACK minutes (default 2) ahead, within the next 12 hours: it names the lane to the
-# hub ("stamp ahead: <lane> wrote <stamp> at <mtime>") and types the correction into the lane through lane.sh --send, then says whether that send
-# worked. A stamp that is behind the clock is left alone (a lane may report work that finished earlier). Once per distinct line 1.
-# 6 Nov 2026: a lane wrote "WORKING 8:30 AM" at 8:13 AM; the rule (every time comes from date at the moment of writing) was already in every lane's rules.
-# 6 and 11 Nov 2026: false alarms from the first time found anywhere on the line, a schedule time ("nightly 3:17 AM Eastern") and the time of a
-# quoted mail deep in the line; each woke the hub and told a correct report to change. Hence the fixed place.
-stamp_ahead_check() {
-  local l=$1 rep first tok pre h m ap sm mt now_h now_m now_min diff sum mark slack=${LANE_WATCH_STAMP_SLACK:-2} wrote rc msg
-  local w='[A-Z][A-Z-]*' sep='( |,|:|;|\||—|–|-)*' grp='\([^()]*\)'
-  local re="^ *$w( $w){0,3}$sep($grp$sep)?(at |as of )?((1[0-2]|0?[1-9]):[0-5][0-9] ?[AaPp][Mm])"
-  local LC_ALL=C   # [A-Z] means the 26 plain capitals on every machine (under en_US.UTF-8 it also took accented capitals)
-  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
-  first=$(head -n 1 "$rep" 2>/dev/null)
-  [[ $first =~ $re ]] || return 0
-  tok=${BASH_REMATCH[6]}   # group 6: the time (1 more words, 2 and 4 separators, 3 the group, 5 at/as of)
-  [ -n "$tok" ] || return 0
-  # A target word in capitals among the status words ("WAITING UNTIL 7:00 PM", "DONE BY 5:00 PM", "WORKING ETA 7:00 PM") makes the time a
-  # target, not the report's own time. Only the words before any "( ... )" group are looked at.
-  pre=" ${first%%"$tok"*}"; pre=${pre%%\(*}   # cut at the first "(" so the bracket itself is never the character before a target word
-  [[ ! $pre =~ [^A-Z-](BY|UNTIL|TILL|DEADLINE|DUE|BEFORE|ETA)([^A-Z-]|$) ]] || return 0
-  h=${tok%%:*}; h=$((10#$h)); m=${tok#*:}; m=$((10#${m:0:2})); ap=${tok: -2}
-  case "$ap" in [Pp][Mm]) [ "$h" -eq 12 ] || h=$((h + 12)) ;; *) [ "$h" -ne 12 ] || h=0 ;; esac
-  sm=$((h * 60 + m))
-  mt=$(stat -c %Y "$rep" 2>/dev/null) || return 0
-  read -r now_h now_m < <(date -d "@$mt" '+%-H %-M')
-  now_min=$((now_h * 60 + now_m))
-  diff=$(( (sm - now_min + 1440) % 1440 ))
-  [ "$diff" -gt "$slack" ] && [ "$diff" -lt 720 ] || return 0
-  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
-  mark="$recycle_dir/.stampahead-$l"
-  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
-  printf '%s' "$sum" > "$mark"
-  wrote=$(date -d "@$mt" '+%-I:%M %p')
-  msg="Hub: line 1 of your report.md says $tok, but the clock read $wrote when you wrote it. Rewrite line 1 with python3 ~/.claude/scripts/report_line.py set <your report.md> --state STATE --text TEXT, which stamps the time from the clock itself; a time you type on line 1 is refused. Any other time in a report, hand-off or note comes from date '+%-I:%M %p', never from memory or an estimate. Put the report's own time right after the status word (WORKING 3:05 PM ...); the watcher reads only that place."
-  rc=0; "$lane_sh" --send "$l" "$msg" >/dev/null 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    echo "stamp ahead: $l wrote $tok at $wrote (line 1 of $rep is $diff minutes ahead of the clock); sent the lane its correction"
-  else
-    echo "stamp ahead: $l wrote $tok at $wrote (line 1 of $rep is $diff minutes ahead of the clock); could NOT send the lane its correction (lane.sh exit $rc)"
-  fi
   hit=1; other=1
 }
 
@@ -1182,11 +1131,11 @@ line1_rests() {
 # line1_working_until <report line 1> <now epoch> <report mtime epoch>: true when line 1 starts with the word WORKING and names a finish time after
 # about, until, till, around or ETA ("WORKING 7:00 PM | rendering, done about 7:10 PM") and now is before that time plus LANE_WATCH_FINISH_GRACE_MIN
 # (default 15) minutes. Such a lane said when it would be back, so the idle reminder leaves it alone until then (peer-inbox 7 Nov 2026: jingles was
-# named at 7:10 and 7:40 PM while it worked to its own stated finish). The time is read on the day the report was written (its mtime), the way
-# stamp_ahead_check reads a stamp: the finish time is the one nearest the write, within 12 hours either way (a report written 11:50 PM that says "about
+# named at 7:10 and 7:40 PM while it worked to its own stated finish). The time is read on the day the report was written (its mtime): the finish
+# time is the one nearest the write, within 12 hours either way (a report written 11:50 PM that says "about
 # 12:10 AM" means the next day; one rewritten 12:05 AM that still says "about 11:50 PM" means last night), so a stale line never silences a lane
-# today. A first time that follows a finish word counts; a lane's own leading stamp does not; "by"
-# is a deadline word (as in stamp_ahead_check) and is not a finish word; a line without WORKING first, or with no finish word, is not touched.
+# today. A first time that follows a finish word counts; an old leading time does not; "by"
+# is a deadline word and is not a finish word; a line without WORKING first, or with no finish word, is not touched.
 line1_working_until() {
   local first grace=${LANE_WATCH_FINISH_GRACE_MIN:-15} t te LC_ALL=C
   first=$1
@@ -2161,7 +2110,6 @@ while :; do
       step_music_card_check "$l"
       blocked_owner_check "$l"
       parked_wake_check "$l"
-      stamp_ahead_check "$l"
       done_proof_check "$l"
       # a report changes what is in flight: refresh OpenClaw's status digest, detached so the exit is not held up
       setsid nohup timeout 90 "$HOME/.claude/scripts/openclaw_status_refresh.sh" >>"$HOME/.claude/state/status-refresh.log" 2>&1 3>&- 4<&- &
