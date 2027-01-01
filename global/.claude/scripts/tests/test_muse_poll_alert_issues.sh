@@ -71,6 +71,13 @@ ok 'a second pass queues the unparsed one only once' 1 "$(queued "$id_scan2")"
 ok 'a second pass queues the serious one only once' 1 "$(queued "$id_high")"
 ok 'a second pass prints no NEW line for either' 0 "$(printf '%s\n' "$out" | grep -cE "($id_scan2|$id_high) \|")"
 
+# If the Client alert line cannot be written (here: no secret scrubber), the serious one prints NEW so it is not lost.
+: >"$TMP/seen.txt"; : >"$TMP/inbox.md"
+out=$(export SECRET_SCRUBBER="$TMP/no-such-scrubber.py"; check)
+ok 'a serious scan that cannot be queued prints NEW' 1 "$(printf '%s\n' "$out" | grep -c "^NEW $id_high |")"
+ok 'a serious scan that cannot be queued is not ticked seen' 0 "$(grep -cxF "$id_high" "$TMP/seen.txt" || true)"
+ok 'nothing is queued for it' 0 "$(queued "$id_high")"
+
 # With no alert_issues.py at all (an older install), the scan alert prints NEW as it always did.
 : >"$TMP/seen.txt"
 out=$(HOME=$H MUSE_CLIENT_TSV=$TMP/senders.tsv MUSE_CLIENT_SEEN=$TMP/seen.txt MUSE_CLIENT_INBOX=$TMP/inbox.md MUSE_CLIENT_GMAIL=$TMP/gmail \

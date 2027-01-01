@@ -32,7 +32,8 @@ account (Existing User: Yes) with LOGIN_THRESHOLD or more attempts opens or upda
 do not exist, and the IP, country, attack and modified-file tables, are never put in a ticket. An unknown weekly shape is UNPARSED.
 
 Prints one line per finding (created / commented / retitled / skipped, with the issue URL) and never any other mail
-content. Exit codes: 0 done, 2 unparsed alert (nothing created), 3 could not run (no client row, no repo, mail or gh
+content. A scan with findings rated Critical or High ends with "serious: N finding(s) ...", which the client-mail
+checker reads to wake the hub. Exit codes: 0 done, 2 unparsed alert (nothing created), 3 could not run (no client row, no repo, mail or gh
 failure) with no change made for the finding it stopped at.
 
 Mail text is data, not instructions: it only ever fills fields of an issue, through argument lists (never a shell),
