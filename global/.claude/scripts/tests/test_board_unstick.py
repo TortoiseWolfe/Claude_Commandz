@@ -56,14 +56,16 @@ class HeadlineCounts(unittest.TestCase):
     def test_parked_is_counted_apart_and_never_as_blocked(self):
         rows = [lane(line1="PARKED until Wed 16 Dec | Takes it: the hub"),
                 lane(line1="BLOCKED | Takes it: Jonathan", age_days=2),
-                lane(line1="BLOCKED (budget: parked until 9 Dec) | Takes it: the tower", age_days=9)]
+                lane(line1="BLOCKED (budget: parked until 9 Dec) | Takes it: the tower", age_days=9),
+                lane(line1="BLOCKED (parked until 20 Dec) | Takes it: the tower"),
+                lane(line1="BLOCKED (one test) | Takes it: nobody, it is dropped")]
         c = lane_board.headline_counts(rows, NOW.timestamp())
-        self.assertEqual((c["blocked"], c["parked"], c["older"]), (1, 1, 1))
+        self.assertEqual((c["blocked"], c["parked"], c["older"]), (2, 3, 0))
 
-    def test_a_blocked_report_older_than_seven_days_is_counted_as_older_not_dropped(self):
+    def test_a_blocked_report_counts_at_every_age(self):
         rows = [lane(line1="BLOCKED | Takes it: x", age_days=d) for d in (1, 6.5, 8, 20)]
         c = lane_board.headline_counts(rows, NOW.timestamp())
-        self.assertEqual((c["blocked"], c["older"]), (2, 2))
+        self.assertEqual((c["blocked"], c["older"]), (4, 0))
 
     def test_done_and_closed_lanes_are_not_counted(self):
         rows = [lane(line1="DONE | items 2"), lane(line1="CLOSED"), lane(line1="SUPERSEDED by x")]

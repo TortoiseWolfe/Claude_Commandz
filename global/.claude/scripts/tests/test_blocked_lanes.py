@@ -117,7 +117,7 @@ class Section(Lanes):
         self.lane("2026-12-05-old", "BLOCKED | Takes it: Jonathan", age_hours=120)
         self.lane("2026-12-11-new", "BLOCKED the guard refused")
         lines = bl.section_lines(self.rows())
-        self.assertTrue(lines[0].startswith("Blocked lanes: 2 | over 48 h: 1 | no \"Takes it\" on line 1: 1"), lines[0])
+        self.assertTrue(lines[0].startswith("Blocked lanes: 2 | NX-01 2, tower not read | over 48 h: 1 | no \"Takes it\" on line 1: 1"), lines[0])
         self.assertIn("OVER 48 H", lines[1])
         self.assertNotIn("OVER 48 H", lines[2])
         self.assertEqual(len(lines), 3)
@@ -127,7 +127,8 @@ class Section(Lanes):
         self.lane("2026-12-10-recent", "BLOCKED | Takes it: Jonathan", age_hours=24)
         lines = bl.section_lines(self.rows())
         self.assertEqual(len(lines), 2)
-        self.assertIn("1 older than 14 days not listed", lines[0])
+        self.assertIn("1 older than 14 days counted, not listed", lines[0])
+        self.assertTrue(lines[0].startswith("Blocked lanes: 2 |"), lines[0])
         self.assertEqual(len(bl.section_lines(self.rows(), days=None)), 3)
 
     def test_ten_blocked_over_48_h_print_no_warning(self):
@@ -143,7 +144,7 @@ class Section(Lanes):
             self.lane("2026-12-05-old%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=100 + i)
         self.lane("2026-12-11-client", "BLOCKED | Takes it: Jonathan", age_hours=3, repo="chattanooga-digital")
         lines = bl.section_lines(self.rows())
-        self.assertTrue(lines[0].startswith("Blocked lanes: 13 | over 48 h: 11"), lines[0])
+        self.assertTrue(lines[0].startswith("Blocked lanes: 13 | NX-01 13, tower not read | over 48 h: 11"), lines[0])
         self.assertTrue(lines[1].startswith("WARNING: 11 lanes have been blocked over 48 h"), lines[1])
         self.assertIn("no lane start is held", lines[1])
         self.assertEqual(len(lines), 2 + 13)
@@ -167,23 +168,19 @@ class Section(Lanes):
             self.lane("2026-11-01-old%02d" % i, "BLOCKED | Takes it: Jonathan", age_hours=24 * 30 + i)
         return self.rows()
 
-    def test_the_warning_counts_the_same_rows_as_the_head_line(self):
+    def test_the_head_line_and_the_warning_count_every_age(self):
         rows = self.old_and_recent(11)
-        lines = bl.section_lines(rows)
-        self.assertTrue(lines[0].startswith("Blocked lanes: 11 | over 48 h: 11 |"), lines[0])
-        self.assertIn("12 older than 14 days not listed", lines[0])
-        self.assertTrue(lines[1].startswith("WARNING: 11 lanes have been blocked over 48 h"), lines[1])
-        everything = bl.section_lines(rows, days=None)
-        self.assertTrue(everything[0].startswith("Blocked lanes: 23 | over 48 h: 23 |"), everything[0])
-        self.assertTrue(everything[1].startswith("WARNING: 23 lanes have been blocked over 48 h"), everything[1])
+        for lines, listed in ((bl.section_lines(rows), 11), (bl.section_lines(rows, days=None), 23)):
+            self.assertTrue(lines[0].startswith("Blocked lanes: 23 | NX-01 23, tower not read | over 48 h: 23 |"), lines[0])
+            self.assertTrue(lines[1].startswith("WARNING: 23 lanes have been blocked over 48 h"), lines[1])
+            self.assertEqual(len(lines), 2 + listed)
+        self.assertIn("12 older than 14 days counted, not listed", bl.section_lines(rows)[0])
 
-    def test_old_reports_alone_never_reach_the_warning_limit(self):
-        rows = self.old_and_recent(10)
-        lines = bl.section_lines(rows)
-        self.assertFalse(any(l.startswith("WARNING") for l in lines), lines[:2])
-        self.assertIn("12 older than 14 days not listed", lines[0])
-        self.assertEqual(len(lines), 11)
-        self.assertTrue(bl.section_lines(rows, days=None)[1].startswith("WARNING: 22 lanes"))
+    def test_lanes_older_than_the_listing_window_still_reach_the_warning_limit(self):
+        lines = bl.section_lines(self.old_and_recent(0))
+        self.assertTrue(lines[0].startswith("Blocked lanes: 12 |"), lines[0])
+        self.assertTrue(lines[1].startswith("WARNING: 12 lanes"), lines[1])
+        self.assertEqual(len(lines), 2)
 
     def test_none_is_a_head_line_with_zero(self):
         lines = bl.section_lines([])

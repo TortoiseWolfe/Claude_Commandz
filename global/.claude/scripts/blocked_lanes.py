@@ -15,6 +15,7 @@ hub/deadlines.tsv so the date wakes the hub. What a blocked lane waits for and w
 second parser); this file adds only the explicit "Takes it:" label and the folder walk. No model. Nothing from a report is printed except short fields.
 """
 import argparse
+import json
 import os
 import re
 import sys
@@ -24,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lane_board_machines as lbm  # noqa: E402
 import lane_board_next as lbn  # noqa: E402
 from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
@@ -39,6 +41,8 @@ CLIENT_REPOS = ("chattanooga-digital", "eduity", "harmonic-egg")
 CLIENT_NAME = re.compile(r"^(?:coop|cd|he|harmonic-egg|chattanooga)(?:-|$)", re.I)
 TAKES = re.compile(r"\bTakes? it\s*:\s*(\S[^|;]*)", re.I)
 NO_NAME = re.compile(r"^(?:(?:unknown|nobody|none|n/a|tbd)\b|\?+$|<[^>]*>$)", re.I)
+# The "Takes it" words that say the blocked part is dropped: no one takes it because it is dropped. "the hub, after the dropped column" is not one.
+DROPPED_PART = re.compile(r"(?:dropped\b|(?:nobody|no one|none)\b.*\bdropped\b)", re.I)
 
 
 def takes_it(text):
@@ -90,9 +94,31 @@ def newest_folders(lanes_dir):
     return best
 
 
-def blocked_rows(lanes_dir=None, now_ts=None, over=None):
-    """[row] for every lane (newest folder per name) whose report.md line 1 starts BLOCKED, client and co-op first, oldest first. A lane the board marked
-    ended (lane_board_next.py set --ended) is not blocked any more and is left out while that report is the newest."""
+def blocked_state(line1, now_ts, ended=False):
+    """THE rule for what counts as a blocked lane. The board, the digest and this script all take their answer from here (hub order, 26 Dec 2026:
+    the same evening read 22 on the board and 27 in this script). "" = not a blocked lane (line 1 does not start BLOCKED, or the hub marked the lane
+    ended); "parked" = the blocked part is dropped ("Takes it: nobody, ... dropped") or parked until a time still ahead; "blocked" = the rest, at any age."""
+    if ended or not is_blocked(line1):
+        return ""
+    takes = TAKES.search(line1)
+    if takes and DROPPED_PART.match(re.split(r"\b(?:Moves it|Link|Re-check)\s*:", takes.group(1), maxsplit=1)[0].strip(" .*_`")):
+        return "parked"
+    now = datetime.fromtimestamp(now_ts, ET)
+    due = parked_due(line1, now)
+    return "parked" if due is not None and due > now else "blocked"
+
+
+def row_state(row, now_ts):
+    """blocked_state of a board row. A row that already carries the answer (made on the machine that holds the report, from the whole of line 1 and
+    that machine's ended list) keeps it; a list from a machine not yet updated carries none, so it is read from the line 1 it sends."""
+    if "blocked" in row:
+        return row["blocked"] if row["blocked"] in ("blocked", "parked") else ""
+    return blocked_state(row.get("report_line1") or "", now_ts)
+
+
+def lane_rows(lanes_dir=None, now_ts=None, over=None):
+    """[row] for every lane (newest folder per name) whose blocked_state is "blocked" or "parked" (the row's "state"), client and co-op first, oldest
+    first. A lane the board marked ended (lane_board_next.py set --ended) while that report is the newest is left out."""
     lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
     now_ts = time.time() if now_ts is None else now_ts
     repos = index_repos(lanes_dir)
@@ -106,18 +132,60 @@ def blocked_rows(lanes_dir=None, now_ts=None, over=None):
             continue
         text = lbn.read_report(str(rep))
         line1 = lbn.line1_of(text)
-        if not is_blocked(line1):
-            continue
         o = ended.get(name)
-        if isinstance(o, dict) and o.get("ended") and abs(float(o.get("as_of") or 0) - mtime) < 2:
+        gone = bool(isinstance(o, dict) and o.get("ended") and abs(float(o.get("as_of") or 0) - mtime) < 2)
+        state = blocked_state(line1, now_ts, gone)
+        if not state:
             continue
         info = lbn.parse(text)
         said = takes_it(text)
         rows.append({"name": name, "folder": d.name, "age_hours": max((now_ts - mtime) / 3600.0, 0.0), "mtime": mtime,
                      "client": is_client(name, repos.get(name, "")), "takes": said, "who": info["who"], "next": info["next"],
-                     "link": info["link"], "line1": line1})
+                     "link": info["link"], "line1": line1, "state": state})
     rows.sort(key=lambda r: (not r["client"], r["mtime"], r["name"]))
     return rows
+
+
+def blocked_rows(lanes_dir=None, now_ts=None, over=None):
+    """The blocked lanes of this machine, every age: lane_rows without the parked ones."""
+    return [r for r in lane_rows(lanes_dir, now_ts, over) if r["state"] == "blocked"]
+
+
+def this_machine():
+    try:
+        return (Path.home() / ".config/afa/machine").read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def tower_lanes(lanes_dir, now_ts):
+    """The tower's lane rows as the board last read them (state/lane-board/cache.json, so the two cannot differ), or None when there is no lane list.
+    None is "not read", never zero."""
+    try:
+        cache = json.loads((Path(lanes_dir).parent / "lane-board" / "cache.json").read_text(encoding="utf-8"))
+        shaped = lbm._shape(cache["machines"][lbm.REMOTE["name"]], now_ts)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return shaped["lanes"] if shaped["state"] in ("fresh", "stale") else None
+
+
+def safe_name(name):
+    """A lane name as it may be printed. A tower name is outside text that goes into the hub's digest: only a name's own characters are kept, so it
+    cannot start a line of its own or read as a sentence's punctuation."""
+    return re.sub(r"[^A-Za-z0-9._@-]+", " ", str(name)).strip()[:90]
+
+
+def figures(local, tower, now_ts, here):
+    """The three figures and the parked names. local is this machine's (name, state) pairs; tower is the other machine's lane rows or None.
+    On the tower itself its own rows are the tower figure and NX-01 publishes no list to read."""
+    mine = sum(1 for _, s in local if s == "blocked")
+    other = None if tower is None else [r for r in tower if row_state(r, now_ts) == "blocked"]
+    parked = [safe_name(n) for n, s in local if s == "parked"]
+    if here == lbm.REMOTE["name"]:
+        return {"nx01": None, "tower": mine, "total": mine, "tower_names": [], "parked": parked}
+    parked += ["%s (tower)" % safe_name(r.get("name", "")) for r in (tower or []) if row_state(r, now_ts) == "parked"]
+    return {"nx01": mine, "tower": None if other is None else len(other), "total": mine + len(other or []),
+            "tower_names": [safe_name(r.get("name", "")) for r in (other or [])], "parked": parked}
 
 
 # ----- lanes that closed with the job not done (hub job 5, 14 Dec 2026) ---------------------------------------------------------------------
@@ -208,29 +276,44 @@ def row_line(r):
                                                        lbn.clean(nxt)[:NEXT_SHOWN])
 
 
-def section_lines(rows, days=SHOW_DAYS):
+def section_lines(rows, days=SHOW_DAYS, three=None):
     """The Blocked lanes lines: a count line first (a folded section keeps its first line), then one line per lane written within `days` days
-    (None: all of them). Older BLOCKED lines are counted on the head line, never dropped silently."""
+    (None: all of them), then the tower's and the parked names, one line each. The counts are of every age: an older line is not listed, never uncounted.
+    rows are this machine's blocked rows; three is figures() (default: this machine alone, the tower not read)."""
+    if three is None:
+        three = {"nx01": len(rows), "tower": None, "total": len(rows), "tower_names": [], "parked": []}
     shown = [r for r in rows if days is None or r["age_hours"] <= days * 24]
     older = len(rows) - len(shown)
-    over = sum(1 for r in shown if r["age_hours"] >= OVER_HOURS)
-    unowned = sum(1 for r in shown if not r["takes"])
-    head = "Blocked lanes: %d | over 48 h: %d | no \"Takes it\" on line 1: %d | client and co-op first, then oldest first" % (len(shown), over, unowned)
+    over = sum(1 for r in rows if r["age_hours"] >= OVER_HOURS)
+    unowned = sum(1 for r in rows if not r["takes"])
+    said = lambda n: "not read" if n is None else str(n)
+    head = "Blocked lanes: %d | NX-01 %s, tower %s | over 48 h: %d | no \"Takes it\" on line 1: %d | client and co-op first, then oldest first" % (
+        three["total"], said(three["nx01"]), said(three["tower"]), over, unowned)
     if older:
-        head += " | %d older than %d days not listed (blocked_lanes.py section --all)" % (older, days)
-    # The warning and its limit use the head line's own "over 48 h" count, so the section never says two numbers. Older rows are only in `older`.
+        head += " | %d older than %d days counted, not listed (blocked_lanes.py section --all)" % (older, days)
+    tail = []
+    if three["tower_names"]:
+        tail.append("- on the tower: " + ", ".join(three["tower_names"]))
+    if three["parked"]:
+        tail.append("- parked or dropped, not counted (%d): %s" % (len(three["parked"]), ", ".join(three["parked"])))
+    # The warning and its limit use the head line's own "over 48 h" count, so the section never says two numbers.
     if over <= STUCK_LIMIT:
-        return [head] + [row_line(r) for r in shown]
+        return [head] + [row_line(r) for r in shown] + tail
     # A warning only: nothing reads this to refuse or hold a lane start. It is the second line so a folded section still keeps it.
     warning = ("WARNING: %d lanes have been blocked over 48 h (the limit is %d): listed first below. Warning only; no lane start is held."
                % (over, STUCK_LIMIT))
     ordered = sorted(shown, key=lambda r: r["age_hours"] < OVER_HOURS)   # stable: over-48 h first, each group keeps client-first, oldest-first order
-    return [head, warning] + [row_line(r) for r in ordered]
+    return [head, warning] + [row_line(r) for r in ordered] + tail
 
 
 def blocked_section(lanes_dir=None, now_ts=None, days=SHOW_DAYS, is_open=None):
     """The Blocked lanes lines, then (when any) the Dropped lanes lines: a closed window with a line 1 that is not DONE and names no holder."""
-    return section_lines(blocked_rows(lanes_dir, now_ts), days) + dropped_lines(dropped_rows(lanes_dir, now_ts, is_open))
+    lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
+    now_ts = time.time() if now_ts is None else now_ts
+    rows = lane_rows(lanes_dir, now_ts)
+    three = figures([(r["name"], r["state"]) for r in rows], tower_lanes(lanes_dir, now_ts), now_ts, this_machine())
+    mine = [r for r in rows if r["state"] == "blocked"]
+    return section_lines(mine, days, three) + dropped_lines(dropped_rows(lanes_dir, now_ts, is_open))
 
 
 # ----- the rows the hub itself owns (issue 196, 13 Dec 2026) ---------------------------------------------------------------------------------
