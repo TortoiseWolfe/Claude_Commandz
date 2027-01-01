@@ -681,7 +681,9 @@ class LaneBoardTests(unittest.TestCase):
         lane_board.tick(out, full=True, now=self.fx["now"])
         self.assertEqual((web / "model.json").read_text(), (out / "model.json").read_text())
         self.assertEqual(oct((web / "model.json").stat().st_mode & 0o777), "0o644")
-        self.assertEqual([p.name for p in web.iterdir()], ["model.json"], "no temp file is left behind")
+        names = sorted(p.name for p in web.iterdir())
+        self.assertIn("next.json", names, "a tick rebuilds the side files with the model, so no old words sit beside a new line")
+        self.assertEqual([n for n in names if n.startswith(".")], [], "no temp file is left behind")
         # no web/ folder: nothing is created for the page
         other = self.fx["root"] / "elsewhere"
         lane_board.tick(other, full=True, now=self.fx["now"])
@@ -863,6 +865,31 @@ class RealQuestionTests(unittest.TestCase):
         ask = folder / "ask-images.md"
         ask.write_text(ask.read_text().replace(GOOD_ASK["title"], "Should the made-up sign move again?", 1))   # the title only
         self.assertEqual(lane_board.was_answered(item), False)
+
+    def test_answering_one_of_two_questions_in_a_file_leaves_the_other(self):
+        self.item()
+        one = {"n": 1, "text": "Ask: Should the made-up sign move? Item: L/made-up-lane/ask-images.md"}
+        two = {"n": 2, "text": "Ask: Should the made-up sign be painted? Item: L/made-up-lane/ask-images.md"}
+        with mock.patch.object(lane_board, "collect_needs", lambda lanes=None: [one, two]):
+            with self.assertRaises(ValueError):
+                lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it")
+            lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it", ask="Should the made-up sign move?")
+        self.assertEqual((lane_board.was_answered(one), lane_board.was_answered(two)), (True, False))
+
+    def test_a_line_that_did_not_wait_on_him_is_left_as_it_was(self):
+        self.item()
+        report = self.fx["home"] / ".claude" / "state" / "lanes" / "made-up-lane" / "report.md"
+        for line in ("TYPED LIST READY, 20 waiting", "BLOCKED: the disk is full. Takes it: the hub. Moves it: empty it."):
+            report.write_text(line + "\n")
+            self.assertIsNone(lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it"))
+            self.assertEqual(report.read_text().splitlines()[0], line)
+
+    def test_an_answer_goes_into_the_answered_section_wherever_it_stands(self):
+        item = self.item()
+        ask = self.fx["home"] / ".claude" / "state" / "lanes" / "made-up-lane" / "ask-images.md"
+        ask.write_text(ask.read_text() + "\n## Answered\n\n## Later notes\nA note.\n")
+        lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it")
+        self.assertTrue(lane_board.was_answered(item))
 
     def test_an_answer_needs_a_real_file_and_what_we_are_doing(self):
         self.item()

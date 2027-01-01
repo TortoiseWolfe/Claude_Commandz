@@ -603,6 +603,7 @@ def _written(words):
 
 
 ANSWERED = "Answered"
+WAITS_ON_HIM = re.compile(r"^\W*(?:STEP-FOR-JONATHAN|QUESTION)\b|^\W*BLOCKED\b.*?(?:(?:takes it|waits on)\s*:\s*jonathan\b|\bhis (?:typed )?(?:word|yes|ok)\b)", re.I)
 
 
 def _item_file(item):
@@ -610,21 +611,39 @@ def _item_file(item):
     return words[0].strip("`") if words else ""
 
 
-def was_answered(item):
-    """His answer to the question the item's file asks now is recorded in it (see record_answer). A file whose title has
-    changed since asks a new question."""
-    title, sections = _file_parts(_lanes_file(_item_file(item)) or "")
-    asked = [line.split(" | ")[1] for line in sections.get(ANSWERED.lower(), "").splitlines() if line.count(" | ") >= 2]
-    return bool(title) and _plain_field(title) in asked
-
-
 def _plain_field(words):
     return " ".join(str(words).replace("|", "/").split())
 
 
-def record_answer(name, words, doing, line=None, now=None):
+def _headline_of(item, title):
+    """The question the boards show for this item: its Ask: line, else its file's title (as check_item picks it)."""
+    return _plain_field(_labelled_parts(item.get("text") or "").get("Ask") or title)
+
+
+def was_answered(item):
+    """His answer to the question the item shows now is recorded in its file (see record_answer). A question worded
+    otherwise since, or a second question listed with the same file, is still asked."""
+    title, sections = _file_parts(_lanes_file(_item_file(item)) or "")
+    asked = [line.split(" | ")[1] for line in sections.get(ANSWERED.lower(), "").splitlines() if line.count(" | ") >= 2]
+    return bool(title) and _headline_of(item, title) in asked
+
+
+def _with_answer(text, entry):
+    """The file's text with the entry at the end of its Answered section, which is added at the end when there is none."""
+    lines = text.rstrip().split("\n")
+    start = next((i for i, row in enumerate(lines) if re.fullmatch(rf"## {ANSWERED}\s*", row)), None)
+    if start is None:
+        return "\n".join(lines + ["", f"## {ANSWERED}", entry]) + "\n"
+    stop = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    while stop > start + 1 and not lines[stop - 1].strip():
+        stop -= 1
+    return "\n".join(lines[:stop] + [entry] + lines[stop:]) + "\n"
+
+
+def record_answer(name, words, doing, line=None, now=None, ask=None):
     """He answered: note it in the ask file, so the item leaves the list, and rewrite the lane's report line 1 so the lane
-    leaves the boards' waiting side. The old report stays below. Returns the new line 1, or raises ValueError."""
+    leaves the boards' waiting side. The old report stays below. Returns the new line 1, or None when line 1 was left as it
+    was: it did not wait on him, or the lane has another question open. Raises ValueError."""
     path = _lanes_path(name)
     words, doing = _plain_field(words), _plain_field(doing)
     if path is None:
@@ -635,16 +654,28 @@ def record_answer(name, words, doing, line=None, now=None):
     title = _file_parts(text)[0]
     if not title:
         raise ValueError(f"{name} has no '# ' title to answer")
+    shown = sorted({_headline_of(item, title) for item in collect_needs() if _item_file(item) == name}) or [_plain_field(title)]
+    if ask:
+        if _plain_field(ask) not in shown:
+            raise ValueError(f"{name} is not listed with that question; it has: " + " / ".join(shown))
+        shown = [_plain_field(ask)]
+    if len(shown) > 1:
+        raise ValueError(f"{name} is listed with {len(shown)} questions; say which with --ask: " + " / ".join(shown))
     day = datetime.fromtimestamp(now_epoch(now), ZoneInfo("America/New_York")).strftime("%-d %B %Y")
-    head = "" if re.search(rf"(?m)^## {ANSWERED}\s*$", text) else f"\n## {ANSWERED}\n"
-    _atomic_write(path, f"{text.rstrip()}\n{head}{day} | {_plain_field(title)} | {words} | {doing}\n")
+    _atomic_write(path, _with_answer(text, f"{day} | {shown[0]} | {words} | {doing}"))
     first = " ".join((line or f"WORKING | Jonathan answered on {day}: {words.rstrip('.')}. Now: {doing}").split())
     report = path.parent / "report.md"
-    if report.is_file():
-        old = report.read_text(encoding="utf-8", errors="replace")
-        _atomic_write(report, f"{first}\n\nBefore his answer: {old}")
-    else:
+    if not report.is_file():
         _atomic_write(report, f"{first}\n")
+        return first
+    old = report.read_text(encoding="utf-8", errors="replace")
+    if not line:
+        top = old.split("\n", 1)[0]
+        folder = name.rsplit("/", 1)[0] + "/"
+        open_too = any(_item_file(item).startswith(folder) and not was_answered(item) for item in collect_needs())
+        if open_too or not WAITS_ON_HIM.search(top):
+            return None
+    _atomic_write(report, f"{first}\n\nBefore his answer: {old}")
     return first
 
 
@@ -1765,7 +1796,8 @@ def _publish_model(web, text):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         os.chmod(tmp, 0o644)
-        os.replace(tmp, Path(web) / "model.json")
+        import lane_board_task   # here, not at the top: only a publish needs it
+        lane_board_task.publish(Path(web), Path(tmp))
     except OSError:
         pass
 
@@ -1821,7 +1853,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
     with lock_path.open("a+") as lock:
         os.chmod(lock_path, 0o600)
         try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # a rebuild that must see the newest files (lane_board_task.refresh) waits its turn; every other tick gives way
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | (0 if os.environ.get("LANE_BOARD_WAIT") == "1" else fcntl.LOCK_NB))
         except BlockingIOError:
             return 0
         cache_path, model_path, page_path = target / "cache.json", target / "model.json", target / "board.html"
@@ -1875,7 +1908,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
                         or now_ts - float(cache.get("last_write", 0)) >= HTML_INTERVAL)
         model_text = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
         _atomic_write(model_path, model_text)
-        _publish_model(target / "web", model_text)
+        if os.environ.get("LANE_BOARD_PUBLISH") != "0":   # refresh publishes by itself, once
+            _publish_model(target / "web", model_text)
         if should_write:
             _atomic_write(page_path, render_html(model))
             cache["last_write"] = now_ts
@@ -1923,9 +1957,10 @@ def main(argv=None):
     sub.add_parser("open")
     sub.add_parser("model")
     said = sub.add_parser("answered", help="he answered an item: take it off both boards (run by whoever records his answer)")
-    said.add_argument("ask", help="the item's file, L/<lane folder>/<file>.md")
+    said.add_argument("ask_file", metavar="file", help="the item's file, L/<lane folder>/<file>.md")
     said.add_argument("--words", required=True, help="what he answered, in his words")
     said.add_argument("--doing", required=True, help="what we are doing about it")
+    said.add_argument("--ask", help="which question, when the file is listed with more than one")
     said.add_argument("--line", help="the lane's new report line 1, when the one written from the two above will not do")
     said.add_argument("--no-rebuild", action="store_true", help="leave the board files for their next turn")
     args = parser.parse_args(argv)
@@ -1940,7 +1975,8 @@ def main(argv=None):
         return 0
     if args.command == "answered":
         try:
-            print(record_answer(args.ask, args.words, args.doing, args.line))
+            first = record_answer(args.ask_file, args.words, args.doing, args.line, ask=args.ask)
+            print(first or "lane_board: recorded; the lane's report line 1 is about something else and was left as it was")
         except (OSError, ValueError) as err:
             print(f"lane_board: {err}", file=sys.stderr)
             return 1
