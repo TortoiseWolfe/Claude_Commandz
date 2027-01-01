@@ -100,12 +100,30 @@ def set_gate(state_dir, session_id, size, limit):
     try:
         if size < limit:
             marker.unlink(missing_ok=True)
+            (state_dir / ("context-gate-told." + session_id)).unlink(missing_ok=True)
         elif not marker.exists():
             state_dir.mkdir(parents=True, exist_ok=True)
             marker.write_text(f"{size}\n", encoding="ascii")
     except OSError:
         pass
     return size >= limit
+
+
+def forget_handoff_after_compaction(state_dir, session_id, size):
+    """A compacted session keeps its id and goes on working, so its handed-off marker would hold its lane watcher for good. The mark goes
+    when the context has fallen to under 60% of what it was at the last call."""
+    last_file = state_dir / ("context-size." + session_id)
+    try:
+        last = int(last_file.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        last = 0
+    try:
+        if size < last * 0.6:
+            (state_dir / ("hub-handed-off." + session_id)).unlink(missing_ok=True)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        last_file.write_text(f"{size}\n", encoding="ascii")
+    except OSError:
+        pass
 
 
 def handoff_warning_due(count_file, is_prompt):
@@ -202,6 +220,15 @@ def main():
         if not isinstance(transcript_path, str):
             return 0
 
+        # Before the size is read: a fresh session's first prompt has no usage yet, and it is the one that ends the old session's held watcher.
+        state_dir = Path(os.path.expanduser(os.environ.get("AFA_STATE_DIR", "~/.claude/state")))
+        if payload.get("hook_event_name") == "UserPromptSubmit":
+            try:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                (state_dir / "hub-current-session").write_text(session_id + "\n", encoding="ascii")
+            except OSError:
+                pass
+
         handoff_k = get_setting("AFA_HANDOFF_K", DEFAULT_HANDOFF_K)
         handoff_start_k = get_setting("AFA_HANDOFF_START_K", DEFAULT_HANDOFF_START_K)
         early_k = max(handoff_k - EARLY_MARGIN_K, 1)
@@ -213,14 +240,8 @@ def main():
         tokens_k = (size + 500) // 1000
         message = f"Hub context: {tokens_k}K of 367K"
 
-        state_dir = Path(os.path.expanduser(os.environ.get("AFA_STATE_DIR", "~/.claude/state")))
-        if payload.get("hook_event_name") == "UserPromptSubmit":
-            try:
-                state_dir.mkdir(parents=True, exist_ok=True)
-                (state_dir / "hub-current-session").write_text(session_id + "\n", encoding="ascii")
-            except OSError:
-                pass
         gated = set_gate(state_dir, session_id, size, gate_tokens())
+        forget_handoff_after_compaction(state_dir, session_id, size)
         if size < handoff_k * 1000:
             # Back under the line (a cleared or compacted session): the next crossing warns at once.
             try:

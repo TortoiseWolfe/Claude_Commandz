@@ -72,8 +72,50 @@ check $rc "the next session's watcher names the report that waited" "$(cat "$TMP
 rc=1; [ ! -e "$state/lanes/.hub-hold" ] && rc=0
 check $rc "the hold file is gone once the next session has picked up"
 
+# --- what waited is still there when another wake comes first ---
+: > "$state/hub-gate.s7"; : > "$state/hub-handed-off.s7"; touch -d '-1 min' "$state/hub-gate.s7" "$state/hub-handed-off.s7"
+start "$TMP/o7" s7; sleep 3
+report 'DONE items 2'; bump; sleep 2; stop
+touch -d '-2 hour' "$state/lanes/.reportseen-rl"
+printf 'print("docker: the engine is down")\n' > "$TMP/fake-docker.py"
+export DOCKER_DOWN_WATCH_PY="$TMP/fake-docker.py"
+start "$TMP/o8" s8
+rc=1; ends && grep -q '^docker: ' "$TMP/o8" && [ -e "$state/lanes/.hub-hold" ] && rc=0
+check $rc "another check ending the first watcher keeps the hold file" "$(cat "$TMP/o8")"; stop
+export DOCKER_DOWN_WATCH_PY="$TMP/no-docker-watch.py"
+start "$TMP/o9" s8
+rc=1; ends && grep -q 'DONE items 2' "$TMP/o9" && rc=0
+check $rc "the watcher after it still names the report that waited" "$(cat "$TMP/o9")"; stop
+
+# --- a held hub gets no start-up wakes ---
+printf '{"ok": false, "code": 1, "reason": "x", "at": "now"}\n' > "$TMP/calibrate.json"
+export USAGE_CALIBRATE_STATUS="$TMP/calibrate.json"
+: > "$state/hub-gate.s10"
+start "$TMP/o10" s10; sleep 4
+rc=1; alive && [ ! -s "$TMP/o10" ] && rc=0
+check $rc "a gated hub is not woken by a start-up check" "$(cat "$TMP/o10")"; stop
+unset USAGE_CALIBRATE_STATUS
+
+# --- another session's hand-off does not hold this hub; a question with words after it wakes ---
+start "$TMP/o11" s11; sleep 3
+: > "$state/hub-handed-off.other"; touch -d '+1 min' "$state/hub-handed-off.other"
+report 'DONE items 2' '' 'Delete the old copy? (it is 2 GB)'; bump
+rc=1; ends && grep -q '^report: rl ' "$TMP/o11" && rc=0
+check $rc "another session's hand-off mark holds nobody, and a question followed by words wakes" "$(cat "$TMP/o11")"; stop
+rm -f "$state/hub-handed-off.other"
+
+# --- a lane the hub had never been shown ---
+rm -f "$state/lanes/.reportseen-rl" "$state/lanes/.reportkey-rl" "$state/lanes/.hub-hold"
+: > "$state/hub-gate.s12"; touch -d '-1 min' "$state/hub-gate.s12"
+report 'DONE items 3'; bump
+start "$TMP/o12" s12; sleep 3; stop
+start "$TMP/o13" s13
+rc=1; ends && grep -q 'DONE items 3' "$TMP/o13" && rc=0
+check $rc "a lane first seen during the hold is named to the next session" "$(cat "$TMP/o13")"; stop
+
 # --- lane.sh takes on nothing new ---
 lane_sh_real="$(dirname "$SCRIPT")/lane.sh"
+unset AFA_LANE
 gl_home="$TMP/glhome"; mkdir -p "$gl_home/.claude/state"; : > "$gl_home/.claude/state/hub-gate.s1"
 rc=0; out=$(HOME="$gl_home" CLAUDE_CODE_SESSION_ID=s1 bash "$lane_sh_real" --send somelane "new order" 2>&1) || rc=$?
 r=1; [ "$rc" = 76 ] && grep -q 'the gate is closed' <<<"$out" && r=0
@@ -84,6 +126,12 @@ check $r "another session is not gated" "rc=$rc"
 rc=0; out=$(HOME="$gl_home" CLAUDE_CODE_SESSION_ID=s1 HUB_EMERGENCY="release at risk" bash "$lane_sh_real" --send somelane "stop" 2>&1) || rc=$?
 r=1; [ "$rc" != 76 ] && grep -q 'release at risk' "$gl_home/.claude/state/hub-gate-emergencies.log" && r=0
 check $r "an emergency order goes through and is logged" "rc=$rc $out"
+rc=0; out=$(HOME="$gl_home" CLAUDE_CODE_SESSION_ID=s1 bash "$lane_sh_real" --update somelane 2>&1) || rc=$?
+r=1; [ "$rc" = 76 ] && r=0
+check $r "lane.sh --update is refused for a gated hub before it ends anything" "rc=$rc $out"
+rc=0; out=$(HOME="$gl_home" CLAUDE_CODE_SESSION_ID=s1 AFA_LANE=1 bash "$lane_sh_real" --send somelane "x" 2>&1) || rc=$?
+r=1; [ "$rc" != 76 ] && r=0
+check $r "a lane is not gated by the id it inherited" "rc=$rc"
 
 [ "$failures" -eq 0 ] || { echo "$failures FAILED"; exit 1; }
 echo "all ok"

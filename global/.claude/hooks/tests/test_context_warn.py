@@ -405,6 +405,24 @@ class ContextWarnTests(unittest.TestCase):
         self.call_hook()
         self.assertEqual(current.read_text().strip(), self.session_id)
 
+    def test_the_first_prompt_of_a_fresh_session_already_names_it(self):
+        self.write_transcript(empty=True)
+        self.call_hook()
+        self.assertEqual((self.state / "hub-current-session").read_text().strip(), self.session_id)
+
+    def test_compaction_forgets_the_handed_off_mark_and_a_small_change_does_not(self):
+        mark = self.state / ("hub-handed-off." + self.session_id)
+        self.write_transcript((300000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": ""})
+        mark.write_text("")
+        self.write_transcript((290000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": ""})
+        self.assertTrue(mark.exists())
+        self.write_transcript((60000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": ""})
+        self.assertFalse(mark.exists())
+        self.assertFalse(self.gate_marker().exists())
+
 
 if __name__ == "__main__":
     unittest.main()

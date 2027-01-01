@@ -249,7 +249,7 @@ def main():
             record_guard_refusal(payload, "gate-no-handoff")
             print(json.dumps({"decision": "block", "reason": (
                 "the gate is closed (this session is at its hand-off line) and no hub-handoff-*.md has been written since. Write "
-                "~/.claude/state/hub-handoff-<date>-<HHMM>.md now (Done, Waiting and Lanes headings, under 6 KB), take on nothing "
+                f"{state_root()}/hub-handoff-<date>-<HHMM>.md now (Done, Waiting and Lanes headings, under 6 KB), take on nothing "
                 "new, then end your reply with /clear and /prep, each on its own line.")}))
             return 0
         if again:
@@ -339,7 +339,9 @@ def record_guard_refusal(payload, rule):
         spec = importlib.util.spec_from_file_location("guard_log", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.record_hook("lane-watch-guard", rule, payload)
+        # No folder: guard_log masks it by reading every env file (10 to 35 seconds), past this hook's 10-second limit, and a Stop hook
+        # that times out blocks nothing (seen 1 Jan 2027).
+        module.record_hook("lane-watch-guard", rule, {key: payload.get(key) for key in ("tool_name", "session_id")})
     except Exception:
         pass
 

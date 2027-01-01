@@ -1633,23 +1633,23 @@ report_quiet() {
 # report_key <report.md>: line 1, then every line the hub would act on (see the header).
 report_key() {
   awk 'NR == 1 {print; next}
-       /^## / {act = ($0 ~ /^## (Hub merges|Needs Jonathan)/); next}
-       (act && NF) || /BLOCKED|STEP-FOR-JONATHAN|QUESTION|NEEDS?-HUB|NEEDS HUB|\?[])*"` ]*$/ {print}' "$1" 2>/dev/null |
+       /^## / {act = ($0 ~ /^## (Hub merges|Needs Jonathan|Proof)/); next}
+       (act && NF) || /BLOCKED|STEP-FOR-JONATHAN|QUESTION|NEEDS?-HUB|NEEDS HUB|\?[])*"`]*([[:space:]]|$)/ {print}' "$1" 2>/dev/null |
     sed -E 's/[[:space:]]+/ /g; s/ $//'
 }
 # report_news <report.md> <lane>: 0 when the report says something the hub has not been shown.
 report_news() {
   local k="$recycle_dir/.reportkey-$2" new
   [ -f "$k" ] || return 0
-  new=$(report_key "$1")
-  [ "${new%%$'\n'*}" = "$(head -n 1 "$k")" ] || return 0
+  new=$(printf '%s\n' "$1"; report_key "$1")
+  [ "$(head -n 2 <<<"$new")" = "$(head -n 2 "$k")" ] || return 0
   printf '%s\n' "$new" | command grep -vxFf "$k" | command grep -q . && return 0
   return 1
 }
 report_key_save() { # report_key_save <report.md> <lane>
   [ -f "$1" ] || return 0
   mkdir -p "$recycle_dir" 2>/dev/null
-  report_key "$1" > "$recycle_dir/.reportkey-$2" 2>/dev/null || true
+  { printf '%s\n' "$1"; report_key "$1"; } > "$recycle_dir/.reportkey-$2" 2>/dev/null || true
 }
 # The hand-off hold. hub_session_id: the hub session this watcher belongs to, or nothing.
 hub_state="${AFA_STATE_DIR:-$HOME/.claude/state}"
@@ -1672,7 +1672,7 @@ emergency_check() {
     m=$(stat -c %Y "$f" 2>/dev/null) || continue
     (( m >= since )) || continue
     line=$(head -n 1 "$f" 2>/dev/null | tr -d '\000-\037\177')
-    [[ "$line" =~ (^|[^A-Za-z])(EMERGENCY|OUTAGE|SECURITY|RELEASE\ AT\ RISK)([^A-Za-z]|$) ]] || continue
+    [[ "$line" =~ (^|[^A-Za-z])(EMERGENCY|OUTAGE|SECURITY|RELEASE\ AT\ RISK)([^A-Za-z.]|\.([^A-Za-z]|$)|$) ]] || continue
     key=$(printf '%s %s' "$f" "$line" | cksum)
     command grep -qxF "$key" "$seen_file" 2>/dev/null && continue
     printf '%s\n' "$key" >> "$seen_file"
@@ -1816,12 +1816,29 @@ watch_lane() { # watch_lane <name> [fresh]: remember its report stamp and last f
   seen[$l]=$(stamp "$l")
   shown=$(seen_stamp_read "$l")   # what the hub was last shown, when that was minutes ago: a report since then is still news
   [ -z "$shown" ] || seen[$l]=$shown
+  # No stamp and a report written since a hand-off hold began: the hub was never shown it, so it is still news (a lane that began in the hold).
+  if [ -z "$shown" ] && f=$(hold_since) && [ -n "$f" ] && [[ "${seen[$l]}" =~ ^[0-9]+$ ]] && [ "${seen[$l]}" -ge "$f" ]; then seen[$l]=none; fi
   if [ "${2:-}" = fresh ] && f=$(report_of "$l") && [ -n "$f" ] && [ "$(stat -c %Y "$f")" -ge "$start_ts" ]; then
     seen[$l]=none   # its report was written before the first poll saw the lane: still news
   fi
   seen_turn[$l]=$(tmux capture-pane -p -t "lanes:$l" 2>/dev/null | turn_done_line)
   # The baseline for "saved again with nothing new": what is there now, unless a report is already waiting to be named.
   if [ ! -f "$recycle_dir/.reportkey-$l" ] && [ "${seen[$l]}" = "$(stamp "$l")" ]; then report_key_save "$(report_of "$l")" "$l"; fi
+}
+# hold_since: when the running hand-off hold began (the hold file, else this session's gate or hand-off marker), or nothing.
+hold_since() {
+  local t id f m
+  t=$(sed -n 's/^since=//p' "$recycle_dir/.hub-hold" 2>/dev/null | head -n 1)
+  if ! [[ "$t" =~ ^[0-9]+$ ]]; then
+    t=; id=$(hub_session_id)
+    if [ -n "$id" ]; then
+      for f in "$hub_state/hub-gate.$id" "$hub_state/hub-handed-off.$id"; do
+        m=$(stat -c %Y "$f" 2>/dev/null) || continue
+        if [ -z "$t" ] || (( m < t )); then t=$m; fi
+      done
+    fi
+  fi
+  printf '%s' "$t"
 }
 # The live lanes now: rows of lane.sh --status that start in column one and are not "dead", and that have a tmux window.
 live_lanes() {
@@ -1926,6 +1943,7 @@ else
 fi
 hold_file="$recycle_dir/.hub-hold"
 hold_start=0
+pickup=0
 # Jonathan asking the hub from OpenClaw: openclaw_pickup.py --act touches this file when it files a "Jonathan via OpenClaw:" line
 # in hub-inbox.md. It holds only a time and an id, never the message.
 ask_wake="$HOME/.claude/state/openclaw-ask.wake"
@@ -1937,7 +1955,7 @@ talk_seen=$(talk_stamp)
 # A session that picks up after a hold starts from what the held one had seen, so an ask or a client tag that landed meanwhile is named.
 if [ -e "$hold_file" ] && ! hub_gated; then
   while IFS='=' read -r k v; do case "$k" in ask) ask_seen=$v ;; talk) talk_seen=$v ;; esac; done < "$hold_file"
-  rm -f "$hold_file"
+  pickup=1   # the file stays until a whole pass has named what waited: another check may end this watcher first, and the next one needs it
 fi
 # A note landing in this machine's own inbox file: peer-inbox.md on any machine but NX-01 (the tower's poller queues the other machine's and
 # Hatch's notes there), hub-inbox.md on NX-01. 1 Nov: twelve tower notes sat unseen from 7:45 AM to 3 PM because nothing woke the hub.
@@ -2168,16 +2186,19 @@ check_green_sweep() {
   printf '%s' "$out"
   wake_exit
 }
-check_bridge
-check_calibrate
-check_deadlines
-check_docker
-check_memory
-check_blocked_recheck
-check_outbox
-check_undelivered
-check_open_questions
-hub_handoff_check
+# A gated or handed-off hub gets none of the start-up wakes: they wait, unused, for the next session. The hold loop runs its own few checks.
+if ! hub_gated; then
+  check_bridge
+  check_calibrate
+  check_deadlines
+  check_docker
+  check_memory
+  check_blocked_recheck
+  check_outbox
+  check_undelivered
+  check_open_questions
+  hub_handoff_check
+fi
 printf '%s' "$recycle_log_seen" > "$recycle_log_seen_file" 2>/dev/null || true   # first run: the offset starts here
 end=$(( $(date +%s) + max * 60 ))
 stretched=0
@@ -2198,14 +2219,8 @@ hold_enter() {
   local l f m id
   # The hold began when the gate closed or the hand-off was marked, not when this watcher started: a hub re-arms the watcher, and an emergency
   # written between two watchers must still be named. The first watcher of a hold keeps that time in the hold file for the ones after it.
-  hold_start=$(sed -n 's/^since=//p' "$hold_file" 2>/dev/null | head -n 1)
-  if ! [[ "$hold_start" =~ ^[0-9]+$ ]]; then
-    hold_start=$(date +%s); id=$(hub_session_id)
-    for f in "$hub_state/hub-gate.$id" "$hub_state/hub-handed-off.$id"; do
-      m=$(stat -c %Y "$f" 2>/dev/null) || continue
-      (( m < hold_start )) && hold_start=$m
-    done
-  fi
+  hold_start=$(hold_since)
+  [ -n "$hold_start" ] || hold_start=$(date +%s)
   mkdir -p "$recycle_dir" 2>/dev/null
   for l in "${lanes[@]}"; do [ -f "$recycle_dir/.reportseen-$l" ] || seen_stamp_write "$l" "${seen[$l]}"; done
   [ -f "$hold_file" ] || printf 'since=%s\nask=%s\ntalk=%s\n' "$hold_start" "$ask_seen" "$talk_seen" > "$hold_file"
@@ -2220,8 +2235,10 @@ hub_moved_on() {
   [ -n "$cur" ] && [ "$cur" != "$(hub_session_id)" ]
 }
 while :; do
-  if hub_handed_off_since_start && [ -z "$(hub_session_id)" ]; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
-  if hub_handed_off_since_start || hub_gated; then
+  # With no session id any new marker ends the watcher, as before. With one, only this session's own gate or marker holds it: another
+  # session's hand-off must not silence a hub that is still working.
+  if [ -z "$(hub_session_id)" ] && hub_handed_off_since_start; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
+  if hub_gated; then
     [ "$hold_start" != 0 ] || hold_enter
     if hub_moved_on; then watcher_log released "a new hub session is up; ended without a wake"; exit 0; fi
     hit=0; other=0
@@ -2395,6 +2412,7 @@ while :; do
     hit=1; other=1
   fi
   if [ -n "$check" ] && bash -c "$check" >/dev/null 2>&1; then echo "check passed: $check"; hit=1; other=1; fi
+  if [ "$pickup" = 1 ]; then rm -f "$hold_file"; pickup=0; fi
   if [ $hit = 1 ]; then
     if [ $other = 0 ]; then  # only a new question: let the rest of its burst arrive, then print the whole list
       hold_burst

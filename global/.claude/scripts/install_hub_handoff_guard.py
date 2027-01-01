@@ -12,7 +12,8 @@ with the merged commit id in place of COMMIT:
   --dry-run     say what would change, change nothing
 
 In this order, because a settings entry that points at a missing file makes every matched tool call fail:
-  1. copies the files in FILES into ~/.claude (the placeholder text the history scrub leaves behind stops the run);
+  1. copies the files in FILES into ~/.claude (placeholder text left by the history scrub in the new hook stops the run), and stops
+     before changing anything if settings.json runs neither context-warn.py nor lane-watch-guard.py;
   2. sets one PreToolUse entry (matcher "Write|Edit|MultiEdit|Agent|Task|Workflow", timeout 10) in ~/.claude/settings.json, parsed as
      JSON, written back with its own indent. A settings file that is not valid JSON is left alone.
 hub-handoff-guard.py reads ~/.claude/scripts/handoff_check.py at run time and needs its HUB_MAX_BYTES and problems(hub=) (the live copy
@@ -129,6 +130,14 @@ def check_ready(home):
         raise Stop(f"{path} has no hub check (HUB_MAX_BYTES, problems(hub=)); update the scripts first")
 
 
+def check_registered(settings, settings_path):
+    """The gate also lives in two hooks this run only copies; unregistered, they would never run."""
+    commands = " ".join(str(h.get("command", "")) for groups in settings.get("hooks", {}).values() for g in groups for h in g.get("hooks", []))
+    missing = [name for name in ("context-warn.py", "lane-watch-guard.py") if name not in commands]
+    if missing:
+        raise Stop(f"{settings_path} registers no hook that runs {' or '.join(missing)}; register it first (the gate would not close or hold)")
+
+
 def backup(home, before):
     sgg = _sgg()
     folder = os.path.join(home, "state", "hub-handoff-guard-backups", datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -178,6 +187,7 @@ def install(home, source_root, dry):
     if raw is None:
         raise Stop(f"{settings_path} is missing; this is not a set-up ~/.claude (use --home to point at one)")
     new_settings = sgg.parse_settings(raw, settings_path)
+    check_registered(new_settings, settings_path)
     added = add_entry(new_settings)
     dest = os.path.join(home, "hooks", HOOK_NAME)
     old = sgg.read_bytes(dest)

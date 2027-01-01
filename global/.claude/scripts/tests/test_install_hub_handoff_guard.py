@@ -34,7 +34,12 @@ class Install(unittest.TestCase):
         self.settings = os.path.join(self.home, "settings.json")
         self.other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "other", "timeout": 5}]}
         with open(self.settings, "w") as f:
-            json.dump({"hooks": {"PreToolUse": [self.other]}, "model": "x"}, f, indent=2)
+            json.dump({"hooks": {"PreToolUse": [self.other], **self.gate_hooks()}, "model": "x"}, f, indent=2)
+
+    def gate_hooks(self):
+        """The two hooks the installer only copies; a set-up ~/.claude already runs them."""
+        return {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/context-warn.py"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "python3 ~/.claude/hooks/lane-watch-guard.py"}]}]}
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -42,6 +47,16 @@ class Install(unittest.TestCase):
     def load(self):
         with open(self.settings) as f:
             return json.load(f)
+
+    def test_unregistered_gate_hooks_stop_the_run_before_any_change(self):
+        with open(self.settings, "w") as f:
+            json.dump({"hooks": {"PreToolUse": [self.other]}}, f)
+        before = open(self.settings, "rb").read()
+        r = run("--home", self.home, "--source", SOURCE)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("context-warn.py", r.stdout + r.stderr)
+        self.assertEqual(open(self.settings, "rb").read(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "hooks", "hub-handoff-guard.py")))
 
     def test_dry_run_changes_nothing(self):
         before = open(self.settings, "rb").read()
@@ -68,7 +83,7 @@ class Install(unittest.TestCase):
     def test_an_older_write_only_entry_is_widened_not_doubled(self):
         with open(self.settings, "w") as f:
             older = {"matcher": "Write|Edit|MultiEdit", "hooks": [{"type": "command", "command": inst.COMMAND, "timeout": 10}]}
-            json.dump({"hooks": {"PreToolUse": [self.other, older]}}, f, indent=2)
+            json.dump({"hooks": {"PreToolUse": [self.other, older], **self.gate_hooks()}}, f, indent=2)
         code, out = run("--home", self.home, "--source", SOURCE)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.load()["hooks"]["PreToolUse"], [self.other, inst.ENTRY])

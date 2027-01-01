@@ -135,7 +135,9 @@ def record_guard_refusal(payload, rule):
         spec = importlib.util.spec_from_file_location("guard_log", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.record_hook("hub-handoff-guard", rule, payload)
+        # No folder and no tool input: guard_log masks those by reading every env file (10 to 35 seconds), past this hook's 10-second limit,
+        # and a hook that times out lets the call through.
+        module.record_hook("hub-handoff-guard", rule, {key: payload.get(key) for key in ("tool_name", "session_id")})
     except Exception:
         pass
 
