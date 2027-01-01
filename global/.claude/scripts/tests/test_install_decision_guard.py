@@ -56,7 +56,7 @@ class Install(unittest.TestCase):
         self.assertEqual(open(self.settings, "rb").read(), before)
         self.assertFalse(os.path.exists(self.path("hooks", inst.GUARD)))
 
-    def test_install_copies_three_files_adds_three_entries_and_proves_it(self):
+    def test_install_copies_four_files_adds_three_entries_and_proves_it(self):
         code, out = run("--home", self.home, "--source", SOURCE)
         self.assertEqual(code, 0, out)
         self.assertIn("PASS", out.splitlines()[-1])

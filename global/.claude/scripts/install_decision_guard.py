@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""Install the decision-quote guard on this machine: three files copied, three settings entries added. Nothing else.
+"""Install the decision-quote guard on this machine: four files copied, three settings entries added. Nothing else.
 Use when: a person arms decision-quote-guard.py (plan step 4a and 1d, 19 Dec 2026: a decision of Jonathan's is recorded only as his own
 typed words) or switches it off.
 
 A person runs it in a terminal, from a checkout of this repo at the merged commit (a session never runs the settings part against the live ~/.claude):
 
   python3 global/.claude/scripts/install_decision_guard.py              install or update (safe to run twice)
-  python3 global/.claude/scripts/install_decision_guard.py --files-only copy the three files and prove them; leave settings.json alone
-  python3 global/.claude/scripts/install_decision_guard.py --uninstall  the off switch: entries out first, then the two new files
+  python3 global/.claude/scripts/install_decision_guard.py --files-only copy the four files and prove them; leave settings.json alone
+  python3 global/.claude/scripts/install_decision_guard.py --uninstall  the off switch: entries out first, then the judge and the guard
   python3 global/.claude/scripts/install_decision_guard.py --dry-run    say what would change, change nothing
 
 Files, copied in this order because a settings entry that points at a missing file makes every call fail:
+  scripts/approved_text.py              which messages count as his words (the judge reads it; other tools use it too)
   scripts/decision_quotes.py            the judge (a hook reads it at run time)
   hooks/decision-quote-guard.py         PreToolUse (Write|Edit|MultiEdit|Bash, timeout 10) and Stop (timeout 10)
   hooks/ask-card-guard.py               the same file as before plus the PostToolUse branch (AskUserQuestion, timeout 5)
 Each source is checked for scrub placeholder text first. After the copy it proves the result by running the registered commands: a hub
-hand-off line "his card answer" is refused with the hook's words, a PICK line is allowed, and an answered card gets the PICK note.
+hand-off line "his card answer" is refused with the hook's words, a PICK line and a quote of a typed message are allowed, and an answered card gets the PICK note.
 Backups and an undo.sh go to ~/.claude/state/decision-guard-backups/<stamp>/. Off switches: --uninstall, or DECISION_GUARD=off in the
 environment. --uninstall leaves ask-card-guard.py as installed (its new branch is harmless) and removes only its PostToolUse entry.
 Not part of install_global.py or install_scripts.py. Exit 0 = PASS, 1 = FAIL (after undoing itself), 2 = could not start.
@@ -34,6 +35,7 @@ import tempfile
 GUARD = "decision-quote-guard.py"
 CARD = "ask-card-guard.py"
 JUDGE = "decision_quotes.py"
+RULES = "approved_text.py"  # the judge reads it: which messages count as his
 GUARD_CMD = "python3 -I ~/.claude/hooks/decision-quote-guard.py"
 CARD_CMD = "python3 -I ~/.claude/hooks/ask-card-guard.py"
 ENTRIES = [  # (event, group)
@@ -41,11 +43,13 @@ ENTRIES = [  # (event, group)
     ("Stop", {"hooks": [{"type": "command", "command": GUARD_CMD, "timeout": 10}]}),
     ("PostToolUse", {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": CARD_CMD, "timeout": 5}]}),
 ]
-FILES = [("scripts", JUDGE, 0o644), ("hooks", GUARD, 0o755), ("hooks", CARD, 0o755)]
+FILES = [("scripts", RULES, 0o644), ("scripts", JUDGE, 0o644), ("hooks", GUARD, 0o755), ("hooks", CARD, 0o755)]
 PLACEHOLDER_RE = re.compile(rb"@example\.(?:com|org|net)|REDACTED|<redacted|PLACEHOLDER", re.I)
 REFUSED_WORDS = "decision-quote-guard:"
 BAD = "## Done\n- Q2 (his card answer): Keep them.\n"
 GOOD = "## Done\nPICK (not approved): keep them.\n"
+TYPED = "keep the invented copies until the next try"  # the installer's own made-up words, not anyone's
+DECISION = '## Done\nDECISION (Jonathan, 1 Jan 2026 1:00 PM, hub terminal): "%s"\n' % TYPED
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import install_sound_gate_guard as SGG  # noqa: E402  the file helpers (same folder), so the JSON and atomic-write rules stay in one place
@@ -105,6 +109,15 @@ def smoke(home):
                 return f"smoke: guard exit {r.returncode}, wanted {want}; stderr: {r.stderr.strip()[:200]}"
             if want == 2 and REFUSED_WORDS not in r.stderr:
                 return f"smoke: refused, but not with the guard's words; stderr: {r.stderr.strip()[:200]}"
+        # a quote of a typed message must pass: it proves the judge can read its message rules (without them nothing counts)
+        session = os.path.join(scratch, "smoke-session.jsonl")
+        with open(session, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "origin": {"kind": "human"}, "message": {"content": TYPED}}) + "\n")
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "Write", "transcript_path": session,
+                   "tool_input": {"file_path": target, "content": DECISION}}
+        r = run_hook(home, GUARD_CMD, payload, scratch)
+        if r.returncode != 0:
+            return f"smoke: a quote of a typed message was refused; exit {r.returncode}, stderr: {r.stderr.strip()[:200]}"
         card = {"question": "Keep the old copies or destroy them after a rollback of the run?", "header": "x", "multiSelect": False,
                 "options": [{"label": "Hold, ask me again", "description": ""}, {"label": "Keep them (Recommended)", "description": ""}]}
         post = {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {"questions": [card]},

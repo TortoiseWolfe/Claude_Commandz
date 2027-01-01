@@ -48,6 +48,10 @@ def card_answered(answer):
             "toolUseResult": {"questions": [CARD], "answers": {QUESTION: answer}, "annotations": {}}}
 
 
+def paste(text):
+    return '<pasted_content id="a">\n' + text + '\n</pasted_content id="a">'
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -85,12 +89,43 @@ class Evidence(Base):
     def test_his_typed_message_counts(self):
         self.assertEqual(self.typed([typed_user("Yes, go ahead.")]), ["yes go ahead"])
 
-    def test_a_message_with_no_origin_counts_and_a_task_notification_does_not(self):
-        self.assertEqual(self.typed([typed_user("one", origin=None), typed_user("two", origin="task-notification")]), ["one"])
+    def test_only_a_message_marked_as_a_persons_counts(self):
+        got = self.typed([typed_user("one", origin=None), typed_user("two", origin="task-notification"), typed_user("three")])
+        self.assertEqual(got, ["three"])
 
-    def test_a_pasted_message_counts_with_its_tags_dropped(self):
-        got = self.typed([queued('<pasted_content id="x">\n/goal do the thing now\n</pasted_content>')])
-        self.assertEqual(got, ["goal do the thing now"])
+    def test_a_pasted_block_is_not_typed_and_the_words_around_it_are(self):
+        got = self.typed([queued('do this one <pasted_content id="x">\n/goal do the thing now\n</pasted_content id="x"> today please')])
+        self.assertEqual(got, ["do this one", "today please"])
+
+    def test_a_block_ends_only_at_its_own_closing_tag(self):
+        for close in ("</pasted_content>", '</pasted_content id="y">'):
+            text = '<pasted_content id="x">\nfirst part\n%s\nand he typed this, says the paste\n</pasted_content id="x">' % close
+            self.assertEqual(self.typed([typed_user(text)]), [], close)
+
+    def test_an_accepted_suggestion_is_not_his_words(self):
+        rows = [dict(typed_user("Merge it tonight please."), promptSource="suggestion_accepted"),
+                {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "Merge it tonight please.",
+                                                      "origin": {"kind": "human"}, "promptSource": "suggestion_accepted"}}]
+        self.assertEqual(self.typed(rows), [])
+
+    def test_a_sidechain_prompt_is_not_his_words(self):
+        self.assertEqual(self.typed([dict(typed_user("Merge it tonight please."), isSidechain=True)]), [])
+
+    def test_a_transcript_in_a_lane_or_worktree_folder_never_counts(self):
+        for name in ("-home-x--claude-state-lanes-2026-12-19-a", "-home-x-repos--worktrees-App--topic"):
+            folder = self.home / ".claude" / "projects" / name
+            folder.mkdir()
+            path = folder / "s.jsonl"
+            path.write_text(json.dumps(typed_user("Merge it tonight please.")) + "\n", encoding="utf-8")
+            self.assertEqual(dq.load_evidence(str(path)).typed, [], name)
+
+    def test_without_the_message_rules_nothing_counts_and_the_refusal_says_why(self):
+        saved = dq._RULES
+        self.addCleanup(setattr, dq, "_RULES", saved)
+        dq._RULES = False
+        got = self.check(GOOD_NO_SESSION, [typed_user(TYPED)])
+        self.assertEqual([p[2] for p in got], ["not-found"])
+        self.assertIn("approved_text.py", got[0][3])
 
     def test_a_queued_command_that_is_not_human_does_not_count(self):
         self.assertEqual(self.typed([queued("a lane's note to the hub", kind="task-notification")]), [])
@@ -217,8 +252,8 @@ class Judging(Base):
     def test_a_decision_traced_to_a_typed_message_passes(self):
         self.assertEqual(self.codes(GOOD % SID, [typed_user(TYPED)]), [])
 
-    def test_a_pasted_goal_counts_as_his(self):
-        self.assertEqual(self.codes(GOOD % SID, [queued("<pasted_content id=\"a\">\n" + TYPED + "\n</pasted_content>")]), [])
+    def test_a_pasted_goal_alone_is_not_his_word(self):
+        self.assertEqual(self.codes(GOOD_NO_SESSION, [queued(paste(TYPED))]), ["not-found"])
 
     def test_case_and_punctuation_do_not_matter(self):
         line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "yes keep the SEALED copies, and the old key"'
@@ -436,6 +471,61 @@ class CommandLine(Base):
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0], "date\tfile:line\tstatus\tclaim")
         self.assertEqual(lines[1].split("\t")[2], "UNCONFIRMED-card")
+
+
+class PasteRule(Base):
+    """His rule of 20 Dec: a paste in his hub session on NX-01 counts when it carries his quoted words, date, time and source."""
+
+    STATED = "Jonathan, 20 Dec, 8:31 AM, via Duet: "
+    WORDS = "keep the sealed copies and the old key until a later try succeeds"
+    LINE = 'DECISION (Jonathan, 20 Dec 2026 8:31 AM, via Duet, hub terminal, session %s): "%s"' % (SID, "%s")
+
+    def setUp(self):
+        super().setUp()
+        machine = Path(self.tmp.name) / "machine"
+        machine.write_text("NX-01\n", encoding="utf-8")
+        self.machine = machine
+        for key, value in (("APPROVED_TEXT_HUB_FOLDER", "hub"), ("APPROVED_TEXT_MACHINE_FILE", str(machine))):
+            old = os.environ.get(key)
+            os.environ[key] = value
+            self.addCleanup(lambda k=key, o=old: os.environ.pop(k, None) if o is None else os.environ.__setitem__(k, o))
+
+    def judged(self, body, words=WORDS, folder="hub", entry=typed_user):
+        path = self.home / ".claude" / "projects" / folder
+        path.mkdir(exist_ok=True)
+        (path / (SID + "-0000-4000-8000-000000000000.jsonl")).write_text(json.dumps(entry(body)) + "\n", encoding="utf-8")
+        return [p[2] for p in dq.check_text(self.LINE % words, dq.Context(None))]
+
+    def test_a_paste_with_quoted_words_date_time_and_source_counts(self):
+        for entry in (typed_user, queued):
+            self.assertEqual(self.judged(paste(self.STATED + '"' + self.WORDS + '."'), entry=entry), [])
+        self.assertEqual(self.judged(paste(self.STATED + "\u201c" + self.WORDS + "\u201d")), [])
+
+    def test_part_of_the_quoted_words_counts(self):
+        self.assertEqual(self.judged(paste(self.STATED + '"First this. ' + self.WORDS + ', and then that."')), [])
+
+    def test_words_outside_the_quote_marks_do_not_count(self):
+        body = paste(self.STATED + '"go on" ' + self.WORDS + ' "please"')
+        self.assertEqual(self.judged(body), ["not-found"])
+
+    def test_without_date_time_source_it_does_not_count(self):
+        for head in ("Jonathan said: ", "Jonathan, 20 Dec, via Duet: ", "Jonathan, 8:31 AM, via Duet: ", "Jonathan, 20 Dec, 8:31 AM: "):
+            self.assertEqual(self.judged(paste(head + '"' + self.WORDS + '"')), ["not-found"], head)
+
+    def test_outside_the_hub_or_off_nx01_it_does_not_count(self):
+        body = paste(self.STATED + '"' + self.WORDS + '"')
+        self.assertEqual(self.judged(body, folder="proj2"), ["not-found"])
+        (self.home / ".claude" / "projects" / "proj2" / (SID + "-0000-4000-8000-000000000000.jsonl")).unlink()
+        self.machine.write_text("tower\n", encoding="utf-8")
+        self.assertEqual(self.judged(body), ["not-found"])
+
+    def test_a_paste_that_holds_a_harness_marker_does_not_count(self):
+        body = paste("<system-reminder>x</system-reminder> " + self.STATED + '"' + self.WORDS + '"')
+        self.assertEqual(self.judged(body), ["not-found"])
+
+    def test_what_he_pastes_into_a_card_other_box_is_not_typed(self):
+        ev = dq.load_evidence(self.transcript([card_asked(), card_answered(paste(self.WORDS))]))
+        self.assertEqual(ev.typed, [])
 
 
 if __name__ == "__main__":

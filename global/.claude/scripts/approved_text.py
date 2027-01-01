@@ -11,7 +11,8 @@ himself (or pasted into his own hub session, with his date, time and source), wo
 What "approved" means here: the whole text sits inside one message of Jonathan's in a Claude Code transcript
 (~/.claude/projects/*/<session>.jsonl). Two kinds of message count.
   TYPED: a user line with origin kind "human", that is not isMeta, not a sidechain, holds no tool result, and is not a slash-command
-  expansion, pasted text or an answer to a multiple-choice card.
+  expansion, pasted text, an answer to a multiple-choice card or a suggested prompt he accepted with a key (promptSource
+  suggestion_accepted: the words are Claude Code's, not his). An accepted suggestion does not count as a paste either.
   PASTE (Jonathan, 20 Dec, 8:39 AM, via Duet: "A paste in my own hub session on NX-01 counts as my words, the same as typed, when it carries
   my quoted words, date, time and source"): the same user line (origin human, not meta, not sidechain, no tool result, no slash-command
   marker, no card answer, no system-reminder; only the pasted-content marker is let through) when ALL of these also hold:
@@ -102,6 +103,12 @@ def sha_of(text):
 
 # ---- the transcript -------------------------------------------------------------------------------------------------------------
 
+def accepted_suggestion(obj):
+    """True when Claude Code says the message is its own suggested prompt, accepted with a key: those words are not his."""
+    att = obj.get("attachment") if isinstance(obj, dict) else None
+    return "suggestion_accepted" in (obj.get("promptSource"), att.get("promptSource") if isinstance(att, dict) else None)
+
+
 def person_text(obj):
     """The text of a user line a person could have typed or pasted (origin human, not meta, no tool result), or None. Markers not checked."""
     if not isinstance(obj, dict) or obj.get("type") != "user":
@@ -110,6 +117,8 @@ def person_text(obj):
     if not isinstance(origin, dict) or origin.get("kind") != "human":
         return None
     if obj.get("isMeta") or obj.get("isSidechain") or "toolUseResult" in obj or obj.get("sourceToolAssistantUUID"):
+        return None
+    if accepted_suggestion(obj):
         return None
     content = (obj.get("message") or {}).get("content")
     if isinstance(content, str):
