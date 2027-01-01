@@ -737,7 +737,8 @@ class RealQuestionTests(unittest.TestCase):
 
     def test_a_line_that_only_says_to_look_or_remove_is_refused(self):
         for line in ("look at the leftovers list", "Look at it", "A person removes the folder", "Review the new page?",
-                     "Will you look over the fixture page?", "Is the next step clear?", "Did you see the fixture page?"):
+                     "Will you look over the fixture page?", "Is the next step clear?", "Did you see the fixture page?",
+                     "Please review the new page?", "Should you review the page?", "Ready to review the page?", "What are the next steps?"):
             with self.subTest(line=line):
                 self.assertIn("a headline that is one plain question", self.missing({"n": 1, "text": line}))
                 self.assertIn("a headline that is one plain question",
@@ -759,8 +760,14 @@ class RealQuestionTests(unittest.TestCase):
         self.assertEqual(self.missing(self.item(**{"What yes does": "They are deleted."})), ["what he would lose"])
         self.assertEqual(self.missing(self.item(Recommendation="Yes.")), ["the reason for the pick"])
         self.assertEqual(self.missing(self.item(**{"What changes": "TBD"})), ["what changes"])
-        for about in ("You are a lane. Read report.md first.", "The list is in L/made-up-lane/leftovers.md."):
+        for about in ("You are a lane. Read report.md first.", "The list is in L/made-up-lane/leftovers.md.", "Job for made-up-lane: fix it."):
             self.assertEqual(self.missing(self.item(**{"What it's about": about})), ["what it is, in words for him"])
+        for about in ("You are paying for two copies of one made-up tool.", "The made-up job board import fails."):
+            self.assertEqual(self.missing(self.item(**{"What it's about": about})), [])
+        for loss in ("You'd lose:", "You'd lose: TBD", "You'd lose:\n## How else"):
+            with self.subTest(loss=loss):
+                self.assertEqual(self.missing(self.item(**{"What yes does": loss})), ["what he would lose"])
+        self.assertEqual(self.missing(self.item(**{"What yes does": "Delete them.\n\nYou'd lose:\nThe two old images."})), [])
 
     def test_an_item_file_that_cannot_be_read_is_named(self):
         missing = self.missing({"n": 1, "text": "Ask: May I delete the fixture? Item: L/made-up-lane/ask-gone.md"})
@@ -806,6 +813,11 @@ class RealQuestionTests(unittest.TestCase):
         self.assertEqual((blocker["waits_on"], missing), ("until 5 Jan", []))
         report = lane_board.writing_report([], [{"lane": "thin-lane", "missing": ["what frees it"], "headline": "BLOCKED"}])
         self.assertIn("## Blocked lanes that do not say why: 1", report)
+        row = {"group": "waiting", "blocker": {}, "blocker_missing": []}
+        lane_board.mark_blocked(row, "DONE: the sign is painted")
+        self.assertEqual(row, {"group": "waiting"})
+        lane_board.mark_blocked(row, "BLOCKED")
+        self.assertEqual(len(row["blocker_missing"]), 3)
 
     def test_a_press_is_marked_answered_with_what_we_are_doing(self):
         root = self.fx["home"] / "office"
@@ -820,12 +832,35 @@ class RealQuestionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HEX_OFFICE_HOME": str(root)}):
             pressed = lane_board.pressed_answers()
         self.assertEqual([p["id"] for p in pressed], ["a-typed", "a-silent", "a-doing"])
-        self.assertEqual([bool(p["doing"]) for p in pressed], [True, False, True])
+        self.assertEqual([p["unsaid"] for p in pressed], [False, True, False])
+        self.assertEqual(pressed[1]["doing"], "Saved. Nobody has picked it up yet.")
+        self.assertEqual(pressed[2]["doing"], "moving the sign today")
         ready, _ = lane_board.sift_needs([self.item()], [], pressed)
         self.assertEqual(ready[0]["answered"]["id"], "a-typed")
         report = lane_board.writing_report([], pressed=pressed)
         self.assertIn("- a-silent (Yes): Another?", report)
         self.assertNotIn("a-doing", report)
+
+    def test_a_press_that_could_not_be_done_is_not_an_answer_and_the_newest_one_counts(self):
+        press = {"question": GOOD_ASK["title"], "answer": "Yes", "act": "pick"}
+        pressed = [{**press, "id": "a-old", "at": "2027-01-01T10:00:00Z", "state": "saved"},
+                   {**press, "id": "a-new", "at": "2027-01-01T11:00:00Z", "state": "picked up"},
+                   {**press, "id": "a-failed", "at": "2027-01-01T12:00:00Z", "state": "couldn't"}]
+        ready, _ = lane_board.sift_needs([self.item()], [], pressed)
+        self.assertEqual(ready[0]["answered"]["id"], "a-new")
+        ready, _ = lane_board.sift_needs([self.item()], [], pressed[2:])
+        self.assertNotIn("answered", ready[0])
+
+    def test_a_broken_marks_file_does_not_stop_the_board(self):
+        root = self.fx["home"] / "office"
+        (root / "answers").mkdir(parents=True)
+        (root / "marks").mkdir()
+        (root / "answers" / "answers.json").write_text(json.dumps({"answers": [
+            {"id": "a-1", "answer": "Yes", "question": 7, "act": "pick"}, {"id": ["a-2"]}, "a-3"]}))
+        (root / "marks" / "marks.json").write_text(json.dumps({"marks": {"a-1": "done"}}))
+        with mock.patch.dict(os.environ, {"HEX_OFFICE_HOME": str(root)}):
+            pressed = lane_board.pressed_answers()
+        self.assertEqual([(p["id"], p["state"], p["question"]) for p in pressed], [("a-1", "saved", "7")])
 
 
 if __name__ == "__main__":

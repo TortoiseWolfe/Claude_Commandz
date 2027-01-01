@@ -540,14 +540,16 @@ def _listed_needs(name):
 ITEM_LABEL = re.compile(r"(?:^|\s)[*_]{0,2}(Ask|About|Changes|Checked|Not checked|Council|Undo|Item|Yes does|No does|Pick|Why|Risk"
                         r"|Link|File|Copy|Choice|Yours):[*_]{0,2}\s+")
 # a headline that asks him to look at something is no question
-ONLY_TO_SEE = re.compile(r"^(?:(?:will|would|can|could|may|do|did|have) (?:you|i|we)\s+(?:please\s+)?)?(?:look(?:ed)?|review|see|seen)\b"
-                         r"|\b(?:look (?:at|over)|take a look|next step)\b", re.I)
+ONLY_TO_SEE = re.compile(r"^(?:(?:please|(?:are you )?ready to|(?:will|would|can|could|may|do|did|have|should|shall|must) (?:you|i|we))\s+(?:please\s+)?)?"
+                         r"(?:look(?:ed)?|review(?:ed)?|see|seen)\b"
+                         r"|\b(?:look (?:at|over)|take a look|next steps?|ready to review)\b", re.I)
 SECOND_SENTENCE = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bSt)(?<!\bNo)(?<!\bvs)[.!?]\s+(?=[A-Z])")
 FILE_PATH = re.compile(r"(?<![\w.])(?:~|L)/[\w.-]+|(?<![\w.])/(?:home|mnt|etc|var|usr|tmp|opt|srv)/|\b[A-Za-z]:\\"
                        r"|\b[\w-]+/[\w./-]*\.(?:md|py|json|tsv|ts|js|sh|txt|ya?ml|log)\b")
-LANE_BRIEF = re.compile(r"^(?:you are\b|job\b)|\b(?:report|prompt|handoff|cards)\.md\b", re.I)
+LANE_BRIEF = re.compile(r"^(?:you are (?:lane|a lane|the lane)\b|job for [\w-]+\s*:|job\s*:)|\b(?:report|prompt|handoff|cards)\.md\b", re.I)
 REASON = re.compile(r"\b(?:because|since|so|as)\b", re.I)
-LOSS = re.compile(r"\byou(?:'d| would| will|'ll)? lose\b", re.I)
+# the words after "you'd lose", on its line or the next one
+LOSS = re.compile(r"\byou(?:'d| would| will|'ll)? lose\b[ \t]*:?[ \t]*\n?[ \t]*([^\n]*)", re.I)
 NOT_WRITTEN = re.compile(r"^[\W_]*(?:tbd|todo|unknown|not known|n/?a)?[\W_]*$", re.I)
 # A yes to any of these needs his typed words. The words mirror EFFECTS and NOTHING in ask.js, which the boards read the same item with.
 ACT_WORDS = ("pay|pays|paying|paid|payment|buy|buys|buying|bought|purchase|purchases|order|orders|subscribe|renew|renews|renewal|upgrade the plan|top up|refund|spend|spends|invoice"
@@ -616,7 +618,8 @@ def check_item(item):
     choices = [line for line in filed.splitlines() if line.startswith("Choice:")] or (inline.get("Choice") or "").splitlines()
     if not (_written(sections.get("what changes") or inline.get("Changes")) or (choices and all("|" in c for c in choices))):
         missing.append("what changes")
-    if not LOSS.search(f"{filed}\n{text}".replace("\u2019", "'")):
+    losses = (ITEM_LABEL.split(words)[0] for words in LOSS.findall(f"{filed}\n{text}".replace("\u2019", "'")))
+    if not any(_written(words) and not words.startswith("#") for words in losses):
         missing.append("what he would lose")
     if not _written(sections.get("how to undo") or inline.get("Undo")):
         missing.append("whether it can be undone")
@@ -648,8 +651,18 @@ def lane_blocker(line1):
     return blocker, [words for key, words in named if not blocker[key]]
 
 
+def mark_blocked(record, line):
+    """Puts blocker (and blocker_missing) on a lane row the board shows as blocked, and takes them off any other."""
+    record.pop("blocker", None)
+    record.pop("blocker_missing", None)
+    if record.get("group") == "failed" or (_line1_word(line) == "BLOCKED" and record.get("group") != "idle"):
+        record["blocker"], missing = lane_blocker(line)
+        if missing:
+            record["blocker_missing"] = missing
+
+
 def pressed_answers():
-    """His presses on the boards that are not done yet, each with what we are doing about it ("" when nothing says so)."""
+    """His presses on the boards that are not done yet, each with what is being done about it. unsaid: nobody has written that."""
     root = Path(os.environ.get("HEX_OFFICE_HOME") or Path.home() / ".hex-office")
     saved = _load_json(root / "answers" / "answers.json", {})
     noted = _load_json(root / "marks" / "marks.json", {})
@@ -658,16 +671,22 @@ def pressed_answers():
     noted = noted if isinstance(noted, dict) else {}
     pressed = []
     for answer in saved if isinstance(saved, list) else []:
-        if not isinstance(answer, dict) or not answer.get("id"):
+        if not isinstance(answer, dict) or not isinstance(answer.get("id"), str) or not answer["id"]:
             continue
-        mark = noted.get(answer["id"]) or {}
-        if mark.get("state") == "done":
+        mark = noted.get(answer["id"])
+        mark = mark if isinstance(mark, dict) else {}
+        state = str(mark.get("state") or "saved")
+        if state == "done":
             continue
-        doing = mark.get("why") or ""
-        if not doing and answer.get("act") != "pick":
-            doing = "Your press is saved. It needs your typed yes before anything happens."
-        pressed.append({"id": answer["id"], "question": answer.get("question", ""), "answer": answer.get("answer", ""),
-                        "at": answer.get("at", ""), "state": mark.get("state") or "saved", "doing": doing})
+        why, typed = str(mark.get("why") or ""), answer.get("act") != "pick"
+        if typed:
+            waiting = "Your press is saved. It needs your typed yes before anything happens."
+        elif state == "picked up":
+            waiting = "Picked up. Nothing says yet what is being done."
+        else:
+            waiting = "Saved. Nobody has picked it up yet."
+        pressed.append({"id": answer["id"], "question": str(answer.get("question") or ""), "answer": str(answer.get("answer") or ""),
+                        "at": str(answer.get("at") or ""), "state": state, "doing": why or waiting, "unsaid": not (why or typed)})
     return pressed
 
 
@@ -680,7 +699,9 @@ def sift_needs(items, lanes, pressed=()):
         if not missing:
             if typed:
                 item["typed_yes"] = typed
-            answered = next((answer for answer in pressed if headline and answer["question"] == headline), None)
+            # a press we could not act on is asked again, so it does not count as answered; of several, the newest does
+            answered = max((answer for answer in pressed if headline and answer["question"] == headline and answer["state"] != "couldn't"),
+                           key=lambda answer: answer["at"], default=None)
             if answered:
                 item["answered"] = answered
             ready.append(item)
@@ -708,7 +729,7 @@ def writing_report(writing, blocked=(), pressed=()):
     if blocked:
         rows.append(f"\n## Blocked lanes that do not say why: {len(blocked)}\n\n")
         rows += [f"- {entry['lane']}: missing {', '.join(entry['missing'])}. Line 1: {entry['headline']}\n" for entry in blocked]
-    silent = [answer for answer in pressed if not answer["doing"]]
+    silent = [answer for answer in pressed if answer["unsaid"]]
     if silent:
         rows.append(f"\n## He pressed, and nothing says what we are doing: {len(silent)}\n\n")
         rows += [f"- {answer['id']} ({answer['answer']}): {answer['question']}\n" for answer in silent]
@@ -1029,14 +1050,8 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
             record = dict(old_record)
 
         record["group"] = _aged_group(record, now_ts)
-        marked = record["group"] == "failed" or (_line1_word(record.get("report_line1")) == "BLOCKED" and record["group"] != "idle")
-        record.pop("blocker", None)
-        record.pop("blocker_missing", None)
-        if marked:
-            line = (lb.first_line(report_path) if report_path else "") or record.get("report_line1")
-            record["blocker"], missing_why = lane_blocker(line)
-            if missing_why:
-                record["blocker_missing"] = missing_why
+        # the whole line 1, not the shortened one the row shows: the labels stand at its end
+        mark_blocked(record, (lb.first_line(report_path) if report_path else "") or record.get("report_line1"))
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
         record["window"] = None if window_problem else name in windows
@@ -1769,6 +1784,12 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         remote = (machines.read_remote(now_ts, cache, problems, runner=gh_runner or remote_runner, full=gh_full) if read_remote
                   else machines.no_reading())
         lanes = machines.merge_lanes(local_lanes, remote, here)
+        for lane in lanes:
+            if "blocker" not in lane:  # another machine's row: its list carries only the shortened line 1
+                line = lane.get("report_line1") or ""
+                mark_blocked(lane, line)
+                if line.endswith("..."):  # cut short: a part we cannot see is not a part that is missing
+                    lane.pop("blocker_missing", None)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes, gh_full=gh_full, gh_runner=gh_runner)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
