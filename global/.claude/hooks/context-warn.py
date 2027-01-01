@@ -18,6 +18,15 @@ All come from absolute token counts, not percentages of an auto-compaction windo
     ~/.claude/state/hub-handed-off.<session id> exists and a fresh hub-handoff-*.md does).
 A setting that is not a positive whole number falls back to its default. Lanes (any other cwd) see nothing.
 
+The gate (1 Jan 2027): the lines above only add text, and that morning the hub read them and kept taking work until 25% free. So at
+AFA_HANDOFF_GATE_FREE_PCT percent free (default 35, ahead of Jonathan's "by 30% free") this hook writes the marker
+~/.claude/state/hub-gate.<session id>, and other code enforces it: lane.sh refuses start, resume and --send, hub-handoff-guard.py
+refuses Agent and Workflow, lane-watch-guard.py demands the hand-off file and then prints /clear and /prep last, and
+lane_watch.sh holds every wake but an emergency. The percent is of the usable window (auto-compact window less 33K), the same
+figure the status line shows. AFA_HANDOFF_GATE_K sets the line in thousands of tokens instead (a test run with a low line).
+On every hub prompt it also writes this session's id to ~/.claude/state/hub-current-session, so a watcher held by an earlier
+session knows the terminal was cleared.
+
 A --size <transcript> mode prints the latest context size in tokens and exits
 (exit 1, no traceback, when the file is missing, unreadable or has no usage).
 """
@@ -37,6 +46,9 @@ FRESH_HANDOFF_SECS = 30 * 60   # a hand-off file touched within this long counts
 NAG_EVERY_SECS = 10 * 60       # the no-file warning repeats at most this often
 EARLY_MARGIN_K = 20  # the early warning comes this many thousand tokens before the hand-off line
 HANDOFF_REPEAT_CALLS = 10      # past the line, the hand-off warning rides every prompt and every this-many-th tool call between prompts
+DEFAULT_GATE_FREE_PCT = 35
+DEFAULT_WINDOW = 400000
+COMPACT_RESERVE = 33000        # auto-compact fires at the window less this (statusline-command.sh)
 
 
 def get_setting(env_var, default):
@@ -46,6 +58,54 @@ def get_setting(env_var, default):
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def parse_window(value):
+    """"400000", "400k" or "400" (hundreds are thousands, as Claude Code reads it); None when it is not a window."""
+    match = re.fullmatch(r"\s*(\d+)\s*([kK]?)\s*", str(value))
+    if not match:
+        return None
+    number = int(match.group(1))
+    if match.group(2) or 100 <= number <= 1000:
+        number *= 1000
+    return number if number >= 100000 else None
+
+
+def compact_window():
+    window = parse_window(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""))
+    if window:
+        return window
+    try:
+        settings = json.loads(Path(os.path.expanduser("~/.claude/settings.json")).read_text(encoding="utf-8"))
+        window = parse_window(settings.get("autoCompactWindow", ""))
+    except (OSError, ValueError, AttributeError):
+        window = None
+    return window or DEFAULT_WINDOW
+
+
+def gate_tokens():
+    """The context size, in tokens, from which the hub takes on nothing new."""
+    override = get_setting("AFA_HANDOFF_GATE_K", 0)
+    if override:
+        return override * 1000
+    free_pct = get_setting("AFA_HANDOFF_GATE_FREE_PCT", DEFAULT_GATE_FREE_PCT)
+    if free_pct >= 100:
+        free_pct = DEFAULT_GATE_FREE_PCT
+    return (compact_window() - COMPACT_RESERVE) * (100 - free_pct) // 100
+
+
+def set_gate(state_dir, session_id, size, limit):
+    """Write or remove this session's gate marker. The marker keeps the time the gate first closed (its mtime)."""
+    marker = state_dir / ("hub-gate." + session_id)
+    try:
+        if size < limit:
+            marker.unlink(missing_ok=True)
+        elif not marker.exists():
+            state_dir.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{size}\n", encoding="ascii")
+    except OSError:
+        pass
+    return size >= limit
 
 
 def handoff_warning_due(count_file, is_prompt):
@@ -130,7 +190,9 @@ def main():
             return 0
         hub_dir = Path(os.path.expanduser(os.environ.get("AFA_HUB_DIR", "~/repos"))).resolve()
         cwd = Path(payload["cwd"]).resolve()
-        if cwd != hub_dir:
+        # The project folder counts too: a hub that has cd'd into a sub-repo is still the hub.
+        project = os.environ.get("CLAUDE_PROJECT_DIR")
+        if cwd != hub_dir and not (project and Path(project).resolve() == hub_dir):
             return 0
 
         session_id = payload["session_id"]
@@ -152,6 +214,13 @@ def main():
         message = f"Hub context: {tokens_k}K of 367K"
 
         state_dir = Path(os.path.expanduser(os.environ.get("AFA_STATE_DIR", "~/.claude/state")))
+        if payload.get("hook_event_name") == "UserPromptSubmit":
+            try:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                (state_dir / "hub-current-session").write_text(session_id + "\n", encoding="ascii")
+            except OSError:
+                pass
+        gated = set_gate(state_dir, session_id, size, gate_tokens())
         if size < handoff_k * 1000:
             # Back under the line (a cleared or compacted session): the next crossing warns at once.
             try:
@@ -189,7 +258,7 @@ def main():
                     "(copy the open items from the newest ~/.claude/state/hub-handoff-*.md into hub-handoff-<date>-<HHMM>.md)."
                 )
         # Reset the stamp when below the lowest warning point
-        if size < min(thresholds_k) * 1000:
+        if size < min(thresholds_k) * 1000 and not gated:
             stamp.unlink(missing_ok=True)
             if not show_line and not note:
                 return 0
@@ -235,6 +304,17 @@ def main():
 
         if note:
             extra = (extra + "\n" + note) if extra else note
+
+        gate_note = (
+            f"Hub context {tokens_k}K: THE GATE IS CLOSED. Take on nothing new (no lane, order, agent or job). Write the hand-off file "
+            "now, then end your reply with /clear and /prep, each on its own line."
+        )
+        if gated and (is_prompt or extra or not (state_dir / ("context-gate-told." + session_id)).exists()):
+            try:
+                (state_dir / ("context-gate-told." + session_id)).write_text("1", encoding="ascii")
+            except OSError:
+                pass
+            extra = (extra + "\n" + gate_note) if extra else gate_note
 
         if extra:
             message += "\n" + extra

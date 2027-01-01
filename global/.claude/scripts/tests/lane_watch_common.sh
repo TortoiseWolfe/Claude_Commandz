@@ -6,7 +6,7 @@ export AFA_ENGINES_AVAILABLE="*"
 export LANE_WATCH_IDLE_MAX_MIN=0
 export LANE_WATCH_IDLE_REMIND_MIN=0   # off for the older cases; the idle-reminder cases in test_lane_watch_reminders.sh turn it on
 # hub_transcript reads these two: left set, the hub-transcript checks would read the real session's transcript, not the test's.
-unset CLAUDE_CODE_SESSION_ID AFA_HUB_SESSION_ID
+unset CLAUDE_CODE_SESSION_ID AFA_HUB_SESSION_ID AFA_STATE_DIR HUB_EMERGENCY
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane_watch.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-watch.XXXXXX")"

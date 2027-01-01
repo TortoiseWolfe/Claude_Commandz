@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Install the hub hand-off guard on this machine: one hook file copied, one settings entry added. Nothing else.
-Use when: a person arms hub-handoff-guard.py (workspace ticket 96, merged in PR 291 but never installed) or switches it off.
+"""Install the hub's hand-off gate on this machine: six files copied, one settings entry set. Nothing else.
+Use when: a person arms or updates the hand-off gate (1 Jan 2027: the hub takes on nothing new from 35% free, and /clear and /prep stay
+last on the screen) or switches it off.
 
-A person runs it in a terminal, from a checkout of this repo at the merged commit (never a session against the live ~/.claude):
+A person runs it in a terminal, on a copy of this repo at the merged commit (never a session against the live ~/.claude). One command,
+with the merged commit id in place of COMMIT:
 
-  python3 global/.claude/scripts/install_hub_handoff_guard.py              install or update (safe to run twice)
-  python3 global/.claude/scripts/install_hub_handoff_guard.py --uninstall  the off switch: entry out first, then the hook file
-  python3 global/.claude/scripts/install_hub_handoff_guard.py --dry-run    say what would change, change nothing
+  git -C ~/repos/Claude_Commandz fetch -q origin && T=$(mktemp -d) && git -C ~/repos/Claude_Commandz archive COMMIT global/.claude | tar -x -C "$T" && python3 "$T/global/.claude/scripts/install_hub_handoff_guard.py"
 
-In this order, because a settings entry that points at a missing file makes every Write and Edit call fail:
-  1. copies hooks/hub-handoff-guard.py into ~/.claude/hooks/ (the placeholder text the history scrub leaves behind stops the run);
-  2. merges one PreToolUse entry (matcher "Write|Edit|MultiEdit", timeout 10) into ~/.claude/settings.json, parsed as JSON, added only
-     if not already there, written back with its own indent. A settings file that is not valid JSON is left alone.
-The hook reads ~/.claude/scripts/handoff_check.py at run time and needs its HUB_MAX_BYTES and problems(hub=) (the live copy has both
-since PR 216); the run stops if they are missing. It then proves the result by running the registered command: a hub hand-off with a
-Lessons heading must be refused with the hook's own words and a good one allowed. Backups and an undo.sh go to
-~/.claude/state/hub-handoff-guard-backups/<stamp>/. Off switches: --uninstall, or HUB_HANDOFF_GUARD=off in the environment.
+  --uninstall   put the hub-handoff-guard entry and file out again (the other files stay; the run's undo.sh puts every file back)
+  --dry-run     say what would change, change nothing
+
+In this order, because a settings entry that points at a missing file makes every matched tool call fail:
+  1. copies the files in FILES into ~/.claude (the placeholder text the history scrub leaves behind stops the run);
+  2. sets one PreToolUse entry (matcher "Write|Edit|MultiEdit|Agent|Task|Workflow", timeout 10) in ~/.claude/settings.json, parsed as
+     JSON, written back with its own indent. A settings file that is not valid JSON is left alone.
+hub-handoff-guard.py reads ~/.claude/scripts/handoff_check.py at run time and needs its HUB_MAX_BYTES and problems(hub=) (the live copy
+has both since PR 216); the run stops if they are missing. It then proves the result: by running the registered command, a hub hand-off
+with a Lessons heading must be refused with the hook's own words, a good one allowed, and an Agent call from a gated session refused.
+Backups and an undo.sh go to ~/.claude/state/hub-handoff-guard-backups/<stamp>/. Off switches: the undo.sh, --uninstall, or
+HUB_HANDOFF_GUARD=off in the environment (the guard only).
 Not part of install_global.py or install_scripts.py. Exit 0 = PASS, 1 = FAIL (after undoing itself), 2 = could not start.
 """
 import argparse
@@ -30,7 +34,15 @@ import tempfile
 
 HOOK_NAME = "hub-handoff-guard.py"
 COMMAND = "python3 -I ~/.claude/hooks/hub-handoff-guard.py"
-ENTRY = {"matcher": "Write|Edit|MultiEdit", "hooks": [{"type": "command", "command": COMMAND, "timeout": 10}]}
+# The other files of the gate, (path under ~/.claude, mode). Scripts and hooks go before the settings entry.
+FILES = [
+    ("scripts/lane.sh", 0o755),
+    ("scripts/lane_watch.sh", 0o755),
+    ("hooks/context-warn.py", 0o755),
+    ("hooks/lane-watch-guard.py", 0o755),
+    ("commands/prep.md", 0o644),
+]
+ENTRY = {"matcher": "Write|Edit|MultiEdit|Agent|Task|Workflow", "hooks": [{"type": "command", "command": COMMAND, "timeout": 10}]}
 REFUSED_WORDS = "hub-handoff-guard: this hub hand-off fails the check"
 PLACEHOLDER_RE = re.compile(rb"@example\.(?:com|org|net)|REDACTED|<redacted|PLACEHOLDER", re.I)
 BAD = "# Hand-off\n## Lessons\nx\n"
@@ -52,8 +64,11 @@ def registered(settings):
 
 
 def add_entry(settings):
-    if registered(settings):
+    """True when the entry was added, or its matcher changed (an older entry covers Write and Edit only)."""
+    groups = [g for g in settings.get("hooks", {}).get("PreToolUse", []) if any(h.get("command") == COMMAND for h in g.get("hooks", []))]
+    if len(groups) == 1 and groups[0].get("matcher") == ENTRY["matcher"]:
         return False
+    remove_entry(settings)
     settings.setdefault("hooks", {}).setdefault("PreToolUse", []).append(json.loads(json.dumps(ENTRY)))
     return True
 
@@ -89,6 +104,19 @@ def smoke(home, settings):
                 return f"smoke: exit {r.returncode}, wanted {want}; stderr: {r.stderr.strip()[:200]}"
             if want == 2 and REFUSED_WORDS not in r.stderr:
                 return f"smoke: refused, but not with the hook's words; stderr: {r.stderr.strip()[:200]}"
+        marker = os.path.join(home, "state", "hub-gate.hhg-smoke")
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w", encoding="ascii") as f:
+            f.write("smoke\n")
+        try:
+            payload = json.dumps({"tool_name": "Agent", "tool_input": {"description": "x"}, "session_id": "hhg-smoke", "cwd": scratch})
+            r = subprocess.run(["sh", "-c", cmd], input=payload, capture_output=True, text=True, env=env, timeout=30)
+        except subprocess.TimeoutExpired:
+            return "smoke: the hook did not answer in 30 seconds"
+        finally:
+            os.remove(marker)
+        if r.returncode != 2 or "the gate is closed" not in r.stderr:
+            return f"smoke: a gated Agent call was not refused (exit {r.returncode}); stderr: {r.stderr.strip()[:200]}"
     return None
 
 
@@ -111,7 +139,8 @@ def backup(home, before):
             lines.append(f'rm -f "{path}"')
         else:
             copy = os.path.join(folder, f"{i}-{os.path.basename(path)}")
-            sgg.write_atomic(copy, data, 0o600)
+            # cp -p below puts back the copy's mode, so the copy takes the live file's (a script restored as 0600 would not run)
+            sgg.write_atomic(copy, data, os.stat(path).st_mode & 0o777)
             lines.append(f'cp -p "{copy}" "{path}"')
     sgg.write_atomic(os.path.join(folder, "undo.sh"), ("\n".join(lines) + "\n").encode(), 0o755)
     return folder
@@ -138,6 +167,12 @@ def install(home, source_root, dry):
     if PLACEHOLDER_RE.search(data):
         raise Stop(f"{src} carries placeholder text from the scrub; not installing it")
     check_ready(home)
+    others = []  # (live path, new bytes, mode)
+    for rel, mode in FILES:
+        new = sgg.read_bytes(os.path.join(source_root, rel))
+        if new is None:
+            raise Stop(f"the file is missing: {os.path.join(source_root, rel)}")
+        others.append((os.path.join(home, rel), new, mode))
     settings_path = os.path.join(home, "settings.json")
     raw = sgg.read_bytes(settings_path)
     if raw is None:
@@ -149,11 +184,18 @@ def install(home, source_root, dry):
     need = old != data
     print(f"{'hooks/' + HOOK_NAME:30} {'copy to ' + dest if need else 'already current'}")
     print(f"{'settings entry':30} {'add to ' + settings_path if added else 'already registered'}")
+    changed = [(path, new, mode) for path, new, mode in others if sgg.read_bytes(path) != new]
+    for path, _new, _mode in others:
+        print(f"{os.path.relpath(path, home):30} {'copy to ' + path if any(path == c[0] for c in changed) else 'already current'}")
     if dry:
         return "DRY-RUN nothing changed"
-    before = {dest: old, settings_path: raw}
-    folder = backup(home, before) if (need or added) else None
+    before = {path: sgg.read_bytes(path) for path, _new, _mode in changed}
+    before.update({dest: old, settings_path: raw})
+    folder = backup(home, before) if (need or added or changed) else None
     try:
+        for path, new, mode in changed:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            sgg.write_atomic(path, new, mode)  # atomic: a running watcher keeps reading the file it opened
         if need:
             sgg.write_atomic(dest, data, 0o755)  # the file first, the entry after it
         if added:
@@ -167,7 +209,7 @@ def install(home, source_root, dry):
         restore(before)
         raise Stop(f"{failure}; every file put back" + (f" (backup {folder})" if folder else ""), 1)
     print(f"sha256 {hashlib.sha256(data).hexdigest()}  {HOOK_NAME}")
-    return "PASS the hub hand-off guard is installed and refuses a hand-off with a Lessons heading" + (f" (backup {folder})" if folder else " (nothing needed changing)")
+    return "PASS the hand-off gate is installed; a gated Agent call and a hub hand-off with a Lessons heading are refused" + (f" (backup {folder}; undo: sh {folder}/undo.sh)" if folder else " (nothing needed changing)")
 
 
 def uninstall(home, dry):

@@ -59,8 +59,19 @@ class Install(unittest.TestCase):
         groups = self.load()["hooks"]["PreToolUse"]
         self.assertEqual(len(groups), 2)
         self.assertEqual(groups[0], self.other)
-        self.assertEqual(groups[1]["matcher"], "Write|Edit|MultiEdit")
+        self.assertEqual(groups[1]["matcher"], "Write|Edit|MultiEdit|Agent|Task|Workflow")
         self.assertEqual(self.load()["model"], "x")
+        for rel, _mode in inst.FILES:
+            with open(os.path.join(SOURCE, rel), "rb") as want, open(os.path.join(self.home, rel), "rb") as got:
+                self.assertEqual(got.read(), want.read(), rel)
+
+    def test_an_older_write_only_entry_is_widened_not_doubled(self):
+        with open(self.settings, "w") as f:
+            older = {"matcher": "Write|Edit|MultiEdit", "hooks": [{"type": "command", "command": inst.COMMAND, "timeout": 10}]}
+            json.dump({"hooks": {"PreToolUse": [self.other, older]}}, f, indent=2)
+        code, out = run("--home", self.home, "--source", SOURCE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.load()["hooks"]["PreToolUse"], [self.other, inst.ENTRY])
 
     def test_second_run_adds_nothing(self):
         run("--home", self.home, "--source", SOURCE)
@@ -75,6 +86,19 @@ class Install(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.load()["hooks"]["PreToolUse"], [self.other])
         self.assertFalse(os.path.exists(os.path.join(self.home, "hooks", inst.HOOK_NAME)))
+
+    def test_undo_script_keeps_the_mode_of_the_files_it_puts_back(self):
+        live = os.path.join(self.home, "scripts", "lane.sh")
+        with open(live, "w") as f:
+            f.write("old\n")
+        os.chmod(live, 0o755)
+        code, out = run("--home", self.home, "--source", SOURCE)
+        self.assertEqual(code, 0, out)
+        backups = os.path.join(self.home, "state", "hub-handoff-guard-backups")
+        subprocess.run(["sh", os.path.join(backups, os.listdir(backups)[0], "undo.sh")], check=True)
+        with open(live) as f:
+            self.assertEqual(f.read(), "old\n")
+        self.assertTrue(os.access(live, os.X_OK))
 
     def test_undo_script_puts_back_the_old_settings(self):
         before = open(self.settings, "rb").read()
