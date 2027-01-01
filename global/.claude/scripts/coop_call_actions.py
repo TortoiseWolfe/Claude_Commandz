@@ -250,9 +250,13 @@ def check_server(base: str, model: str) -> None:
         tags = http_json(base + "/api/tags", None, 10)
     except Exception as e:  # nothing of the reply is printed
         raise Blocked("no Ollama answers at %s (%s); start it, for example: docker start ollama-nx01" % (base, type(e).__name__))
-    names = {m.get("name") for m in tags.get("models", []) if isinstance(m, dict)}
-    if model not in names and model + ":latest" not in names:
+    listed = {m.get("name"): m for m in tags.get("models", []) if isinstance(m, dict)}
+    entry = listed.get(model) or listed.get(model + ":latest")
+    if entry is None:
         raise Blocked("model %s is not on the server at %s; pull it with: docker exec ollama-nx01 ollama pull %s" % (model, base, model))
+    # Ollama on this machine also lists cloud models and forwards their requests to ollama.com.
+    if entry.get("remote_host") or entry.get("remote_model") or any(str(n).lower().endswith(("-cloud", ":cloud")) for n in (model, entry.get("name"))):
+        raise Blocked("model %s runs on Ollama's cloud, not on this machine; co-op text stays here, so pick a local model" % model)
 
 
 PROMPT_SYSTEM = (
