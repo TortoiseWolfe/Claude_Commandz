@@ -815,7 +815,8 @@ def main(argv=None):
             draft_delete(a.draft_id)
             print("deleted")
         elif a.cmd == "drafts-list":
-            _emit("".join(f"{did}\t{tid}\t{to}\t{subj}\n" for did, tid, to, subj in drafts_list(a.query, a.limit)), "gmail-drafts", a.full)
+            # _one_line: a header value with a tab or a line break must not look like another column or another draft
+            _emit("".join(f"{did}\t{tid}\t{_one_line(to)}\t{_one_line(subj)}\n" for did, tid, to, subj in drafts_list(a.query, a.limit)), "gmail-drafts", a.full)
         elif a.cmd == "messages-list":
             _emit("".join(line + "\n" for line in messages_list(a.query, a.limit)), "gmail-messages", a.full)
         elif a.cmd == "message-header":
