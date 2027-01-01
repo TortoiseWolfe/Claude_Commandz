@@ -427,7 +427,7 @@
 
   /** The buttons an item gets. Every question has its yes and no or its choices; only what asks nothing has none of them. */
   function buttons(a, hub) {
-    if (a.kind === 'window') return [];
+    if (a.kind === 'window' || a.kind === 'prompt') return [];
     return [...answers(a), { key: 'back', label: `Send it back to ${hub || 'the hub'}` + (a.asked ? '' : ': say what you need from me'), answer: 'Send it back: say what you need from me.', covers: 'This is no yes and no no. The item does not say what it needs from me, or it is not mine to settle.', effect: 'none' }];
   }
   function answers(a) {
@@ -443,6 +443,7 @@
   /** He typed his answer to the hub itself. That is for the hub to find; this approves nothing. */
   const toldIt = (a) => {
     if (!a.asked || a.kind === 'window') return null;
+    if (a.kind === 'prompt') return { key: 'told', label: 'I already pasted it', answer: 'I already pasted this prompt in the terminal.', covers: 'You said you pasted this prompt. This approves nothing: the hub looks for it in its own window.', effect: 'none', act: TOLD_ACT };
     const did = a.kind === 'yours' || (a.kind === 'open' && !a.question.includes('?'));
     return { key: 'told', label: did ? 'I did this' : 'I already answered this', answer: did ? 'I did this.' : 'I answered this in the terminal.', covers: did ? 'You said you did this step. This approves nothing.' : 'You said you answered in the terminal. This approves nothing: the hub looks for the typed words.', effect: 'none', act: TOLD_ACT };
   };
@@ -455,14 +456,15 @@
     const at = clock(saved.at);
     const mark = saved.markAt ? `, ${clock(saved.markAt)}` : '';
     const why = str(saved.why, 600).replace(/[.]$/, '');
-    const slow = (now || Date.now()) - Date.parse(saved.at) > LATE;
+    const slow = (now || Date.now()) - Date.parse(saved.sent || saved.at) > LATE;
+    if (saved.held && saved.state === 'saved') return { words: `Not sent yet. It waits here, kept since ${at}, until you send your answers.`, late: true };
     if (saved.state === 'done') return { words: `Done${mark}${why ? `: ${why}` : ''}.`, late: false };
     if (saved.state === "couldn't") return { words: `${told ? `${nx} couldn't confirm it` : `${nx} couldn't do it`}${mark}${why ? `: ${why}` : ''}. So it asks you again.`, late: true };
     if (saved.state === 'picked up') return { words: told ? `${nx} is looking at it${mark}.` : typed ? `${nx} has your typed yes${mark}.` : `${nx} has it${mark}.`, late: false };
-    if (typed) return { words: `Saved ${at}, still needs your typed yes. ${nx} asks for it in its own window: type something short there, like "yes to 1".${slow ? ' Nothing has happened yet.' : ''}`, late: true };
+    if (typed) return { words: `${saved.sent ? 'Sent' : 'Saved'} ${clock(saved.sent || saved.at)}, still needs your typed yes. ${nx} asks for it in its own window: type something short there, like "yes to 1".${slow ? ' Nothing has happened yet.' : ''}`, late: true };
     const not = slow ? ` ${nx} hasn't picked this up yet.` : '';
     if (told) return { words: `Saved ${at}: you said you ${saved.answer === 'I did this.' ? 'did it' : 'answered in the terminal'}; ${nx} hasn't confirmed it.${not}`, late: slow };
-    return { words: `Saved ${at}.${not}`, late: slow };
+    return { words: `${saved.sent ? 'Sent' : 'Saved'} ${clock(saved.sent || saved.at)}.${not}`, late: slow };
   }
   /** "The hub didn't say what changes or what it recommends." Empty when nothing is missing. */
   function gap(a, hub) {
@@ -593,11 +595,11 @@
         continue;
       }
       head = null;
-      const point = /^(?:[-*\u2022]|\d{1,2}[.)])\s+(.*)$/.exec(s);
-      const line = point ? point[1] : s;
+      const point = /^(?:[-*\u2022]|(\d{1,2})[.)])\s+(.*)$/.exec(s);
+      const line = point ? point[2] : s;
       const turn = /^(.{2,90}?):\s+(.{1,160}?)\s*(?:->|\u2192|=>)\s*(.+)$/.exec(line);
       if (turn) out.push({ t: 'change', name: turn[1], before: turn[2], after: turn[3], more: '' });
-      else if (point) out.push({ t: 'li', text: line });
+      else if (point) out.push({ t: 'li', text: line, ...(point[1] ? { n: point[1] } : {}) });
       else {
         const last = out[out.length - 1];
         if (last && (last.t === 'p' || (last.t === 'li' && /^\s/.test(raw)))) last.text += ' ' + line;
@@ -697,6 +699,7 @@
   /* ---------------- the kinds a list of waiting items can be cut down to, the same on both boards ---------------- */
   const KINDS = [
     { key: 'window', name: 'Waiting for your OK in its window' },
+    { key: 'prompt', name: 'Prompts for NX-01' },
     { key: 'yesno', name: 'Yes or no' },
     { key: 'pick', name: 'Pick one' },
     { key: 'several', name: 'Pick which ones' },
@@ -710,7 +713,7 @@
   ];
   function kindOf(a) {
     if (!a.asked) return 'noask';
-    if (a.kind === 'window') return 'window';
+    if (a.kind === 'window' || a.kind === 'prompt') return a.kind;
     if (a.kind === 'yesno') return 'yesno';
     if (a.kind === 'choice') return 'pick';
     if (a.kind === 'several') return 'several';
@@ -805,12 +808,53 @@
     return [...by.values()].sort((a, b) => placeIn(a.key) - placeIn(b.key) || a.name.localeCompare(b.name));
   }
   /** "14 lanes blocked: 3 with an open window, 11 without": one number, and what it is made of. */
+  const TOLD_IT = /^read\s+(?:the\s+)?[`"']?(?:~|\/|L\/|[A-Z]:\\)\S+/i;
+  /** What a lane is, in plain words, or '' when nobody said it. `text`: what the board gives as its purpose. Its own name said again tells nothing. */
+  function whatIs(name, text) {
+    const s = str(text).trim();
+    if (!s || NOT_SAID.test(s) || TOLD_IT.test(s)) return '';
+    const plain = plainJob(s);
+    const own = new Set([...meat(str(name).replace(/[-_.]+/g, ' ')), 'lane', 'lanes', 'hub', 'session']);
+    return meat(plain.toLowerCase().replace(/[-_.]+/g, ' ').replace(/\([^)]*\)/g, ' ')).some((w) => !own.has(w) && /[a-z]{3}/.test(w)) ? plain : '';
+  }
+  const ended = (s) => s.replace(/[\s.]+$/, '') + (/[?!]$/.test(s.trim()) ? '' : '.');
+  /**
+   * One stuck lane in plain words: what it is, why it is stuck, and what it needs and from whom. Nothing is guessed: what nobody said is named so.
+   * `lane`: {name, for, line, blocker}, `on`: its place from waitsOn, `whats`: a Map from a lane's name to what it is, `hub`: what the hub is called.
+   */
+  function stuck(lane, on, whats, hub) {
+    const nx = hub || 'The hub';
+    const what = whatIs(lane.name, lane.for);
+    const line = plainJob(str(lane.line).replace(/^[A-Z][A-Z -]*\s*[|:]\s*/, ''));
+    const blocker = NOT_SAID.test(str(lane.blocker)) ? '' : str(lane.blocker);
+    const same = (a, b) => a.toLowerCase().replace(/\W+/g, '') === b.toLowerCase().replace(/\W+/g, '');
+    const why = line && !same(line, what) ? line : blocker;
+    // another lane is never only its name
+    let moves = str(on.moves);
+    for (const [name, is] of whats || []) {
+      if (!is || name === lane.name || name.length < 3) continue;
+      moves = moves.replace(new RegExp('(?:\\b(?:the )?lane )?(?<![\\w-])' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w-])', 'i'), `"${is.replace(/[.]$/, '')}" (${name})`);
+    }
+    const key = on.key.split(' ')[0];
+    const not = ' Nothing is needed from you.';
+    const needs = key === 'him' ? (/\?\W*$/.test(moves) ? `You: ${moves}` : ended(moves))
+      : key === 'person' ? `${moves.toLowerCase().startsWith(on.group.toLowerCase()) ? '' : `${on.group}: `}${ended(moves)}${not}`
+      : key === 'date' ? `Its time has to come: ${ended(moves)}${not}`
+      : key === 'lane' ? `Other work first: ${ended(moves)}${not}`
+      : key === 'hub' ? `${nx} has the next step: ${ended(moves)}${not}`
+      : `${nx} hasn't said what it needs, or from whom.`;
+    return { what: what || `${nx} hasn't said what this is`, said: !!what, why: why ? ended(why) : `${nx} hasn't said why.`, needs };
+  }
+  const OWN_NO = /^(\s*|[\s\S]*?\bAsk:\s*)(?:\*\*)?(?:(?:No\.?|Number|Question|Q)\s*#?|#)(\d{1,4})(?:\*\*)?\s*:\s*(?:\*\*)?\s*/i;
+  /** The number that an item brings with it, "No 7: Should ..." or "Ask: No 7: Should ...", and its words without it. */
+  function numbered(text) {
+    const all = String(text || ''), m = OWN_NO.exec(all);
+    return m && Number(m[2]) > 0 && m[0].length < all.length ? { no: Number(m[2]), text: m[1].replace(/^\s+$/, '') + all.slice(m[0].length) } : { text: all };
+  }
   const blockedWords = (n, lit) => (!n ? 'nothing blocked' : `${n === 1 ? 'lane' : 'lanes'} blocked${lit === n ? '' : lit ? `: ${lit} with an open window, ${n - lit} without` : ', none with an open window'}`);
-  /** The exact words for a step that needs his typed yes, the same before the press and after it. */
-  const typedLine = (from, a, answer) => `${answer}${/^(?:yes|no)$/i.test(answer) ? ' to' : ', for'} ${from}: ${a.short}`;
   /** The buttons whose answer needs his typed yes too. */
   const needsTyped = (list) => list.filter((b) => b.effect !== 'none' && b.key !== 'back');
   const TYPED_STATE = 'Saved, still needs your typed yes';
 
-  globalThis.LaneAsk = { atWindow, windowsNow, OK_AFTER, plainJob, whereIs, inWords, toldIt, gap, askFiles, askIn, WORDS_ACT, TOLD_ACT, standOf, waitsOn, grouped, blockedWords, typedLine, needsTyped, TYPED_STATE, headline, unsaid, needsHim, ticks, stepIn, told, read, split, judge, blocks, flat, gist, meat, toDo, ofLane, KINDS, kindOf, kindsOf, desks, labelled, cut, buttons, prompt, labelOf, effectOf, TYPED, EFFECT_WORDS, version: 1 };
+  globalThis.LaneAsk = { numbered, whatIs, stuck, atWindow, windowsNow, OK_AFTER, plainJob, whereIs, inWords, toldIt, gap, askFiles, askIn, WORDS_ACT, TOLD_ACT, standOf, waitsOn, grouped, blockedWords, needsTyped, TYPED_STATE, headline, unsaid, needsHim, ticks, stepIn, told, read, split, judge, blocks, flat, gist, meat, toDo, ofLane, KINDS, kindOf, kindsOf, desks, labelled, cut, buttons, prompt, labelOf, effectOf, TYPED, EFFECT_WORDS, version: 1 };
 })();

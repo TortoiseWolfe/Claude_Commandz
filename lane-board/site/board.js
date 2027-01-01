@@ -411,6 +411,18 @@ function windowNode(w) {
   const min = Math.floor((Date.now() - w.since) / 60000);
   top.append(el("span", "name", w.name), el("span", "badge", "waited " + (min < 1 ? "under a minute" : min < 60 ? min + " min" : Math.floor(min / 60) + " h " + min % 60 + " min")));
   const under = LaneAsks.draw(line, w.list);
+  if (w.what !== undefined) top.append(el("span", "meta", w.what || LaneAsks.HUB + " hasn't said what this lane is"));
+  t.append(top, line, ...under);
+  return t;
+}
+
+// What the office has beside the list above: a prompt for the hub that waits for his yes.
+function extraNode(x) {
+  const t = el("article", "tile s-need need-handoff"), top = el("div", "top"), line = el("div", "line");
+  t.dataset.key = "extra:" + x.key;
+  t.tabIndex = 0;
+  top.append(el("span", "name", x.from), el("span", "badge", "For " + LaneAsks.HUB));
+  const under = LaneAsks.draw(line, x.list);
   t.append(top, line, ...under);
   return t;
 }
@@ -513,6 +525,7 @@ document.addEventListener("mouseout", e => { if (!e.relatedTarget) hideTip(); })
 document.addEventListener("focusin", e => { const t = tipTarget(e); if (t) showTip(t); });
 document.addEventListener("focusout", hideTip);
 document.addEventListener("keydown", e => { if (e.key === "Escape") hideTip(); });
+if (window.LaneAsks && document.getElementById("needs")) document.getElementById("needs").addEventListener("keydown", e => LaneAsks.onKey(e, document.getElementById("needs")));
 window.addEventListener("scroll", hideTip, {passive: true});
 
 const SPEND_PALETTE = ["#3b82f6", "#a78bfa", "#22d3ee", "#f472b6", "#fbbf24", "#9ca3af"];
@@ -1213,8 +1226,9 @@ function render(model) {
   }
   // what each of them asks, and the one number for what needs him: questions without an answer, by the rule the office counts by too
   const atWindows = window.LaneAsks ? LaneAsks.atWindows() : [];   // who waits for his OK in a window of their own needs him too
+  const extras = window.LaneAsks ? LaneAsks.extras() : [];
   const questions = window.LaneAsks ? wanted.map(([row, state]) => onLane.has(row.name) ? onLane.get(row.name).flatMap(LaneAsks.ofItem) : LaneAsks.ofLane(row.name, nextData[row.name], row.report_line1, state === "blocked"))
-    .concat(alone.map(LaneAsks.ofItem)).concat(atWindows.map(w => w.list)) : null;
+    .concat(alone.map(LaneAsks.ofItem)).concat(atWindows.map(w => w.list)).concat(extras.map(x => x.list)) : null;
   const standing = questions ? LaneAsks.count(questions) : {needs: wanted.length + alone.length, said: 0, noask: 0};
   const apart = [standing.said ? standing.said + " answered" : "", standing.noask ? standing.noask + " without a question" : ""].filter(Boolean).join(", ");
   reconcile(document.getElementById("counts"), [
@@ -1233,19 +1247,31 @@ function render(model) {
   const needs = document.getElementById("needs");
   const needCards = wanted.map(([row, state]) => tile(row, state, onLane.get(row.name) || []))
     .concat(alone.map(item => handoffNeedNode(item, item.lane ? laneByName.get(item.lane) : null)))
-    .concat(atWindows.map(windowNode));
+    .concat(atWindows.map(w => { const row = laneByName.get(w.name), a = row && aboutFor(row); return windowNode(row ? {...w, what: LaneAsk.whatIs(w.name, a && a.for) || w.what || ""} : w.what ? w : {...w, what: undefined}); }))
+    .concat(extras.map(extraNode));
   renderIntake(model);
   reconcile(document.getElementById("gauges"), gauges(model, by.working.length, standing.needs, apart));
   sweepNeedles();
   // one kind at a time, with the same kinds and counts as the office
   const kinds = questions ? LaneAsks.sort(needCards.map((card, i) => ({card, list: questions[i]}))) : null;
   const kindBox = document.getElementById("need-kinds");
+  let everyOne = null;
   if (kindBox) {
-    kindBox.hidden = !kinds || needCards.length < 2;
+    const wholeBtn = questions && LaneAsks.wholeButton(questions);
+    everyOne = questions && LaneAsks.everything(questions);
+    kindBox.hidden = !kinds || needCards.length < 2 && !everyOne;
     const said = questions && LaneAsks.justSaid(questions);
-    reconcile(kindBox, kinds ? [keyed(kinds.row, "kinds"), ...(said ? [keyed(said, "said")] : [])] : []);
+    reconcile(kindBox, kinds ? [...(wholeBtn ? [keyed(wholeBtn, "whole")] : []), ...(everyOne ? [keyed(el("p", "ask-note", "Keys: down and up go through the list, Y and N answer, W opens the box for your own words. Nothing goes out before you press Send."), "keys")] : [keyed(kinds.row, "kinds")]), ...(said && !everyOne ? [keyed(said, "said")] : [])] : []);
   }
-  reconcile(needs, kinds ? kinds.cards : needCards);
+  reconcile(needs, everyOne || (kinds ? kinds.cards : needCards));
+  const sendBox = document.getElementById("need-send");
+  if (sendBox) {
+    const bar = questions && LaneAsks.sendBar(questions);
+    sendBox.hidden = !bar;
+    reconcile(sendBox, bar ? [keyed(bar, "send")] : []);
+  }
+  needs.classList.toggle("whole", !!everyOne);
+  if (everyOne) LaneAsks.keepSpot(needs);
   const prompt = window.LaneAsks ? LaneAsks.next() : null, finished = window.LaneAsks ? LaneAsks.done() : null;
   const promptBox = document.getElementById("next-prompt");
   if (promptBox) {
@@ -1279,22 +1305,29 @@ function render(model) {
       const n = nextFor(row), q = askOf.get(row.name);
       return {row, on: LaneAsks.waitsOn({name: row.name, who: n.who, waits: n.next, blocker: n.blocker}, names, q && q[0])};
     });
+    const purpose = row => { const a = aboutFor(row); return a ? a.for : ""; };
+    const whats = new Map((model.lanes || []).map(r => [r.name, LaneAsk.whatIs(r.name, purpose(r))]));
     for (const g of LaneAsk.grouped(rows)) {
       const box = keyed(el("div", "group"), "g:" + g.key), h = el("h3"), grid = el("div", "grid");
       const head = {him: "Waits on you", person: "Waits on " + g.name, date: "Waits for a date", lane: "Waits on another lane", hub: "Waits on " + LaneAsks.HUB, unsaid: "Its report doesn't say what it waits on"}[g.key.split(" ")[0]];
       h.append(el("b", null, head), document.createTextNode(" · " + g.rows.length + (g.rows.length === 1 ? " lane" : " lanes") + " · oldest " + Math.floor(oldestOf(g.rows.map(x => x.row))) + " d"));
       for (const x of g.rows) {
-        const card = tile(x.row, "blocked"), q = askOf.get(x.row.name), moves = el("div", "line moves");
+        const card = tile(x.row, "blocked"), q = askOf.get(x.row.name), moves = el("div", "stuck");
+        // in plain words first: what it is, why it is stuck, what it needs and from whom; its name and the rest stand below
+        const s = LaneAsk.stuck({name: x.row.name, for: purpose(x.row), line: x.row.report_line1, blocker: nextFor(x.row).blocker}, x.on, whats, LaneAsks.HUB);
+        const needs = el("div", "moves");
+        moves.append(el("div", "what", s.what), el("div", "why", "Why it's stuck: " + s.why), needs);
+        needs.append(el("span", null, "What it needs: "));
         if (g.key === "him" && q) {
-          const to = el("button", "ask-in", x.on.moves);
+          const to = el("button", "ask-in", s.needs);
           to.type = "button";
           to.addEventListener("click", () => {
             LaneAsks.show(q[0]);
             const at = Array.from(document.getElementById("needs").children).find(c => c.dataset.key === q[1]);
             if (at) at.scrollIntoView({behavior: "smooth", block: "nearest"});
           });
-          moves.append(to);
-        } else moves.textContent = x.on.moves;
+          needs.append(to);
+        } else needs.append(document.createTextNode(s.needs));
         card.insertBefore(moves, card.firstChild);
         grid.append(card);
       }
@@ -1340,7 +1373,7 @@ function render(model) {
   const atNow = [];
   if (desks) {
     const list = keyed(el("ul", "desks"), "desks-list");
-    for (const m of desks.more) { const li = el("li"); li.append(el("b", null, m.name), document.createTextNode(": " + m.why)); list.append(li); }
+    for (const m of desks.more) { const li = el("li"); li.append(el("b", null, m.name), document.createTextNode(": " + (m.doing ? m.doing.replace(/[.]$/, "") + ". " : "") + m.why)); list.append(li); }
     atNow.push(keyed(el("p", "note", desks.now + " lanes are at work now, " + desks.counted + " of them in this count. At work, and not in it:"), "desks"), list);
   }
   const slotCount = model.intake && model.intake.working;
