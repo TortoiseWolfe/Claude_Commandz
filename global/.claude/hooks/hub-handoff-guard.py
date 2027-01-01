@@ -13,7 +13,7 @@ An Edit or MultiEdit is judged on the text it would leave behind, and is let thr
 The gate (1 Jan 2027): once context-warn.py has written ~/.claude/state/hub-gate.<this session's id>, the hub takes on nothing
 new, so Agent and Workflow calls are refused too (lanes and orders are refused by lane.sh itself). An emergency (the release at
 risk, an outage, a security problem) goes through when the call's description or prompt starts with "EMERGENCY:". The settings
-entry must match "Write|Edit|MultiEdit|Agent|Workflow" (install_hub_handoff_guard.py); a lane has its own session id and is
+entry must match "Write|Edit|MultiEdit|Agent|Task|Workflow" (install_hub_handoff_guard.py); a lane has its own session id and is
 never gated.
 
 block: reason on stderr, exit 2.  allow: exit 0.  Off switch: HUB_HANDOFF_GUARD=off.
@@ -53,7 +53,8 @@ def gate_refusal(payload):
     sid = payload.get("session_id")
     if tool not in NEW_WORK_TOOLS or os.environ.get("AFA_LANE") or not isinstance(sid, str) or "/" in sid:
         return None
-    if not (Path.home() / ".claude/state" / ("hub-gate." + sid)).exists():
+    state = Path(os.environ.get("AFA_STATE_DIR") or Path.home() / ".claude/state")   # the folder context-warn.py writes to
+    if not (state / ("hub-gate." + sid)).exists():
         return None
     tin = payload.get("tool_input") or {}
     if any(str(tin.get(key, "")).startswith("EMERGENCY:") for key in ("description", "prompt")):
