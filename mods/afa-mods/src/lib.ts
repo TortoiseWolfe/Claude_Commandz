@@ -209,6 +209,8 @@ function tmuxInvocation(tokens: string[]): { command: string; index: number; pri
 // Commands a heredoc-fed pipe may end in: they read text and never run it.
 const PIPE_SINK_STAGE = /^\s*[a-z]+(?:\s+(?:-[A-Za-z0-9]+|[\w.,:+@%/~][\w.,:+@%/~-]*|'[^'$`\\]*'|"[^"$`\\]*"))*\s*$/
 const PIPE_TEXT_SINKS = new Set(['head', 'tail', 'cut', 'grep', 'egrep', 'fgrep', 'wc', 'sort', 'uniq', 'tee', 'cat', 'less', 'more', 'column', 'nl'])
+// Our own output masker, by its installed path and with --filter only: it reads stdin, masks secret values and prints. It runs nothing it reads.
+const MASK_STAGE = /^\s*(?:\/usr\/bin\/)?python3(?:\s+-I)?\s+(?:~|\/home\/[A-Za-z0-9_][A-Za-z0-9_.-]*)\/\.claude\/scripts\/secret_scrubber\.py\s+--filter\s*$/
 
 // Heredoc bodies that only write a file (cat, tee, python ... <<EOF) are not commands: drop them. A body fed to a shell is kept.
 function withoutTextHeredocs(command: string): string {
@@ -236,7 +238,7 @@ function withoutTextHeredocs(command: string): string {
       if (/;|&|`|\|\||[$<>]\(/.test(a)) return false
       const parts = a.split('|')
       // each stage is the bare sink name, then only short flags (-n), plain words (20, a filename) or a simple quoted pattern: a long option (`sort --compress-program sh`), a redirect or anything else is not understood, so the body is kept
-      return parts.slice(1).every((p) => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0]) && !shellIn(p))
+      return parts.slice(1).every((p) => MASK_STAGE.test(p) || (PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0]) && !shellIn(p)))
     }
     if (shellIn(lead) || shellIn(after) || (/[|;&`]|[$<>]\(/.test(after) && !pipedText(after)) || /[`]|[$<>]\(/.test(leadRest)) continue
     i = end // skip the body and its delimiter line
@@ -427,7 +429,7 @@ function isProdDeploy(seg: string, raw = seg, whole = seg): boolean {
 // volume ('volume': named, anonymous or tmpfs). The source is the text as written, not yet resolved.
 export type Mount = { source: string; target: string; kind: 'host' | 'volume' }
 // incomplete: the mount list may miss mounts (a compose file, --volumes-from, a flag not read), so an unlisted path is not known to be the container's own
-type Scope = { home: string; cwd?: string; vars: Map<string, string | null>; mounts?: Mount[]; incomplete?: boolean; devices: Record<string, string>; uninspected: string[]; timeout?: boolean; exec?: boolean }
+type Scope = { home: string; cwd?: string; vars: Map<string, string | null>; mounts?: Mount[]; incomplete?: boolean; devices: Record<string, string>; uninspected: string[]; timeout?: boolean; exec?: boolean; lookupStays?: boolean }
 
 // One path an rm names inside a container, seen through the mounts: where it really is.
 export type Mapped =
@@ -436,7 +438,18 @@ export type Mapped =
   | { path: string; kind: 'unresolved'; mountAt: string; source: string; why: string } // a host source that cannot be worked out
   | { path: string; kind: 'uncovered'; why: string } // no mount covers it
 
-const newScope = (command: string, env: ScratchEnv): Scope => ({ home: env.home ?? '', vars: assignmentsOf(command, env), devices: env.volumeDevices ?? {}, uninspected: env.uninspectedVolumes ?? [] })
+// A lookup is let through only on a line made of lookups and programs that run nothing. A wildcard, braces, a backslash or `find -exec` can
+// name a shell in ways this check cannot read, so any other program word holds the lookup as before. Do not add a program that can run another.
+const RUNS_NOTHING = /^(?:(?:cat|cd|echo|false|grep|head|ls|pwd|tail|true|type|uname|wc|which)(?!\S)|(?:timeout\s+\d+[smhd]?\s+)?command\s+(?:-p\s+)?-p?[vV])/
+// Read on the whole command, quoted text included, so a wrapper around the lookup cannot hide anything. A variable, a function or an alias can
+// put the shell behind a harmless-looking word, and a substitution or a file can take what the lookup prints.
+const lookupStaysOnScreen = (command: string): boolean => {
+  if (/\$|\balias\b|\bfunction\b|\(\s*\)/.test(command)) return false
+  const text = command.replace(/(?:\d|&)?>\s*\/dev\/null(?![\w./-])|\d?>&\d/g, '')
+  return !/`|[<>]\(|>/.test(text) && text.split(/[;&|\n]+/).map(s => s.trim()).filter(Boolean).every(s => RUNS_NOTHING.test(s))
+}
+
+const newScope = (command: string, env: ScratchEnv): Scope => ({ lookupStays: lookupStaysOnScreen(command), home: env.home ?? '', vars: assignmentsOf(command, env), devices: env.volumeDevices ?? {}, uninspected: env.uninspectedVolumes ?? [] })
 
 const SUBSTITUTION = /\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|`[^`]*`/g
 const SUBST_WORD = '$CMDSUBST'
@@ -1055,10 +1068,23 @@ const WIN_LAUNCHER = /^(?:timeout|sudo|env|command|nohup|time|nice|exec|setsid|s
 type WinShell = 'ps' | 'cmd'
 type WinTok = { text: string; quoted: boolean; sep?: boolean }
 
-function winLauncher(seg: string): WinShell | undefined {
+// `command -v X` and `-V` print where X is and run nothing (23 Dec: `command -v clip.exe powershell.exe` was held as a delete). Read only
+// from the options directly after `command`; `-p` may sit among them. Any other word there means X is run.
+function commandOnlyLooksUp(rest: WinTok[]): boolean {
+  for (const w of rest) {
+    if (w.quoted || !/^-[pvV]+$/.test(w.text)) return false
+    if (/v/i.test(w.text)) return true
+  }
+  return false
+}
+
+function winLauncher(seg: string, lookups = false): WinShell | 'lookup' | undefined {
   let afterOption = false
-  for (const w of winWords(seg).slice(0, 10)) {
+  const words = winWords(seg).slice(0, 10)
+  for (const [i, w] of words.entries()) {
     if (w.sep) return undefined
+    // not after an option: there `command` may be that option's value (`sudo -u command ...`)
+    if (lookups && w.text === 'command' && !afterOption && commandOnlyLooksUp(words.slice(i + 1))) return 'lookup'
     const base = w.text.split(/[\\/]/).pop() ?? ''
     if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(base)) return 'ps'
     if (/^cmd(?:\.exe)?$/i.test(base)) return 'cmd'
@@ -1268,9 +1294,16 @@ function winScratch(t: WinTok): boolean {
 }
 
 // The targets of a held recursive delete in one segment, or undefined when there is none or every target is scratch.
-export function windowsDeleteHold(seg: string): string[] | undefined {
+// `raw` is the segment before `strip` took a leading `command` off it: a lookup can only be told apart there.
+// A segment that is nothing but plain words (redirects to /dev/null apart; `2>&1` is cut at its "&" and leaves `2>`). A quote, `#` or
+// line break means the splitter may have glued something else on: it does not know comments.
+const isPlainWords = (raw: string): boolean => /^[\w./:+= \t-]*$/.test(raw.replace(/\d?>\s*\/dev\/null(?![\w./-])/g, '').replace(/\d?>\s*$/, ''))
+
+// `lookups` is true only when nothing on the line can take what a lookup prints.
+export function windowsDeleteHold(seg: string, raw = seg, lookups = false): string[] | undefined {
+  if (lookups && isPlainWords(raw) && winLauncher(raw, true) === 'lookup') return undefined
   const shell = winLauncher(seg)
-  if (!shell) return undefined
+  if (!shell || shell === 'lookup') return undefined
   const found = winDeletes(seg, false, 0, shell)
   if (found.length === 0) return undefined
   if (found.every(f => f.sure && f.targets.every(winScratch))) return undefined
@@ -1414,7 +1447,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
         add('rm -rf', false)
       }
     }
-    const windows = windowsDeleteHold(seg)
+    const windows = windowsDeleteHold(seg, raw, scope.lookupStays)
     if (windows) holds.push({ kind: 'rm -rf', hard: false, segment: seg, windows })
     const call = parseRunCall(seg)
     if (call && !((call.timeout || scope.timeout) && !call.detached) && !(call.mode === 'run' ? call.capped : (env.composeLimited ?? []).includes(composeKey(call, scope.cwd)))) add('docker run without limits', false)
