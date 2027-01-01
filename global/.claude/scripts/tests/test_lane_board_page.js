@@ -273,7 +273,7 @@ async function openPage(lanes, next, extra, searchItems, at) {
     document: doc, fetch: p.goodFetch,
     location: {hostname: "localhost", href: "http://localhost:8421/", origin: "http://localhost:8421", hash: "", reload() { p.reloads++; }},
     scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
-    setInterval(fn) { p.timer = fn; return 1; }, clearInterval() {},
+    setInterval(fn, ms) { if (ms >= 60000) p.timer = fn; else p.soon = fn; return 1; }, clearInterval() {},
     requestAnimationFrame: cb => setTimeout(cb, 0),
     addEventListener: (t, fn) => world.windowTarget.listeners[t] = (world.windowTarget.listeners[t] || []).concat(fn),
     removeEventListener() {},
@@ -292,6 +292,8 @@ async function openPage(lanes, next, extra, searchItems, at) {
   p.count = key => Number(doc.querySelector('#counts [data-key="c:' + key + '"] b').textContent);
   p.gaugeBig = () => doc.querySelector('#gauges [data-key="Working now"] .big').textContent;
   p.text = id => doc.getElementById(id).textContent;
+  // what needs him stands first; what asks him nothing and what he answered are lists of their own
+  p.kind = name => doc.querySelectorAll("#need-kinds button").find(b => b.textContent.replace(/ \d+$/, "") === name).dispatchEvent(new world.Event("click", {bubbles: true}));
   return p;
 }
 
@@ -493,23 +495,25 @@ test("14. an ended blocked lane never sits under Needs you now; a live blocked l
   const live = Object.assign(blocked("live-one", 5400), {state: "idle"});
   const p = await openPage([ended, stoppedRun, live, working("real-1")],
     {"ended-run": toJonathan, "stopped-run": toJonathan, "live-one": toJonathan});
+  assert(/0 of 3/.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "what asks nothing is not counted as needing him");
+  p.kind("Without a question");
   assert.deepStrictEqual(p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key), ["live-one"], "only the live lane is under Needs you now");
   assert(p.tile("#b-blocked", "ended-run") && p.tile("#b-blocked", "stopped-run"), "the ended lanes stay in the Blocked list, where the hub starts");
-  assert(/^1 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts one");
+  assert(/hasn't said what it needs from you/.test(p.tile("#needs", "live-one").textContent) && /Jonathan approves it/.test(p.tile("#needs", "live-one").textContent), "it says so, with the report's own line");
 });
 
 test("15. a READY lane whose merge commands are for the hub is not Ready for Jonathan", async () => {
   const ready = (n, line) => Object.assign(lane(n, "waiting", line, 600), {state: "idle"});
-  const p = await openPage([ready("hub-merge", "READY 7:45 PM | PR 94 is green; merge commands under Hub merges"), ready("his-turn", "READY | open the preview and say yes"), working("real-1")],
+  const p = await openPage([ready("hub-merge", "READY 7:45 PM | PR 94 is green; merge commands under Hub merges"), ready("his-turn", "READY | is the made-up preview good to go?"), working("real-1")],
     {"hub-merge": {next: "Run the merge commands listed under Hub merges in its report", who: "the hub", link: "", cause: "Other", blocker: "Waiting on another lane or pull request"}});
   assert.deepStrictEqual(p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key), ["his-turn"], "only the lane for him is under Needs you now");
-  assert.strictEqual(p.count("ready"), 1, "the Ready for Jonathan count is the lane for him only");
+  assert.strictEqual(p.count("needs"), 1, "the one number is the lane for him only");
   const tile = p.tile("#b-blocked", "hub-merge");
   assert(tile && /the hub/.test(tile.textContent), "the hub's lane is in the Blocked list, and says the hub takes it");
 });
 
 test("15a. Needs you now shows every hub hand-off item and links its address", async () => {
-  const needs = [...Array(9).keys()].map(i => ({n: i + 1, text: "fixture hand-off item " + (i + 1),
+  const needs = [...Array(9).keys()].map(i => ({n: i + 1, text: "May fixture hand-off item " + (i + 1) + " go ahead?",
     ...(i === 0 ? {url: "https://example.test/need/1"} : {})}));
   const p = await openPage([working("real-1")], {}, {needs});
   const items = p.doc.querySelectorAll("#needs .need-handoff");
@@ -537,13 +541,18 @@ test("15b. an ask named by a hand-off item and by a lane is one card, and an idl
       links: [{kind: "pr", label: "PR 7", url: "https://github.com/Own/Repo/pull/7"}]},
   }});
   await p.timer();
-  const keys = p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key).sort();
+  const keys = p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key);
+  p.kind("Without a question");
+  keys.push(...p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key));
+  keys.sort();
+  p.kind("Needs you");
   // alpha, beta, gamma are lane cards (one each, hand-off items 1, 3 and 4 ride on alpha and beta); items 2 and 5 stand alone
   assert.deepStrictEqual(keys, ["alpha", "beta", "gamma", "handoff:2", "handoff:5"], "five cards for five asks: " + keys.join(","));
-  assert(/^5 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts the five");
+  assert(/^2 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts the two that say what he has to do");
   const alpha = p.tile("#needs", "alpha");
   assert(alpha.textContent.includes("Hub hand-off #1") && alpha.textContent.includes("Record the made-up video"), "the item is on the lane card");
   assert(alpha.querySelector('.links a[href="https://example.test/form"]'), "the lane's links are on that card");
+  p.kind("Without a question");
   const beta = p.tile("#needs", "beta");
   assert(beta.textContent.includes("#3") && beta.textContent.includes("#4"), "two items on one lane share its card");
   const five = p.doc.querySelector('#needs [data-key="handoff:5"]');
@@ -733,7 +742,7 @@ test("21. each engine or model shows its share of delegated lanes, and a free en
     assert(d.getAttribute("aria-label").length > 12, k + " has no aria-label");
   }
   assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] svg .readout').textContent, "60%");
-  assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 working now/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
+  assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 busy on the last reading/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
   assert(/60 percent of delegated lanes, 6 in 7 days/.test(dialOf(p, "engine-claude-sonnet").getAttribute("aria-label")));
   assert(dialOf(p, "engine-agy").getAttribute("class").split(" ").includes("lit"), "a used engine is lit");
   assert(!/resets /.test(textOf(p, "engine-agy")), "no reset time is shown when none is loaded: " + textOf(p, "engine-agy"));
@@ -885,7 +894,7 @@ test("229. each dial's sub text explains what it measures and when it resets", a
   assert(/Not a quota/.test(workSub), workSub);
   // Needs you
   const needsSub = p.doc.querySelector('#gauges [data-key="Needs you"] .sub').textContent;
-  assert(/Measures lanes and hand-off items waiting on Jonathan/.test(needsSub), needsSub);
+  assert(/Measures questions for Jonathan that have no answer yet/.test(needsSub), needsSub);
   assert(/Target is 3\./.test(needsSub), needsSub);
   assert(/Not a quota/.test(needsSub), needsSub);
 });
@@ -906,9 +915,9 @@ test("231. the week's reset text follows week.reset_at into summer time, and say
 test("230. the Needs you gauge counts its lanes and the hub hand-off items together", async () => {
   // A guard on behaviour main already had (the count is the number of Needs you cards); it does not prove a change.
   // Create a model with 2 ready lanes and 1 hub hand-off item = 3 needs cards
-  const readyLane = (name) => Object.assign(lane(name, "waiting", "READY | waiting on Jonathan", 60), {state: "idle", asks: "question"});
+  const readyLane = (name) => Object.assign(lane(name, "waiting", "READY | may it go live?", 60), {state: "idle", asks: "question"});
   const blockedLane = (name) => Object.assign(blocked(name, 60), {state: "idle"});
-  const toJonathan = {next: "Jonathan approves", who: "Jonathan", link: "", cause: "Other", blocker: "Waiting on a person"};
+  const toJonathan = {next: "May it go live?", who: "Jonathan", link: "", cause: "Other", blocker: "Waiting on a person"};
 
   const p = await openPage(
     [readyLane("ready-1"), readyLane("ready-2"), working("real-1")],
@@ -922,14 +931,14 @@ test("230. the Needs you gauge counts its lanes and the hub hand-off items toget
   const p2 = await openPage(
     [readyLane("ready-1"), readyLane("ready-2"), working("real-1")],
     {"ready-1": toJonathan, "ready-2": toJonathan},
-    Object.assign({}, gaugeModel({}), {needs: [{n: 1, text: "Hub hand-off item", url: "https://example.test/1"}]})
+    Object.assign({}, gaugeModel({}), {needs: [{n: 1, text: "May the hub hand-off item go?", url: "https://example.test/1"}]})
   );
   const needsBig2 = p2.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent;
   assert.strictEqual(needsBig2, "3 of 3", "numerator includes hub hand-off items: " + needsBig2);
 
   // Verify the sub text doesn't show them as a fraction of different sets
   const needsSub = p2.doc.querySelector('#gauges [data-key="Needs you"] .sub').textContent;
-  assert(/ready for him, or blocked on him/.test(needsSub) || /over the limit/.test(needsSub), needsSub);
+  assert(/each with its question/.test(needsSub) || /over the limit/.test(needsSub), needsSub);
 });
 
 // ---------------------------------------------------------------- the intake: the factory's input, apart from the dials
@@ -937,20 +946,20 @@ test("28. the intake says how many openings there are, and how it got the number
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const box = p.doc.getElementById("opening");
   assert(/4 openings: 6 ready jobs are waiting to fill them/.test(box.textContent), box.textContent);
-  assert(/5 slots − 1 working = 4 open; 6 ready jobs waiting \(3 client, 3 non-client\)/.test(box.textContent), box.textContent);
+  assert(/5 slots − 1 busy windows = 4 open; 6 ready jobs waiting \(3 client, 3 non-client\)/.test(box.textContent), box.textContent);
   assert(!/− \d+ ready client jobs?/.test(box.textContent), "ready client jobs no longer reduce the openings: " + box.textContent);
   const full = await openPage([working("real-1")], {}, gaugeModel({}, {opening: 0, ready_client: 4}));
   assert(/^No opening/.test(full.doc.getElementById("opening").textContent), full.doc.getElementById("opening").textContent);
   assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
   const over = await openPage([working("real-1")], {}, gaugeModel({}, {working: 6, opening: 0, ready_client: 4}));
-  assert(/No opening: 6 lanes are working, 1 more than the 5 slots/.test(over.doc.getElementById("opening").textContent), over.doc.getElementById("opening").textContent);
-  assert(/5 slots − 6 working = 0 open \(1 over\)/.test(over.doc.getElementById("opening").textContent), over.doc.getElementById("opening").textContent);
+  assert(/No opening: 6 windows were busy on the last reading, 1 more than the 5 slots/.test(over.doc.getElementById("opening").textContent), over.doc.getElementById("opening").textContent);
+  assert(/5 slots − 6 busy windows = 0 open \(1 over\)/.test(over.doc.getElementById("opening").textContent), over.doc.getElementById("opening").textContent);
   assert(!/6 of the 5/.test(over.doc.getElementById("opening").textContent), "never '6 of the 5'");
   const exact = await openPage([working("real-1")], {}, gaugeModel({}, {working: 5, opening: 0, ready_client: 4}));
   assert(/No opening: all 5 lane slots are in use/.test(exact.doc.getElementById("opening").textContent), exact.doc.getElementById("opening").textContent);
   const many = await openPage([working("real-1")], {}, gaugeModel({}, {working: 0, opening: 5, ready_client: 126}));
   assert(/5 openings/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
-  assert(/5 slots − 0 working = 5 open; 129 ready jobs waiting/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
+  assert(/5 slots − 0 busy windows = 5 open; 129 ready jobs waiting/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
 });
 
 test("28a. a board that only just started counting says the change since midnight is not known yet, not a 'first reading 1 min ago'", async () => {
@@ -1168,7 +1177,7 @@ test("30b. tickets, source cards, gauges, Needs you rows and search results show
     counts: {P0: {all: 0, ready: 0}, P1: {all: 1, ready: 0}, P2: {all: 0, ready: 0}, P3: {all: 0, ready: 0}, P4: {all: 0, ready: 0}},
     tickets_total: 1,
   });
-  const needs = [{n: 1, text: "Choose the sample finding", url: "https://example.test/rescuedogs/issue", tip: "Needs you tooltip"}];
+  const needs = [{n: 1, text: "Which sample finding should go first?", url: "https://example.test/rescuedogs/issue", tip: "Needs you tooltip"}];
   const p = await openPage([working("real-1")], {}, Object.assign({}, model, {needs}), searchFixtures);
   const targetTip = (node, expected) => {
     assert(node, "tooltip target exists: " + expected);
@@ -1227,6 +1236,7 @@ test("32. a card carries every link its work needs as labelled chips; a step for
     beta: {line1: [["BLOCKED | beta needs something"]], report: "data/files/beta/report.md", files: [], links: [{kind: "pr", label: "PR 9", url: "https://github.com/Own/Repo/pull/9"}]},
   }});
   await p.timer();
+  p.kind("Without a question");
   const step = p.tile("#needs", "accel");
   assert(step, "the step card is under Needs you");
   const chips = step.querySelectorAll(".links a");
@@ -1418,7 +1428,7 @@ test("17. the Blocked card says its total, yesterday, the change and the older o
   assert(/Blocked 2, yesterday 4, down 2/.test(words), words);
   assert(/plus 1 older/.test(words), words);
   assert(card.querySelector(".spark polyline"), "the 14-day line is drawn");
-  assert(/ready/.test(p.doc.querySelector('#counts [data-key="c:ready"]').textContent), "the other card still draws");
+  assert(/need you/.test(p.doc.querySelector('#counts [data-key="c:needs"]').textContent), "the other card still draws");
   const flat = await openPage([blocked("alpha", 3600)], {}, {trend: {blocked: {now: 1, yesterday: 1, since: NOW - 2 * day, exact: true, delta: 0, line: [1, 1]}}});
   assert(/Blocked 1, yesterday 1, unchanged/.test(flat.doc.querySelector('#counts [data-key="c:blocked"] .trend').textContent));
   const none = await openPage([blocked("alpha", 3600)]);
@@ -1453,7 +1463,7 @@ const ITEMS = [
 ];
 // an office in memory: answers are kept by item, as the real one does
 function office(p) {
-  const o = {answers: {}, posts: [], working: [], prompt: () => Object.keys(o.answers).map(k => k + ": " + o.answers[k].answer).join("\n")};
+  const o = {answers: {}, posts: [], working: [], windows: [], prompt: () => Object.keys(o.answers).map(k => k + ": " + o.answers[k].answer).join("\n")};
   const body = () => {
     const items = {};
     for (const i of ITEMS) { const k = "hand-off " + i.n; items[k] = {print: "p" + i.n, ...(o.answers[k] ? {saved: o.answers[k]} : {})}; }
@@ -1461,7 +1471,7 @@ function office(p) {
   };
   const reply = (v, status) => ({ok: !status || status < 400, status: status || 200, json: async () => v});
   p.office = async (url, opts) => {
-    if (url === "/api/atwork") return reply({lanes: o.working});
+    if (url === "/api/atwork") return reply({lanes: o.working, windows: o.windows});
     if (url.startsWith("/api/file")) return reply({name: "L/kites/kite-notes.md", text: "made-up notes", cut: false});
     if (opts.method === "POST") {
       const b = JSON.parse(opts.body);
@@ -1495,34 +1505,51 @@ test("41. an item's addresses are short working links, its commands have a copy 
   assert(!btn(p, 1, "Yes"), "no buttons without the office");
 });
 
-test("42. Yes is saved by the office, shows on the card, and can be taken back", async () => {
+test("42. Yes is saved by the office, leaves the one number at once, and can be taken back", async () => {
   const [p, o] = await openItems();
+  const before = p.count("needs");
   click(p, btn(p, 1, "Yes"));
-  await until(() => /Your answer: Yes/.test(card(p, 1).textContent), "the answer on the card");
+  await until(() => /Saved: Yes/.test(p.text("need-kinds")), "the answer above the list");
   assert.deepStrictEqual(o.posts[0], {id: "hand-off 1", print: "p1", key: "yes", sure: false, token: "t"});
-  assert(/My next prompt: 1 answer/.test(p.text("next-prompt")), "the prompt block: " + p.text("next-prompt"));
+  assert(!card(p, 1), "the card left the list of what needs him");
+  assert.strictEqual(p.count("needs"), before - 1);
+  assert(new RegExp("^" + (before - 1) + " of ").test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the gauge says the same number");
+  p.kind("Answered");
+  assert(/Your answer: Yes/.test(card(p, 1).textContent));
+  assert(/isn't picking answers up: copy the one by hand/.test(p.text("next-prompt")), "the block to paste is only the fallback: " + p.text("next-prompt"));
   click(p, btn(p, 1, "Take it back"));
-  await until(() => btn(p, 1, "Yes"), "the buttons are back");
+  await until(() => p.count("needs") === before, "it needs him again");
+  p.kind("Needs you");
+  assert(btn(p, 1, "Yes"), "the buttons are back");
   assert(p.doc.getElementById("next-prompt").hidden, "no prompt block without answers");
 });
 
-test("43. what sends takes a second press, and nothing is sent before it", async () => {
+test("43. what sends says before the press that it needs his typed yes too, takes a second press, and does not look finished after it", async () => {
   const [p, o] = await openItems();
+  assert(/also needs your typed yes/.test(card(p, 2).textContent), "said before the press");
   click(p, btn(p, 2, "Yes"));
   assert.strictEqual(o.posts.length, 0, "the first press saves nothing");
-  assert(/needs your typed yes/.test(card(p, 2).textContent));
   click(p, btn(p, 2, "Leave it"));
   assert.strictEqual(o.posts.length, 0);
   click(p, btn(p, 2, "Yes"));
   click(p, btn(p, 2, "Save: Yes"));
-  await until(() => /Your answer: Yes/.test(card(p, 2).textContent), "the answer");
+  await until(() => /still needs your typed yes/.test(p.text("need-kinds")), "the state above the list");
   assert.strictEqual(o.posts[0].sure, true);
+  p.kind("Answered");
+  assert(/still needs your typed yes\. NX-01 asks for it in its own window/.test(card(p, 2).textContent), card(p, 2).textContent);
+  assert(card(p, 2).querySelector(".ask-said").className.includes("typed"));
+  assert(card(p, 2).querySelectorAll("pre").some(x => x.textContent === "Yes to Hub hand-off #2: Should I send the made-up quote to the printer?"), "the whole line, as a small extra");
 });
 
-test("44. a sign-in and a thin item have no buttons, and a file opens in place", async () => {
+test("44. a sign-in has no Yes and No, every item has a box for words, and a file opens in place", async () => {
   const [p] = await openItems();
-  for (const n of [3, 4]) assert(!btn(p, n, "Yes") && !btn(p, n, "No"), "no answer buttons on " + n);
-  assert(/It does not say what it needs from you/.test(card(p, 4).textContent));
+  assert(!btn(p, 3, "Yes") && !btn(p, 3, "No") && btn(p, 3, "I did this"));
+  assert(!card(p, 4), "what asks nothing is not among what needs him");
+  p.kind("Without a question");
+  assert(/NX-01 hasn't said what it needs from you/.test(card(p, 4).querySelector(".ask-q").textContent));
+  assert(!btn(p, 4, "Yes") && !btn(p, 4, "I already answered this") && card(p, 4).querySelector("textarea") && btn(p, 4, "Send it back to NX-01: say what you need from me"));
+  p.kind("Needs you");
+  for (const n of [1, 2, 3]) assert(card(p, n).querySelector("textarea"), "a box for words on " + n);
   click(p, btn(p, 3, "Open kite-notes.md"));
   await until(() => /made-up notes/.test(card(p, 3).textContent), "the file");
   click(p, btn(p, 3, "Close kite-notes.md"));
@@ -1543,7 +1570,7 @@ test("44a. one item that asks two things becomes two, each with its own buttons,
   };
   await p.timer();
   await until(() => btn(p, 5, "Yes"), "the buttons");
-  assert.deepStrictEqual(card(p, 5).querySelectorAll(".ask-verb").map(x => x.textContent), ["1. Answer yes or no", "2. Answer yes or no"]);
+  assert.deepStrictEqual(card(p, 5).querySelectorAll(".ask-q").map(x => x.textContent), ["1. May the made-up map tiles change two settings?", "2. May the made-up throwaway folder go?"], "each question is its own headline");
   assert(card(p, 5).querySelectorAll("a").some(a => a.textContent === "The change, pull request 88"));
   const turn = card(p, 5).querySelectorAll("table.ask-turn tr").map(r => r.childNodes.map(c => c.textContent).join("|"));
   assert.deepStrictEqual(turn.slice(0, 3), ["What|Before|After", "Tile size|256|512", "Cache|1 day|7 days"], "each setting by name, before and after");
@@ -1552,21 +1579,107 @@ test("44a. one item that asks two things becomes two, each with its own buttons,
   click(p, no[1]);
   await until(() => o.posts.length, "the press");
   assert.strictEqual(o.posts[0].id, "hand-off 5 part 2");
+  await until(() => /Your answer: No/.test(card(p, 5).textContent), "one of two is answered: the card stays");
 });
 
 test("44b. an item that does not say what it needs can be sent back with one press", async () => {
   const [p, o] = await openItems();
-  click(p, btn(p, 4, "Send it back to the hub: say what you need from me"));
+  p.kind("Without a question");
+  click(p, btn(p, 4, "Send it back to NX-01: say what you need from me"));
   await until(() => o.posts.length, "the press");
   assert.deepStrictEqual([o.posts[0].id, o.posts[0].key, o.posts[0].sure], ["hand-off 4", "back", false]);
 });
 
-test("45. an answer pressed on the other board shows after the next read", async () => {
+test("44c. his own words are saved letter for letter, by themselves or with a press, and a redraw does not lose them", async () => {
   const [p, o] = await openItems();
-  o.answers["hand-off 1"] = {id: "a9", answer: "No", key: "no", act: "pick", at: "2027-01-01T12:00:00Z", board: "3D office", state: "picked up", why: "", print: "p1"};
+  const write = (n, t) => { const a = card(p, n).querySelector("textarea"); a.value = t; a.dispatchEvent(new p.Event("input", {bubbles: true})); };
+  write(1, "Yes, but \"keep\" the old one.\nUntil Friday ");
+  assert(btn(p, 1, "Yes, with my words") && btn(p, 1, "Save my words"));
   await p.timer();
-  await until(() => /Your answer: No/.test(card(p, 1).textContent), "the other board's answer");
-  assert(/The hub picked it up/.test(card(p, 1).textContent) && !btn(p, 1, "Yes"), "and it can no longer be changed");
+  assert.strictEqual(card(p, 1).querySelector("textarea").value, "Yes, but \"keep\" the old one.\nUntil Friday ");
+  click(p, btn(p, 1, "Save my words"));
+  await until(() => o.posts.length, "the press");
+  assert.deepStrictEqual([o.posts[0].key, o.posts[0].words], ["words", "Yes, but \"keep\" the old one.\nUntil Friday "]);
+  await until(() => btn(p, 3, "I did this"), "the next ones");
+  click(p, btn(p, 3, "I did this"));
+  await until(() => o.posts.length === 2, "the press");
+  assert.strictEqual(o.posts[1].key, "told");
+});
+
+test("44d. which of these: a box for each group, none ticked beforehand, and one Save that names what was ticked", async () => {
+  const text = "Ask: Which of these made-up leftovers may go? Risk: delete About: The made-up disk is full. Group: Old maps | 18 GB | Nothing | Delete them, they are copies Group: Photos | 6 GB | The only copy | Keep them";
+  const p = await openPage([working("real-1")], {}, {needs: [{n: 1, text}]});
+  const o = office(p);
+  await p.timer();
+  await until(() => btn(p, 1, "Save: none of them"), "the boxes");
+  const boxes = () => card(p, 1).querySelectorAll("input");
+  assert.deepStrictEqual(boxes().map(b => b.getAttribute("checked")), [null, null]);
+  assert(/Old maps18 GBWhat you'd lose: NothingNX-01 recommends: Delete them, they are copies/.test(card(p, 1).textContent), card(p, 1).textContent);
+  boxes()[0].dispatchEvent(new p.Event("change", {bubbles: true}));
+  click(p, btn(p, 1, "Save: Old maps"));
+  assert.strictEqual(o.posts.length, 0, "deleting takes the second press");
+  click(p, btn(p, 1, "Save: Old maps"));
+  await until(() => o.posts.length, "the press");
+  assert.deepStrictEqual([o.posts[0].key, o.posts[0].ticks, o.posts[0].sure], ["ticks", [0], true]);
+});
+
+test("45. an answer pressed on the other board shows after the next read, with where it is and its record", async () => {
+  const [p, o] = await openItems();
+  o.answers["hand-off 1"] = {id: "a9", answer: "No", key: "no", act: "pick", at: "2027-01-01T12:00:00Z", markAt: "2027-01-01T12:01:00Z", link: "https://github.com/made-up/board/issues/1#issuecomment-1", board: "3D office", state: "picked up", why: "", print: "p1"};
+  await p.timer();
+  await until(() => !card(p, 1), "it no longer needs him");
+  p.kind("Answered");
+  assert(/Your answer: No/.test(card(p, 1).textContent) && /NX-01 has it, /.test(card(p, 1).textContent) && !btn(p, 1, "Yes"), "and it can no longer be changed");
+  assert(card(p, 1).querySelector('a[href="https://github.com/made-up/board/issues/1#issuecomment-1"]'), "the record is one press away");
+});
+
+test("45b. a session that waits for his OK in its own window needs him too: in the one number, a kind of its own, no buttons", async () => {
+  const [p, o] = await openItems();
+  const before = p.count("needs"), ago = ms => Date.now() - ms;
+  o.windows = [{name: "site-live", since: ago(12 * 60000)}, {name: "just-asked", since: ago(2000)}];
+  await p.soon();
+  await until(() => p.tile("#needs", "window:site-live"), "the card");
+  assert.strictEqual(p.count("needs"), before + 1, "counted once; what was asked a moment ago is not counted yet");
+  assert(new RegExp("^" + (before + 1) + " of ").test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent));
+  const t = p.tile("#needs", "window:site-live");
+  assert.strictEqual(p.doc.querySelectorAll("#needs .tile")[0], t, "it stands first");
+  assert.strictEqual(t.querySelector(".ask-q").textContent, "site-live is waiting for your OK in its window");
+  assert(/waited 12 min/.test(t.textContent) && !t.querySelectorAll("button").length && !t.querySelectorAll("textarea").length, t.textContent);
+  p.kind("Waiting for your OK in its window");
+  assert.strictEqual(p.doc.querySelectorAll("#needs .tile").length, 1);
+  p.kind("Needs you");
+  o.windows = [];
+  await p.soon();
+  await until(() => p.count("needs") === before, "gone as soon as he answered in the window");
+});
+
+test("45a. fourteen blocked lanes: one number everywhere, each lane in one group, and the groups add up", async () => {
+  const next = {
+    "shop-sign": {who: "Jonathan", next: "Should the made-up sign be green?", blocker: "Waiting on a person"}, "pond-map": {who: "Jonathan", next: "Jonathan picks the colors", blocker: "Waiting on a person"}, "old-site": {who: "Jonathan", next: "Jonathan says yes", blocker: "Waiting on a person"},
+    "bus-times": {who: "William", next: "William should open the port", blocker: "Waiting on a person"}, "ferry-page": {who: "William", next: "William reviews it", blocker: "Waiting on a person"}, "song-list": {who: "Hatch", next: "Hatch sends the songs", blocker: "Waiting on a person"},
+    "print-run": {who: "the hub", next: "The window Mon 4 Jan morning", blocker: "Waiting on a window"}, "night-job": {who: "unknown", next: "Try again at 4:30 PM (the usage limit)", blocker: "An engine is out of usage or a model is missing"},
+    "menu-page": {who: "the hub", next: "waits for lane ferry-page to finish", blocker: "Waiting on another lane or pull request"}, "photo-page": {who: "unknown", next: "merge the other pull request first", blocker: "Waiting on another lane or pull request"},
+    "mail-form": {who: "the hub", next: "run the secret check", blocker: "The hub takes it"}, "test-run": {who: "the hub", next: "unknown (the report does not say)", blocker: "The check can't run in a lane (hub work)"}, "lost-one": {who: "unknown", next: "unknown (the report does not say)", blocker: "The report does not say"},
+  };
+  const names = [...Object.keys(next), "lost-two"];
+  const p = await openPage([...names.map((n, i) => Object.assign(blocked(n, 3600), {state: i < 3 ? "idle" : "no window"})), ...[1, 2, 3, 4, 5].map(i => working("busy-" + i))], next,
+    {needs: [], machines: [{name: "TEST", this: true, lanes: 19, working: 7, waiting: 3, failed: 9}, {name: "Tower", state: "fresh", list_age: 60, lanes: 2, working: 1}]});
+  assert.strictEqual(p.count("blocked"), 14);
+  assert.strictEqual(p.text("engine-n") + " " + p.text("engine-t"), "14 lanes blocked: 3 with an open window, 11 without");
+  const groups = p.doc.querySelectorAll("#b-blocked .group").map(g => [g.querySelector("h3 b").textContent, g.querySelectorAll(".tile").map(t => t.dataset.key).sort()]);
+  assert.deepStrictEqual(groups, [["Waits on you", ["old-site", "pond-map", "shop-sign"]], ["Waits on Hatch", ["song-list"]], ["Waits on William", ["bus-times", "ferry-page"]], ["Waits for a date", ["night-job", "print-run"]], ["Waits on another lane", ["menu-page", "photo-page"]], ["Waits on NX-01", ["mail-form", "test-run"]], ["Its report doesn't say what it waits on", ["lost-one", "lost-two"]]]);
+  assert.strictEqual(groups.reduce((n, g) => n + g[1].length, 0), 14);
+  const moves = n => p.tile("#b-blocked", n).querySelector(".moves").textContent;
+  assert.strictEqual(moves("shop-sign"), "Should the made-up sign be green?");
+  assert.strictEqual(moves("pond-map"), "NX-01 hasn't said what it needs from you. Jonathan picks the colors");
+  assert.strictEqual(moves("bus-times"), "William should open the port");
+  // one number for what needs him, and one for working
+  assert.strictEqual(p.count("needs"), 1);
+  assert(/^1 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent));
+  assert(/^TEST 19 lanes · 5 working · 14 blocked/.test(p.doc.querySelectorAll("#machines .machine-chip")[0].textContent), p.text("machines"));
+  // his lane leads to its question
+  click(p, p.tile("#b-blocked", "pond-map").querySelector(".moves button"));
+  assert(p.tile("#needs", "pond-map"), "the list shows the lane that has no question");
 });
 
 test("46. lanes at work that the count leaves out are named with the reason, and the count stays", async () => {
@@ -1588,16 +1701,16 @@ test("47. without ask.js and asks.js the page shows the plain words as before", 
   assert.strictEqual(card(p, 1).querySelectorAll("button").length, 0);
 });
 
-test("48. a question that explains nothing has no Yes or No, and says what is missing", async () => {
+test("48. a question that explains nothing still has its Yes, its No and a box, and says what is missing", async () => {
   const p = await openPage([working("real-1")], {}, {needs: [{n: 7, text: "The made-up newsletter is there. Ready to send?"}]});
   const o = office(p), ask = p.office;
   p.office = async (url, opts) => { const res = await ask(url, opts), v = await res.json(); if (v.items) v.items["hand-off 7"] = {print: "p7"}; return {...res, json: async () => v}; };
   await p.timer();
-  await until(() => btn(p, 7, "Send it back to the hub: say what you need from me"), "the one button");
-  assert.deepStrictEqual(card(p, 7).querySelectorAll(".ask-press button").length, 1);
-  assert(/Missing: what it is about; what changes; a recommendation/.test(card(p, 7).textContent));
+  await until(() => btn(p, 7, "Yes"), "the buttons");
+  assert.deepStrictEqual(card(p, 7).querySelectorAll(".ask-press button").map(b => b.textContent), ["Yes", "No", "Send it back to NX-01", "I already answered this"]);
+  assert(/NX-01 didn't say what it is about, what changes or what it recommends\./.test(card(p, 7).textContent));
   const heads = card(p, 7).querySelectorAll("h4").map(h => h.textContent);
-  assert.deepStrictEqual(heads, ["What it's about", "What changes", "What was checked", "What the hub recommends", "What the council recommended", "What your answer does"]);
+  assert.deepStrictEqual(heads, ["What it's about", "What changes", "What was checked", "What NX-01 recommends", "What the council recommended", "What your answer does"]);
   assert(o.posts.length === 0);
 });
 
@@ -1612,7 +1725,7 @@ test("49. sixty-five things can be cut down to one kind, and every count is the 
   const p = await openPage([working("real-1")], {}, {needs});
   const pills = () => p.doc.querySelectorAll("#need-kinds button");
   const shown = () => p.doc.querySelectorAll("#needs .tile");
-  assert.strictEqual(pills()[0].textContent, "All 65");
+  assert.strictEqual(pills()[0].textContent, "Needs you 65");
   const names = pills().map(b => b.textContent.replace(/ \d+$/, ""));
   assert(["Yes or no", "Pick one", "Something to copy", "Sign in or do yourself", "Needs more detail"].every(x => names.includes(x)), names.join());
   for (const name of names) {
@@ -1623,9 +1736,9 @@ test("49. sixty-five things can be cut down to one kind, and every count is the 
   }
   click(p, pills().find(b => /^Yes or no/.test(b.textContent)));
   const rows = shown().map(t => t.textContent);
-  assert.strictEqual(rows.length, 13);
+  assert.strictEqual(rows.length, 26);
   const dated = rows.filter(r => /by Friday/.test(r)).length;
   assert(dated > 2 && rows.slice(0, dated).every(r => /by Friday/.test(r)), "what has a date comes first");
   await p.timer();
-  assert.strictEqual(shown().length, 13, "the kind stays on after the next read");
+  assert.strictEqual(shown().length, 26, "the kind stays on after the next read");
 });

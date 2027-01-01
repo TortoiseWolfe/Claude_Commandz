@@ -81,6 +81,14 @@
       const file = !url && new RegExp('^(?:' + FILE_AT.source + ')$').test(inner);
       put(m.index, m.index + m[0].length, url ? { t: 'link', text: m[0], url } : file ? { t: 'file', text: m[0], path: inner } : { t: 'code', text: m[0], code: inner, copy: isCommand(inner) || /\s/.test(inner) || m[1].length === 3 });
     }
+    // "[its name](address)" is one link with that name, and "[its name](plan.md)" one file
+    const named = /\[([^\[\]]{1,200})\]\(\s*<?([^\s()<>]+(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\s*\)/g;
+    while ((m = named.exec(text))) {
+      const label = m[1].replace(/[*_`]+/g, '').trim();
+      const url = /^https?:/i.test(m[2]) ? webUrl(m[2]) : '';
+      if (url) put(m.index, m.index + m[0].length, { t: 'link', text: m[0], url, label });
+      else if (new RegExp('^(?:' + FILE_AT.source + ')$').test(m[2])) put(m.index, m.index + m[0].length, { t: 'file', text: m[0], path: m[2], label });
+    }
     URL_AT.lastIndex = 0;
     while ((m = URL_AT.exec(text))) {
       const raw = trimUrl(m[0]);
@@ -193,12 +201,17 @@
   }
 
   /* ---------------- labels a hub may write in the item itself ---------------- */
-  const LABEL = /(?:^|\s)(?:[-*]\s+)?[*_]{0,2}(Ask|About|Changes|Checked|Not checked|Council|Undo|Item|Yes does|No does|Pick|Why|Risk|Link|File|Copy|Choice|Yours):[*_]{0,2}\s+/g;
+  const LABEL = /(?:^|\s)(?:[-*]\s+)?[*_]{0,2}(Ask|About|Changes|Checked|Not checked|Council|Undo|Item|Yes does|No does|Pick|Why|Risk|Link|File|Copy|Choice|Group|Yours):[*_]{0,2}\s+/g;
+  /** "Group: old builds | 12 GB | nothing, they are made again | Delete them": its name, its size or a fact, what he would lose, the pick. */
+  function groupOf(v) {
+    const [name, fact, lose, ...pick] = String(v).split(/\s+\|\s+/).map((x) => x.trim());
+    return { name, fact: fact || '', lose: lose || '', pick: pick.join(' | ') };
+  }
   /** "Ask: ... Yes does: ... Risk: pay": the same fields, written in plain lines. Only when "Ask:" is there with one more. */
   function labelled(text) {
     const at = [...text.matchAll(LABEL)];
     if (!at.some((m) => m[1] === 'Ask') || at.length < 2) return null;
-    const c = { links: [], files: [], copy: [], choices: [], changes: [] };
+    const c = { links: [], files: [], copy: [], choices: [], changes: [], groups: [] };
     at.forEach((m, i) => {
       const v = text.slice(m.index + m[0].length, i + 1 < at.length ? at[i + 1].index : undefined).trim();
       const bar = v.indexOf(' | ');
@@ -212,6 +225,7 @@
       else if (m[1] === 'File') c.files.push(v.replace(/^`|`$/g, ''));
       else if (m[1] === 'Copy') c.copy.push({ label: a, text: b.replace(/^`([^`]*)`$/, '$1') });
       else if (m[1] === 'Choice') c.choices.push(a ? { label: a, does: b } : { label: b });
+      else if (m[1] === 'Group') c.groups.push(groupOf(v));
       else if (m[1] === 'Risk') c.risk = v.toLowerCase().replace(/[^a-z].*$/, '');
       else if (m[1] === 'Yours') c.yours = /^(?:yes|true)\b/i.test(v);
       else c[{ Ask: 'question', 'Yes does': 'yes', 'No does': 'no', Pick: 'pick', Why: 'why', About: 'about', Checked: 'checked', 'Not checked': 'unchecked', Council: 'council', Undo: 'undo' }[m[1]]] = v;
@@ -225,11 +239,22 @@
   /** Its words name a day it is needed by, or somebody who waits for it. */
   const urgent = (text) => DATED.test(str(text)) || WAITED.test(str(text));
 
+  /** "Which of these may go?": he may pick more than one. */
+  const WHICH = /\bwhich (?:ones\b|of (?:these|those|them)\b)/i;
+  /** An instruction to him that is whole in itself and that nobody can do for him. To look, to read or to pick is none: that needs a question. */
+  const DO = /^(?:(?:jonathan|you|please)\s+)?(?:(?:still\s+)?(?:needs? to|has to|have to|must|should)\s+)?(?:press(?:es)? send|sends?|repl(?:y|ies)|calls?|pays?|puts?|posts?|pastes?|runs?|types?|picks? up|gets?|brings?|go(?:es)?|buys?|adds?|sets?|plugs?|turns?|moves?|takes?|charges?|restarts?|installs?|fix(?:es)?|locks?|closes?|drives?|visits?|meets?|orders?|renews?|scans?|prints?|hands?|records?|uploads?|downloads?|fills? in)\s/i;
+  const OPENS = /^(?:(?:so|and|then|also),?\s+)?(?:which|what|when|where|who|whose|how|why)\b/i;
+  /** The same words on every board for an item that asks nothing. */
+  const unsaid = (hub) => `${hub || 'The hub'} hasn't said what it needs from you`;
+  /** The line an item has in every list and on its own page: its question whole, or that it has none. */
+  const headline = (a, hub) => (a.asked ? a.short : unsaid(hub));
+
   /** The one thing to do, in a few words, and whether the item says it at all. */
   function verbOf(a) {
     const t = a.text;
-    if (a.kind === 'yesno') return a.silent ? ['Nothing yet: it does not say what a yes would do', false] : ['Answer yes or no', true];
+    if (a.kind === 'yesno') return ['Answer yes or no', true];
     if (a.kind === 'choice') return ['Pick one', true];
+    if (a.kind === 'several') return ['Pick which ones', true];
     if (a.kind === 'yours') {
       if (/\b(?:sign|log)(?:s|ging|ing)?[ -]?(?:back )?in\b|\b(?:auth )?login\b/i.test(t)) return ['Sign in', true];
       if (/\bterms|agreement|contract|licen[sc]e\b/i.test(t)) return ['Read the terms, and accept them or not', true];
@@ -262,7 +287,7 @@
     };
     for (const l of list(c.links)) addLink(l && l.url, l && l.label, l && l.note);
     if (item && item.url) addLink(item.url);
-    for (const p of parts) if (p.t === 'link') addLink(p.url);
+    for (const p of parts) if (p.t === 'link') addLink(p.url, p.label);
     for (const l of list(shown)) addLink(l && l.url, l && l.label);
 
     const files = [];
@@ -293,6 +318,7 @@
 
     // what it is: theirs alone, a choice, a yes or no, or something to answer in words
     let choices = list(c.choices).map((x) => (typeof x === 'string' ? { label: str(x, 160), does: '' } : { label: str(x && x.label, 160), does: str(x && x.does, 600) })).filter((x) => x.label);
+    const groups = list(c.groups).map((g) => ({ name: str(g && g.name, 160), fact: str(g && g.fact, 300), lose: str(g && g.lose, 600), pick: str(g && g.pick, 300) })).filter((g) => g.name);
     let kind = 'open';
     let note = '';
     const yours = c.yours === true || (c.yours !== false && !choices.length && !before.yes && YOURS.test(text));
@@ -304,6 +330,9 @@
     if (yours) {
       kind = 'yours';
       choices = [];
+    } else if (groups.length) {
+      kind = 'several';
+      choices = [];
     } else if (choices.length) kind = 'choice';
     else if (before.yes || before.no) kind = 'yesno';
     else {
@@ -311,7 +340,8 @@
       if (found.length) {
         kind = 'choice';
         choices = found.map((label) => ({ label, does: '' }));
-      } else if (asks.length > 1) note = `It asks ${asks.length} things at once, so one button could not answer it.`;
+      } else if (asks.length === 1 && WHICH.test(one)) kind = 'several';
+      else if (asks.length > 1) note = `It asks ${asks.length} things at once, so one button could not answer it.`;
       else if (ynWords && one && /\bor\b(?!\s+not\b)/i.test(one.replace(BOTH, '').replace(/[("][^)"]*[)"]/g, '')) && !BOTH.test(bare)) note = 'It offers a choice, but not as separate options, so there is no button for each.';
       else if (ynWords) kind = 'yesno';
       else note = one ? 'It wants an answer in words.' : '';
@@ -327,21 +357,23 @@
       if (words && meat(words).length > 1 && !VAGUE.test(words)) yes = aux ? `Yes to: ${topic ? topic + ': ' : ''}${one}` : cap(act || (his && !NOUN.test(words)) ? words : `Yes to ${words}`);
     }
     const risk = ORDER.includes(c.risk) ? c.risk : 'none';
-    const read1 = effectOf(kind === 'choice' ? question + ' ' + choices.map((x) => x.does + ' ' + x.label).join(' ') : kind === 'yesno' ? (before.yes ? before.yes + ' ' + str(c.question) : question + ' ' + yes) : question);
+    const read1 = effectOf(kind === 'choice' ? question + ' ' + choices.map((x) => x.does + ' ' + x.label).join(' ') : kind === 'several' ? question + ' ' + groups.map((g) => g.lose + ' ' + g.pick).join(' ') : kind === 'yesno' ? (before.yes ? before.yes + ' ' + str(c.question) : question + ' ' + yes) : question);
     // the heavier of the two stands: a field can raise what the words say, not lower it
     const effect = ORDER.indexOf(risk) > ORDER.indexOf(read1) ? risk : read1;
     for (const x of choices) x.effect = effect === 'none' ? 'none' : effectOf(x.label + ' ' + x.does) === 'none' && x.does ? 'none' : effect;
     const silent = kind === 'yesno' && effect !== 'none' && !yes;
     const mute = kind === 'choice' ? choices.filter((x) => x.effect !== 'none' && !x.does).length > 0 && effect !== 'none' : false;
 
-    const thin = !str(c.question) && !before.yes && kind !== 'choice' && meat(text).length < 3 && !(kind === 'yesno' && yes && effect === 'none');
+    const thin = !str(c.question) && !before.yes && kind === 'open' && meat(text).length < 3;
     // the question alone, for the top of its page, and what else the item says
     let line = str(c.question) ? '' : asks.length === 1 ? asks[0] : his ? said.find((s) => HISYES.test(s)) : '';
     // "Ready to send?" makes no sense without the sentence before it
     const at = said.indexOf(line);
     if (line && at > 0 && meat(line).length < 3 && text.includes(said[at - 1] + ' ' + line) && said[at - 1].length < 200) line = said[at - 1] + ' ' + line;
-    const short = str(c.question) || (line && his && !NOUN.test(his[1]) && /^(?:(?:also|and|then|plus|it|still|needs?|waits? (?:on|for))\s*)*$/i.test(line.slice(0, his.index)) ? cap(his[1].trim()) + '?' : line) || (text.length <= 240 ? text : said[0] && said[0].length <= 240 ? said[0] : text.slice(0, 237).replace(/\s+\S*$/, '') + '\u2026');
-    const rest = line ? text.replace(line, ' ').replace(/\s+/g, ' ').trim() : short === text || str(c.question) === text ? '' : text;
+    const his1 = line && his && !NOUN.test(his[1]) && /^(?:(?:also|and|then|plus|it|still|needs?|waits? (?:on|for))\s*)*$/i.test(line.slice(0, his.index));
+    // whole, however long it is: a question that is cut off cannot be answered
+    const short = str(c.question) || (his1 ? cap(his[1].trim()) + '?' : line) || (asks.length > 1 ? asks.join(' ') : text.length <= 240 ? text : said.find((s) => DO.test(s) || SAYYES.test(s) || BOTH.test(s) || YOURS.test(s)) || text);
+    const rest = asks.length > 1 && !str(c.question) ? said.filter((s) => !asks.includes(s)).join(' ') : line ? text.replace(line, ' ').replace(/\s+/g, ' ').trim() : short === text || str(c.question) === text ? '' : text;
     const out = {
       question,
       short,
@@ -355,6 +387,7 @@
       copies,
       kind: thin && kind !== 'yours' ? 'thin' : kind,
       choices,
+      groups,
       yes,
       no,
       pick: before.pick,
@@ -372,6 +405,13 @@
       full: !!(str(c.question) && before.yes),
     };
     [out.verb, out.clear] = verbOf(out);
+    // what a lane's report says he does next is no question, and it is not made into one
+    const report = !!(item && item.report);
+    out.asked = report ? asks.length > 0 : asks.length > 0 || ['yesno', 'choice', 'several', 'yours'].includes(kind) || (!!str(c.question) && OPENS.test(question)) || said.some((s) => DO.test(s));
+    out.steps = out.asked || !text ? [] : [{ text, from: report ? "the board's reading of the lane's report" : 'the item' }];
+    // what is asked can always be answered, in words when nothing else fits; what the item leaves out is said beside it
+    if (!out.asked) [out.verb, out.clear] = ['', false];
+    else if (!out.clear) [out.verb, out.clear] = ['Answer in your own words', true];
     const pass = (v) => (str(v) ? [{ text: str(v, 2000), from: 'the item' }] : []);
     // each change on a line of its own, so that they make one table
     const lines = (v) => (v.length ? [{ text: v.join('\n'), from: 'the item' }] : []);
@@ -381,22 +421,75 @@
       pick: pass(before.pick && before.why ? `${before.pick.replace(/\.$/, '')}. ${cap(before.why)}` : before.pick || before.why), yes: pass(before.yes), no: pass(before.no),
     };
     out.missing = [];
+    out.risky = ORDER.includes(c.risk);
     return out;
   }
 
-  /** The buttons an item gets: none when it is not clear what a press would mean. */
+  /** The buttons an item gets. Every question has its yes and no or its choices; only what asks nothing has none of them. */
   function buttons(a, hub) {
-    return [...answers(a), { key: 'back', label: `Send it back to ${hub || 'the hub'}` + (a.clear ? '' : ': say what you need from me'), answer: 'Send it back: say what you need from me.', covers: 'This is no yes and no no. The item does not say what it needs from me, or it is not mine to settle.', effect: 'none' }];
+    if (a.kind === 'window') return [];
+    return [...answers(a), { key: 'back', label: `Send it back to ${hub || 'the hub'}` + (a.asked ? '' : ': say what you need from me'), answer: 'Send it back: say what you need from me.', covers: 'This is no yes and no no. The item does not say what it needs from me, or it is not mine to settle.', effect: 'none' }];
   }
   function answers(a) {
-    if (a.missing && a.missing.length) return [];
-    if (a.kind === 'yesno') return [...(a.silent ? [] : [{ key: 'yes', label: 'Yes', answer: 'Yes', covers: a.yes || 'The item does not say more than its question.', effect: a.effect }]), { key: 'no', label: 'No', answer: 'No', covers: a.no || 'The item does not say what a no does.', effect: a.no ? effectOf(a.no) : 'none' }];
-    if (a.kind === 'choice') return a.choices.map((c, i) => ({ key: `choice-${i + 1}`, label: c.label, answer: c.label, covers: c.does || 'The item does not say more than the choice itself.', effect: c.effect })).filter((b) => b.effect === 'none' || a.choices[Number(b.key.slice(7)) - 1].does);
+    if (!a.asked) return [];
+    if (a.kind === 'yesno') return [{ key: 'yes', label: 'Yes', answer: 'Yes', covers: a.yes || 'The item does not say what a yes does.', effect: a.effect }, { key: 'no', label: 'No', answer: 'No', covers: a.no || 'The item does not say what a no does.', effect: a.no ? effectOf(a.no) : 'none' }];
+    if (a.kind === 'choice') return a.choices.map((c, i) => ({ key: `choice-${i + 1}`, label: c.label, answer: c.label, covers: c.does || 'The item does not say more than the choice itself.', effect: c.does ? c.effect : a.effect }));
     return [];
+  }
+  const WORDS_ACT = 'words, not your typed yes';
+  const TOLD_ACT = 'you said you answered in the terminal';
+  /** His own words as the answer, letter for letter. They are saved like a press and are never the typed yes. */
+  const inWords = (a, words) => (String(words || '').trim() ? { key: 'words', label: 'Save my words', answer: words, covers: 'My own words, written on the board.', effect: a.effect, act: a.effect === 'none' ? 'pick' : WORDS_ACT } : null);
+  /** He typed his answer to the hub itself. That is for the hub to find; this approves nothing. */
+  const toldIt = (a) => {
+    if (!a.asked || a.kind === 'window') return null;
+    const did = a.kind === 'yours' || (a.kind === 'open' && !a.question.includes('?'));
+    return { key: 'told', label: did ? 'I did this' : 'I already answered this', answer: did ? 'I did this.' : 'I answered this in the terminal.', covers: did ? 'You said you did this step. This approves nothing.' : 'You said you answered in the terminal. This approves nothing: the hub looks for the typed words.', effect: 'none', act: TOLD_ACT };
+  };
+  const LATE = 5 * 60_000;
+  /** Where his answer is now, in plain words. `clock`: how a time is written. `late`: nothing has happened for too long, or something is still his to do. */
+  function whereIs(saved, hub, clock, now) {
+    const nx = hub || 'The hub';
+    const typed = saved.act === TYPED;
+    const told = saved.key === 'told';
+    const at = clock(saved.at);
+    const mark = saved.markAt ? `, ${clock(saved.markAt)}` : '';
+    const why = str(saved.why, 600).replace(/[.]$/, '');
+    const slow = (now || Date.now()) - Date.parse(saved.at) > LATE;
+    if (saved.state === 'done') return { words: `Done${mark}${why ? `: ${why}` : ''}.`, late: false };
+    if (saved.state === "couldn't") return { words: `${told ? `${nx} couldn't confirm it` : `${nx} couldn't do it`}${mark}${why ? `: ${why}` : ''}. So it asks you again.`, late: true };
+    if (saved.state === 'picked up') return { words: told ? `${nx} is looking at it${mark}.` : typed ? `${nx} has your typed yes${mark}.` : `${nx} has it${mark}.`, late: false };
+    if (typed) return { words: `Saved ${at}, still needs your typed yes. ${nx} asks for it in its own window: type something short there, like "yes to 1".${slow ? ' Nothing has happened yet.' : ''}`, late: true };
+    const not = slow ? ` ${nx} hasn't picked this up yet.` : '';
+    if (told) return { words: `Saved ${at}: you said you ${saved.answer === 'I did this.' ? 'did it' : 'answered in the terminal'}; ${nx} hasn't confirmed it.${not}`, late: slow };
+    return { words: `Saved ${at}.${not}`, late: slow };
+  }
+  /** "The hub didn't say what changes or what it recommends." Empty when nothing is missing. */
+  function gap(a, hub) {
+    const m = a.missing || [];
+    return m.length ? `${hub || 'The hub'} didn't say ${m.length > 1 ? m.slice(0, -1).join(', ') + ' or ' + m[m.length - 1] : m[0]}.` : '';
+  }
+
+  /** What "Save" keeps of an item that asks which ones: `ticked` are their places in its list. Null when that is no list of its own groups. */
+  function ticks(a, ticked) {
+    if (a.kind !== 'several' || !a.asked || !a.groups.length || !Array.isArray(ticked)) return null;
+    const on = [...new Set(ticked)].sort((x, y) => x - y);
+    if (on.length !== ticked.length || on.some((i) => !Number.isInteger(i) || !a.groups[i])) return null;
+    const off = a.groups.filter((_, i) => !on.includes(i));
+    const names = on.map((i) => a.groups[i].name);
+    const part = (g) => `${g.name}${g.fact ? ` (${g.fact})` : ''}. What you'd lose: ${(g.lose || 'the item does not say').replace(/[.]$/, '')}.`;
+    return {
+      key: ['ticks', ...on.map((i) => i + 1)].join(' '),
+      label: `Save: ${names.join(', ') || 'none of them'}`,
+      answer: names.join('; ') || 'None of them',
+      covers: (on.length ? `Ticked, ${on.length} of ${a.groups.length}: ${on.map((i) => part(a.groups[i])).join(' ')}` : `None of the ${a.groups.length} is ticked.`) + (off.length ? ` Not ticked: ${off.map((g) => g.name).join('; ')}.` : ''),
+      effect: a.effect,
+      ticked: names,
+    };
   }
 
   /* ---------------- who is at work now, beside who was on the last reading ---------------- */
-  const PILE = { blocked: 'Blocked', ready: 'Ready for you', parked: 'Parked', done: 'Done', idle: 'Idle', past: 'Past runs' };
+  const PILE = { blocked: 'Blocked', ready: 'Handed over', parked: 'Parked', done: 'Done', idle: 'Idle', past: 'Past runs' };
   /**
    * `live`: the lanes whose own sessions say that they work at this moment. `lanes`: the board's lanes, {name, state, line}.
    * `when`: the time of the board's reading, in words. Nothing is hidden and no count is changed: the two are named side by side.
@@ -424,7 +517,7 @@
   /** "My next prompt": every saved answer that was not picked up yet, in full words. It never claims that anybody typed it. */
   function prompt(answers) {
     if (!answers.length) return '';
-    const line = (a, i) => `${i + 1}. ${a.from}${a.item && a.item !== a.from ? ` (${a.item})` : ''}\n   Question: ${a.question}\n   Answer: ${a.answer}\n   What it covers: ${a.covers}${a.act === TYPED ? '\n   This one still needs my typed yes, above this block.' : ''}`;
+    const line = (a, i) => `${i + 1}. ${a.from}${a.item && a.item !== a.from ? ` (${a.item})` : ''}\n   Question: ${a.question}\n   Answer: ${a.answer}${a.words && a.words !== a.answer ? `\n   In my own words: ${a.words}` : ''}\n   What it covers: ${a.covers}${a.act === TYPED ? '\n   This one still needs my typed yes, above this block.' : ''}`;
     return `My answers from the board, saved by pressing a button. This block is pasted, so it is not a typed yes by itself.\n\n${answers.map(line).join('\n\n')}`;
   }
 
@@ -454,13 +547,35 @@
       .replace(/^jonathan\s+([a-z]+)/i, (_, w) => (/ies$/.test(w) ? w.replace(/ies$/, 'y') : /(?:ss|sh|ch|x|o)es$/.test(w) ? w.slice(0, -2) : /[^s]s$/.test(w) ? w.slice(0, -1) : w));
     return cap(t);
   }
-  /** What a lane without a hand-off item asks: its next step, or its report's first line when only that says it. One text for each question. */
+  const ASKFILE = /(?:^|\/)(?:ask|question)-[\w.-]+\.(?:md|markdown)$/i;
+  /** The files that hold a question of their own, by their names: "ask-..." and "question-...". */
+  const askFiles = (text) => [...new Set(cut(String(text || '')).flatMap((p) => (p.t === 'file' ? [p.path] : String(p.t === 'code' ? p.code : '').match(FILE_AT) || [])).filter((f) => ASKFILE.test(f)))];
+  /** The question at the top of such a file, as it stands there: its "Ask:" or "Question:" line, else its title, else nothing. */
+  function askIn(text) {
+    const lines = String(text || '').split('\n').map((l) => l.replace(/[*_]{2}/g, '').trim());
+    const line = lines.map((l) => (/^(?:[-*]\s+)?(?:ask|question):\s*(.+\?)\s*$/i.exec(l) || [])[1]).find(Boolean);
+    const title = (/^#+\s+(?:question:\s*)?(.+\?)\s*#*$/i.exec(lines.find((l) => /^#/.test(l)) || '') || [])[1];
+    return str(line || title || '');
+  }
+
+  /** What a lane without a hand-off item asks: a question in its next step, or one in its report's first line. Else its next step as it stands, which asks nothing. */
   function ofLane(waits, line) {
-    const next = toDo(waits);
+    const next = str(waits);
     const said = str(line).replace(/^[A-Z][A-Z -]*\s*[|:]\s*/, '');
-    if (!said || read({ text: next }).clear) return [next];
+    const asks = (t) => read({ text: t, report: true }).asked;
+    if (asks(next) || !asks(said)) return [next];
     const all = split(said);
-    return all.every((t) => read({ text: t }).clear) ? all : [next];
+    return all.every(asks) ? all : [said];
+  }
+  const STEP = '(?:next(?: step| action)?|what moves it(?: forward)?|moves it|(?:to )?unblock(?:ing)?|needs? (?:jonathan|from [a-z]+))';
+  const STEPLINE = new RegExp('^[\\s>*_`#-]*' + STEP + '\\b[*_`]*\\s*[:\u2014-]', 'i');
+  const STEPS = new RegExp('(?:^|[.;|]\\s+)[\\s>*_`#-]*(' + STEP + '\\b[*_`]*\\s*[:\u2014-][*_`]*\\s*(\\S.*?))(?=[.;]?\\s+(?:takes? it|moves it|link|re-?check)\\s*:|\\s\\|\\s|$)', 'gim');
+  /** The line of a report that says what he does next, letter for letter with its label: the one the board read, else one that names him. */
+  function stepIn(report, waits) {
+    const plain = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const all = [...String(report || '').matchAll(STEPS)].map((m) => ({ whole: m[1].replace(/[*_`]{2}/g, '').trim(), step: m[2].replace(/[*_`]{2}/g, '').trim() }));
+    const want = plain(str(waits)).slice(0, 120);
+    return (want && all.find((x) => plain(x.step).startsWith(want) || (plain(x.step).length > 12 && want.startsWith(plain(x.step))))) || (waits ? null : all.find((x) => /\b(?:jonathan|you|your)\b/i.test(x.whole))) || null;
   }
 
   /* ---------------- enough to answer? ---------------- */
@@ -502,9 +617,18 @@
   const COUNT = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
   /** What a yes, a no or a pick cannot be given without, and is nowhere in the item or its lane's papers. */
   function missingOf(a, brief) {
-    if (a.kind !== 'yesno' && a.kind !== 'choice') return [];
+    if (!a.asked || !['yesno', 'choice', 'several'].includes(a.kind)) return [];
     const out = [];
     if (!brief.about.length) out.push('what it is about');
+    if (a.kind === 'several') {
+      if (!a.groups.length) return [...out, 'the groups to pick from, each with its size, what you would lose and what is recommended'];
+      for (const [k, words] of [['fact', 'the size or a fact of'], ['lose', 'what you would lose with'], ['pick', 'what is recommended for']]) {
+        const none = a.groups.filter((g) => !g[k]).map((g) => g.name);
+        if (none.length) out.push(`${words} ${none.join(', ')}`);
+      }
+      if (!a.risky) out.push('whether what you tick gets deleted, sent or paid for');
+      return out;
+    }
     const changes = brief.changes.flatMap((p) => blocks(p.text));
     if (!changes.length && !(a.kind === 'choice' && a.choices.every((c) => c.does))) out.push('what changes');
     else {
@@ -514,15 +638,39 @@
       const named = changes.filter((b) => b.t !== 'p').length;
       if (want && named < want) out.push(`${named ? `all ${m[1].toLowerCase()} ${m[2]} by name (${named} ${named === 1 ? 'is' : 'are'} named)` : `the ${m[1].toLowerCase()} ${m[2]} by name`}`);
     }
-    if (!brief.pick.length) out.push('a recommendation');
-    else if (!a.why && !/\b(?:because|since|as it|so that)\b|[.,:;]\s+(?:\S+\s+){2}\S+/i.test(flat(brief.pick))) out.push('the reason for the recommendation');
+    if (!brief.pick.length) out.push('what it recommends');
+    else if (!a.why && !/\b(?:because|since|as it|so that)\b|[.,:;]\s+(?:\S+\s+){2}\S+/i.test(flat(brief.pick))) out.push('why it recommends that');
     return out;
   }
-  /** The question with everything that was found on it. Nobody can answer what is not explained: then there is no Yes, no No and no choice. */
+  const PATHS = /(?:[A-Za-z]:[\\/]|~|\.{1,2}(?=\/))?[\w@.~+-]*(?:[\\/]+[\w@.~+*-]*)+|[\w@-][\w@.-]*\.[A-Za-z][A-Za-z0-9]{0,5}\b/g;
+  const ABOUT_PATHS = /^(?:files?|folders?|paths?|see|also|read|logs?|reports?|lines?|both|links?|plans?|questions?|briefs?|lists?|notes?|pages?|source|sources|here|details|full|whole|text|\d+|it|at|under)$/;
+  /** A passage without the lines that are only an address or a file's place: where something lies does not say what it showed. Those files are handed back. */
+  function told(text) {
+    const files = [...new Set(cut(String(text || '')).flatMap((p) => (p.t === 'file' ? [p.path] : [])))];
+    const kept = String(text || '').split('\n').filter((l) => {
+      // what he does next has a place of its own
+      if (STEPLINE.test(l)) return false;
+      // a link with a name of its own says more than where it lies
+      if (cut(l).some((p) => p.t === 'link' && p.label && meat(p.label).length)) return true;
+      const bare = l.replace(URL_AT, ' ').replace(PATHS, ' ');
+      if (bare === l || meat(bare).some((w) => !ABOUT_PATHS.test(w))) return true;
+      return false;
+    });
+    return { text: kept.join('\n').trim(), files };
+  }
+  /** The question with everything that was found on it, and what nothing says: that is named beside the buttons, and locks none of them. */
   function judge(a, brief) {
     const b = { ...a.brief, ...brief };
+    const files = [...a.files];
+    for (const k of Object.keys(b)) {
+      b[k] = b[k].map((p) => {
+        const t = told(p.text);
+        for (const f of t.files) if (!files.includes(f)) files.push(f);
+        return { ...p, text: t.text };
+      }).filter((p) => p.text);
+    }
     b.council = b.council.filter((p) => !/^\W*(?:none\b|no council|no one|not run|not asked|n\/a)/i.test(p.text));
-    const out = { ...a, brief: b };
+    const out = { ...a, brief: b, files };
     if (a.kind === 'yesno') {
       if (!a.yes || a.yes.startsWith('Yes to: ')) {
         const yes = flat(b.yes).slice(0, 600);
@@ -539,36 +687,130 @@
       out.bare = !out.no && (!out.yes || out.yes.startsWith('Yes to: '));
     }
     out.missing = missingOf(out, b);
-    [out.verb, out.clear] = out.missing.length ? ['Not enough here to answer', false] : verbOf(out);
+    if (out.asked) {
+      [out.verb, out.clear] = verbOf(out);
+      if (!out.clear) [out.verb, out.clear] = ['Answer in your own words', true];
+    }
     return out;
   }
 
   /* ---------------- the kinds a list of waiting items can be cut down to, the same on both boards ---------------- */
   const KINDS = [
+    { key: 'window', name: 'Waiting for your OK in its window' },
     { key: 'yesno', name: 'Yes or no' },
     { key: 'pick', name: 'Pick one' },
+    { key: 'several', name: 'Pick which ones' },
     { key: 'copy', name: 'Something to copy' },
     { key: 'read', name: 'Read or look at' },
     { key: 'self', name: 'Sign in or do yourself' },
     { key: 'words', name: 'Answer in words' },
     { key: 'unclear', name: 'Needs more detail' },
+    { key: 'noask', name: 'Without a question' },
     { key: 'said', name: 'Answered' },
   ];
   function kindOf(a) {
-    if (!a.clear) return 'unclear';
+    if (!a.asked) return 'noask';
+    if (a.kind === 'window') return 'window';
     if (a.kind === 'yesno') return 'yesno';
     if (a.kind === 'choice') return 'pick';
+    if (a.kind === 'several') return 'several';
     if (/^(?:Read it|Look at it)$/.test(a.verb)) return 'read';
     return /in your own words|^Reply$/.test(a.verb) ? 'words' : 'self';
   }
-  /** Every kind an item fits. `answered[i]`: its question i has an answer that still stands; only the open ones count, until all have one. */
+  /** Whether an item asks him anything. Only those count as waiting on him; the others have a list and a number of their own. */
+  const needsHim = (asks) => asks.some((a) => a.asked);
+  /** Every kind an item fits. `answered[i]`: its question i has an answer that still stands; only the open ones count, until all have one. Answered items and items without a question are in no other kind. */
   function kindsOf(asks, answered) {
     const open = asks.filter((_, i) => !(answered && answered[i]));
-    if (!open.length) return ['said'];
-    const fits = new Set(open.map(kindOf));
-    if (open.some((a) => a.copies.length)) fits.add('copy');
+    const stand = standOf(asks, answered);
+    if (stand !== 'needs') return [stand];
+    const mine = open.filter((a) => a.asked);
+    const fits = new Set(mine.map(kindOf));
+    if (mine.some((a) => a.copies.length)) fits.add('copy');
+    if (mine.some((a) => a.missing.length)) fits.add('unclear');
     return KINDS.map((k) => k.key).filter((k) => fits.has(k));
   }
 
-  globalThis.LaneAsk = { read, split, judge, blocks, flat, gist, meat, toDo, ofLane, KINDS, kindOf, kindsOf, desks, labelled, cut, buttons, prompt, labelOf, effectOf, TYPED, EFFECT_WORDS, version: 1 };
+  /* ---------------- a session that waits for his OK in its own window ---------------- */
+  /** It counts from here on: what is settled by itself in a moment never asked him. */
+  const OK_AFTER = 10_000;
+  /** That wait as one more thing that needs him. It has no buttons: he answers it in the window. */
+  function atWindow(name) {
+    const words = `${name} is waiting for your OK in its window`;
+    const a = judge(read({ text: words }));
+    return { ...a, kind: 'window', asked: true, clear: true, asksOpen: false, missing: [], steps: [], choices: [], groups: [], copies: [], links: [], files: [], question: words, short: words, rest: '', restParts: [], effect: 'none', effectWords: '', verb: 'Answer it in its window', note: `Answer it in ${name}'s own window, where it says what it wants to do. It can't be answered from here.` };
+  }
+  /** Who waits for it now, longest first. `list`: [{name, since}] in milliseconds. */
+  const windowsNow = (list, now) => list.filter((w) => now - w.since >= OK_AFTER).sort((a, b) => a.since - b.since);
+
+  /* ---------------- what a lane is for, in plain words ---------------- */
+  const A_PATH = /(?:^|[\s(`"'\u201c])(?:~|\.{1,2}|[A-Za-z]:)?[\\/][\w@.~+-]+[\\/]\S*|(?:^|[\s(`"'\u201c])[\w@.~+-]+(?:\/[\w@.~+*-]+)*\/[\w@.~+-]*(?:\.[A-Za-z][A-Za-z0-9]{0,5}\b|\/(?=\s|$))/;
+  const openQuote = (s) => (s.match(/"/g) || []).length % 2 === 1 || (s.match(/\u201c/g) || []).length > (s.match(/\u201d/g) || []).length;
+  /** A job as it can stand under a name: as written, or its first plain sentence when it holds a file's path or a quote that was cut off. Empty when it has none. */
+  function plainJob(text) {
+    const s = str(text).replace(/\s+/g, ' ').trim();
+    const bad = (x) => A_PATH.test(x) || openQuote(x);
+    if (!bad(s)) return s;
+    return s.split(/(?<=[.!?])\s+(?=["'(\u201c]?[A-Z0-9/~])/).find((x) => !bad(x) && !/[:,;\u2026]$/.test(x) && meat(x).length > 1) || '';
+  }
+
+  /* ---------------- one counting rule for every board ---------------- */
+  /**
+   * Where an item stands. 'needs': it asks him something that has no answer yet; only these are the number "needs you".
+   * 'said': everything it asks has an answer that stands. 'noask': nothing in it asks him anything.
+   */
+  function standOf(asks, answered) {
+    const open = asks.filter((a, i) => !(answered && answered[i]));
+    if (!asks.length) return 'noask';
+    if (!open.length) return 'said';
+    return open.some((a) => a.asked) ? 'needs' : asks.some((a) => a.asked) ? 'said' : 'noask';
+  }
+  const HIM = 'Jonathan';
+  const HUB_NAME = /^(?:the )?hub$|^nx-?01$/i;
+  const NOT_SAID = /^(?:unknown|does not say|none named|the report does not say)/i;
+  const A_DATE = new RegExp('^try again at\\b|\\b(?:until|not before|wakes?|resumes?|opens?|window|from)\\b[^.;|]{0,40}?\\b' + DAY, 'i');
+  const WAITS_ON = (name) => new RegExp('\\b(?:waits? (?:for|on)|waiting (?:for|on)|after|until|once|blocked (?:by|on)|behind|needs)\\s+(?:the\\s+)?(?:lane\\s+)?' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w-])', 'i');
+  /**
+   * What one blocked lane waits on, in one group only. `lane`: {name, who, waits, blocker} as the board read them, `lanes`: every lane's name,
+   * `need`: what it asks him, {stand, words, typed}, when it does. `hub`: what the hub is called.
+   * -> { key, group, moves }: `moves` is what gets it moving again, or that nobody says.
+   */
+  function waitsOn(lane, lanes, need, hub) {
+    const said = (v) => (NOT_SAID.test(str(v)) ? '' : str(v));
+    const waits = said(lane.waits);
+    const why = said(lane.blocker);
+    const who = said(lane.who);
+    const nx = hub || 'The hub';
+    const him = (moves) => ({ key: 'him', group: 'You', moves });
+    if (need && need.stand === 'needs') return him(need.words);
+    if (need && need.stand === 'said') return need.typed ? him('Your answer is saved and still needs your typed yes.') : { key: 'hub', group: nx, moves: `You answered. ${nx} has it next.` };
+    if (who === HIM || (need && need.stand === 'noask')) return him(`${unsaid(nx)}${waits ? `. ${waits}` : '.'}`);
+    const other = lanes.find((n) => n !== lane.name && n.length > 2 && WAITS_ON(n).test(`${waits} ${why}`));
+    if (other) return { key: 'lane', group: 'Another lane', moves: waits || `It waits for ${other}.` };
+    if (/^waiting on a window$/i.test(why) || A_DATE.test(waits)) return { key: 'date', group: 'A date', moves: waits || why };
+    if (who && !HUB_NAME.test(who)) return { key: `person ${who.toLowerCase()}`, group: cap(who), moves: waits || `It waits for ${who}.` };
+    if (who) return { key: 'hub', group: nx, moves: waits || why || `${nx} has the next step.` };
+    if (waits && /^waiting on another lane/i.test(why)) return { key: 'lane', group: 'Another lane', moves: waits };
+    return { key: 'unsaid', group: 'Not said', moves: waits || `Its report doesn't say what gets it moving.${why ? ` ${why}.` : ''}` };
+  }
+  const WAIT_ORDER = ['him', 'person', 'date', 'lane', 'hub', 'unsaid'];
+  const placeIn = (key) => WAIT_ORDER.indexOf(key.split(' ')[0]);
+  /** Every blocked lane in its one group: him first, then each person by name, a date, another lane, the hub, and what nobody says. `rows`: [{row, on}] with `on` from waitsOn. The groups hold exactly the rows. */
+  function grouped(rows) {
+    const by = new Map();
+    for (const x of rows) {
+      if (!by.has(x.on.key)) by.set(x.on.key, { key: x.on.key, name: x.on.group, rows: [] });
+      by.get(x.on.key).rows.push(x);
+    }
+    return [...by.values()].sort((a, b) => placeIn(a.key) - placeIn(b.key) || a.name.localeCompare(b.name));
+  }
+  /** "14 lanes blocked: 3 with an open window, 11 without": one number, and what it is made of. */
+  const blockedWords = (n, lit) => (!n ? 'nothing blocked' : `${n === 1 ? 'lane' : 'lanes'} blocked${lit === n ? '' : lit ? `: ${lit} with an open window, ${n - lit} without` : ', none with an open window'}`);
+  /** The exact words for a step that needs his typed yes, the same before the press and after it. */
+  const typedLine = (from, a, answer) => `${answer}${/^(?:yes|no)$/i.test(answer) ? ' to' : ', for'} ${from}: ${a.short}`;
+  /** The buttons whose answer needs his typed yes too. */
+  const needsTyped = (list) => list.filter((b) => b.effect !== 'none' && b.key !== 'back');
+  const TYPED_STATE = 'Saved, still needs your typed yes';
+
+  globalThis.LaneAsk = { atWindow, windowsNow, OK_AFTER, plainJob, whereIs, inWords, toldIt, gap, askFiles, askIn, WORDS_ACT, TOLD_ACT, standOf, waitsOn, grouped, blockedWords, typedLine, needsTyped, TYPED_STATE, headline, unsaid, needsHim, ticks, stepIn, told, read, split, judge, blocks, flat, gist, meat, toDo, ofLane, KINDS, kindOf, kindsOf, desks, labelled, cut, buttons, prompt, labelOf, effectOf, TYPED, EFFECT_WORDS, version: 1 };
 })();

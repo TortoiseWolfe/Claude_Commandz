@@ -5,7 +5,7 @@ A picture of the fleet at **http://localhost:8421/**. One screen: a count for ea
 | Color | State | Meaning |
 |---|---|---|
 | red | Blocked | the lane's report says BLOCKED or it failed, within 7 days; older ones are Idle |
-| amber | Ready for Jonathan | the lane is waiting on him, within 3 days |
+| amber | Handed over | the lane handed something over, within 3 days; what it asks stands under Needs you now |
 | blue | Working | the lane is working now |
 | green | Done | a lane with a live window said DONE or QUEUE EMPTY; only the last 48 hours are listed, the rest are folded into the count |
 | grey | Idle | a lane with a live window that is neither working, blocked nor done: ended or closed lanes, old blocked ones |
@@ -13,17 +13,27 @@ A picture of the fleet at **http://localhost:8421/**. One screen: a count for ea
 
 Only a lane with a live window can be reused, so Done and Idle show only those. A headless run that finished, never wrote a report, or died moves to Past runs.
 
-A blocked tile says **Moves it** (the next action the lane's own report names), **Takes it** (who: Jonathan, Hatch, William, Greg or the hub) and **Link** (the first GitHub address in the report). When the report names none of these the tile says "unknown (the report does not say)"; nothing is guessed from the cause. The Blocked section groups lanes by what blocks them (a guard refusal, an engine out of usage, a model too small, an input missing).
+A blocked tile says **Moves it** (the next action the lane's own report names), **Takes it** (who: Jonathan, Hatch, William, Greg or the hub) and **Link** (the first GitHub address in the report). When the report names none of these the tile says "unknown (the report does not say)"; nothing is guessed from the cause. The Blocked section puts each lane in one group, by what it waits on: him, another person by name, a date, another lane, the hub, or "not said". The groups add up to the Blocked count. A lane that waits on him leads to its question, or says that it has none.
+
+## One number for each word
+
+The same word has the same number everywhere on the page, and in the 3D office, because both count by the same rule (`LaneAsk.standOf`, `waitsOn` and `grouped` in `site/ask.js`).
+
+- **Needs you**: questions for him that have no answer yet. What he answered leaves it at once. A session that waits for his OK in its own window counts here too, as a kind of its own, for as long as the office says that it waits; he answers it there. Apart from it, each with its own number: what is answered, and what asks him nothing.
+- **Blocked**: the count card, the light in the header and the groups. How many of them have an open window is said beside it.
+- **Working**: lanes under Working on the last reading. Lanes at work now and windows that were busy at the reading are other things, and are called that.
 
 ## Items that wait: links, files, copying and answers
 
 `site/ask.js` finds what an item's words hold (addresses, files, commands and wording to copy, a yes-or-no question or choices), and `site/asks.js` draws it. The 3D office uses the same `ask.js`, byte for byte, so both read an item the same way. Without these two files the page shows the plain words as before.
 
-A hub may write the fields itself, as lines under the item that open with `Ask:`, `About:`, `Changes:`, `Checked:`, `Not checked:`, `Council:`, `Pick:`, `Why:`, `Yes does:`, `No does:`, `Undo:`, `Choice:`, `Risk:`, `Link:`, `File:`, `Item:`, `Copy:` or `Yours:`. An older page shows them as text. A yes-or-no question or a choice shows its buttons only when it says what it is about, what changes, and what is recommended and why. Otherwise the card names what is missing, and its one button sends the item back. With the office running, the card also shows what the item's own file and its lane's report say on these.
+A hub may write the fields itself, as lines under the item that open with `Ask:`, `About:`, `Changes:`, `Checked:`, `Not checked:`, `Council:`, `Pick:`, `Why:`, `Yes does:`, `No does:`, `Undo:`, `Choice:`, `Group:`, `Risk:`, `Link:`, `File:`, `Item:`, `Copy:` or `Yours:`. An older page shows them as text. `Group: name | size | what is lost | what the hub recommends` gives one line with a tick box; nothing is ticked beforehand.
 
-The buttons above the cards show one kind at a time (yes or no, pick one, something to copy, and so on), each with the number of its cards.
+The card's headline is the question, whole. Under it, what the item does not say is named as missing. Every item with a question has Yes and No (or its choices), a box for his own words, and "I already answered this". An item without a question says so in its headline, is not counted as needing him, and can be answered in words or sent back. An item whose `Risk:` is a send, delete, payment, access or going live says before the press that it also needs his typed yes, and takes a second press.
 
-Answers are kept by the 3D office's local service on `127.0.0.1:4327`, in one file, so an answer pressed on one board shows on the other. This page's own server stays read only and writes nothing. When the office does not run, links and copying still work and the card says why there are no buttons. A saved answer is a pick and proves nothing about who pressed: any program of the same user could send the same request.
+The buttons above the cards show one kind at a time, each with the number of its cards. "Needs you" comes first; "Answered" and "Without a question" stand apart.
+
+Answers are kept by the 3D office's local service on `127.0.0.1:4327`, in one file, so an answer pressed on one board shows on the other, with where it is: saved, picked up (with the link to its record), done, or not picked up yet. This page's own server stays read only and writes nothing. When the office does not run, links and copying still work and the card says why there are no buttons. A saved answer is a pick and proves nothing about who pressed: any program of the same user could send the same request.
 
 ## How it runs
 
