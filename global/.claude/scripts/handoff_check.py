@@ -13,10 +13,14 @@ A fresh session reads prompt.md and handoff.md before any work, so a long hand-o
                                     111 November hub hand-offs averaged 10 KB, and a lesson written in one reaches a single
                                     later session; a lesson becomes a hub-list job line the same day). --rotate is not offered
                                     for a hub file, because each hub hand-off is a new dated file; cut it and check again.
+                                    The numbered question lines under "Waiting on Jonathan, in order" and their "Item:" lines do
+                                    not count towards the 6 KB, and a hand-off with none of them is refused when the one before it
+                                    had some, unless a line in that section starts "Empty on purpose" (issue 792).
 
 Headings it wants (any markdown level, any capitalisation): one starting "Done", one starting "Next", one starting "Re-arm".
 Exit codes: 0 = ok (or rotated); 1 = too big; 2 = a heading missing; 3 = both; 4 = file unreadable; 5 = --hub with --rotate;
 bit 8 is added (so 8, 9, 10 or 11) when a hub hand-off has a Lessons heading.
+Bit 32 is added when a hub hand-off has no numbered question lines and the one before it had some.
 Bit 16 is added when a line tells the next session to retry, rephrase or split a command that a guard refused.
 Rotation never deletes: the whole old text is kept in the handoff-prev file, and it changes nothing when the size is fine.
 """
@@ -260,13 +264,115 @@ Keep this file under 4 KB and about one job. History goes to handoff-prevN.md.
 """
 
 
-def problems(text, limit, hub=False):
-    size = len(text.encode("utf-8"))
+# Issue 792 (1 January): the office and the lane board read only the numbered lines under "Waiting on Jonathan, in order" in the
+# newest hub hand-off. A hub moved them out of the file to get under the 6 KB limit, and both boards showed him nothing while about
+# forty questions waited. So the question lines are not counted, and dropping all of them is refused. The section and the count
+# follow _parse_needs in lane_board.py (not imported: a hook loads this file on its own); a test holds the two together.
+MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
+NUMBERED = re.compile(r"(?<!\S)\d+[.)]\s+")
+QUESTION_START = re.compile(r"^\s*(?:[-*]\s+)?\d+[.)]\s")
+ITEM_LINE = re.compile(r"^\s*(?:[-*]\s+)?Item:")
+LATER_LINE = re.compile(r"\s*[*_`]*later\b[^:\n]{0,40}:", re.I)
+DONE_ITEM = re.compile(r"[(\[]\s*done\b", re.I)
+EMPTY_ON_PURPOSE = re.compile(r"\s*(?:[-*]\s+)?[*_(]*empty\s+on\s+purpose\b", re.I)  # only opening a line, so a note about the phrase is not it
+HUB_NAME = re.compile(r"hub-handoff-\d{4}-\d{2}-\d{2}-\d{4}\.md")
+
+
+def waiting_lines(text):
+    """(line number from 0, line) for the lines under "Waiting on Jonathan, in order", up to the next section."""
+    inside = False
+    for n, line in enumerate(text.splitlines()):
+        if not inside:
+            title = re.sub(r"[*_`]", "", MD_HEADING.sub("", line, count=1)).strip().rstrip(":").strip()
+            inside = title.casefold().startswith("waiting on jonathan, in order")
+        elif MD_HEADING.match(line) or re.match(r"\s*[*_`]*moved off his list\b", line, re.I):
+            return
+        else:
+            yield n, line
+
+
+def count_questions(text):
+    """How many open questions the boards would show from this hand-off."""
+    items = []  # the text of each numbered item
+    current = False
+    for _, line in waiting_lines(text):
+        if LATER_LINE.match(line):
+            current = False
+            continue
+        matches = list(NUMBERED.finditer(line))
+        for i, m in enumerate(matches):
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
+            items.append(line[m.end():end])
+            current = True
+        if not matches and current and line.strip():
+            items[-1] += " " + line
+    stripped = (re.sub(r"\s+", " ", t).strip(" \t-*_") for t in items)
+    return sum(1 for t in stripped if t and not DONE_ITEM.match(t))
+
+
+def without_questions(text):
+    """The text the hub size limit counts: everything but the open question lines and the "Item:" lines right after each."""
+    skip = set()
+    in_question = False
+    for n, line in waiting_lines(text):
+        if re.match(r"\s*\*\*(?:done|lanes)\b", line, re.I):  # a bold line used as the next section's title
+            break
+        if QUESTION_START.match(line):
+            in_question = not DONE_ITEM.match(QUESTION_START.sub("", line, count=1).strip(" \t-*_"))
+            if in_question:
+                skip.add(n)
+        elif in_question and ITEM_LINE.match(line):
+            skip.add(n)
+        elif line.strip() and not line[0].isspace():  # a wrapped or blank line is counted but keeps its Item: line with it
+            in_question = False
+    return "".join(line for n, line in enumerate(text.splitlines(True)) if n not in skip)
+
+
+def previous_hand_off(path):
+    """The hub hand-off written before this one (same folder, by the date and time in the name), or None."""
+    path = Path(path)
+    if not HUB_NAME.fullmatch(path.name):
+        return None
+    earlier = [p for p in path.parent.glob("hub-handoff-*.md") if HUB_NAME.fullmatch(p.name) and p.name < path.name]
+    return max(earlier, key=lambda p: p.name) if earlier else None
+
+
+def dropped_questions(text, path=None, before=None):
+    """The refusal when every question is gone, else None. before is the text this file holds now, if it exists."""
+    if count_questions(text) or any(EMPTY_ON_PURPOSE.match(line) for _, line in waiting_lines(text)):
+        return None
+    earlier = []
+    if before is not None:
+        earlier.append(("this file as it is now", before))
+    prev = previous_hand_off(path) if path is not None else None
+    if prev is not None:
+        try:
+            earlier.append((prev.name, prev.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError):
+            pass
+    for name, old in earlier:
+        had = count_questions(old)
+        if had:
+            return ('no numbered question lines under "Waiting on Jonathan, in order", but %s had %d. The office and the lane board '
+                    'read only those lines: copy every unanswered one into that section ("23. Ask: ..." with its "Item:" line; they '
+                    'do not count towards the size limit). If nothing is waiting on him, start a line in that section with "Empty on purpose"'
+                    % (name, had))
+    return None
+
+
+def problems(text, limit, hub=False, path=None, before=None):
+    counted = without_questions(text) if hub else text
+    size = len(counted.encode("utf-8"))
     out = []
     code = 0
     if size > limit:
-        out.append("%d bytes, over the %d-byte limit" % (size, limit))
+        note = "" if counted == text else " not counting the question lines"
+        out.append("%d bytes%s, over the %d-byte limit" % (size, note, limit))
         code |= 1
+    dropped = dropped_questions(text, path, before) if hub else None
+    if dropped:
+        out.append(dropped)
+        code |= 32
     missing = [name for name, pat in (HUB_HEADINGS if hub else HEADINGS) if not re.search(pat, text, re.I | re.M)]
     if missing:
         out.append("missing heading: " + ", ".join(missing))
@@ -306,7 +412,7 @@ def main(argv=None):
     except (OSError, UnicodeDecodeError) as e:
         sys.stderr.write("handoff_check: cannot read %s: %s\n" % (path, e))
         return 4
-    code, found = problems(text, limit, a.hub)
+    code, found = problems(text, limit, a.hub, path=path.resolve())
     if a.rotate and code & 1:
         prev = next_prev(path)
         prev.write_text(text, encoding="utf-8")
