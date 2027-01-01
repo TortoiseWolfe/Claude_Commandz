@@ -230,6 +230,137 @@ class PaidStep(unittest.TestCase):
                 self.allowed(command)
         self.assertEqual(self.used(), 0.15)
 
+    def refused_each(self, *commands, **kw):
+        """With nothing left of the client's yes, every one of these must be refused."""
+        self.yes(used_usd=0.15)
+        for command in commands:
+            with self.subTest(command=command):
+                self.refused(command, **kw)
+
+    def test_a_script_run_twice_in_one_command_is_counted_twice(self):
+        self.put("client-repo/s.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.yes(used_usd=0.1)
+        self.refused("bash s.sh; bash s.sh", "costs $0.100")
+        self.assertEqual(self.used(), 0.1)
+
+    def test_anything_broken_after_a_paid_step_is_found_refuses(self):
+        self.record.write_text(json.dumps({"from": "client", "words": "up to 15 cents", "date": "1 Jan",
+                                           "place": "email", "allowed_usd": 0.15, "used_usd": 0, "uses": None}))
+        self.refused(OPEN, "cannot be read")
+        self.put("client-repo/s.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.yes()
+        account = {"name": "a client", "markers": ["client-repo"], "record": "~/yes.json"}
+        for value in ({"accounts": [{k: v for k, v in account.items() if k != "record"}]},
+                      {"accounts": [{k: v for k, v in account.items() if k != "markers"}]},
+                      {"accounts": [account], "prices": {"ssm:start-session": "five"}}):
+            self.config(value)
+            with self.subTest(config=value):
+                self.refused("bash s.sh", "could not be checked")
+        self.config({"accounts": [account]})
+        (self.home / "yes.json.lock").unlink(missing_ok=True)
+        (self.home / "yes.json.lock").mkdir()  # the record cannot be locked
+        self.refused("bash s.sh", "could not be checked")
+
+    def test_the_account_is_known_from_what_the_script_says(self):
+        self.put("tools/x.sh", f"#!/bin/sh\nexport AWS_PROFILE=client-repo\n{OPEN}\n")
+        self.yes(used_usd=0.15)
+        self.refused("bash tools/x.sh", "allows $0.150", cwd=self.home)
+
+    def test_options_redirects_and_remote_words(self):
+        start, cost = "start-" + "session", "get-" + "cost-and-usage"
+        self.refused_each(
+            f"aws ssm --region us-east-2 {start} --target mi-0a", f"aws ce --output json {cost}",
+            f"ssh host aws ssm send-" + "command --instance-ids mi-0a > out.txt", f"ssh host '{OPEN}' 2>/dev/null",
+            f"bash -c 'aws ssm --region=x {start} --target mi-0a'")
+
+    def test_code_fed_to_an_interpreter(self):
+        self.put("client-repo/s.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.refused_each(
+            "python3 - <<'EOF' | tail -1\nc.send_" + "command(a=1)\nEOF", f"bash <<'EOF' || true\n{OPEN}\nEOF",
+            f"cat <<'EOF' | sh\n{OPEN}\nEOF", f"echo '{OPEN}' | sh", f"bash <<<'{OPEN}'", "bash < s.sh",
+            "cat s.sh | bash", 'echo "bash s.sh" | sh', "bash -s < s.sh 2>&1")
+
+    def test_interpreter_options_do_not_hide_the_script(self):
+        self.put("client-repo/x.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.put("client-repo/x.mjs", "await c.send(new SendCommand" + "Command({}))\n")
+        self.put("client-repo/x.py", "c.start_" + "session()\n")
+        self.put("client-repo/.env", "A=1\n")
+        self.refused_each("bash x.sh open -n 3", "bash -euo pipefail x.sh", "node --env-file .env x.mjs",
+                          "python3.12 x.py", "python3 -u x.py", "bash x.sh < x.py")
+        self.allowed("bash -n x.sh")
+        self.allowed("node --check x.mjs")
+
+    def test_substitutions_wherever_bash_runs_them(self):
+        self.refused_each(
+            f'echo "id `{OPEN}`"', f'x="$(echo \')\'; {OPEN})"', f'x="$(echo ")" && {OPEN})"',
+            f"cat > n.txt <<EOF\nat $({OPEN})\nEOF")
+        self.allowed(f"cat > n.txt <<'EOF'\nat $({OPEN})\nEOF")
+        self.allowed(f'echo "use \\`{OPEN}\\` or \\$({OPEN})"')
+
+    def test_find_watch_parallel_and_functions(self):
+        self.refused_each(
+            f"find . -maxdepth 0 -exec {OPEN} ;", f"watch -n 5 {COST}", f"parallel {SEND} ::: a",
+            f"echo a | xargs -n 1 {SEND}", f"f(){{ {OPEN}; }}; f; f", f"function f {{\n{OPEN}\n}}\nf")
+        self.yes()
+        self.refused(f"f() {{ {OPEN}; }}; f; f", "cannot be counted")
+
+    def test_scripts_inside_docker_are_read(self):
+        self.put("client-repo/s/paid.py", "c.start_" + "session()\n")
+        self.refused_each(
+            'docker run --rm -v "$PWD:/w" -w /w python:3.12-slim python s/paid.py',
+            "docker run --rm -v $(pwd)/s:/app img python3 /app/paid.py",
+            "docker compose run --rm tools python3 s/paid.py",
+            f"docker run --rm img bash -c '{OPEN}'")
+
+    def test_powershell_and_the_wrapper_through_a_shell(self):
+        self.put("client-repo/s/x.ps1", f"{OPEN}\n")
+        self.put("client-repo/aws.sh", '#!/bin/sh\nexec aws "$@"\n')
+        start = "start-" + "session"
+        self.refused_each("powershell.exe -File s/x.ps1", f"bash aws.sh ssm {start} --target mi-0a",
+                          f"./aws.sh ssm {start} --target mi-0a")
+        for command in ("powershell.exe -File s\\x.ps1", "& .\\s\\x.ps1"):
+            with self.subTest(command=command):
+                self.refused(command, tool="PowerShell")
+
+    def test_only_a_script_that_counts_itself_is_free_on_status_or_watch(self):
+        self.put("client-repo/x.sh", f"#!/bin/sh\n{OPEN}\n")
+        self.put("client-repo/me.sh", f"#!/bin/sh\nPAID=./paid.sh\n{OPEN}\n")
+        self.refused_each("bash x.sh status", "bash x.sh watch")
+        self.allowed("bash me.sh status")
+        self.allowed("bash me.sh watch")
+
+    def test_each_kind_of_paid_call_in_a_script_is_counted(self):
+        self.answers.unlink()
+        self.put("client-repo/all.sh", f"#!/bin/sh\n{OPEN}\n{SEND}\n{SEND}\n{COST}\n")
+        self.allowed("bash all.sh")
+        self.assertEqual(self.used(), 0.062)
+
+    def test_the_library_spellings_of_a_cost_question(self):
+        self.refused_each(*(f"python3 -c 'c.{name}()'" for name in ("get_" + "cost_forecast",
+                          "get_" + "dimension_values", "get_" + "cost_and_usage_with_resources")),
+                          "node -e 'new GetCost" + "ForecastCommand({})'", "bash -c 'aws ce " + "get-tags'")
+
+    def test_help_buys_nothing(self):
+        self.yes(used_usd=0.15)
+        self.allowed("aws " + "ce get-" + "cost-and-usage help")
+
+    def test_a_very_long_line_does_not_stall_it(self):
+        self.put("client-repo/big.sh", "#!/bin/sh\nh=" + "a1" * 150_000 + "\n: " + "b/" * 1900 + "\n")
+        self.yes(used_usd=0.15)
+        self.allowed("bash big.sh")
+        self.refused(f"bash big.sh; {OPEN}")
+
+    def test_a_slow_log_cannot_turn_a_refusal_into_a_pass(self):
+        for name in ("paid-step-guard.py", "docker-first-guard.py"):
+            self.put(f"slow/{name}", (HOOK.parent / name).read_text())
+        self.put("slow/guard_log.py", "import time\ndef record_hook(*a):\n    time.sleep(60)\n")
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin"}
+        payload = {"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": OPEN}}
+        hook = subprocess.run([sys.executable, "-I", str(self.home / "slow/paid-step-guard.py")],
+                              input=json.dumps(payload), env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(hook.returncode, 2)
+        self.assertIn("matches no account", hook.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
