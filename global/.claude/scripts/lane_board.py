@@ -479,16 +479,67 @@ def match_needs(items, lanes):
     return matched
 
 
+# The hand-off has a size limit and the list can outgrow it, so the waiting section may name a list file instead of holding the
+# items: a line "List: L/<lane folder>/<file>.md", L being the lanes folder. The file is written like the section, heading included.
+LIST_LINE = re.compile(r"^\s*List:\s*`?([^\s`]*(?:/|\.md)[^\s`]*)`?\s*$")
+LIST_LIMIT = 100_000   # bytes; a longer file is refused whole, never cut short
+LIST_UNREAD = "The list file named in the hub hand-off could not be read. Only the items written in the hand-off itself are shown."
+
+
+def _split_list_line(text):
+    """(the file the waiting section's first List: line names, or None; the hand-off without its List: lines)."""
+    lines = text.splitlines()
+    start = next((i + 1 for i, line in enumerate(lines) if _needs_heading(line)), len(lines))
+    name, dropped = None, set()
+    for i in range(start, len(lines)):
+        if _ends_needs(lines[i]):
+            break
+        found = LIST_LINE.match(lines[i])
+        if found:
+            name = name or found.group(1)
+            dropped.add(i)
+    if name is None:
+        return None, text
+    return name, "\n".join(line for i, line in enumerate(lines) if i not in dropped)
+
+
+def _listed_needs(name):
+    """The items of the list file, or None when it is refused (not a .md inside the lanes folder, too big, no waiting heading)
+    or cannot be read."""
+    if not name.startswith("L/") or not name.endswith(".md") or ".." in name.split("/"):
+        return None
+    try:
+        lanes_dir = (state_dir() / "lanes").resolve()
+        path = (lanes_dir / name[2:]).resolve()   # a symlink is judged by what it points at
+        if not path.is_relative_to(lanes_dir) or path.suffix != ".md" or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            data = handle.read(LIST_LIMIT + 1)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if len(data) > LIST_LIMIT or not any(_needs_heading(line) for line in text.splitlines()):
+        return None
+    return _parse_needs(text)
+
+
 def collect_needs(lanes=None):
     """Read the ordered Jonathan list from the newest local hub hand-off, or return an empty list.
+    A List: line there names a file that holds the list; when it cannot be read, the hand-off's own items show, and one item says so.
     Given the lane rows, each item that names a lane (see match_needs) carries it, so the page draws one card for the ask."""
     try:
         paths = list(state_dir().glob("hub-handoff-*.md"))
         newest = max(paths, key=lambda path: path.stat().st_mtime_ns, default=None)
         if newest is None:
             return []
-        items = _parse_needs(newest.read_text(encoding="utf-8", errors="replace"))
-        return match_needs(items, lanes) if lanes else items
+        name, text = _split_list_line(newest.read_text(encoding="utf-8", errors="replace"))
+        listed = None if name is None else _listed_needs(name)
+        items = _parse_needs(text) if listed is None else listed
+        if lanes:
+            items = match_needs(items, lanes)
+        if name is not None and listed is None:
+            items = items + [{"n": max((item["n"] for item in items), default=0) + 1, "text": LIST_UNREAD}]
+        return items
     except (OSError, ValueError, TypeError):
         return []
 
