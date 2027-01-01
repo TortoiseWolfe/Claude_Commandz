@@ -536,6 +536,10 @@ def main(argv=None):
             return 0
         for f in findings:
             print(handle(repo, f, site, date_text, a.message_id, issues, a.dry_run))
+        # The client-mail checker reads this line and wakes the hub (issue 795).
+        serious = sum(f["severity"] in ("Critical", "High") for f in findings)
+        if serious:
+            print(f"serious: {serious} finding(s) rated Critical or High")
     except Fail as e:
         print(f"alert_issues: {e}", file=sys.stderr)
         return 3
