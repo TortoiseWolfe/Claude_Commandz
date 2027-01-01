@@ -13,6 +13,7 @@ const vm = require("node:vm");
 const SITE = path.join(__dirname, "..", "..", "..", "..", "lane-board", "site");
 const HTML = fs.readFileSync(path.join(SITE, "index.html"), "utf8").replace(/<script[^>]*src=[^>]*><\/script>/g, "");
 const CODE = fs.readFileSync(path.join(SITE, "board.js"), "utf8");
+const ASK = ["ask.js", "asks.js"].map(f => [f, fs.readFileSync(path.join(SITE, f), "utf8")]);
 
 // ---------------------------------------------------------------- the fake DOM
 const VOID = new Set(["meta", "link", "br", "img", "input", "hr"]);
@@ -255,7 +256,12 @@ async function openPage(lanes, next, extra, searchItems, at) {
       "data/search.json": JSON.stringify(p.searchItems),
     };
   };
-  p.goodFetch = async url => {
+  // the 3D office's local service: closed unless a test opens it with p.office(url, opts)
+  p.goodFetch = async (url, opts) => {
+    if (/^http:\/\/localhost:4327\//.test(String(url))) {
+      if (!p.office) throw new TypeError("fetch failed");
+      return p.office(String(url).slice("http://localhost:4327".length), opts || {});
+    }
     p.fetches++;
     const key = String(url).split("?")[0];
     if (!(key in p.files)) return {ok: false, status: 404, text: async () => ""};
@@ -265,7 +271,7 @@ async function openPage(lanes, next, extra, searchItems, at) {
   const sb = {
     console, URL, AbortController, setTimeout, clearTimeout,
     document: doc, fetch: p.goodFetch,
-    location: {href: "http://localhost:8421/", origin: "http://localhost:8421", hash: "", reload() { p.reloads++; }},
+    location: {hostname: "localhost", href: "http://localhost:8421/", origin: "http://localhost:8421", hash: "", reload() { p.reloads++; }},
     scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
     setInterval(fn) { p.timer = fn; return 1; }, clearInterval() {},
     requestAnimationFrame: cb => setTimeout(cb, 0),
@@ -278,6 +284,7 @@ async function openPage(lanes, next, extra, searchItems, at) {
   if (at !== undefined) sb.Date = pinned(at);
   p.w = sb;
   vm.createContext(sb);
+  if (!(extra && extra.withoutAsk)) for (const [f, code] of ASK) vm.runInContext(code, sb, {filename: f});
   vm.runInContext(CODE, sb, {filename: "board.js"});
   await until(() => doc.getElementById("updated").textContent !== "loading…", "the first draw");
   p.tile = (box, name) => doc.querySelectorAll(box + " .tile").find(t => t.dataset.key === name);
@@ -1434,4 +1441,191 @@ test("227. every card names its machine, a BLOCKED line 1 is never under Working
     assert(meta.includes(mach), key + " names its machine " + mach + ": " + meta);
   }
   assert(!p.doc.querySelectorAll(".tile").some(t => t.dataset.key === "long-dead"), "the dead lane is not drawn as a tile at all");
+});
+
+// ---------------------------------------------------------------- items that wait: links, files, copying, answers (ask.js, asks.js)
+const KNOWN = " About: The made-up club asked for it. Changes: The page: old -> new Pick: Yes Why: the club asked for it twice";
+const ITEMS = [
+  {n: 1, text: "Ask: Should I merge the made-up ferry page? Yes does: merges it and the staging copy updates No does: leaves it" + KNOWN + " Link: https://example.test/a/very/long/path/that-goes-on/index.html?x=1", url: "https://example.test/a/very/long/path/that-goes-on/index.html?x=1"},
+  {n: 2, text: "Ask: Should I send the made-up quote to the printer?" + KNOWN},
+  {n: 3, text: "Sign back in to the made-up mail: run `claude auth login`, and read kite-notes.md."},
+  {n: 4, text: "Rest"},
+];
+// an office in memory: answers are kept by item, as the real one does
+function office(p) {
+  const o = {answers: {}, posts: [], working: [], prompt: () => Object.keys(o.answers).map(k => k + ": " + o.answers[k].answer).join("\n")};
+  const body = () => {
+    const items = {};
+    for (const i of ITEMS) { const k = "hand-off " + i.n; items[k] = {print: "p" + i.n, ...(o.answers[k] ? {saved: o.answers[k]} : {})}; }
+    return {on: true, token: "t", items, next: Object.values(o.answers).filter(a => a.state === "saved"), prompt: o.prompt()};
+  };
+  const reply = (v, status) => ({ok: !status || status < 400, status: status || 200, json: async () => v});
+  p.office = async (url, opts) => {
+    if (url === "/api/atwork") return reply({lanes: o.working});
+    if (url.startsWith("/api/file")) return reply({name: "L/kites/kite-notes.md", text: "made-up notes", cut: false});
+    if (opts.method === "POST") {
+      const b = JSON.parse(opts.body);
+      o.posts.push({...b, token: opts.headers["X-Office-Token"]});
+      if (b.key === null) delete o.answers[b.id];
+      else o.answers[b.id] = {id: "a1", answer: b.key === "yes" ? "Yes" : "No", key: b.key, act: b.id === "hand-off 2" && b.key === "yes" ? "needs your typed yes" : "pick", at: "2027-01-01T12:00:00Z", board: "Lane board", state: "saved", why: "", print: b.print};
+    }
+    return reply(body());
+  };
+  return o;
+}
+const card = (p, n) => p.doc.querySelectorAll("#needs .need-handoff").find(t => t.dataset.key === "handoff:" + n);
+const btn = (p, n, text) => card(p, n).querySelectorAll("button").find(b => b.textContent === text);
+const click = (p, b) => b.dispatchEvent(new p.Event("click", {bubbles: true}));
+const openItems = async () => {
+  const p = await openPage([working("real-1")], {}, {needs: ITEMS});
+  const o = office(p);
+  await p.timer();
+  await until(() => btn(p, 1, "Yes"), "the office's answers");
+  return [p, o];
+};
+
+test("41. an item's addresses are short working links, its commands have a copy box, and its words stay", async () => {
+  const p = await openPage([working("real-1")], {}, {needs: ITEMS});
+  const a = card(p, 1).querySelector("a");
+  assert.strictEqual(a.href, ITEMS[0].url);
+  assert(a.textContent.length < 60 && !/index/.test(a.textContent), "a short name: " + a.textContent);
+  assert(card(p, 1).textContent.includes("Should I merge the made-up ferry page?"));
+  assert(card(p, 3).querySelectorAll("pre").some(x => x.textContent === "claude auth login"), "the command is in a box of its own");
+  await until(() => /does not answer/.test(card(p, 1).textContent), "the card says why there are no buttons");
+  assert(!btn(p, 1, "Yes"), "no buttons without the office");
+});
+
+test("42. Yes is saved by the office, shows on the card, and can be taken back", async () => {
+  const [p, o] = await openItems();
+  click(p, btn(p, 1, "Yes"));
+  await until(() => /Your answer: Yes/.test(card(p, 1).textContent), "the answer on the card");
+  assert.deepStrictEqual(o.posts[0], {id: "hand-off 1", print: "p1", key: "yes", sure: false, token: "t"});
+  assert(/My next prompt: 1 answer/.test(p.text("next-prompt")), "the prompt block: " + p.text("next-prompt"));
+  click(p, btn(p, 1, "Take it back"));
+  await until(() => btn(p, 1, "Yes"), "the buttons are back");
+  assert(p.doc.getElementById("next-prompt").hidden, "no prompt block without answers");
+});
+
+test("43. what sends takes a second press, and nothing is sent before it", async () => {
+  const [p, o] = await openItems();
+  click(p, btn(p, 2, "Yes"));
+  assert.strictEqual(o.posts.length, 0, "the first press saves nothing");
+  assert(/needs your typed yes/.test(card(p, 2).textContent));
+  click(p, btn(p, 2, "Leave it"));
+  assert.strictEqual(o.posts.length, 0);
+  click(p, btn(p, 2, "Yes"));
+  click(p, btn(p, 2, "Save: Yes"));
+  await until(() => /Your answer: Yes/.test(card(p, 2).textContent), "the answer");
+  assert.strictEqual(o.posts[0].sure, true);
+});
+
+test("44. a sign-in and a thin item have no buttons, and a file opens in place", async () => {
+  const [p] = await openItems();
+  for (const n of [3, 4]) assert(!btn(p, n, "Yes") && !btn(p, n, "No"), "no answer buttons on " + n);
+  assert(/It does not say what it needs from you/.test(card(p, 4).textContent));
+  click(p, btn(p, 3, "Open kite-notes.md"));
+  await until(() => /made-up notes/.test(card(p, 3).textContent), "the file");
+  click(p, btn(p, 3, "Close kite-notes.md"));
+  assert(!/made-up notes/.test(card(p, 3).textContent));
+});
+
+test("44a. one item that asks two things becomes two, each with its own buttons, and the change is only something to look at", async () => {
+  const text = "Made-up pull request 88 (map tiles): may its updates change four settings? People notice nothing. Also his yes to remove the throwaway folder ~/made-up/tiles--upcheck.";
+  const p = await openPage([working("real-1")], {}, {needs: [{n: 5, text, url: "https://example.test/made-up/pull/88"}]});
+  const o = office(p), ask = p.office;
+  // the office read the file of each half; the board shows what it found
+  const half = question => ({files: ["report.md"], ask: p.w.LaneAsk.judge(p.w.LaneAsk.read({text: question, url: "https://example.test/made-up/pull/88", card: {question, about: "The made-up tiles stop in March.", changes: ["Tile size: 256 -> 512", "Cache: 1 day -> 7 days"], pick: "Yes.", why: "It is faster."}}))});
+  p.office = async (url, opts) => {
+    const res = await ask(url, opts), v = await res.json();
+    v.asks = {"hand-off 5": half("May the made-up map tiles change two settings?"), "hand-off 5 part 2": half("May the made-up throwaway folder go?")};
+    if (v.items) for (const k of ["hand-off 5", "hand-off 5 part 2"]) v.items[k] = {print: k, ...(o.answers[k] ? {saved: o.answers[k]} : {})};
+    return {...res, json: async () => v};
+  };
+  await p.timer();
+  await until(() => btn(p, 5, "Yes"), "the buttons");
+  assert.deepStrictEqual(card(p, 5).querySelectorAll(".ask-verb").map(x => x.textContent), ["1. Answer yes or no", "2. Answer yes or no"]);
+  assert(card(p, 5).querySelectorAll("a").some(a => a.textContent === "The change, pull request 88"));
+  const turn = card(p, 5).querySelectorAll("table.ask-turn tr").map(r => r.childNodes.map(c => c.textContent).join("|"));
+  assert.deepStrictEqual(turn.slice(0, 3), ["What|Before|After", "Tile size|256|512", "Cache|1 day|7 days"], "each setting by name, before and after");
+  const no = card(p, 5).querySelectorAll("button").filter(b => b.textContent === "No");
+  assert.strictEqual(no.length, 2);
+  click(p, no[1]);
+  await until(() => o.posts.length, "the press");
+  assert.strictEqual(o.posts[0].id, "hand-off 5 part 2");
+});
+
+test("44b. an item that does not say what it needs can be sent back with one press", async () => {
+  const [p, o] = await openItems();
+  click(p, btn(p, 4, "Send it back to the hub: say what you need from me"));
+  await until(() => o.posts.length, "the press");
+  assert.deepStrictEqual([o.posts[0].id, o.posts[0].key, o.posts[0].sure], ["hand-off 4", "back", false]);
+});
+
+test("45. an answer pressed on the other board shows after the next read", async () => {
+  const [p, o] = await openItems();
+  o.answers["hand-off 1"] = {id: "a9", answer: "No", key: "no", act: "pick", at: "2027-01-01T12:00:00Z", board: "3D office", state: "picked up", why: "", print: "p1"};
+  await p.timer();
+  await until(() => /Your answer: No/.test(card(p, 1).textContent), "the other board's answer");
+  assert(/The hub picked it up/.test(card(p, 1).textContent) && !btn(p, 1, "Yes"), "and it can no longer be changed");
+});
+
+test("46. lanes at work that the count leaves out are named with the reason, and the count stays", async () => {
+  const p = await openPage([working("real-1"), blocked("stuck", 3600), lane("ended", "idle", "DONE | finished", 600)], {}, {intake: {slots: 5, working: 0, opening: 5, counts: {}, sources: [], tickets: []}});
+  const o = office(p);
+  o.working = ["real-1", "stuck", "ended", "brand-new"];
+  await p.timer();
+  await until(() => /4 at work now/.test(p.doc.querySelector('#counts [data-key="c:working"]').textContent), "the count card");
+  assert.strictEqual(p.count("working"), 1, "the count itself is unchanged");
+  const t = p.text("b-working");
+  assert(/stuck: The board has it under Blocked, because its report says BLOCKED/.test(t), t);
+  assert(/brand-new: .*did not have this lane/.test(t) && /ended: .*it was under/.test(t), t);
+  assert(/open slots count windows that were busy at the reading: 0. Working counts 1/.test(t), t);
+});
+
+test("47. without ask.js and asks.js the page shows the plain words as before", async () => {
+  const p = await openPage([working("real-1")], {}, {needs: ITEMS, withoutAsk: true});
+  assert(card(p, 1).textContent.includes(ITEMS[0].text));
+  assert.strictEqual(card(p, 1).querySelectorAll("button").length, 0);
+});
+
+test("48. a question that explains nothing has no Yes or No, and says what is missing", async () => {
+  const p = await openPage([working("real-1")], {}, {needs: [{n: 7, text: "The made-up newsletter is there. Ready to send?"}]});
+  const o = office(p), ask = p.office;
+  p.office = async (url, opts) => { const res = await ask(url, opts), v = await res.json(); if (v.items) v.items["hand-off 7"] = {print: "p7"}; return {...res, json: async () => v}; };
+  await p.timer();
+  await until(() => btn(p, 7, "Send it back to the hub: say what you need from me"), "the one button");
+  assert.deepStrictEqual(card(p, 7).querySelectorAll(".ask-press button").length, 1);
+  assert(/Missing: what it is about; what changes; a recommendation/.test(card(p, 7).textContent));
+  const heads = card(p, 7).querySelectorAll("h4").map(h => h.textContent);
+  assert.deepStrictEqual(heads, ["What it's about", "What changes", "What was checked", "What the hub recommends", "What the council recommended", "What your answer does"]);
+  assert(o.posts.length === 0);
+});
+
+test("49. sixty-five things can be cut down to one kind, and every count is the number of cards", async () => {
+  const full = "About: The made-up club asked. Changes: The page: old -> new Pick: Yes Why: they asked twice";
+  const needs = Array.from({length: 65}, (_, i) => ({n: i + 1, text: [
+    `Ask: Should made-up page ${i} change${i > 40 ? " by Friday" : ""}? ${full}`,
+    `Run \`made-up --step ${i}\` and paste what it says.`,
+    `Made-up letter ${i}. Ready to send?`,
+    `Sign in to made-up place ${i}.`,
+    `Ask: Which size for made-up sign ${i}? About: The club asked. Choice: Small | fits the door Choice: Large | fits the wall Pick: Large Why: it covers the hinge`][i % 5]}));
+  const p = await openPage([working("real-1")], {}, {needs});
+  const pills = () => p.doc.querySelectorAll("#need-kinds button");
+  const shown = () => p.doc.querySelectorAll("#needs .tile");
+  assert.strictEqual(pills()[0].textContent, "All 65");
+  const names = pills().map(b => b.textContent.replace(/ \d+$/, ""));
+  assert(["Yes or no", "Pick one", "Something to copy", "Sign in or do yourself", "Needs more detail"].every(x => names.includes(x)), names.join());
+  for (const name of names) {
+    const pill = pills().find(b => b.textContent.replace(/ \d+$/, "") === name);
+    click(p, pill);
+    assert.strictEqual(String(shown().length), pill.textContent.match(/\d+$/)[0], name);
+    assert.strictEqual(pills().find(b => b.className.includes("on")).textContent, pill.textContent);
+  }
+  click(p, pills().find(b => /^Yes or no/.test(b.textContent)));
+  const rows = shown().map(t => t.textContent);
+  assert.strictEqual(rows.length, 13);
+  const dated = rows.filter(r => /by Friday/.test(r)).length;
+  assert(dated > 2 && rows.slice(0, dated).every(r => /by Friday/.test(r)), "what has a date comes first");
+  await p.timer();
+  assert.strictEqual(shown().length, 13, "the kind stays on after the next read");
 });

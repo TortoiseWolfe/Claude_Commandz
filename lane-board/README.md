@@ -15,6 +15,16 @@ Only a lane with a live window can be reused, so Done and Idle show only those. 
 
 A blocked tile says **Moves it** (the next action the lane's own report names), **Takes it** (who: Jonathan, Hatch, William, Greg or the hub) and **Link** (the first GitHub address in the report). When the report names none of these the tile says "unknown (the report does not say)"; nothing is guessed from the cause. The Blocked section groups lanes by what blocks them (a guard refusal, an engine out of usage, a model too small, an input missing).
 
+## Items that wait: links, files, copying and answers
+
+`site/ask.js` finds what an item's words hold (addresses, files, commands and wording to copy, a yes-or-no question or choices), and `site/asks.js` draws it. The 3D office uses the same `ask.js`, byte for byte, so both read an item the same way. Without these two files the page shows the plain words as before.
+
+A hub may write the fields itself, as lines under the item that open with `Ask:`, `About:`, `Changes:`, `Checked:`, `Not checked:`, `Council:`, `Pick:`, `Why:`, `Yes does:`, `No does:`, `Undo:`, `Choice:`, `Risk:`, `Link:`, `File:`, `Item:`, `Copy:` or `Yours:`. An older page shows them as text. A yes-or-no question or a choice shows its buttons only when it says what it is about, what changes, and what is recommended and why. Otherwise the card names what is missing, and its one button sends the item back. With the office running, the card also shows what the item's own file and its lane's report say on these.
+
+The buttons above the cards show one kind at a time (yes or no, pick one, something to copy, and so on), each with the number of its cards.
+
+Answers are kept by the 3D office's local service on `127.0.0.1:4327`, in one file, so an answer pressed on one board shows on the other. This page's own server stays read only and writes nothing. When the office does not run, links and copying still work and the card says why there are no buttons. A saved answer is a pick and proves nothing about who pressed: any program of the same user could send the same request.
+
 ## How it runs
 
 - `site/` is the page (plain HTML, CSS and JavaScript, no build step). It reads `data/model.json` and `data/next.json` every minute (the data itself is rebuilt every 5 minutes by the Windows task) and draws them. It also reads again the moment a hidden or sleeping tab is shown, gives up a read that gets no answer in 15 seconds, and reloads itself when `board.js` on the server changes (the server tells the browser to re-check the page files on every load); text from the data is only ever inserted as text.

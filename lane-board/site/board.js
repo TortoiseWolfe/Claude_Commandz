@@ -334,12 +334,16 @@ function tile(row, state, asked) {
   meta.append(document.createTextNode([row.repo, row.model].filter(Boolean).join(" · ")));
   t.append(meta);
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
-  for (const item of asked || []) t.append(askLine(item));
+  for (const item of asked || []) t.append(...askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
   const links = linkRow(about);
   const step = state === "ready" || /^STEP-FOR-JONATHAN/.test(row.report_line1 || "");
   if (step) t.classList.add("step");
   if (links && step) t.append(links);
+  if (window.LaneAsks && asked && !asked.length) {
+    const line = el("div", "line ask-line");
+    t.append(line, ...LaneAsks.draw(line, LaneAsks.ofLane(row.name, nextData[row.name], row.report_line1, state === "blocked")));
+  }
   if (state !== "working") t.append(addSegs(el("div", "line"), about && about.line1, cut(row.report_line1, LINE_MAX)));
   if (state === "working") {
     // plain words: what the lane is for, what it is doing, how long it has worked, what it hands over
@@ -393,10 +397,11 @@ function tile(row, state, asked) {
   return t;
 }
 
-// One hub hand-off item as a line on a lane's card: its number and its words, linked when it carries a link.
+// One hub hand-off item on a lane's card: its number and its words, and under them what can be opened, copied or answered (asks.js).
 function askLine(item) {
   const line = el("div", "line ask-line");
   line.append(el("b", null, "Hub hand-off #" + String(item.n) + ": "));
+  if (window.LaneAsks) return [line, ...LaneAsks.fill(line, item)];
   const link = safeLink(item.url);
   if (link) {
     const a = el("a", null, item.text || "");
@@ -405,7 +410,7 @@ function askLine(item) {
   } else {
     line.append(document.createTextNode(item.text || ""));
   }
-  return line;
+  return [line];
 }
 
 function handoffNeedNode(item, lane) {
@@ -416,14 +421,17 @@ function handoffNeedNode(item, lane) {
   top.append(el("span", "name", "#" + String(item.n)), el("span", "badge", "Hub hand-off"));
   const line = el("div", "line");
   const link = safeLink(item.url);
-  if (link) {
+  let under = [];
+  if (window.LaneAsks) {
+    under = LaneAsks.fill(line, item);
+  } else if (link) {
     const a = el("a", null, item.text || "");
     a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
     line.append(a);
   } else {
     line.textContent = item.text || "";
   }
-  t.append(top, line);
+  t.append(top, line, ...under);
   // an item that names a lane which is not itself waiting on him carries that lane's links, so he can act from this card
   const links = lane ? linkRow(aboutFor(lane)) : null;
   if (links) t.append(links);
@@ -1175,12 +1183,16 @@ function render(model) {
   const olderBlocked = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && firstWord(r.report_line1) === "BLOCKED").length;
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
+  // who works at this moment by their own sessions, when the office says so: named beside the count, which stays as it is
+  const placed = [].concat(...["blocked", "ready", "working", "done", "parked", "idle"].map(k => by[k].map(([r]) => ({name: r.name, state: k, line: r.report_line1}))), past.map(([r]) => ({name: r.name, state: "past", line: r.report_line1})));
+  const readAt = model.checked_at || model.built_at;
+  const desks = window.LaneAsks ? LaneAsks.desks(placed, readAt ? new Date(readAt * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}) : "") : null;
   reconcile(document.getElementById("counts"), [
     countCard("blocked", by.blocked.length,
       redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0,
       trendFor(model, "blocked", "Blocked", by.blocked.length, olderBlocked)),
     countCard("ready", by.ready.length, "ready for Jonathan", false, trendFor(model, "waiting", "Waiting on you", by.ready.length, 0)),
-    countCard("working", by.working.length, "working"),
+    countCard("working", by.working.length, desks ? "working on this reading · " + desks.now + " at work now" : "working"),
     out ? countCard("done", out.week_total, "jobs finished in 7 days (" + out.today_total + " today) · " + by.done.length + " lanes done" + (out.partial ? " · some kinds still learning" : ""))
         : countCard("done", by.done.length, "lanes done, not tickets"),
     countCard("parked", by.parked.length, "parked, waiting for a date"),
@@ -1209,12 +1221,27 @@ function render(model) {
       alone.push(item);
     }
   }
-  const needCards = wanted.map(([row, state]) => tile(row, state, onLane.get(row.name)))
+  const needCards = wanted.map(([row, state]) => tile(row, state, onLane.get(row.name) || []))
     .concat(alone.map(item => handoffNeedNode(item, item.lane ? laneByName.get(item.lane) : null)));
   renderIntake(model);
   reconcile(document.getElementById("gauges"), gauges(model, by.working.length, needCards.length));
   sweepNeedles();
-  reconcile(needs, needCards);
+  // one kind at a time, with the same kinds and counts as the office
+  const kinds = window.LaneAsks ? LaneAsks.sort(needCards.map((card, i) => ({card, list: i < wanted.length
+    ? (onLane.get(wanted[i][0].name) || []).flatMap(LaneAsks.ofItem).concat(onLane.has(wanted[i][0].name) ? [] : LaneAsks.ofLane(wanted[i][0].name, nextData[wanted[i][0].name], wanted[i][0].report_line1, wanted[i][1] === "blocked"))
+    : LaneAsks.ofItem(alone[i - wanted.length])}))) : null;
+  const kindBox = document.getElementById("need-kinds");
+  if (kindBox) {
+    kindBox.hidden = !kinds || needCards.length < 2;
+    reconcile(kindBox, kinds ? [keyed(kinds.row, "kinds")] : []);
+  }
+  reconcile(needs, kinds ? kinds.cards : needCards);
+  const prompt = window.LaneAsks ? LaneAsks.next() : null;
+  const promptBox = document.getElementById("next-prompt");
+  if (promptBox) {
+    promptBox.hidden = !prompt;
+    reconcile(promptBox, prompt ? [keyed(prompt, "next")] : []);
+  }
   const wrap = document.getElementById("needs-wrap");
   wrap.hidden = needCards.length === 0;
 
@@ -1267,7 +1294,18 @@ function render(model) {
   const wb = section("working", by.working.length, "lanes with a live window or process");
   const wg = keyed(el("div", "grid"), "grid");
   for (const [row] of by.working) wg.append(tile(row, "working"));
-  reconcile(wb, [wg]);
+  const atNow = [];
+  if (desks) {
+    const list = keyed(el("ul", "desks"), "desks-list");
+    for (const m of desks.more) { const li = el("li"); li.append(el("b", null, m.name), document.createTextNode(": " + m.why)); list.append(li); }
+    atNow.push(keyed(el("p", "note", desks.now + " lanes are at work now, " + desks.counted + " of them in this count. At work, and not in it:"), "desks"), list);
+  }
+  const slotCount = model.intake && model.intake.working;
+  if (typeof slotCount === "number" && slotCount !== by.working.length) {
+    atNow.push(keyed(el("p", "note", "The open slots count windows that were busy at the reading: " + slotCount + ". Working counts " + by.working.length + ": " + (by.working.length > slotCount
+      ? "also a lane between two steps, when its report says WORKING." : "not a busy lane whose report puts it under Blocked or Ready.")), "slots-note"));
+  }
+  reconcile(wb, [...atNow, wg]);
 
   const parkB = section("parked", by.parked.length, "lanes whose report line 1 says PARKED · each shows the date it wakes");
   const pg = keyed(el("div", "grid"), "grid");
@@ -1398,6 +1436,7 @@ function renderSearch() {
 }
 
 async function refreshOnce() {
+  if (window.LaneAsks && lastModel) LaneAsks.load();   // answers pressed on the other board
   try {
     if (await codeChanged()) { reloadPage(); return; }
     let nextRaw = "", aboutRaw = "", searchRaw = "";
@@ -1430,6 +1469,10 @@ for (const d of document.querySelectorAll("#details details")) {
   });
 }
 // an address ending in #blocked, #working, #done, #idle or #past opens that section once the first read is drawn
+if (window.LaneAsks) {
+  LaneAsks.onChange(() => { if (lastModel) render(lastModel); });
+  LaneAsks.load();
+}
 refresh().then(() => {
   const d = document.getElementById("d-" + location.hash.slice(1));
   if (d && d.tagName === "DETAILS") d.open = true;
