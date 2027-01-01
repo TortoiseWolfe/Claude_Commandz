@@ -54,6 +54,12 @@ check $rc "an emergency still wakes the held hub" "$(cat "$TMP/o4")"; stop
 start "$TMP/o5" s1; sleep 3
 rc=1; alive && [ ! -s "$TMP/o5" ] && rc=0
 check $rc "the same emergency is named once" "$(cat "$TMP/o5")"
+stop
+report 'OUTAGE the site is down'; bump                # written while no watcher runs
+start "$TMP/o5b" s1
+rc=1; ends && grep -q '^WAKE-REASON emergency' "$TMP/o5b" && rc=0
+check $rc "an emergency written between two held watchers wakes the next one" "$(cat "$TMP/o5b")"; stop
+start "$TMP/o5" s1; sleep 3
 report 'STEP-FOR-JONATHAN open the page'; bump; sleep 2
 printf 's2\n' > "$state/hub-current-session"; touch -d '+1 min' "$state/hub-current-session"
 rc=1; ends && [ ! -s "$TMP/o5" ] && rc=0

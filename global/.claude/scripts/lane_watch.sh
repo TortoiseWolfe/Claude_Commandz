@@ -2195,11 +2195,20 @@ all_idle() {
 # hold_enter: the first poll of a hold. Every watched lane gets a seen stamp (one already on disk is older news and stays), so a report that
 # lands during the hold differs from it for the next watcher.
 hold_enter() {
-  local l
-  hold_start=$(date +%s)
+  local l f m id
+  # The hold began when the gate closed or the hand-off was marked, not when this watcher started: a hub re-arms the watcher, and an emergency
+  # written between two watchers must still be named. The first watcher of a hold keeps that time in the hold file for the ones after it.
+  hold_start=$(sed -n 's/^since=//p' "$hold_file" 2>/dev/null | head -n 1)
+  if ! [[ "$hold_start" =~ ^[0-9]+$ ]]; then
+    hold_start=$(date +%s); id=$(hub_session_id)
+    for f in "$hub_state/hub-gate.$id" "$hub_state/hub-handed-off.$id"; do
+      m=$(stat -c %Y "$f" 2>/dev/null) || continue
+      (( m < hold_start )) && hold_start=$m
+    done
+  fi
   mkdir -p "$recycle_dir" 2>/dev/null
   for l in "${lanes[@]}"; do [ -f "$recycle_dir/.reportseen-$l" ] || seen_stamp_write "$l" "${seen[$l]}"; done
-  [ -f "$hold_file" ] || printf 'ask=%s\ntalk=%s\n' "$ask_seen" "$talk_seen" > "$hold_file"
+  [ -f "$hold_file" ] || printf 'since=%s\nask=%s\ntalk=%s\n' "$hold_start" "$ask_seen" "$talk_seen" > "$hold_file"
   watcher_log held "the hub is at its hand-off line; only an emergency wakes it"
 }
 # hub_moved_on: another hub session has had a prompt since the hold began (the terminal was cleared or a new one opened).
