@@ -163,6 +163,82 @@ class HubHandoffCheck(unittest.TestCase):
         self.assertEqual(self.run_check("--max", "50").returncode, 1)
 
 
+def made_up_hand_off(questions=28, note="", rest=""):
+    """A hub hand-off with invented questions in the shape the boards read."""
+    lines = "".join("%d. Ask: May we repaint invented shed number %d, which changes only its colour?\n"
+                    "   Item: L/invented-lane/ask-shed-%d.md\n" % (n, n, n) for n in range(1, questions + 1))
+    return ("# Hub hand-off (invented)\n\n## Waiting on Jonathan, in order\n" + note + lines
+            + "\n## Done this session\n- an invented merge\n" + rest + "\n## Lanes\n- invented-lane WORKING\n")
+
+
+class HubQuestionLines(unittest.TestCase):
+    """Issue 792: the question lines are not counted, and a hand-off may not lose all of them."""
+
+    def setUp(self):
+        self.d = Path(fresh_dir(self))
+        self.old = self.d / "hub-handoff-2026-01-01-0900.md"
+        self.f = self.d / "hub-handoff-2026-01-01-1000.md"
+
+    def run_check(self):
+        return subprocess.run([sys.executable, CHECK, str(self.f), "--hub"], capture_output=True, text=True)
+
+    def test_twenty_eight_questions_over_6144_bytes_pass(self):
+        self.f.write_text(made_up_hand_off(28, rest="x" * 5000 + "\n"))
+        self.assertGreater(len(self.f.read_bytes()), 6144 + 1000)
+        r = self.run_check()
+        self.assertEqual((r.returncode, r.stdout), (0, "ok\n"))
+
+    def test_an_oversized_rest_still_fails_and_says_questions_are_not_counted(self):
+        self.f.write_text(made_up_hand_off(28, rest="x" * 6200 + "\n"))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not counting the question lines, over the 6144-byte limit", r.stdout)
+
+    def test_numbered_lines_in_another_section_are_counted(self):
+        padding = "".join("%d. an invented finished thing, told at some length\n" % n for n in range(1, 140))
+        self.f.write_text(made_up_hand_off(1, rest=padding))
+        self.assertEqual(self.run_check().returncode, 1)
+        self.f.write_text(made_up_hand_off(1).replace("## Done this session\n", "**Done this session**\n" + padding))
+        self.assertEqual(self.run_check().returncode, 1)
+
+    def test_items_marked_done_are_counted(self):
+        done = "".join("%d. (Done: an invented answer, told at some length for the record)\n" % n for n in range(40, 140))
+        self.f.write_text(made_up_hand_off(1, note=done))
+        self.assertEqual(self.run_check().returncode, 1)
+
+    def test_a_dropped_list_fails_and_says_what_to_do(self):
+        self.old.write_text(made_up_hand_off(28))
+        self.f.write_text(made_up_hand_off(0, note="The questions are in another file.\n"))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 32)
+        self.assertIn("hub-handoff-2026-01-01-0900.md had 28", r.stdout)
+        self.assertIn('write "empty on purpose"', r.stdout)
+
+    def test_a_list_emptied_on_purpose_passes(self):
+        self.old.write_text(made_up_hand_off(28))
+        self.f.write_text(made_up_hand_off(0, note="Empty on purpose: he answered every one.\n"))
+        r = self.run_check()
+        self.assertEqual((r.returncode, r.stdout), (0, "ok\n"))
+
+    def test_only_the_hand_off_right_before_counts(self):
+        (self.d / "hub-handoff-2025-12-31-0900.md").write_text(made_up_hand_off(3))
+        self.old.write_text(made_up_hand_off(0, note="Empty on purpose.\n"))
+        (self.d / "hub-handoff-woke.md").write_text(made_up_hand_off(3))
+        self.f.write_text(made_up_hand_off(0))
+        self.assertEqual(self.run_check().returncode, 0)
+
+    def test_the_count_agrees_with_the_lane_board(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import handoff_check
+        import lane_board
+        texts = [made_up_hand_off(28), made_up_hand_off(0),
+                 made_up_hand_off(2, note="7. (Done: invented)\n8) two 9. on one line\nLater: parked, 10. not yet\n"),
+                 "Waiting on Jonathan, in order:\n- 1. invented\nMoved off his list\n2. gone\n",
+                 "**Waiting on Jonathan, in order**\n1.\n   carried onto the next line\n## Lanes\n3. not one\n"]
+        for text in texts:
+            self.assertEqual(handoff_check.count_questions(text), len(lane_board._parse_needs(text)), text[:200])
+
+
 REAL_LINE = ("Docker first (no host npm/node). Leave the no-AI wall alone; if it refuses a command, "
              "rerun as simple separate commands. Never loosen rule G for a real credential read.")
 

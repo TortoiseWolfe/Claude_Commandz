@@ -12,6 +12,7 @@ HOOK = Path(__file__).resolve().parents[1] / "hub-handoff-guard.py"
 CHECK = Path(__file__).resolve().parents[2] / "scripts" / "handoff_check.py"
 
 GOOD = "## Done\nx\n\n## Waiting\ny\n\n## Lanes\nz\n"
+ASKED = GOOD.replace("## Waiting\ny", "## Waiting on Jonathan, in order\n1. Ask: invented?")
 
 
 class Guard(unittest.TestCase):
@@ -83,6 +84,27 @@ class Guard(unittest.TestCase):
         r = subprocess.run([sys.executable, str(HOOK)], input="not json", capture_output=True, text=True,
                            env={"HOME": str(self.home)}, timeout=30)
         self.assertEqual(r.returncode, 0)
+
+
+    # issue 792: a hand-off may not lose the whole question list
+    def test_a_write_that_drops_the_question_list_is_refused(self):
+        (self.target.parent / "hub-handoff-2026-11-28-1100.md").write_text(ASKED, encoding="utf-8")
+        r = self.run_hook("Write", {"file_path": str(self.target), "content": GOOD})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("had 1", r.stderr)
+
+    def test_a_shrinking_edit_that_takes_the_last_question_out_is_refused(self):
+        self.target.write_text(ASKED, encoding="utf-8")
+        r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": "1. Ask: invented?", "new_string": ""})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("this file as it is now had 1", r.stderr)
+
+    def test_an_older_live_check_keeps_the_size_limit_on(self):
+        (self.home / ".claude/scripts/handoff_check.py").write_text(
+            "HUB_MAX_BYTES = 10\ndef problems(text, limit, hub=False):\n"
+            "    return (1, ['too big']) if len(text) > limit else (0, [])\n", encoding="utf-8")
+        r = self.run_hook("Write", {"file_path": str(self.target), "content": GOOD})
+        self.assertEqual(r.returncode, 2, r.stderr)
 
 
 if __name__ == "__main__":
