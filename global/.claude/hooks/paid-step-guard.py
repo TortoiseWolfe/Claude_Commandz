@@ -88,9 +88,10 @@ ON_OPEN_SESSION = frozenset("ssh send tunnel shut22 status watch".split())  # fr
 WHOLE_ASSIGNMENT = re.compile(r"\s*(?:export\s+|local\s+)?[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]*)\s*;?\s*$")
 LOOP = re.compile(r"(?:^|[;&|\n({]|\bdo\b|\bthen\b)\s*(?:for|while|until|watch)\s|\b(?:xargs|parallel)\b|-exec(?:dir)?\b"
                   # Just inside quotes (bash -c 'while ...') only a loop's own shape counts, not "for the client".
-                  r"|['\"]\s*(?:for\s+(?:\w+\s+in\b|\(\()|(?:while|until)\s[^'\"\n]*;\s*do\b|watch\s+(?:-|\S*aws\b))"
+                  r"|['\"]\s*(?:for\s+(?:\w+\s+in\b|\(\()|(?:while|until)\s[\s\S]*?[;\n]\s*do\b|watch\s+(?:-|\S*aws\b))"
                   r"|(?:^|[;&|\n'\"])\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{")
 FUNCTION_BODY = re.compile(r"(\w\s*\(\s*\))\s*\{")
+LOOKUP = re.compile(r"\$\(\s*(?:id|whoami|hostname|date)\b[^()`]*\)")  # substitutions that cannot spend
 # A shell, interpreter or ssh that takes what it runs from a pipe or a redirect.
 _WRAPPED = r"(?:(?:sudo|env|nohup|timeout\s+\S+)\s+)*"
 _PIPE = r"(?<!\|)\|(?!\|)\s*" + _WRAPPED
@@ -320,6 +321,7 @@ class Reader:
         parser = self.parser
         text, heredocs = parser.strip_heredocs(command.replace("\\\n", " "))
         text = text.replace("$(pwd)", "$PWD")
+        text = LOOKUP.sub("X", text)  # -u $(id -u):$(id -g) must not cut the command in two
         for name, value in ASSIGN.findall(text):
             self.names[name] = expand(value.strip("\"'"), self.names)
         for body, quoted, line, _head in heredocs:
@@ -444,8 +446,11 @@ class Reader:
         self.mounts, self.workdir = docker_mounts([expand(a, self.names) for a in args], self.cwd)
         if command and interpreter_name(command[0]) not in TALK and not os.path.isfile(self.resolve(command[0])):
             # gosu, tini, xvfb-run and the like stand in front of the shell
-            command = command[next((i for i, w in enumerate(command)
-                                    if interpreter_name(w) in INTERPRETERS - {"."}), 0):]
+            runs = [interpreter_name(w) in INTERPRETERS - {"."} for w in command] + [False]
+            at = next((i for i, run in enumerate(runs) if run), 0)
+            while runs[at] and runs[at + 1]:
+                at += 1  # gosu node bash: node is the user, bash is the program
+            command = command[at:]
         self.segment(command, depth + 1)
         self.mounts, self.workdir = outer
 

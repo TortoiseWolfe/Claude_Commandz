@@ -378,7 +378,10 @@ class PaidStep(unittest.TestCase):
         for command in (f"bash -c 'while true; do {COST}; sleep 60; done'",
                         f"ssh host 'for i in 1 2 3; do {COST}; done'",
                         f'docker run --rm img sh -c "until false; do {COST}; done"',
-                        f"bash -c 'f() {{ {COST}; }}; f; f'"):
+                        f"bash -c 'f() {{ {COST}; }}; f; f'",
+                        f"""timeout 30 bash -c 'until [ "$({COST})" != "" ]; do sleep 5; done'""",
+                        f"""bash -c 'while [ "$n" -lt 50 ]; do {COST}; done'""",
+                        f"""bash -c 'while [ "$n" -lt 50 ]\ndo {COST}; done'"""):
             with self.subTest(command=command):
                 self.refused(command, "cannot be counted")
         self.assertEqual(self.used(), 0)
@@ -397,6 +400,8 @@ class PaidStep(unittest.TestCase):
             f"docker compose exec -u node app bash -c '{OPEN}'",
             f"docker run --rm -w /app/node img sh -c '{OPEN}'",
             f"docker run --rm -itu node img gosu app bash -c '{OPEN}'",
+            f"docker exec c gosu node bash -c '{OPEN}'",
+            f"docker run --rm -u $(id -u):$(id -g) img bash -c '{OPEN}'",
             'docker run --rm -v "$PWD":/code -w /code img ./s/session.sh open',
             'docker run --name test --rm -v "$PWD":/w -w /w img ./s/session.sh open',
             'docker compose run --rm -v "$PWD":/w -w /w test ./s/session.sh open',
