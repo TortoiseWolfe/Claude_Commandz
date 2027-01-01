@@ -52,9 +52,9 @@ class Install(unittest.TestCase):
         with open(self.settings, "w") as f:
             json.dump({"hooks": {"PreToolUse": [self.other]}}, f)
         before = open(self.settings, "rb").read()
-        r = run("--home", self.home, "--source", SOURCE)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("context-warn.py", r.stdout + r.stderr)
+        code, out = run("--home", self.home, "--source", SOURCE)
+        self.assertNotEqual(code, 0)
+        self.assertIn("context-warn.py", out)
         self.assertEqual(open(self.settings, "rb").read(), before)
         self.assertFalse(os.path.exists(os.path.join(self.home, "hooks", "hub-handoff-guard.py")))
 
@@ -118,8 +118,8 @@ class Install(unittest.TestCase):
     def test_undo_script_puts_back_the_old_settings(self):
         before = open(self.settings, "rb").read()
         _, out = run("--home", self.home, "--source", SOURCE)
-        folder = out.rsplit("(backup ", 1)[1].rstrip(")\n")
-        subprocess.run(["sh", os.path.join(folder, "undo.sh")], check=True)
+        undo = out.rsplit("; undo: sh ", 1)[1].rstrip(")\n")   # the command the run prints for the person
+        subprocess.run(["sh", undo], check=True)
         self.assertEqual(open(self.settings, "rb").read(), before)
         self.assertFalse(os.path.exists(os.path.join(self.home, "hooks", inst.HOOK_NAME)))
 
@@ -151,7 +151,9 @@ class Install(unittest.TestCase):
 
     def test_a_broken_hook_is_rolled_back(self):
         src = os.path.join(self.tmp, "src")
-        os.makedirs(os.path.join(src, "hooks"))
+        for rel, _mode in inst.FILES:   # the other files are the real ones; only the new hook is broken
+            os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
+            shutil.copy(os.path.join(SOURCE, rel), os.path.join(src, rel))
         with open(os.path.join(src, "hooks", inst.HOOK_NAME), "w") as f:
             f.write("import sys\nsys.exit(0)\n")  # allows everything, so the smoke test's refusal never comes
         before = open(self.settings, "rb").read()
