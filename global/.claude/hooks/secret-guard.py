@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
 import sys
 import time
@@ -49,6 +50,20 @@ FLAG_SP = re.compile(r"(?<![\w-])--(?:password|passwd|token|secret|api-?key|auth
 # job-boards.greenhouse.io/embed/job_app?for=x&token=4567891). The digits must end at a non-word character, so a value that goes on into
 # letters (a mixed token) still counts. A bare digit value was already allowed; this covers the same id with punctuation after it.
 URL_ID = re.compile(r"\d{7,10}(?![A-Za-z0-9_-])")
+# Google's ?authuser= picks which signed-in account a link opens: an address (or its number). Only that shape, only inside a link, and only up
+# to where the address ends, so whatever follows in the link (#..., &token=...) is still read.
+URL_ACCOUNT = re.compile(r"(?:\d{1,2}|[\w.+-]+(?:@|%40)(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})(?=$|[#/\\\]>}`,])")
+# A search for a line that starts with a key's prefix ('^NAME=.\?rk_live_'): after ^NAME=, only the optional one-character quote pattern (.\? or "\?, its backslash
+# doubled inside program text) and the public prefix of a Stripe key. The quote that opened the pattern must close it right after the prefix and end the word
+# (bash joins anything glued on into the same word), so no part of a key fits.
+KEY_PREFIX_SEARCH = re.compile(r"""(?:\.\\{1,2}\?)?(?:sk|rk|pk)_(?:live|test)_""")
+
+
+def _key_prefix_search(cmd, m):
+    """True when the NAME=value match m is the whole of a quoted search pattern '^NAME=<prefix>' (see KEY_PREFIX_SEARCH)."""
+    quote = cmd[m.start() - 2:m.start() - 1] if m.start() > 1 and cmd[m.start() - 1] == "^" else ""
+    return (quote in ("'", '"') and KEY_PREFIX_SEARCH.fullmatch(m.group("val")) is not None
+            and re.match(quote + r"(?=$|[\s;&|)])", cmd[m.end():]) is not None)
 PLACEHOLDER = re.compile(r"placeholder|example|dummy|changeme|redacted|xxx+|^<.*>$|your[-_]", re.I)
 
 SENSITIVE = [
@@ -848,6 +863,13 @@ def find_secret(cmd):
             continue
         if m.start() and cmd[m.start() - 1] in "?&" and URL_ID.match(val) and "://" in re.split(r"\s", cmd[:m.start()])[-1]:
             continue
+        if m.group("name") == "authuser" and m.start() and cmd[m.start() - 1] in "?&" and "://" in re.split(r"\s", cmd[:m.start()])[-1]:
+            account = URL_ACCOUNT.match(val)
+            if account:
+                pos = m.start("val") + account.end()
+                continue
+        if _key_prefix_search(cmd, m):
+            continue
         if not NAME_NOT_SECRET.search(m.group("name")) and literal_value(val) and not _jq_interpolation(cmd, m):
             return "literal value assigned to %s" % m.group("name").lstrip("-")[:40]
     for m in GLUED.finditer(cmd):
@@ -923,6 +945,9 @@ GMAIL_ENV_INJECT = re.compile(r"(?<![\w-])(?:PYTHON\w*|LD_\w+|BASH_ENV|GIT_\w+)=
 GMAIL_GLOB = re.compile(r"[*?\[{]")
 GLOB_BUDGET = 3.0  # seconds of the hook's life that the optional glob walks (a relative word tried from / and every parent) may use, in all
 _GLOB_END = []
+WALK_BUDGET = 3.0  # seconds one run of the hook may spend looking at every match of absolute glob words; out of time is a refusal
+GLOB_MATCH_MAX = 100000  # and so is one such word with more matches than this
+_WALK_SPENT, _WALKED = [], set()  # the seconds used so far, and the words already looked at in full
 
 
 GLOB_DIR_LIMIT = 20000
@@ -944,6 +969,14 @@ def _glob_dir_too_big(pattern):
     except OSError:
         return False
     return False
+
+
+class _WalkTooLong(BaseException):
+    """The walk's time is up. Not an Exception, so nothing that skips unreadable folders swallows it."""
+
+
+def _stop_walk(signum, frame):
+    raise _WalkTooLong
 
 
 def _glob_deadline():
@@ -2344,7 +2377,7 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         up = os.path.dirname(up)
         bases.add(up)
 
-    def glob_inside(cand, cap_hit=True, below=False, limit=500):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
+    def glob_inside(cand, cap_hit=True, below=False):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
         n = 0                                          # and so are too many matches unless cap_hit is False (then the first 500 are checked, the rest left alone)
         if not cap_hit and time.monotonic() > _glob_deadline():  # the walk from / and its ancestors for a word like s/^a: */p stats every top-level folder: a hook that outlives its time limit is worse than a guess the exact-parts check has already made
             return False
@@ -2354,8 +2387,35 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             n += 1
             if m is None or inside(m, below):
                 return True
-            if n > limit:
+            if n > 500:
                 return cap_hit
+        return False
+
+    def any_match_inside(cand):  # every match of an absolute glob word is looked at (a symlink into the folder is followed); what cannot be looked at in full is refused
+        key = (folder, strict, cand)
+        if key in _WALKED:
+            return False
+        began = time.monotonic()
+        left = WALK_BUDGET - sum(_WALK_SPENT)
+        if left <= 0:
+            return True
+        before = signal.signal(signal.SIGALRM, _stop_walk)  # an alarm, not a check per match: a walk that finds nothing must stop at the budget too
+        try:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, left)
+                for n, m in enumerate(bash_glob(os.path.expanduser(gmail_norm(cand))), 1):
+                    if m is None or inside(m) or n > GLOB_MATCH_MAX:
+                        return True
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, before)
+                spent = time.monotonic() - began
+                _WALK_SPENT.append(spent)
+                if _GLOB_END:  # this walk takes nothing from the optional walks' time (GLOB_BUDGET), or they would give up and let a command through
+                    _GLOB_END[0] += spent
+        except _WalkTooLong:
+            return True
+        _WALKED.add(key)
         return False
 
     def absolute_glob_reaches(cand):  # issue 308: the word's every brace form, written out (~, ~user, ../), its leading literal parts resolved through any symlink, matched from /
@@ -2567,8 +2627,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                 if GMAIL_GLOB.search(cand):
                     if cand.startswith(("/", "~")):
                         # 4 Dec 2026, coop-mine: a glob of the lane notes (a year-month folder, then *.md) matches 788 real files, and more than 500 matches was a refusal.
-                        # Every match is still looked at (a symlink into the folder is followed), up to 5000 of them; a glob with more than that is still refused
-                        if glob_inside(cand, limit=5000):
+                        # 26 Dec 2026, slot-starts: the session records passed 22,000, so a fixed count was a refusal again. Every match is looked at within a time budget
+                        if any_match_inside(cand):
                             return True
                     else:
                         # hub case, 29 Nov 2026 (the hub's lane.sh --send message, refused only when the hook ran in ~/repos): a relative glob such as */node_modules/*
