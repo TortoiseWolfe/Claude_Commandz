@@ -145,9 +145,11 @@ printf '%s\n' "$out" | grep -E '^MSG [0-9a-f]{15,16} \|' | while IFS= read -r li
   # From, Subject and Date pass through as printed (between the address and the labels), for the reader only.
   mid=${rest#*|}; mid=${mid%|*}; mid=${mid%|*}
   # A Wordfence scan-findings alert from an alerts-kind sender becomes GitHub issues (alert_issues.py), here between
-  # sessions too, so its findings stop living only in email (4 Nov 2026). Done (exit 0): the ID is absorbed like any
-  # client-seen one and no NEW line prints. Unparsed or failed (exit 2, 3): the line prints as before, so it is handled
-  # by hand. The script's own lines go to the log, never a mail body.
+  # sessions too, so its findings stop living only in email (4 Nov 2026). Done (exit 0) with nothing serious: the ID is
+  # absorbed like any client-seen one and no NEW line prints. A Critical or High finding ("serious: N"), or an alert the
+  # script could not finish (exit 2, 3), queues a "Client alert:" line on the inbox, which wakes the hub (issue 795); it
+  # prints no NEW line and is not ticked seen. Only if that line can't be written does the NEW line print. The script's
+  # own lines go to the log, never a mail body.
   if (( ${#alerter[@]} > 0 )); then
     subj=${mid#*|}; subj=${subj%|*}
     if printf '%s' "$subj" | grep -qiE 'scan finding|problems found on'; then
@@ -155,8 +157,13 @@ printf '%s\n' "$out" | grep -E '^MSG [0-9a-f]{15,16} \|' | while IFS= read -r li
       if [[ -n "$isalert" ]]; then
         aout=$(ALERT_ISSUES_TSV="$TSV" "${alerter[@]}" "$id" </dev/null 2>>"$LOG"); arc=$?
         printf '%s\n' "$aout" | while IFS= read -r al; do [[ -n "$al" ]] && printf '%s client check: alert_issues %s: %s\n' "$(date '+%F %T')" "$id" "$al" >>"$LOG"; done
-        if (( arc == 0 )); then echo "$id" >>"$SEEN"; continue; fi
-        printf '%s client check: alert_issues %s exited %s, left for the handler\n' "$(date '+%F %T')" "$id" "$arc" >>"$LOG"
+        if (( arc == 0 )) && ! printf '%s\n' "$aout" | grep -q '^serious: [1-9]'; then echo "$id" >>"$SEEN"; continue; fi
+        (( arc == 0 )) || printf '%s client check: alert_issues %s exited %s\n' "$(date '+%F %T')" "$id" "$arc" >>"$LOG"
+        client=""
+        while IFS=$'\037' read -r c p; do sender_is "$addr" "$p" && { client=$c; break; }; done \
+          < <(awk -F'\t' 'NR>1 && $3=="alerts" && $4!="" {print $1 "\037" tolower($4)}' "$TSV")
+        HUB_INBOX="$INBOX" bash "$(dirname -- "$0")/muse_poll_record.sh" client-mail "Client alert" "$client" "$id" </dev/null >>"$LOG" 2>&1 && continue
+        printf '%s client check: could not queue %s, left for the handler\n' "$(date '+%F %T')" "$id" >>"$LOG"
       fi
     fi
   fi

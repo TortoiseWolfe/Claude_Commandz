@@ -585,6 +585,19 @@ PY
     exit 75
   fi
 fi
+# The hand-off gate (1 Jan 2027): context-warn.py writes hub-gate.<session id> when the hub reaches its hand-off line. From then on that
+# session starts, resumes and orders no lane; lanes and other sessions have their own ids and are not affected. A real emergency (the
+# release at risk, an outage, a security problem) runs with HUB_EMERGENCY="<why>" in front of the command.
+# --update is refused here too, before it ends anything; the restart inside an update that already began carries LANE_GATE_PASS.
+if { [ "$mode" = start ] || [ "$mode" = resume ] || [ "$mode" = send ] || [ "$mode" = update ]; } && [ "$dry" != 1 ] \
+   && [ -z "${AFA_LANE:-}" ] && [ -z "${LANE_GATE_PASS:-}" ] && [[ "${CLAUDE_CODE_SESSION_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]] \
+   && [ -e "$HOME/.claude/state/hub-gate.$CLAUDE_CODE_SESSION_ID" ]; then
+  if [ -z "${HUB_EMERGENCY:-}" ]; then
+    echo "refusing: the gate is closed (this hub session is at its hand-off line), so it starts no lane and sends no order. Write the hand-off file, end with /clear and /prep, each on its own line. A real emergency (release, outage, security) runs as: HUB_EMERGENCY=\"why\" lane.sh ..." >&2
+    exit 76
+  fi
+  printf '%s\t%s\t%s\n' "$(date -Is)" "$mode" "$HUB_EMERGENCY" >> "$HOME/.claude/state/hub-gate-emergencies.log" 2>/dev/null || true
+fi
 engine_program="$engine"; [ "$engine" = local ] && engine_program=opencode  # a local lane is OpenCode pointed at Ollama
 launch_path_dir=
 if [ "$mode" = start ]; then
@@ -3523,7 +3536,7 @@ if [ "$mode" = update ]; then
   fi
   kill -0 "$pid" 2>/dev/null && ufail "pid $pid would not end; the window was left open"
   tmux kill-window -t "$wid" 2>/dev/null || ufail "claude ended but window $wid would not close; restart by hand: lane.sh ${ra[*]} $name $dir $m <note>"
-  if ! out="$(bash "${BASH_SOURCE[0]}" "${ra[@]}" "$name" "$dir" "$m" "$note" 2>&1 8>&- 9>&-)"; then
+  if ! out="$(LANE_GATE_PASS=1 bash "${BASH_SOURCE[0]}" "${ra[@]}" "$name" "$dir" "$m" "$note" 2>&1 8>&- 9>&-)"; then
     ufail "claude was ended and the restart was refused: $(printf '%s' "$out" | tail -1 | cut -c1-200). Restart by hand: lane.sh ${ra[*]} $name $dir $m <note>"
   fi
   newv=""
