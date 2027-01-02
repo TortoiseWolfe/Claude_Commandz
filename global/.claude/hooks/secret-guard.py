@@ -361,6 +361,14 @@ _GIT_OPTIONS_PLAIN = ("--no-pager", "-P", "--paginate", "-p", "--bare", "--no-re
                       "--icase-pathspecs", "--no-optional-locks", "--no-advice")
 
 
+def _is_gh_pr_diff(words, i):
+    """True when words[i] is the `diff` of `gh pr diff`: `gh` and `pr` are the only words before it in its command (after any do, then, else, !, time or {)."""
+    j = 0
+    while j < i and words[j] in ("do", "then", "else", "!", "time", "{"):
+        j += 1
+    return words[j:i] == ["gh", "pr"]
+
+
 def _is_gits_own_diff(words, i):
     """True when words[i] is the `diff` of `git [options] diff`: a `git` word before it with only options (and the values of -C, -c, --git-dir and the like) between.
     `git -C ~/repos diff --stat f` is git's own diff exactly as `git diff --stat f` is. Not so with --no-index (or an abbreviation git takes for it), which makes git compare
@@ -580,6 +588,11 @@ def _compares_the_real_claude_folder_once(text):
                 return True  # security review of 1b3d38df: git diff of two paths outside a repository compares them as plain files (an implicit --no-index), so a word that IS the real .claude folder still counts
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not _is_gits_own_diff(words, i):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
+                if (_is_gh_pr_diff(words, i) and bare and "$(" not in seg and "`" not in seg and "<(" not in text
+                        and not any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in rest if not a.startswith("-"))):
+                    # 22 Dec 2026 (guard-328, the hub's saved pull request diffs): `gh pr diff N` prints a pull request fetched from GitHub; it takes no local file to compare, so a variable, a
+                    # glob or a cd beside it reads no folder. A substitution in an operand, or a word that IS the real .claude folder or names a credential file, keeps the old reading.
+                    continue
                 if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
                         and bare and all(p in ("do", "then", "else", "!", "time", "{") for p in words[:i])  # cmp is the command, not an argument word (`cat cmp "$S"` reads $S; hub review of 74865b62)
                         and "$(" not in seg and "`" not in seg and "<(" not in text  # cmp names a missing operand in its error, so a substitution in an operand prints what it reads (hub review of PR 482)
