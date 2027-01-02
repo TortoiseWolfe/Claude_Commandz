@@ -252,6 +252,23 @@ def first_word(line):
     return m.group(1) if m else ""
 
 
+def bucket(row, ended=False):
+    """The ONE count a lane goes in: "blocked", "working", "waiting", "failed" or "idle". Every number the board publishes comes from
+    here, so a lane is counted once and two tiles cannot disagree. The order is the one board.js places a card in: closed or ended,
+    then BLOCKED (even while its window is busy), then working, then a finished or parked report, then what the group says.
+    "failed" is only a lane that stopped without a finishing line: a BLOCKED lane waits on somebody and is not a failure."""
+    word = first_word(row.get("report_line1"))
+    if word == "CLOSED" or ended:
+        return "idle"
+    if word == "BLOCKED":
+        return "blocked"
+    if row.get("group") == "working" or (word == "WORKING" and row.get("live")):
+        return "working"
+    if word in ("DONE", "SUPERSEDED", "PARKED"):
+        return "idle"
+    return row.get("group") if row.get("group") in ("waiting", "failed") else "idle"
+
+
 def home():
     return Path(os.environ.get("LANE_BOARD_HOME") or Path.home())
 

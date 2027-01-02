@@ -24,8 +24,10 @@
 #   - Reads stdin with a timeout; when stdin is a tty (the self-test) parsing fails and the
 #     hook must degrade to silence rather than hang.
 #
-# Deliberately NOT a blocker. A false positive that stops the turn is worse than the bug it
-# guards -- this only adds context.
+# The link checks are NOT a blocker. A false positive that stops the turn is worse than the bug it
+# guards -- they only add context.
+# The one blocker (1 Jan 2027): in the hub session only, a message that hides what waits on him is sent back, once
+# (stop_hook_active). The rules are at the top of naked-instruction.py.
 #
 # Kill switch: NAKED_INSTRUCTION=off
 # Self-test:   bash ~/.claude/hooks/naked-instruction.sh self-test
@@ -95,17 +97,5 @@ PY
 )
 [ -z "$LAST" ] && exit 0
 
-HITS=$(printf '%s' "$LAST" | scan)
-[ -z "$HITS" ] && exit 0
-
-HITS="$HITS" python3 -c '
-import json, os
-print(json.dumps({"hookSpecificOutput": {
-  "hookEventName": "Stop",
-  "additionalContext":
-    "naked-instruction: a line below either tells the user to go somewhere with no URL, or shows a web address "
-    "that is not a bold clickable link. Both have been corrected repeatedly and there are standing memory rules. "
-    "For a place to go, add a deep clickable link, or say plainly that you could not find one and why -- never a UI "
-    "breadcrumb on its own. For every web address, write it as **[words that say what the page is](https://...)** "
-    "(bold, words, address behind them); a line marked [not a bold link] is one to rewrite that way:\n  " + os.environ["HITS"].replace("\n", "\n  "),
-}}))'
+printf '%s' "$LAST" | python3 "$HOME/.claude/hooks/naked-instruction.py" stop "$TRANSCRIPT"
+exit 0

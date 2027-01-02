@@ -479,16 +479,370 @@ def match_needs(items, lanes):
     return matched
 
 
+# The hand-off has a size limit and the list can outgrow it, so the waiting section may name a list file instead of holding the
+# items: a line "List: L/<lane folder>/<file>.md", L being the lanes folder. The file is written like the section, heading included.
+# a file name starts L/ or ends .md and is never an address: "List: https://..." under an item is that item's own text
+LIST_LINE = re.compile(r"^\s*(?:[-*]\s+)?[*_`]*List[*_`]*:[*_`\s]*(?!\S*://)(L/[^\s`*]+|[^\s`*]+\.md)[*_`]*\s*$")
+LIST_LIMIT = 100_000   # bytes; a longer file is refused whole, never cut short
+LIST_UNREAD = "The list file named in the hub hand-off could not be read. Only the items written in the hand-off itself are shown."
+
+
+def _split_list_line(text):
+    """(the file the waiting section's first List: line names, or None; the hand-off without its List: lines)."""
+    lines = text.splitlines()
+    start = next((i + 1 for i, line in enumerate(lines) if _needs_heading(line)), len(lines))
+    name, dropped = None, set()
+    for i in range(start, len(lines)):
+        if _ends_needs(lines[i]):
+            break
+        found = LIST_LINE.match(lines[i])
+        if found:
+            name = name or found.group(1)
+            dropped.add(i)
+    if name is None:
+        return None, text
+    return name, "\n".join(line for i, line in enumerate(lines) if i not in dropped)
+
+
+def _lanes_path(name):
+    """Where "L/<...>.md" is, when it is a .md file inside the lanes folder; else None: a path that leads out, or no such file."""
+    try:
+        parts = Path(name).parts
+        if not name.startswith("L/") or not name.endswith(".md") or ".." in parts:
+            return None
+        root = (state_dir() / "lanes").resolve()
+        path = (root / name[2:]).resolve()
+        if not path.is_relative_to(root) or path.suffix != ".md" or not path.is_file():
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return path
+
+
+def _lanes_file(name):
+    """The text of that file, or None when there is no such file, it is too big or it cannot be read."""
+    path = _lanes_path(name)
+    if path is None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(LIST_LIMIT + 1)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None if len(data) > LIST_LIMIT else data.decode("utf-8", errors="replace")
+
+
+def _listed_needs(name):
+    """The items of the list file, or None when it is refused (not a .md inside the lanes folder, too big, no waiting heading,
+    nothing numbered under it) or cannot be read."""
+    text = _lanes_file(name)
+    if text is None or not any(_needs_heading(line) for line in text.splitlines()):
+        return None
+    try:
+        items = _parse_needs(text)
+    except ValueError:
+        return None
+    # no items and no numbers at all is a list written some other way (bullets, say), not one with everything done
+    return items if items or NEEDS_NUMBER.search(text) else None
+
+
+# An item reaches Jonathan only when its headline is the question and he can answer it from what is there (his order, 1 Jan 2027).
+# The parts come from the item's own file (headings) or from labelled lines in the item. What fails is the hub's to write.
+ITEM_LABEL = re.compile(r"(?:^|\s)[*_]{0,2}(Ask|About|Changes|Checked|Not checked|Council|Undo|Item|Yes does|No does|Pick|Why|Risk"
+                        r"|Link|File|Copy|Choice|Yours):[*_]{0,2}\s+")
+# a headline that asks him to look at something is no question
+ONLY_TO_SEE = re.compile(r"^(?:(?:please|(?:are you )?ready to|(?:will|would|can|could|may|do|did|have|should|shall|must) (?:you|i|we))\s+(?:please\s+)?)?"
+                         r"(?:look(?:ed)?|review(?:ed)?|see|seen)\b"
+                         r"|\b(?:look (?:at|over)|take a look|next steps?|ready to review)\b", re.I)
+SECOND_SENTENCE = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bSt)(?<!\bNo)(?<!\bvs)[.!?]\s+(?=[A-Z])")
+FILE_PATH = re.compile(r"(?<![\w.])(?:~|L)/[\w.-]+|(?<![\w.])/(?:home|mnt|etc|var|usr|tmp|opt|srv)/|\b[A-Za-z]:\\"
+                       r"|\b[\w-]+/[\w./-]*\.(?:md|py|json|tsv|ts|js|sh|txt|ya?ml|log)\b")
+LANE_BRIEF = re.compile(r"^(?:you are (?:lane|a lane|the lane)\b|job for [\w-]+\s*:|job\s*:)|\b(?:report|prompt|handoff|cards)\.md\b", re.I)
+REASON = re.compile(r"\b(?:because|since|so|as)\b", re.I)
+# the words after "you'd lose", on its line or the next one
+LOSS = re.compile(r"\byou(?:'d| would| will|'ll)? lose\b[ \t]*:?[ \t]*\n?[ \t]*([^\n]*)", re.I)
+NOT_WRITTEN = re.compile(r"^[\W_]*(?:tbd|todo|unknown|not known|n/?a)?[\W_]*$", re.I)
+# A yes to any of these needs his typed words. The words mirror EFFECTS and NOTHING in ask.js, which the boards read the same item with.
+ACT_WORDS = ("pay|pays|paying|paid|payment|buy|buys|buying|bought|purchase|purchases|order|orders|subscribe|renew|renews|renewal|upgrade the plan|top up|refund|spend|spends|invoice"
+             "|delete|deletes|deleting|deleted|deletion|remove|removes|removing|erase|erases|wipe|wipes|purge|purges|drop the|overwrite|overwrites|force-push|force push|discard|discards|cancel|cancels|cancelling|close the account"
+             "|access|permission|permissions|invite|invites|inviting|grant|grants|revoke|revokes|password|passwords|passphrase|credential|credentials|api key|api keys|token|tokens|secret|secrets|sso|two-factor|2fa|admin rights|make it public|public repo|share|shares|sharing"
+             "|live|production|publish|publishes|publishing|published|deploy|deploys|deploying|deployment|release|releases|launch|launches|cutover|cut over|dns|unlist|make public"
+             "|send|sends|sending|email|emails|emailing|e-mail|mail|mails|reply|replies|replying|post|posts|posting|message|messages|text them|tweet|submit|submits|submitting|file it|forward|forwards|notify|notifies|announce|announces|contact|contacts|comment on")
+ACTS = re.compile(r"\b(?:" + ACT_WORDS + r")\b", re.I)
+NO_ACT = re.compile(r"\b(?:nothing|never|without|not|no|don't|doesn't|isn't|wasn't|won't|cannot|can't)\s+(?:(?:is|was|gets|be|been|being|yet|any|goes|has been)\s+){0,2}(?:" + ACT_WORDS + r")\b", re.I)
+TYPED_LINE = re.compile(r"^[^|\n]*\btyped\b[^|\n]*\|[ \t]*(\S.*)$", re.I)
+
+
+def _labelled_parts(text):
+    """{label: words} for the labelled lines of an item, which _parse_needs has joined into one."""
+    found = list(ITEM_LABEL.finditer(text))
+    parts = {}
+    for index, match in enumerate(found):
+        stop = found[index + 1].start() if index + 1 < len(found) else len(text)
+        label, words = match.group(1), text[match.end():stop].strip()
+        parts[label] = f"{parts[label]}\n{words}" if label in parts else words
+    return parts
+
+
+def _file_parts(text):
+    """(title, {heading: words}) of an ask file."""
+    title, sections, heading = "", {}, None
+    for line in text.splitlines():
+        if line.startswith("# ") and not title:
+            title = line[2:].strip()
+        elif line.startswith("## "):
+            heading = line[3:].strip().lower().replace("\u2019", "'")
+            sections[heading] = ""
+        elif heading is not None:
+            sections[heading] = f"{sections[heading]}\n{line}".strip()
+    return title, sections
+
+
+def _written(words):
+    return bool(words) and not NOT_WRITTEN.match(words.strip())
+
+
+ANSWERED = "Answered"
+WAITS_ON_HIM = re.compile(r"^\W*(?:STEP-FOR-JONATHAN|QUESTION)\b|^\W*BLOCKED\b.*?(?:(?:takes it|waits on)\s*:\s*jonathan\b|\bhis (?:typed )?(?:word|yes|ok)\b)", re.I)
+
+
+def _item_file(item):
+    words = _labelled_parts(item.get("text") or "").get("Item", "").split()
+    return words[0].strip("`") if words else ""
+
+
+def _plain_field(words):
+    return " ".join(str(words).replace("|", "/").split())
+
+
+def _headline_of(item, title):
+    """The question the boards show for this item: its Ask: line, else its file's title (as check_item picks it)."""
+    return _plain_field(_labelled_parts(item.get("text") or "").get("Ask") or title)
+
+
+def was_answered(item):
+    """His answer to the question the item shows now is recorded in its file (see record_answer). A question worded
+    otherwise since, or a second question listed with the same file, is still asked."""
+    title, sections = _file_parts(_lanes_file(_item_file(item)) or "")
+    asked = [line.split(" | ")[1] for line in sections.get(ANSWERED.lower(), "").splitlines() if line.count(" | ") >= 2]
+    return bool(title) and _headline_of(item, title) in asked
+
+
+def _with_answer(text, entry):
+    """The file's text with the entry at the end of its Answered section, which is added at the end when there is none."""
+    lines = text.rstrip().split("\n")
+    start = next((i for i, row in enumerate(lines) if re.fullmatch(rf"## {ANSWERED}\s*", row)), None)
+    if start is None:
+        return "\n".join(lines + ["", f"## {ANSWERED}", entry]) + "\n"
+    stop = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    while stop > start + 1 and not lines[stop - 1].strip():
+        stop -= 1
+    return "\n".join(lines[:stop] + [entry] + lines[stop:]) + "\n"
+
+
+def record_answer(name, words, doing, line=None, now=None, ask=None):
+    """He answered: note it in the ask file, so the item leaves the list, and rewrite the lane's report line 1 so the lane
+    leaves the boards' waiting side. The old report stays below. Returns the new line 1, or None when line 1 was left as it
+    was: it did not wait on him, or the lane has another question open. Raises ValueError."""
+    path = _lanes_path(name)
+    words, doing = _plain_field(words), _plain_field(doing)
+    if path is None:
+        raise ValueError(f"no ask file at {name} (write it as L/<lane folder>/<file>.md)")
+    if not words or not doing:
+        raise ValueError("say his words and what we are doing about them")
+    text = path.read_text(encoding="utf-8")
+    title = _file_parts(text)[0]
+    if not title:
+        raise ValueError(f"{name} has no '# ' title to answer")
+    shown = sorted({_headline_of(item, title) for item in collect_needs() if _item_file(item) == name}) or [_plain_field(title)]
+    if ask:
+        if _plain_field(ask) not in shown:
+            raise ValueError(f"{name} is not listed with that question; it has: " + " / ".join(shown))
+        shown = [_plain_field(ask)]
+    if len(shown) > 1:
+        raise ValueError(f"{name} is listed with {len(shown)} questions; say which with --ask: " + " / ".join(shown))
+    day = datetime.fromtimestamp(now_epoch(now), ZoneInfo("America/New_York")).strftime("%-d %B %Y")
+    _atomic_write(path, _with_answer(text, f"{day} | {shown[0]} | {words} | {doing}"))
+    first = " ".join((line or f"WORKING | Jonathan answered on {day}: {words.rstrip('.')}. Now: {doing}").split())
+    report = path.parent / "report.md"
+    if not report.is_file():
+        _atomic_write(report, f"{first}\n")
+        return first
+    old = report.read_text(encoding="utf-8", errors="replace")
+    if not line:
+        top = old.split("\n", 1)[0]
+        folder = name.rsplit("/", 1)[0] + "/"
+        open_too = any(_item_file(item).startswith(folder) and not was_answered(item) for item in collect_needs())
+        if open_too or not WAITS_ON_HIM.search(top):
+            return None
+    _atomic_write(report, f"{first}\n\nBefore his answer: {old}")
+    return first
+
+
+def check_item(item):
+    """(headline, [what is missing], the line he types for a yes or ""). Nothing missing means the item may reach Jonathan."""
+    text = item.get("text") or ""
+    inline = _labelled_parts(text)
+    missing, title, sections, filed = [], "", {}, ""
+    if "Item" in inline:
+        filed = _lanes_file(inline["Item"].split()[0].strip("`")) if inline["Item"].split() else None
+        if filed is None:
+            missing.append("its ask file (it cannot be read)")
+            filed = ""
+        title, sections = _file_parts(filed)
+    headline = (inline.get("Ask") or title or ITEM_LABEL.split(text)[0]).strip()
+    plain = NEEDS_URL.sub(" ", headline)
+    if (not plain.strip().endswith("?") or SECOND_SENTENCE.search(plain) or ONLY_TO_SEE.search(plain)
+            or FILE_PATH.search(plain)):
+        missing.append("a headline that is one plain question")
+    pick = sections.get("recommendation") or " ".join(filter(None, (inline.get("Pick"), inline.get("Why"))))
+    if not _written(pick):
+        missing.append("a pick")
+    elif not (inline.get("Why") or REASON.search(pick) or len(pick.split()) >= 8):
+        missing.append("the reason for the pick")
+    about = sections.get("what it's about") or inline.get("About") or ""
+    if not _written(about) or LANE_BRIEF.search(about) or FILE_PATH.search(NEEDS_URL.sub(" ", about)):
+        missing.append("what it is, in words for him")
+    choices = [line for line in filed.splitlines() if line.startswith("Choice:")] or (inline.get("Choice") or "").splitlines()
+    if not (_written(sections.get("what changes") or inline.get("Changes")) or (choices and all("|" in c for c in choices))):
+        missing.append("what changes")
+    losses = (ITEM_LABEL.split(words)[0] for words in LOSS.findall(f"{filed}\n{text}".replace("\u2019", "'")))
+    if not any(_written(words) and not words.startswith("#") for words in losses):
+        missing.append("what he would lose")
+    if not _written(sections.get("how to undo") or inline.get("Undo")):
+        missing.append("whether it can be undone")
+    risk = re.search(r"(?m)^Risk:[ \t]*(send|live|access|delete|pay)\b", f"{filed}\nRisk: {inline.get('Risk', '')}", re.I)
+    says = NEEDS_URL.sub(" ", " ".join(filter(None, (headline, sections.get("what yes does") or inline.get("Yes does")))))
+    his_only = re.search(r"(?m)^Yours:[ \t]*yes\b", f"{filed}\nYours: {inline.get('Yours', '')}", re.I)
+    typed = ""
+    if not his_only and (risk or ACTS.search(NO_ACT.sub(" ", says.replace("\u2019", "'")))):
+        lines = re.findall(r"(?m)^Copy:[ \t]*(.+)$", filed) + (inline.get("Copy") or "").splitlines()
+        typed = next((found.group(1).strip().strip("`") for line in lines if (found := TYPED_LINE.match(line))), "")
+        if not typed:
+            missing.append("the exact line for him to type (Copy: Your typed yes | ...)")
+    return headline, missing, typed
+
+
+def lane_blocker(line1):
+    """({"waits_on", "stuck", "frees"}, [what is missing]) of a blocked lane, read from its report's line 1."""
+    line1 = line1 or ""
+    fields = lbn.line1_fields(line1)
+    parked = re.search(r"\bparked until ([^.|;]+)", line1, re.I)
+    waits_on = fields.get("takes") or (f"until {parked.group(1).strip()}" if parked else "")
+    stuck = re.sub(r"^[\s>*_`#-]*(?:BLOCKED|FAILED)\b", "", lbn.FIELD.sub(" ", line1))
+    stuck = re.sub(r"\s+", " ", stuck).strip(" :|.,;*_-")
+    plain = NEEDS_URL.sub(" ", stuck)
+    if len(stuck.split()) < 3 or FILE_PATH.search(plain) or LANE_BRIEF.search(stuck):
+        stuck = ""
+    blocker = {"waits_on": waits_on, "stuck": stuck[:200], "frees": fields.get("moves", "")}
+    named = (("waits_on", "who it waits on"), ("stuck", "what is stuck, in plain words"), ("frees", "what frees it"))
+    return blocker, [words for key, words in named if not blocker[key]]
+
+
+def mark_blocked(record, line):
+    """Puts blocker (and blocker_missing) on a lane row the board shows as blocked, and takes them off any other."""
+    record.pop("blocker", None)
+    record.pop("blocker_missing", None)
+    if record.get("group") == "failed" or (_line1_word(line) == "BLOCKED" and record.get("group") != "idle"):
+        record["blocker"], missing = lane_blocker(line)
+        if missing:
+            record["blocker_missing"] = missing
+
+
+def pressed_answers():
+    """His presses on the boards that are not done yet, each with what is being done about it. unsaid: nobody has written that."""
+    root = Path(os.environ.get("HEX_OFFICE_HOME") or Path.home() / ".hex-office")
+    saved = _load_json(root / "answers" / "answers.json", {})
+    noted = _load_json(root / "marks" / "marks.json", {})
+    saved = saved.get("answers") if isinstance(saved, dict) else None
+    noted = noted.get("marks") if isinstance(noted, dict) else None
+    noted = noted if isinstance(noted, dict) else {}
+    pressed = []
+    for answer in saved if isinstance(saved, list) else []:
+        if not isinstance(answer, dict) or not isinstance(answer.get("id"), str) or not answer["id"]:
+            continue
+        mark = noted.get(answer["id"])
+        mark = mark if isinstance(mark, dict) else {}
+        state = str(mark.get("state") or "saved")
+        if state == "done":
+            continue
+        why, typed = str(mark.get("why") or ""), answer.get("act") != "pick"
+        if typed:
+            waiting = "Your press is saved. It needs your typed yes before anything happens."
+        elif state == "picked up":
+            waiting = "Picked up. Nothing says yet what is being done."
+        else:
+            waiting = "Saved. Nobody has picked it up yet."
+        pressed.append({"id": answer["id"], "question": str(answer.get("question") or ""), "answer": str(answer.get("answer") or ""),
+                        "at": str(answer.get("at") or ""), "state": state, "doing": why or waiting, "unsaid": not (why or typed)})
+    return pressed
+
+
+def sift_needs(items, lanes, pressed=()):
+    """(the items that may reach Jonathan, what needs writing first). Marks each lane no_item when no item on his list is about it:
+    a lane's line alone never makes an item."""
+    ready, writing = [], []
+    for item in items:
+        if was_answered(item):   # answered: it leaves the list, and nobody has to write it again
+            continue
+        headline, missing, typed = ("", [], "") if item.get("text") == LIST_UNREAD else check_item(item)
+        if not missing:
+            if typed:
+                item["typed_yes"] = typed
+            # a press we could not act on is asked again, so it does not count as answered; of several, the newest does
+            answered = max((answer for answer in pressed if headline and answer["question"] == headline and answer["state"] != "couldn't"),
+                           key=lambda answer: answer["at"], default=None)
+            if answered:
+                item["answered"] = answered
+            ready.append(item)
+            continue
+        writing.append({"n": item["n"], "headline": headline[:160], "missing": missing,
+                        **({"lane": item["lane"]} if item.get("lane") else {})})
+    listed = {item["lane"] for item in ready if item.get("lane")}
+    held = {entry.get("lane") for entry in writing}
+    for lane in lanes:
+        lane["no_item"] = lane.get("name") not in listed and lane.get("state") != "dialog"
+        if lane["no_item"] and lane.get("group") == "waiting" and lane.get("name") not in held:
+            writing.append({"lane": lane.get("name"), "headline": (lane.get("report_line1") or "")[:160],
+                            "missing": ["an ask file on the list"]})
+    return ready, writing
+
+
+def writing_report(writing, blocked=(), pressed=()):
+    """The hub's file: how many waiting things are not written well enough to be shown, and what each one lacks; then the
+    blocked lanes that do not say why, and his presses that nothing answers."""
+    head = f"# Needs writing: {len(writing)}\n\nNone of these is on Jonathan's list. How to write one: hub/live-office/ITEMS.md.\n\n"
+    rows = []
+    for entry in writing:
+        name = " ".join(filter(None, (f"item {entry['n']}" if "n" in entry else "", entry.get("lane"))))
+        rows.append(f"- {name}: missing {', '.join(entry['missing'])}. Now reads: {entry['headline']}\n")
+    if blocked:
+        rows.append(f"\n## Blocked lanes that do not say why: {len(blocked)}\n\n")
+        rows += [f"- {entry['lane']}: missing {', '.join(entry['missing'])}. Line 1: {entry['headline']}\n" for entry in blocked]
+    silent = [answer for answer in pressed if answer["unsaid"]]
+    if silent:
+        rows.append(f"\n## He pressed, and nothing says what we are doing: {len(silent)}\n\n")
+        rows += [f"- {answer['id']} ({answer['answer']}): {answer['question']}\n" for answer in silent]
+    return head + "".join(rows)
+
+
 def collect_needs(lanes=None):
     """Read the ordered Jonathan list from the newest local hub hand-off, or return an empty list.
+    A List: line there names a file that holds the list; when it cannot be read, the hand-off's own items show, and one item says so.
     Given the lane rows, each item that names a lane (see match_needs) carries it, so the page draws one card for the ask."""
     try:
         paths = list(state_dir().glob("hub-handoff-*.md"))
         newest = max(paths, key=lambda path: path.stat().st_mtime_ns, default=None)
         if newest is None:
             return []
-        items = _parse_needs(newest.read_text(encoding="utf-8", errors="replace"))
-        return match_needs(items, lanes) if lanes else items
+        name, text = _split_list_line(newest.read_text(encoding="utf-8", errors="replace"))
+        listed = None if name is None else _listed_needs(name)
+        items = _parse_needs(text) if listed is None else listed
+        if lanes:
+            items = match_needs(items, lanes)
+        if name is not None and listed is None:
+            items = items + [{"n": max((item["n"] for item in items), default=0) + 1, "text": LIST_UNREAD}]
+        return items
     except (OSError, ValueError, TypeError):
         return []
 
@@ -511,11 +865,13 @@ def _last_active(row, report_time, out_log):
 def _aged_group(record, now_ts):
     """A run that died long ago is history, not a failure to act on. Jonathan's board counted 52 old headless runs
     (exit1, exit3, exit75, the oldest from October) as failed for ever, 13 Dec 2026. Only a dead run ages out: a BLOCKED line,
-    a stopped lane or a lane with no window keep their own rules. The state word stays, so the tile still says what happened."""
+    a stopped window lane or a lane with no window keep their own rules. A stopped headless run is a dead run too (the page files it
+    under past runs). The state word stays, so the tile still says what happened."""
     if record.get("group") != "failed":
         return record.get("group")
     state, word = record.get("state") or "", _line1_word(record.get("report_line1"))
     dead_run = state == "error" or (re.fullmatch(r"exit\d+", state) and state != "exit0") or word == "FAILED"
+    dead_run = dead_run or (state == "stopped" and record.get("engine") in lb.HEADLESS_ENGINES)
     last = record.get("last_active")
     if dead_run and word != "BLOCKED" and last and now_ts - last > DEAD_RUN_DAYS * 86400:
         return "idle"
@@ -594,13 +950,13 @@ def _next_data(path):
 def headline_counts(lanes, now_ts, nxt=None):
     """{blocked, older, waiting, failed, parked}: the board's headline numbers, read from the lane rows the way board.js places them. blocked is a BLOCKED
     report (or a failed lane with a window) within BLOCKED_DAYS; older is a BLOCKED report past it; waiting is a lane waiting on Jonathan within READY_DAYS;
-    parked is a PARKED line 1, which is a pause and never part of blocked; failed is every lane in the failed group, as the headline says."""
+    parked is a PARKED line 1, which is a pause and never part of blocked; failed is the lanes bucket() calls failed, as the headline says."""
     counts = dict.fromkeys(HISTORY_FIELDS, 0)
     nxt = nxt or {}
     for row in lanes:
         word = lbn.first_word(row.get("report_line1"))  # the first capital word, the way board.js firstWord reads it; it knows PARKED, which lane_brief's state list does not
         age = _age_days(row, now_ts)
-        if row.get("group") == "failed":
+        if lbn.bucket(row, (nxt.get(row.get("name")) or {}).get("ended")) == "failed":
             counts["failed"] += 1
         if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or (row.get("group") == "working" and word != "BLOCKED") or (word == "WORKING" and row.get("live")):
             continue
@@ -674,13 +1030,16 @@ def trend_block(rows, counts, now_ts):
     return out
 
 
-def lane_summary(lanes):
-    """The headline, counted from the same rows the page draws. A lane that needs Jonathan stays under waiting even while its window
-    is busy; the headline says how many of those are busy, so working is never read as 0 while a lane is working."""
-    counts = {g: sum(r.get("group") == g for r in lanes) for g in GROUP_ORDER}
-    busy = sum(r.get("group") == "waiting" and r.get("state") == "working" for r in lanes)
+def lane_summary(lanes, nxt=None):
+    """The headline, counted with bucket(), so each lane is in exactly one number. A lane that needs Jonathan stays under waiting even
+    while its window is busy; the headline says how many of those are busy, so working is never read as 0 while a lane is working."""
+    nxt = nxt or {}
+    buckets = [(lbn.bucket(r, (nxt.get(r.get("name")) or {}).get("ended")), r) for r in lanes]
+    counts = {b: sum(x == b for x, _ in buckets) for b in ("waiting", "blocked", "failed", "working", "idle")}
+    busy = sum(b == "waiting" and r.get("state") == "working" for b, r in buckets)
     waiting = f"{counts['waiting']} waiting" + (f" ({busy} busy)" if busy else "")
-    return f"Lane board · {waiting} · {counts['failed']} failed · {counts['working']} working · {counts['idle']} idle"
+    return (f"Lane board · {waiting} · {counts['blocked']} blocked · {counts['failed']} failed · "
+            f"{counts['working']} working · {counts['idle']} idle")
 
 
 def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None):
@@ -786,6 +1145,8 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
             record = dict(old_record)
 
         record["group"] = _aged_group(record, now_ts)
+        # the whole line 1, not the shortened one the row shows: the labels stand at its end
+        mark_blocked(record, (lb.first_line(report_path) if report_path else "") or record.get("report_line1"))
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
         record["window"] = None if window_problem else name in windows
@@ -818,8 +1179,13 @@ def _number(value):
                             and math.isfinite(value)) else None
 
 
+# now_ts is taken when a build starts and a reading can be written while it runs, so a stamp a few seconds "ahead" is the freshest
+# there is. Only a stamp further ahead than this is a wrong clock.
+CLOCK_SLACK_S = 300
+
+
 def _reading(source, percent, as_of, age_limit, now_ts):
-    stale = bool(as_of is not None and (now_ts < as_of or now_ts - as_of > age_limit))
+    stale = bool(as_of is not None and (as_of - now_ts > CLOCK_SLACK_S or now_ts - as_of > age_limit))
     return {"source": source, "percent": percent, "as_of": as_of, "age_limit_s": age_limit,
             "stale": stale}
 
@@ -1005,7 +1371,7 @@ def _console(path, now_ts):
         return None
     word = cells[3].rstrip(":").lower()
     return {"ok": word in ("ok", "pass", "passed", "200"), "status_word": word, "as_of": as_of,
-            "stale": now_ts < as_of or now_ts - as_of > 36 * 3600}
+            "stale": as_of - now_ts > CLOCK_SLACK_S or now_ts - as_of > 36 * 3600}
 
 
 SHARE_DAYS = 7
@@ -1055,7 +1421,7 @@ def engine_share(lanes, now_ts, blocks_path=None):
         key = _family(engine, row.get("model"))
         entry = tally.setdefault(key, {"lanes": 0, "working": 0, "engine": engine})
         entry["lanes"] += 1
-        entry["working"] += 1 if row.get("group") == "working" else 0
+        entry["working"] += 1 if lbn.bucket(row) == "working" else 0
         total += 1
     for engine in SHARE_ENGINES:
         if engine != "claude" and engine not in tally:
@@ -1440,7 +1806,8 @@ def _publish_model(web, text):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         os.chmod(tmp, 0o644)
-        os.replace(tmp, Path(web) / "model.json")
+        import lane_board_task   # here, not at the top: only a publish needs it
+        lane_board_task.publish(Path(web), Path(tmp))
     except OSError:
         pass
 
@@ -1496,7 +1863,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
     with lock_path.open("a+") as lock:
         os.chmod(lock_path, 0o600)
         try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # a rebuild that must see the newest files (lane_board_task.refresh) waits its turn; every other tick gives way
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | (0 if os.environ.get("LANE_BOARD_WAIT") == "1" else fcntl.LOCK_NB))
         except BlockingIOError:
             return 0
         cache_path, model_path, page_path = target / "cache.json", target / "model.json", target / "board.html"
@@ -1518,18 +1886,30 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         remote = (machines.read_remote(now_ts, cache, problems, runner=gh_runner or remote_runner, full=gh_full) if read_remote
                   else machines.no_reading())
         lanes = machines.merge_lanes(local_lanes, remote, here)
+        for lane in lanes:
+            if "blocker" not in lane:  # another machine's row: its list carries only the shortened line 1
+                line = lane.get("report_line1") or ""
+                mark_blocked(lane, line)
+                if line.endswith("..."):  # cut short: a part we cannot see is not a part that is missing
+                    lane.pop("blocker_missing", None)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes, gh_full=gh_full, gh_runner=gh_runner)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
-        summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
                                            waits_path=target / intake.CARD_WAITS_FILE, gh_full=gh_full, gh_runner=gh_runner)
         old_model = _load_json(model_path, {})
-        counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
+        nxt = _next_data(target / "web" / "next.json")
+        summary = lane_summary(lanes, nxt)
+        counts = headline_counts(lanes, now_ts, nxt)
         history = record_history(target / "history.tsv", counts, now_ts)
+        pressed = pressed_answers()
+        needs, needs_writing = sift_needs(collect_needs(lanes), lanes, pressed)
+        unexplained = [{"lane": lane.get("name"), "missing": lane["blocker_missing"], "headline": (lane.get("report_line1") or "")[:160]}
+                       for lane in lanes if lane.get("blocker_missing")]
+        _atomic_write(target / "needs-writing.md", writing_report(needs_writing, unexplained, pressed))
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
+                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote, nxt), "summary": summary, "lanes": lanes, "needs": needs, "needs_writing": needs_writing, "blocked_unexplained": unexplained, "pressed": pressed,
                  "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
@@ -1539,7 +1919,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
                         or now_ts - float(cache.get("last_write", 0)) >= HTML_INTERVAL)
         model_text = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
         _atomic_write(model_path, model_text)
-        _publish_model(target / "web", model_text)
+        if os.environ.get("LANE_BOARD_PUBLISH") != "0":   # refresh publishes by itself, once
+            _publish_model(target / "web", model_text)
         if should_write:
             _atomic_write(page_path, render_html(model))
             cache["last_write"] = now_ts
@@ -1586,6 +1967,13 @@ def main(argv=None):
     export_parser.add_argument("--out")
     sub.add_parser("open")
     sub.add_parser("model")
+    said = sub.add_parser("answered", help="he answered an item: take it off both boards (run by whoever records his answer)")
+    said.add_argument("ask_file", metavar="file", help="the item's file, L/<lane folder>/<file>.md")
+    said.add_argument("--words", required=True, help="what he answered, in his words")
+    said.add_argument("--doing", required=True, help="what we are doing about it")
+    said.add_argument("--ask", help="which question, when the file is listed with more than one")
+    said.add_argument("--line", help="the lane's new report line 1, when the one written from the two above will not do")
+    said.add_argument("--no-rebuild", action="store_true", help="leave the board files for their next turn")
     args = parser.parse_args(argv)
     if args.command == "tick":
         return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True, keep_github=args.keep_github)
@@ -1596,6 +1984,19 @@ def main(argv=None):
         else:
             sys.stdout.write(text)
         return 0
+    if args.command == "answered":
+        try:
+            first = record_answer(args.ask_file, args.words, args.doing, args.line, ask=args.ask)
+            print(first or "lane_board: recorded; the lane's report line 1 is about something else and was left as it was")
+        except (OSError, ValueError) as err:
+            print(f"lane_board: {err}", file=sys.stderr)
+            return 1
+        if args.no_rebuild:
+            return 0
+        done = subprocess.run([sys.executable, str(Path(__file__).with_name("lane_board_task.py")), "refresh"], timeout=600)
+        if done.returncode != 0:
+            print("lane_board: recorded, but the board files were not rebuilt", file=sys.stderr)
+        return done.returncode
     if args.command == "deck-refresh":
         return deck_refresh(args.boards)
     if args.command == "open":
