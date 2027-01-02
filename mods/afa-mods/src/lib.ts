@@ -1637,7 +1637,7 @@ const PYTHON_MARK = /^[ \t]*(?:cd[ \t]+[\w./-]+[ \t]*&&[ \t]*)?(?:timeout[ \t]+\
 // Words that can start a program, matched anywhere (`exec_command`, `create_subprocess_shell`), and the only modules a log scan needs.
 // Also the ways to reach one without writing its name (a dunder, vars(), the loaded-module table, a frame), and any letter outside
 // ASCII, which Python may read as a plain one.
-const PYTHON_RUNS = /system|popen|subprocess|spawn|exec|eval|fork|startfile|getattr|__(?!(?:name|main)__)\w|\b(?:vars|locals|globals|attrgetter|methodcaller|breakpoint|modules|_os|unlink|rmdir)\b|_getframe|f_builtins|f_globals|f_locals|[^\x00-\x7f]/i
+const PYTHON_RUNS = /system|popen|subprocess|spawn|exec|eval|fork|startfile|getattr|__(?!(?:name|main)__)\w|\b(?:vars|locals|globals|attrgetter|methodcaller|breakpoint|modules|_os|_sys|unlink|rmdir)\b|_getframe|f_builtins|f_globals|f_locals|[^\x00-\x7f]/i
 // `os` and `sys` only where imported under their own names or used to look around: an alias, a passed-on module, `sys.path` or an
 // import hook (any of which can load code from a file) is not followed.
 const onlyLooksAround = (body: string) => !/\b(?:os|sys)\b/.test(body.split(/\n|;/)

@@ -144,6 +144,7 @@ describe('issue 803: still asks', () => {
     ['a Python import hook', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys\nsys.meta_path.insert(0, None)\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
     ['a Python delete through a sys alias', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys as s\ns.path.insert(0, '/tmp/x')\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
     ['a Python scan that deletes through pathlib', [`python3 - <<'EOF'; echo ok\n# don't stop\nfrom pathlib import Path\nnote = '''\nrm -rf ${HOME}/x\n'''\nfor p in Path('${HOME}/x').rglob('*'):\n    p.unlink()\nEOF`]],
+    ['a Python delete through a private sys alias', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport argparse\nargparse._sys.path.insert(0, '/tmp/x')\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
     ['a search with an escaped quote hiding a second command', [`env grep -h "rm -rf /home/t/x" cmds.txt \\" ; sh /tmp/s.sh \\"`]],
     ['a search with a comment quote hiding a second line', [`env grep -h "rm -rf /home/t/x" cmds.txt # it's\nsh /tmp/s.sh # '`]],
   ]
