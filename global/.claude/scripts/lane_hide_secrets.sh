@@ -250,13 +250,10 @@ gh_bin="$(command -v gh 2>/dev/null || true)"; gh_sum=""
 [ -z "$gh_bin" ] || gh_sum="$(sha256sum <"$gh_bin" 2>/dev/null | cut -d' ' -f1)"
 started="$(mktemp)"; touch -d '1 second ago' "$started"
 trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"' EXIT
-# With a write scope (issue 540) the command also gets its own process-id space and a fresh /proc: otherwise /proc/<pid of any process the same user runs
-# outside>/root/... would reach the hidden files and the folders the scope made read-only. Exit codes still pass through unshare --fork.
-if [ -n "${LANE_WRITE_ROOTS:-}" ]; then
-  unshare -Urm --pid --fork --kill-child --mount-proc "$SELF" --inner "$listfile" -- "$@"
-else
-  unshare -Urm "$SELF" --inner "$listfile" -- "$@"
-fi
+# The command gets its own process-id space and a fresh /proc: otherwise /proc/<pid of any process the same user runs outside>/root/... would reach the
+# hidden files and (with a write scope, issue 540) the folders the scope made read-only. Exit codes still pass through unshare --fork.
+# Issue 74 (gap 3): every engine gets it, not only Codex, whether or not a write scope is set.
+unshare -Urm --pid --fork --kill-child --mount-proc "$SELF" --inner "$listfile" -- "$@"
 rc=$?
 # A failure to set up shows as exit 97 or 98 from the inner step; the command's own exit code passes through.
 # Everything below runs outside the sandbox: system programs first, so one the command left in a folder it can write
@@ -277,8 +274,9 @@ PATH="/usr/local/bin:/usr/bin:/bin:$PATH"; export PATH; hash -r
 #     address (LANE_PUSH_REMOTE_RE overrides the pattern, for the test): a lane cannot send its branch to another repository;
 #   - the hub's hook, the known-secrets scanner it runs, the ignore list and the user and system git config are hashed before the lane starts and
 #     must hash the same at push time, so a lane that rewrote them (it runs as this user) gets a refusal, not a push through a weakened check.
+#     Not covered: same-user sockets (the tmux socket in /tmp, the Docker socket, the user message bus) stay reachable (issue 594);
 #     Not covered: a process the lane leaves running after its command ends could still race the checks (an engine with a write scope, issue 540,
-#     has its own process space that ends with the command; an opencode lane has none);
+#     has its own process space that ends with the command, as does every other engine since issue 74);
 #   - the pre-push hook must be a plain file whose sha256 equals the hub's own copy (hub/git-hooks/pre-push, LANE_TRUSTED_PREPUSH overrides the path);
 #     a private copy of that verified file is the ONLY hook the push runs (-c core.hooksPath=<private folder>), so a hook, or a reference-transaction
 #     hook, the lane planted in .git/hooks never runs;
