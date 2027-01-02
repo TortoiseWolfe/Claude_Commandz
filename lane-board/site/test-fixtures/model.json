@@ -1,5 +1,11 @@
 {
   "machine": "TEST",
+  "machines": [
+    {"name": "TEST", "this": true, "state": "fresh", "lanes": 6, "working": 1, "waiting": 1, "failed": 3, "list_age": 0},
+    {"name": "far-one", "this": false, "state": "fresh", "lanes": 2, "working": 1, "waiting": 0, "failed": 0, "list_age": 120},
+    {"name": "far-old", "this": false, "state": "stale", "lanes": 1, "working": 0, "waiting": 1, "failed": 0, "list_age": 90000},
+    {"name": "far-beat", "this": false, "state": "heartbeat", "lanes": 0, "working": 0, "waiting": 0, "failed": 0, "heartbeat_lanes": 3, "heartbeat_age": 300}
+  ],
   "built_at": 1734300000,
   "checked_at": 1734300000,
   "lanes": [
