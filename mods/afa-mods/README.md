@@ -66,7 +66,7 @@ command creates under `/tmp` is not caught.
 escaped quote. A Python log scan: bare `python3` or
 `python3 -` with a quoted heredoc marker on the first line, a body that imports only
 what a scan needs (`re`, `sys`, `os`, `json`, `pathlib` and the like), names no way to start a program (nor a dunder, `vars`,
-the module table or a non-ASCII letter), uses `os` only to look around (`os.path`, `os.walk`, `os.listdir` and the like), and only
+the module table or a non-ASCII letter), deletes nothing itself (`unlink`, `rmdir`), has no source-encoding line, imports `os` plainly, uses `os` and `sys` only to look around (`os.path`, `os.walk`, `sys.argv`, `sys.stdin` and the like), and only
 show-or-filter commands after it. Anything else is read as written.
 
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete

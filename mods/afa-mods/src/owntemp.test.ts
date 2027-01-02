@@ -139,6 +139,11 @@ describe('issue 803: still asks', () => {
     ['a Python delete through the loaded-module table', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys as s\ns.modules['o' + 's'].popen\ns.modules['o' + 's']\nrm = '''\nrm -rf ${HOME}/x\n'''\nEOF`]],
     ['a Python delete through a frame', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys\nsys._getframe().f_builtins['ex' + 'ec']('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
     ['a Python delete through an os alias', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os as o\nf = o\nrun = f\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a Python delete hidden by a source-encoding line', [`python3 - <<'EOF'; echo ok\n# coding: utf-7\n# don't stop\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a Python module loaded from a temp folder', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys\nsys.path.insert(0, '/tmp/x')\nimport csv\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a Python import hook', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys\nsys.meta_path.insert(0, None)\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a Python delete through a sys alias', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys as s\ns.path.insert(0, '/tmp/x')\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a Python scan that deletes through pathlib', [`python3 - <<'EOF'; echo ok\n# don't stop\nfrom pathlib import Path\nnote = '''\nrm -rf ${HOME}/x\n'''\nfor p in Path('${HOME}/x').rglob('*'):\n    p.unlink()\nEOF`]],
     ['a search with an escaped quote hiding a second command', [`env grep -h "rm -rf /home/t/x" cmds.txt \\" ; sh /tmp/s.sh \\"`]],
     ['a search with a comment quote hiding a second line', [`env grep -h "rm -rf /home/t/x" cmds.txt # it's\nsh /tmp/s.sh # '`]],
   ]
@@ -258,6 +263,7 @@ describe('issue 803: a delete that is only text', () => {
     "cd /var/log && python3 -u - a.log <<'EOF'; echo done\n# can't miss\np = r'x|rm -rf'\nEOF",
     "python3 - <<'EOF' ; echo ok\n# don't match\np = re.compile(r'(rm -rf)')\nEOF",
     "python3 - <<'EOF' > /tmp/o.txt; head /tmp/o.txt\n# it's a scan\np = r'x|rm -rf'\nEOF",
+    "python3 - <<'EOF'; echo ok\nimport os, sys\n# can't miss\nfor d, _, names in os.walk(sys.argv[-1]):\n    p = os.path.join(d, 'x|rm -rf')\nEOF",
   ]) {
     test(command.replace(/\n/g, ' / '), async ($, on) => {
       const { held } = box(on)
