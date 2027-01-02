@@ -8236,6 +8236,70 @@ def _names_pattern_grep(seg):
     return True
 
 
+# NAME_GREP_FLAGS plus -l (print only the names of files that match; in rg too). Not -L: rg reads it as "follow links".
+_PATTERN_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqcl]+$|^-[EFGivwxonhHsqcl]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match"
+                                 r"|only-matching|quiet|no-filename|with-filename|files-with-matches)$")
+
+
+def _grep_pattern_names_only(seg):
+    """Hub refusal of 22 Dec 2026 (guard-328, item 4): `grep -n -A20 'PATH/.claude/settings.json' notes.md`, `ls docs | xargs grep -l '.claude/settings.json'` and
+    `gh pr diff N | grep -v '.claude/settings.json'` search for a name; they read no settings file. True for a plain grep, egrep or fgrep (never rg, which recurses; behind `xargs`, `xargs -r` or
+    `xargs -0` only with -l) whose flags are all from NAME_GREP_FLAGS, with one pattern word and any number of plain file words, when NO file word names a credential file: the credential
+    name may stand only inside the pattern. It is the pattern-only rule of _names_pattern_grep with file words allowed. No -r, -f, -e or --include (none is in the flag list), no
+    glob, ~, = or substitution anywhere outside single quotes, no redirect and no pipe-in of a name: a name that arrives on standard input is looked at in the segment that
+    makes it."""
+    q = None
+    for c in seg:  # the quote walk of _names_pattern_grep: nothing is active inside single quotes, a sign anywhere else refuses
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c in "$`<>(){}\\":
+            return False
+        elif q is None and c in "*?[~=":
+            return False
+    if q:
+        return False
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    behind_xargs = words[:1] == ["xargs"]
+    if behind_xargs:
+        words = words[1:]
+        if words[:1] in (["-r"], ["-0"]):
+            words = words[1:]
+    # grep only, never rg: rg searches a folder word recursively by default, so `rg -n NAME ~/.claude` would open every file under it (automated review of 8d9f2496).
+    if len(words) < 2 or words[0] not in ("grep", "egrep", "fgrep"):
+        return False
+    # Behind xargs the file names arrive on standard input, from a segment this one cannot see (`echo ~/.claude/settings.json | xargs grep ...`), so the grep may only print
+    # names (-l): then it can print nothing the producer did not already print (automated review of 8d9f2496).
+    if behind_xargs and not any(re.fullmatch(r"-[A-Za-z]*l[A-Za-z]*|--files-with-matches", w) for w in words[1:] if w.startswith("-")):
+        return False
+    pattern, files, k = None, [], 1
+    while k < len(words):
+        w = words[k]
+        if NAME_GREP_CONTEXT.match(w):
+            if k + 1 >= len(words) or not re.fullmatch(r"\d{1,4}", words[k + 1]):
+                return False
+            k += 1
+        elif w.startswith("-"):
+            if not _PATTERN_GREP_FLAGS.match(w):
+                return False
+        elif pattern is None:
+            pattern = w
+        else:
+            files.append(w)
+        k += 1
+    # The pattern is literal text: letters, digits, `_ . / ~ - : , @ =` and a space. A regex sign (`|` for an empty alternative, `*`, `?`, `{0,}`, `^`, `$`, a bracket, a backslash)
+    # could widen it to match every line, and a grep or rg handed a folder would then print the settings file inside it: `rg -n '<name>|' ~/.claude`.
+    if not pattern or not re.fullmatch(r"[\w./~ :,@=-]+", pattern):
+        return False
+    return not any(sensitive_in(w, allow_throwaway=False) for w in files)
+
+
 # Issue 53: the flags a git grep may carry and still only search tracked text. None reads a pattern or a path from a file (-f, -e), opens an extra file (--no-index,
 # --untracked, -O, --open-files-in-pager) or runs a program; -A, -B and -C take a count as the next word, matched by NAME_GREP_CONTEXT.
 GIT_GREP_FLAGS = re.compile(r"^-[EFGivwxnhHqcIlLaP]+$|^-[EFGivwxnhHqcIlLaP]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|invert-match|line-number"
@@ -8431,11 +8495,12 @@ _TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t
 _TEXT_EDIT_METHODS = {"read", "write", "replace", "count"}
 
 
-def _text_edit_only(body, argv=None):
+def _text_edit_only(body, argv=None, extended=False, paths_out=None):
     """True when a python program (a heredoc body) can do nothing but read one named file, replace and count text in it and write it back: no print, no import,
     no name, call or expression beyond that, and the file name is a plain string that names no sensitive file. Such a program cannot show or read a credential
     file, whatever its replacement strings say (guard-redesign refusal 7, 4 Dec 2026: str.replace on lock-steps.sh, the new text naming a settings file's path).
-    The path a file is opened by must be a name whose every assignment is a plain string without a ~, $, glob character or sensitive word."""
+    The path a file is opened by must be a name whose every assignment is a plain string without a ~, $, glob character or sensitive word.
+    extended is only for _row_edit_shape: the program may also open with encoding='utf-8', assert, and print fixed text and numbers. paths_out gets every path."""
     try:
         tree = ast.parse(body)
     except (SyntaxError, ValueError):
@@ -8448,7 +8513,9 @@ def _text_edit_only(body, argv=None):
             return isinstance(node.ctx, ast.Load)
         if isinstance(node, ast.Call):
             f = node.func
-            if node.keywords:
+            utf8 = extended and isinstance(f, ast.Name) and f.id == "open" and all(
+                k.arg == "encoding" and isinstance(k.value, ast.Constant) and k.value.value in ("utf-8", "utf8") for k in node.keywords)
+            if node.keywords and not utf8:
                 return False
             if isinstance(f, ast.Name) and f.id == "open":
                 if not (1 <= len(node.args) <= 2) or not isinstance(node.args[0], ast.Name):
@@ -8459,6 +8526,17 @@ def _text_edit_only(body, argv=None):
             if isinstance(f, ast.Attribute) and f.attr in _TEXT_EDIT_METHODS and plain_expr(f.value):
                 return all(plain_expr(a) for a in node.args)
         return False
+    def shown(node):  # what may be said aloud: fixed text, or a number counted from plain values
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, int))
+        if not isinstance(node, ast.Call) or node.keywords or len(node.args) != 1 or not plain_expr(node.args[0]):
+            return False
+        f = node.func
+        return isinstance(f, ast.Name) and f.id == "len" or isinstance(f, ast.Attribute) and f.attr == "count" and plain_expr(f.value)
+    def checked(node):
+        if isinstance(node, ast.Compare):
+            return all(plain_expr(n) or shown(n) for n in [node.left, *node.comparators])
+        return shown(node)
     opened = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
@@ -8475,12 +8553,20 @@ def _text_edit_only(body, argv=None):
             if not is_argv and not plain_expr(stmt.value):
                 return False
             name = stmt.targets[0].id
+            if extended and name in ("open", "print", "len"):
+                return False
             if is_argv and paths.get(name, []) is not None:
                 paths.setdefault(name, []).append(argv)
             elif isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str) and paths.get(name, []) is not None:
                 paths.setdefault(name, []).append(stmt.value.value)
             else:
                 paths[name] = None  # a name that is ever given anything but a plain string is no safe file name
+        elif extended and isinstance(stmt, ast.Assert):
+            if not checked(stmt.test) or not (stmt.msg is None or shown(stmt.msg)):
+                return False
+        elif extended and isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "print":
+            if stmt.value.keywords or not all(shown(a) for a in stmt.value.args):
+                return False
         elif isinstance(stmt, ast.Expr):
             if not plain_expr(stmt.value):
                 return False
@@ -8493,6 +8579,8 @@ def _text_edit_only(body, argv=None):
         for value in values:
             if not value or re.search(r"[~$*?\[\]{}`\\]|\.\.", value) or sensitive_in(value):
                 return False
+        if paths_out is not None:
+            paths_out.extend(values)
     return True
 
 
@@ -8561,6 +8649,58 @@ def _outside_runs_nothing(outside, scripts_ok=False, note_vars=frozenset()):
                 re.match(r"--(?:output|compress|exec|to-command|pre|files-from)\b", a) for a in args):
             return False
     return True
+
+
+# 24 Dec 2026 (Jonathan: Voyager's refused edit to a row of the twin table). The whole command must be these lines and nothing else, so there is no room for a
+# line that runs, plants or shows anything; a command of any other shape is judged exactly as before. No quote, $, brace or glob fits any line but grep's one
+# single-quoted word, and every file is a note (.md or .txt), so no line can write a program or send a settings file.
+_ROW_NOTE = r"(?:~/|/)?[\w.][\w./+-]*\.(?:md|txt)"
+_ROW_ISSUE = r"[ \t]+\d+(?:[ \t]+(?:-R|--repo)[ \t]+[A-Za-z0-9][\w.-]*/[\w.-]+)?"
+_ROW_TAIL = r"(?:[ \t]+2>(?:&1|/dev/null))?(?:[ \t]*\|[ \t]*(?:head|tail)[ \t]+-\d+)?[ \t]*"
+_ROW_LINE = re.compile("|".join((
+    r"gh[ \t]+issue[ \t]+view" + _ROW_ISSUE + r"[ \t]+--json[ \t]+body[ \t]+(?:-q|--jq)[ \t]+\.body[ \t]+>[ \t]*(?P<got>" + _ROW_NOTE + r")[ \t]*",
+    r"gh[ \t]+issue[ \t]+(?:edit|comment)" + _ROW_ISSUE + r"[ \t]+(?:--body-file|-F)[ \t]+(?P<sent>" + _ROW_NOTE + r")" + _ROW_TAIL,
+    r"gh[ \t]+issue[ \t]+view" + _ROW_ISSUE + r"(?:[ \t]+--comments)?" + _ROW_TAIL,
+    r"(?:grep[ \t]+-[cn]|wc[ \t]+-[lc])(?:[ \t]+'(?!-)[^'\n]*')?[ \t]+(?P<read>" + _ROW_NOTE + r")" + _ROW_TAIL,
+)))
+_ROW_PYTHON = re.compile(r"python3(?:[ \t]+-[IB])*[ \t]+-[ \t]+<<[ \t]*'(\w+)'[ \t]*")
+
+
+def _row_edit_shape(cmd):
+    """cmd with its python bodies taken out when the whole of it is a row edit: fetch an issue body to a note, edit the note with a quoted python heredoc that is
+    only a text edit (_text_edit_only, extended), check it, send it back. None for anything else."""
+    if "<<" not in cmd or "python3" not in cmd:
+        return None
+    lines, kept, programs, i = cmd.split("\n"), [], 0, 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        head = _ROW_PYTHON.fullmatch(line)
+        if head:
+            tag, start = head.group(1), i
+            while i < len(lines) and lines[i] != tag:
+                i += 1
+            paths = []
+            body = "\n".join(lines[start:i]) + "\n"
+            # a program that names its own source encoding is not this shape
+            if any(re.match(r"[ \t\f]*#.*coding[:=]", first) for first in re.split(r"\r\n?|\n", body)[:2]):
+                return None
+            if i >= len(lines) or not _text_edit_only(body, extended=True, paths_out=paths):
+                return None
+            if not all(re.fullmatch(_ROW_NOTE, p) and ".." not in p for p in paths):
+                return None
+            kept += [line, tag]
+            programs += 1
+            i += 1
+            continue
+        if line.strip(" \t"):
+            m = _ROW_LINE.fullmatch(line)
+            if not m or any(f and (".." in f or sensitive_in(f)) for f in m.group("got", "sent", "read")):
+                return None
+        kept.append(line)
+    if not programs or _path_shadows_tool({"python3", "gh"}):
+        return None
+    return "\n".join(kept)
 
 
 def _without_text_edit_programs(cmd):
@@ -8655,8 +8795,24 @@ def _without_data_heredoc_bodies(cmd):
         kept = []
         feeds, starts_lane = [], False
         i = 0
+        # guard-328, 22 Dec 2026 (the hub's `gh issue edit` job line): the body may also be one double-quoted command substitution that only prints a quoted heredoc,
+        # `--body "$(cat <<'EOF'` ... `EOF` and then a line that is exactly `)"`. Bash prints the body as one word and runs nothing in it, as with the stdin form. The line is
+        # kept as `gh issue ... --body X`, so the words before --body are read as plain words as before; anything else on either line, or a second command after the `)"`, reads the whole text.
+        subst = re.compile(r"([ \t]*gh[ \t]+issue[ \t]+(?:create|comment|edit)(?:[ \t]+[\w./~=:,@%+\-]+)*)[ \t]+--body[ \t]+\"\$\([ \t]*cat[ \t]+<<[ \t]*'(\w+)'[ \t]*")
         while i < len(lines):
             line = lines[i]
+            if (sm := subst.fullmatch(line)):
+                j = i + 1
+                while j < len(lines) and lines[j] != sm.group(2):
+                    if lines[j].lstrip("\t").startswith(sm.group(2)):  # `EOF)"` ends the note early in some bash versions and what follows runs: not the plain shape (security review of PR 662)
+                        return cmd
+                    j += 1
+                if j + 1 >= len(lines) or lines[j + 1] != ")\"":
+                    return cmd
+                feeds.append(sm.group(1))
+                kept.append(sm.group(1) + " --body X")
+                i = j + 2
+                continue
             if "<<" in line:
                 decls = re.findall(quoted, line)
                 rest = re.sub(quoted, " ", line)
@@ -8949,7 +9105,8 @@ def prints_sensitive(cmd):
 
 
 def _prints_sensitive(cmd):
-    cmd = _without_text_edit_programs(cmd)
+    shaped = _row_edit_shape(cmd)
+    cmd = _without_text_edit_programs(cmd) if shaped is None else shaped
     cmd = _without_data_heredoc_bodies(cmd)
     if viewer_output_only(cmd) or _viewer_with_inert_statements(cmd):
         return None
@@ -8986,6 +9143,10 @@ def _prints_sensitive(cmd):
         # issue 53: a git grep that searches for a module's name (api-key-rotation) prints lines of tracked files and reads no key file. Skipped only when
         # nothing in the command can have made `git` another program (a function, alias, search-path change or a planted file: the same test the notes use)
         if _git_grep_pattern_only(seg) and _names_cannot_change(cmd) and not _path_shadows_tool({"git"}):
+            continue
+        # guard-328 item 4: a plain grep whose pattern is the only place a credential file is named searches for a name. Same condition as the git grep above: nothing in the
+        # command can have made grep, rg or xargs another program. The segment that feeds it (ls, gh pr diff, cat FILE) is looked at in its own turn of this loop.
+        if _grep_pattern_names_only(seg) and _names_cannot_change(cmd) and not _path_shadows_tool({"grep", "rg", "xargs"}):
             continue
         scan = seg if SHELL_C.search(seg) else blank_quotes(seg)
         if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):

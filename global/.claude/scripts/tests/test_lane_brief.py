@@ -199,6 +199,8 @@ class LaneBrief(unittest.TestCase):
         self.lane("alpha")
         self.pane("alpha", screen="  Working\n✻ Thinking… (12s · 3.1k tokens · esc to interrupt)\n")
         self.assertIn("lane alpha: working, report written", self.run_brief("alpha").stdout)
+        self.pane("alpha", screen="✻ Thinking… (1h 2m 46s · 31k tokens)\n")   # a turn that runs for more than an hour
+        self.assertIn("lane alpha: working", self.run_brief("alpha").stdout)
         self.pane("alpha", screen="  API Error: 529 overloaded\n")
         self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
 
@@ -310,7 +312,7 @@ class LaneBrief(unittest.TestCase):
 
     def test_dialog_rule_is_the_one_lane_watch_uses(self):
         watch = (SCRIPTS / "lane_watch.sh").read_text()
-        m = re.search(r"dialog_waiting\(\) \{\s*tail -(\d+) \| grep -qE '([^']+)'", watch)
+        m = re.search(r"dialog_waiting\(\) \{[^}]*?\btail -(\d+) <<<\"\$text\" \| grep -qE '([^']+)'", watch)
         self.assertIsNotNone(m, "lane_watch.sh no longer has dialog_waiting in the form lane_brief.py copies")
         self.assertEqual(int(m.group(1)), lane_brief.DIALOG_TAIL)
         self.assertEqual(m.group(2), lane_brief.DIALOG_WAITING)
