@@ -312,7 +312,7 @@ class LaneBrief(unittest.TestCase):
 
     def test_dialog_rule_is_the_one_lane_watch_uses(self):
         watch = (SCRIPTS / "lane_watch.sh").read_text()
-        m = re.search(r"dialog_waiting\(\) \{\s*tail -(\d+) \| grep -qE '([^']+)'", watch)
+        m = re.search(r"dialog_waiting\(\) \{[^}]*?\btail -(\d+) <<<\"\$text\" \| grep -qE '([^']+)'", watch)
         self.assertIsNotNone(m, "lane_watch.sh no longer has dialog_waiting in the form lane_brief.py copies")
         self.assertEqual(int(m.group(1)), lane_brief.DIALOG_TAIL)
         self.assertEqual(m.group(2), lane_brief.DIALOG_WAITING)
