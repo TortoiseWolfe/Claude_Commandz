@@ -1168,7 +1168,7 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     }
 
 
-CARDS_CACHE_V = 2   # 2: each card also carries its due day and whether it sits in a Waiting stack (the intake reads both)
+CARDS_CACHE_V = 3   # 2: each card also carries its due day and whether it sits in a Waiting stack; 3: who it asks (the intake reads all three)
 
 
 def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None):
@@ -1215,7 +1215,7 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
                     "title": hd.plain_title(info.get("title", ""), hd.DECK_TITLE_KEPT),
                     "stack": hd.plain_title(info.get("stack", ""), 30),
                     "changed": info.get("changed", ""), "read_at": read_at,
-                    "punch": punch, "lanes": [],
+                    "punch": punch, "lanes": [], "asks": list(info.get("asks") or []),
                     "due": dues.get(card_id, ""), "waiting_stack": bool(info.get("waiting_stack")),
                 })
         card_problems.extend(failures)

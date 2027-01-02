@@ -1184,6 +1184,80 @@ def card_wait_marks(cards, snap_path):
     return marks
 
 
+CARD_ASKS_FILE = "card-asks.json"
+OUR_STEP_OWNERS = {"mine", "ours", "jonathan", "turtlewolfe", "claude", "hub"}
+STOPPED_STACK = re.compile(r"(?i)^(blocked|waiting)\b")
+
+
+def card_asked(c):
+    """-> the names a card waits on by its own words: its ASK FOR headings, plus the others' open punch steps when it has such a heading or
+    no step of ours is left open."""
+    names = [str(n) for n in c.get("asks") or []]
+    owners = []
+    for step in c.get("punch") or []:
+        if not step.get("done"):
+            owners += [o.strip(" *_") for o in re.split(r"\s+and\s+|[&,/+]", str(step.get("owner", "")))]
+    ours = any(o.lower() in OUR_STEP_OWNERS for o in owners)
+    if names or not ours:
+        names += [o for o in owners if o.lower() not in OUR_STEP_OWNERS and re.fullmatch(r"[A-Z][A-Za-z'-]{1,20}", o)]
+    seen = {}
+    for n in names:
+        seen.setdefault(n.lower(), n)
+    return list(seen.values())
+
+
+def card_ask_marks(cards, snap_path, now_ts):
+    """Sets card["ask"] = {"who": [names], "since": day} on each card that waits by its own words (see card_asked) or sits in a Blocked or
+    Waiting column (then "who" may be empty), else removes it. The Deck keeps no date for a heading, so since = the day the card had last
+    changed when the board first saw that name there (snapshot snap_path, JSON); a later edit does not restart it. A board missing from this
+    read keeps its dates."""
+    try:
+        snap = json.loads(Path(snap_path).read_text(encoding="utf-8")) if snap_path else {}
+        if not isinstance(snap, dict):
+            snap = {}
+    except (OSError, ValueError):
+        snap = {}
+    read = {str(c.get("board")) for c in cards or []}
+    fresh = {k: v for k, v in snap.items() if k.split("/")[0] not in read}
+    for c in cards or []:
+        c.pop("ask", None)
+        who = card_asked(c)
+        stopped = c.get("waiting_stack") or STOPPED_STACK.match(str(c.get("stack", "")))
+        if not who and not stopped:
+            continue
+        key = "%s/%s" % (c.get("board"), c.get("id"))
+        old = snap.get(key) if isinstance(snap.get(key), dict) else {}
+        first = str(c.get("changed") or "") if _day(str(c.get("changed") or "")) else _today(now_ts).isoformat()
+        days = {n: str(old.get(n.lower()) or first) for n in who or [""]}
+        fresh[key] = {n.lower(): d for n, d in days.items()}
+        c["ask"] = {"who": who, "since": min(days.values())}
+    if snap_path and fresh != snap:
+        try:
+            Path(snap_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(snap_path).write_text(json.dumps(fresh, sort_keys=True), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _card_wait(c, line_who):
+    """-> (who a card waits on and since when, that day) or ("", ""). The card's own words first, then an open inbox line, then its column."""
+    ask = c.get("ask") or {}
+    names = ask.get("who") or []
+    day = ask.get("since", "")
+    if names:
+        who = " and ".join(([", ".join(names[:-1])] if names[:-1] else []) + names[-1:])
+    elif line_who:
+        who, day = "%s (open inbox line)" % line_who, (c.get("waits_on") or {}).get("day", "")
+    elif c.get("waiting_stack"):
+        who = "someone else (Waiting stack)"
+    elif ask:
+        who = "someone (Blocked column)"
+    else:
+        return "", ""
+    d = _day(day) if day else None
+    return (who + " since " + d.strftime("%-d %b"), day) if d else (who, "")
+
+
 def card_tickets(source, cards, now_ts, rules, deck=None, waits=None):
     """Deck cards that no lane is working and that are not completed. A card in a Waiting stack waits on a person. Number, title, board and link only: never a description.
     waits: {(board, id): who} from card_wait_marks(): a card whose open inbox line names someone it waits on, and whose Deck card has not changed since that wait was first seen."""
@@ -1193,16 +1267,14 @@ def card_tickets(source, cards, now_ts, rules, deck=None, waits=None):
     for c in cards:
         if c.get("lanes") or "complet" in str(c.get("stack", "")).lower():
             continue
-        waiting = "someone else (Waiting stack)" if c.get("waiting_stack") else ""
-        who = waits.get((c.get("board"), c.get("id")))
-        if who and not waiting:
-            waiting = "%s (open inbox line)" % who
+        waiting, since = _card_wait(c, waits.get((c.get("board"), c.get("id"))))
         url = deck_url(deck, c.get("board"), c.get("id"))
         out.append(_ticket("%s-%s-%s" % (source["key"], c.get("board"), c.get("id")), source["key"], "card %s" % c.get("id"),
                            c.get("title", ""), url, bool(source.get("client")), [], c.get("due", ""),
-                           _age_days(c.get("changed"), now_ts), rules, now_ts, waiting_extra=waiting,
+                           _age_days(since or c.get("changed"), now_ts), rules, now_ts, waiting_extra=waiting,
                            why_extra="in " + str(c.get("stack") or "the Deck"),
-                           tip_lines=["Co-op Deck board %s, card %s" % (c.get("board"), c.get("id")),
+                           tip_lines=["Waiting on " + waiting if waiting else "",
+                                      "Co-op Deck board %s, card %s" % (c.get("board"), c.get("id")),
                                       ("Stack: " + str(c.get("stack"))) if c.get("stack") else "",
                                       ("Due " + str(c.get("due"))) if c.get("due") else "",
                                       "Click to open the card in the Deck" if url else ""]))
@@ -1617,6 +1689,7 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     if owner and not out_in["gh"]:
         problems.append("Out read failed: %s finished work unavailable" % owner)
     card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
+    card_ask_marks(cards, Path(waits_path).with_name(CARD_ASKS_FILE) if waits_path else None, now_ts)
     his = jonathan_list_for(now_ts, cache, full=gh_full, runner=gh_runner) if any(s.get("kind") == "issues" for s in rules.get("sources", [])) else None
     return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
                         open_prs=open_prs, jonathan_list=his,

@@ -399,6 +399,60 @@ class MachineScope(unittest.TestCase):
                 self.assertEqual(out.getvalue() == "", quiet, machine)
 
 
+class CardAsks(unittest.TestCase):
+    """2 Jan 2027: cards 206 and 275 waited on a person and read "ready to start". The card's own ASK FOR heading says who; the board keeps since when."""
+    DECK = {"key": "deck", "name": "Co-op Deck", "client": True}
+
+    def ticket(self, c, snap, now=NOW):
+        li.card_ask_marks([c], snap, now)
+        return li.card_tickets(self.DECK, [c], now, rules())[0]
+
+    def test_a_card_that_asks_someone_says_who_and_since_when_never_ready(self):
+        with TemporaryDirectory() as folder:
+            snap = Path(folder) / "card-asks.json"
+            c = dict(card(206, stack="Blocked", changed="2026-12-08"), asks=["Rowan"])
+            t = self.ticket(c, snap)
+            self.assertEqual((t["ready"], t["flag"]), (False, "P3"))
+            self.assertEqual(t["waiting_on"], "Rowan since 8 Dec")
+            self.assertEqual(t["why"], "waiting on Rowan since 8 Dec")
+            self.assertNotIn("ready to start", json.dumps(t))
+            # a later edit of the card does not restart the wait
+            later = dict(card(206, stack="Blocked", changed="2026-12-10"), asks=["Rowan"])
+            self.assertEqual(self.ticket(later, snap)["waiting_on"], "Rowan since 8 Dec")
+            # the heading comes off the card: the wait is over and forgotten
+            done = card(206, stack="Next", changed="2026-12-10")
+            self.assertTrue(self.ticket(done, snap)["ready"])
+            self.assertEqual(json.loads(snap.read_text()), {})
+
+    def test_others_open_punch_steps_join_an_ask_and_our_own_do_not(self):
+        with TemporaryDirectory() as folder:
+            steps = [{"owner": "Mine", "text": "a", "done": False}, {"owner": "**Rowan", "text": "b", "done": False},
+                     {"owner": "Lee", "text": "c", "done": True}]
+            c = dict(card(275, stack="Pending", changed="2026-12-08"), asks=["Sam"], punch=steps)
+            self.assertEqual(self.ticket(c, Path(folder) / "a.json")["waiting_on"], "Sam and Rowan since 8 Dec")
+
+    def test_a_card_with_no_step_of_ours_left_waits_on_the_others(self):
+        with TemporaryDirectory() as folder:
+            steps = [{"owner": "Mine", "text": "a", "done": True}, {"owner": "Rowan", "text": "b", "done": False}]
+            c = dict(card(9, changed="2026-12-08"), punch=steps)
+            self.assertEqual(self.ticket(c, Path(folder) / "a.json")["waiting_on"], "Rowan since 8 Dec")
+            ours = dict(card(10, changed="2026-12-08"), punch=[{"owner": "Mine", "text": "a", "done": False},
+                                                                {"owner": "Rowan", "text": "b", "done": False}])
+            self.assertTrue(self.ticket(ours, Path(folder) / "b.json")["ready"])
+
+    def test_a_card_in_a_blocked_column_is_not_ready_even_with_nobody_named(self):
+        with TemporaryDirectory() as folder:
+            t = self.ticket(card(11, stack="Blocked", changed="2026-12-08"), Path(folder) / "a.json")
+            self.assertEqual((t["ready"], t["waiting_on"]), (False, "someone (Blocked column) since 8 Dec"))
+
+    def test_a_board_that_failed_to_read_keeps_its_since_dates(self):
+        with TemporaryDirectory() as folder:
+            snap = Path(folder) / "a.json"
+            self.ticket(dict(card(206, changed="2026-12-08"), asks=["Rowan"]), snap)
+            li.card_ask_marks([dict(card(5), board=11)], snap, NOW)
+            self.assertEqual(self.ticket(dict(card(206, changed="2026-12-10"), asks=["Rowan"]), snap)["waiting_on"], "Rowan since 8 Dec")
+
+
 class CardWaits(unittest.TestCase):
     """17 Dec 2026: a card whose open inbox line waits on someone, and that has not changed since, is a wait (P3), so it never fills a slot or wakes the hub."""
     LINE = "- [ ] 2026-12-09 09:00 | Hub: Waiting on Greg: reply for card %d | detail | 18c2f0a1b2c3d4e5\n"

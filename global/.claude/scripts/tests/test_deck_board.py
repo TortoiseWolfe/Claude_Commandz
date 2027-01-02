@@ -89,5 +89,23 @@ class Marks(unittest.TestCase):
         self.assertEqual([l for l in lines if l.startswith("    next:")], ["    next: ask Greg by 18 Dec"])
 
 
+    def test_punch_mode_names_who_a_card_asks(self):
+        for text, want in (("# **ASK FOR ROWAN**\n## **Rowan, can you do it?**", ["Rowan"]),
+                           ("## Ask for Sam and Rowan", ["Sam", "Rowan"]), ("### ASK FOR SAM, 28 Dec", ["Sam"]),
+                           ("We will ask for help later", []), ("Notes: ASK FOR SAM", []), (None, [])):
+            self.assertEqual(db.asked_of(text), want, text)
+        stacks = [{"title": "Next", "order": 0, "cards": [
+            {"id": 206, "title": "Fixture card", "order": 0, "assignedUsers": [], "description": "Intro\n\n# **ASK FOR ROWAN**\n\n## **One question?**"}]}]
+        answers = iter([(200, dict(BOARD)), (200, stacks)])
+        out = io.StringIO()
+        with mock.patch.object(db, "read_env", return_value={"URL": "https://deck.example", "USER": "u", "PASS": "p"}), \
+                mock.patch.object(db, "get", side_effect=lambda *a, **k: next(answers)), redirect_stdout(out):
+            db.main(["--env", "x", "--board", "2", "--punch"])
+        self.assertIn("    ask: Rowan", out.getvalue().splitlines())
+
+    def test_a_punch_heading_with_a_date_after_a_comma_is_still_the_punch_list(self):
+        self.assertEqual(db.punch_steps("## Punch list, 23 Dec\n\n- [ ] Rowan: the price"), [(False, "Rowan", "the price")])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1638,6 +1638,15 @@ class CoopCards(unittest.TestCase):
         self.assertEqual((ids, why, dues), ([23, 24, 25], None, {23: "2026-10-31", 25: "2026-11-10"}))
         self.assertEqual(meta[23], {"title": "Made up title", "stack": "Doing", "changed": "2026-10-30", "waiting_stack": False})
 
+    def test_deck_read_dues_keeps_who_a_card_asks(self):
+        d = fresh_dir(self)
+        script = Path(d) / "asking_deck_board.py"
+        script.write_text("import sys\nprint('__DECK=ok__ board 2 at https://deck.example')\nprint('## Blocked (1)')\n"
+                          "print('- #206 Made up title | by rowan | to TurtleWolfe | - | due - | changed 2026-10-30')\n"
+                          "print('    punch: none')\nprint('    ask: Rowan')\nprint('    ask: Sam')\n")
+        meta = hd.deck_read_dues(2, script=str(script))[3]
+        self.assertEqual(meta[206]["asks"], ["Rowan", "Sam"])
+
     def test_a_past_due_card_carries_the_flag_even_when_the_inbox_names_it(self):
         d = fresh_dir(self)
         inbox = "- [ ] 2026-11-05 07:00 | Job: cards 23, 24 and 25 | x\n"

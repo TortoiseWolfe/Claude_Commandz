@@ -81,7 +81,7 @@ def punch_steps(description):
     in_section = False
     found = False
     steps = []
-    heading = re.compile(r"^\s{0,3}#{1,6}\s+Punch list(?:\s*[:\-—]\s*.*)?\s*$", re.I)
+    heading = re.compile(r"^\s{0,3}#{1,6}\s+Punch list(?:\s*[:,(\-—]\s*.*)?\s*$", re.I)
     step = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*([^:]{1,40}):\s*(.+?)\s*$")
     for line in (description or "").splitlines():
         if heading.match(line):
@@ -95,6 +95,23 @@ def punch_steps(description):
         if match:
             steps.append((match.group(1).lower() == "x", match.group(2).strip(), match.group(3).strip()))
     return steps if found else []
+
+
+ASK_HEADING = re.compile(r"^\s{0,3}#{1,6}\s*(?:\*\*|__)?\s*ASK FOR\s+([^*_\n]+)", re.I)
+
+
+def asked_of(description):
+    """The names in a card's "ASK FOR <NAME>" headings (the co-op rule for a card that needs someone), in order, each once."""
+    names = []
+    for line in (description or "").splitlines():
+        m = ASK_HEADING.match(line)
+        for part in re.split(r"\s+and\s+|[&,/+]", m.group(1), flags=re.I) if m else []:
+            part = part.strip(" :.?!-")
+            if re.fullmatch(r"[A-Za-z][A-Za-z'-]{1,20}", part):
+                part = part.title() if part.isupper() or part.islower() else part
+                if part not in names:
+                    names.append(part)
+    return names
 
 
 NEXT_LINE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*|__)?Next(?:\s+step)?(?:\s*:\s*(?:\*\*|__)?|(?:\*\*|__)\s*:)\s*(.+?)\s*$", re.I)
@@ -197,6 +214,8 @@ def main(argv=None):
                         print(f"    punch: [{'x' if done else ' '}] {step_owner}: {text}")
                 else:
                     print("    punch: none")
+                for name in asked_of(description):
+                    print(f"    ask: {name}")
                 nxt = next_line(description)
                 if nxt:
                     print(f"    next: {nxt}")

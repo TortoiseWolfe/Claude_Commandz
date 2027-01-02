@@ -1637,6 +1637,9 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60, *, assigned_onl
         if line.startswith("    next: ") and current_id in meta:
             meta[current_id]["next"] = plain_title(line[len("    next: "):].strip(), 160)
             continue
+        if line.startswith("    ask: ") and current_id in meta:
+            meta[current_id].setdefault("asks", []).append(plain_title(line[len("    ask: "):].strip(), 24))
+            continue
         if line.startswith("    punch: ") and current_id in meta:
             value = line[len("    punch: "):]
             if value == "none":
