@@ -152,6 +152,22 @@ Flags: `--dry-run` (summary only), `--yes` (skip the question), `--list-same`, `
 (the last line still says `drift N`, so a `set -e` script that runs the wall installer next reaches it; issue 148), 1 when a file was held back
 until the wall is installed (or, with `--strict`, when a file drifted), 2 could not run, 3 not confirmed. Tests: `python3 -m pytest global/.claude/scripts/tests/test_install_scripts.py`.
 
+#### The weekly guard install (`install_scripts.py --guards`)
+
+One command for the guards that have been merged since they were last installed: the hooks, and the scripts those hooks load, run or
+send a command through (`GUARD_HELPERS`). It takes only a commit that is on origin/main, lists every file first and asks
+`Install? [y/N]`, backs up what it replaces, writes an `undo.sh`, and reads each copied file back to compare its hash with the commit
+(a mismatch undoes the whole install). A person runs it, in a terminal:
+
+```bash
+bash ~/repos/hub/scripts/cc-install.sh --guards          # DRY=1 in front to list only
+```
+
+It refreshes only what is already live. A new guard that nothing live loads is listed as `not live` and left for its own installer, and
+no settings file is read or written. A live local edit is listed as `DRIFT` and left alone. A file that does not compile, or that holds
+a history-scrub placeholder its live copy does not, is `HELD`, and then nothing at all is installed. No-AI wall files are never touched.
+It is not scheduled.
+
 #### A live file the 7 Dec rebuild left as drift: the adoption tag
 
 The repo was rebuilt on 7 Dec 2026 to take private values out of its public history, so a live script from before that day
