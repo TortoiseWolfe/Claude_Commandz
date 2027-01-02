@@ -220,6 +220,93 @@ class LaneBoardTests(unittest.TestCase):
     def test_needs_are_empty_when_there_is_no_hub_handoff(self):
         self.assertEqual(lane_board.collect_needs(), [])
 
+    def hand_off(self, *section):
+        state = self.fx["home"] / ".claude" / "state"
+        (state / "hub-handoff-new.md").write_text(
+            "\n".join(["# Hub hand-off", "## Waiting on Jonathan, in order", *section, "## Done", "9. A done item", ""]))
+
+    def list_file(self, name="made-up-lane/list.md", text=None):
+        path = self.fx["home"] / ".claude" / "state" / "lanes" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else
+                        "## Waiting on Jonathan, in order\n3. Listed fixture item\n1. Another listed fixture item\n"
+                        "2. (Done: a finished fixture) old text\n")
+        return path
+
+    def assert_list_refused(self, name):
+        self.hand_off(f"List: {name}", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 1, "text": "Fixture item kept in the hand-off"},
+            {"n": 2, "text": lane_board.LIST_UNREAD},
+        ])
+
+    def test_a_list_line_takes_the_items_from_that_file_in_its_order(self):
+        self.list_file()
+        self.hand_off("List: L/made-up-lane/list.md", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 3, "text": "Listed fixture item"}, {"n": 1, "text": "Another listed fixture item"}])
+
+    def test_a_list_line_under_a_numbered_item_is_not_part_of_its_text(self):
+        self.hand_off("1. Fixture item kept in the hand-off", "List: `L/made-up-lane/absent.md`")
+        self.assertEqual(lane_board.collect_needs()[0], {"n": 1, "text": "Fixture item kept in the hand-off"})
+
+    def test_a_missing_list_file_falls_back_and_says_so(self):
+        self.assert_list_refused("L/made-up-lane/absent.md")
+
+    def test_a_list_path_that_climbs_out_or_is_not_markdown_is_refused(self):
+        state = self.fx["home"] / ".claude" / "state"
+        outside = state / "outside.md"
+        outside.write_text("## Waiting on Jonathan, in order\n1. Must never be shown\n")
+        inside = self.list_file()
+        (inside.parent / "list.txt").write_text(inside.read_text())
+        (inside.parent / "link.md").symlink_to(outside)
+        for name in ("L/../outside.md", "L/made-up-lane/../../outside.md", str(outside), f"L/{outside}",
+                     "L/made-up-lane/list.txt", "L/made-up-lane/link.md", "made-up-lane/list.md"):
+            with self.subTest(name=name):
+                self.assert_list_refused(name)
+
+    def test_an_oversized_list_file_or_one_without_the_heading_is_refused(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n1. Big\n" + "x" * lane_board.LIST_LIMIT)
+        self.assert_list_refused("L/made-up-lane/list.md")
+        self.list_file(text="1. An item with no heading\n")
+        self.assert_list_refused("L/made-up-lane/list.md")
+
+    def test_an_address_after_list_stays_the_items_own_text(self):
+        self.list_file()
+        self.hand_off("1. Pick from the made-up list", "   List: https://example.test/vendors")
+        self.assertEqual(lane_board.collect_needs(), [{
+            "n": 1, "text": "Pick from the made-up list List: https://example.test/vendors",
+            "url": "https://example.test/vendors"}])
+        self.hand_off("List: https://example.test/notes.md", "List: red/blue", "List: L/made-up-lane/list.md")
+        self.assertEqual([i["n"] for i in lane_board.collect_needs()], [3, 1])
+
+    def test_a_list_line_may_be_a_bullet_or_bold(self):
+        self.list_file()
+        for line in ("- List: L/made-up-lane/list.md", "**List:** L/made-up-lane/list.md",
+                     "**List**: `L/made-up-lane/list.md`"):
+            with self.subTest(line=line):
+                self.hand_off(line)
+                self.assertEqual([i["n"] for i in lane_board.collect_needs()], [3, 1])
+
+    def test_a_list_file_with_nothing_numbered_is_refused_and_one_all_done_is_empty(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n- A bulleted fixture item\n")
+        self.assert_list_refused("L/made-up-lane/list.md")
+        self.list_file(text="## Waiting on Jonathan, in order\n1. (Done: fixture) old text\n")
+        self.hand_off("List: L/made-up-lane/list.md", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [])
+
+    def test_without_a_list_line_the_hand_off_reads_as_before(self):
+        self.list_file()
+        self.hand_off("1. List: the made-up groceries", "List: nothing to name", "2. Read L/made-up-lane/list.md")
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 1, "text": "List: the made-up groceries List: nothing to name"},
+            {"n": 2, "text": "Read L/made-up-lane/list.md"}])
+
+    def test_listed_items_name_their_lane(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n1. Open the form from step-fixture\n")
+        self.hand_off("List: L/made-up-lane/list.md")
+        self.assertEqual([n.get("lane") for n in lane_board.collect_needs(self.lanes())], ["step-fixture"])
+
     def test_the_headline_counts_working_from_the_lanes_it_summarizes(self):
         # 10 Dec 2026: the headline said "0 working" while two busy lanes sat under waiting and failed
         rows = [{"group": "waiting", "state": "working"}, {"group": "waiting", "state": "dialog"},

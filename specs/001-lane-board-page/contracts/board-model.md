@@ -47,7 +47,7 @@ makes `tick` exit 0 doing nothing (the off switch). Every path under the home fo
 
 ## Page contract
 
-- `model.needs` is an ordered list of `{n, text, url?}` from the newest `hub-handoff-*.md` file's "Waiting on Jonathan, in order" section; it is empty when no hand-off exists.
+- `model.needs` is an ordered list of `{n, text, url?}` from the newest `hub-handoff-*.md` file's "Waiting on Jonathan, in order" section; it is empty when no hand-off exists. A line `List: L/<lane folder>/<file>.md` in that section names the file in the lanes folder that the items are read from instead.
 - `model.intake.next_jobs` names up to `slots - working` ready tickets in priority order, with each line formatted `P2 harmonic-egg #NNN title`.
 - One file, under 150 KB, UTF-8, no external resource, `<meta http-equiv="refresh" content="60">`, a Content-Security-Policy
   of `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`.
