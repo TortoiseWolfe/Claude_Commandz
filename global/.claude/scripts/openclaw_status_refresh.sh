@@ -63,7 +63,7 @@ fi
 # Saturday 26 Dec, 2 to 5 AM: the Harmonic Egg release has GitHub to itself. The two page builds below read it, so they sit that out.
 release_hold() { timeout -k 5 30 python3 "$here/gh_room.py" hold >/dev/null 2>&1; [ $? -eq 75 ]; }
 build_digest() { release_hold && return 0; timeout -k 5 60 python3 "$here/hub_digest.py" "$@" --out "$state/hub-digest.md" || echo "openclaw_status_refresh: hub-digest build failed" >&2; }
-build_lane_board() { release_hold && return 0; timeout -k 5 20 python3 "$here/lane_board.py" tick --full --keep-github >/dev/null 2>&1 || echo "openclaw_status_refresh: lane-board build failed" >&2; }
+build_lane_board() { release_hold && return 0; timeout -k 5 200 python3 "$here/lane_board.py" tick --full --keep-github >/dev/null 2>&1 || echo "openclaw_status_refresh: lane-board build failed" >&2; }
 machine=$(cat "$HOME/.config/afa/machine" 2>/dev/null || echo unknown)
 if [ "$machine" != NX-01 ]; then
   # Merged fixes reach this machine unasked, the way NX-01 gets them from its own folder (tower_claude_refresh.sh runs at most hourly).

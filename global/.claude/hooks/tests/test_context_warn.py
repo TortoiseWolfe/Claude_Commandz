@@ -63,8 +63,12 @@ class ContextWarnTests(unittest.TestCase):
             "AFA_HUB_DIR": str(self.hub),
             "AFA_STATE_DIR": str(self.state),
         })
-        for name in ("AFA_HANDOFF_K", "AFA_HANDOFF_START_K", "AFA_HANDOFF_FRESH_K", "AFA_LANE"):
+        for name in ("AFA_HANDOFF_K", "AFA_HANDOFF_START_K", "AFA_HANDOFF_FRESH_K", "AFA_LANE", "CLAUDE_PROJECT_DIR",
+                     "AFA_HANDOFF_GATE_FREE_PCT"):
             env.pop(name, None)
+        # The tier tests are not about the gate; the gate tests set their own line (or "" for the shipped one).
+        env["AFA_HANDOFF_GATE_K"] = "999"
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "400000"
         if not real_defaults:
             # The tier logic is tested at the old 100/250/200/330K sizes; the shipped defaults (150K line) have their own test below.
             env.update({"AFA_HANDOFF_K": "330", "AFA_HANDOFF_START_K": "250", "AFA_HANDOFF_FRESH_K": "200"})
@@ -360,6 +364,64 @@ class ContextWarnTests(unittest.TestCase):
         self.write_transcript((150_000, 0, 0))
         output = self.call_hook(event="UserPromptSubmit")
         self.assertEqual(self.warning(output)["hookEventName"], "UserPromptSubmit")
+
+
+    def gate_marker(self):
+        return self.state / ("hub-gate." + self.session_id)
+
+    def test_gate_closes_at_35_percent_free_of_the_usable_window_and_not_before(self):
+        shipped = {"AFA_HANDOFF_GATE_K": ""}
+        self.write_transcript((238000, 0, 0))   # 367K usable, 65% used is 238,550
+        output = self.call_hook(extra_env=shipped, real_defaults=True)
+        self.assertNotIn("GATE IS CLOSED", output)
+        self.assertFalse(self.gate_marker().exists())
+        self.write_transcript((239000, 0, 0))
+        output = self.call_hook(event="PostToolUse", extra_env=shipped, real_defaults=True)
+        self.assertIn("THE GATE IS CLOSED", output)
+        self.assertIn("/clear and /prep", output)
+        self.assertTrue(self.gate_marker().exists())
+
+    def test_a_low_gate_line_speaks_even_under_every_other_line(self):
+        self.write_transcript((30000, 0, 0))
+        output = self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": "20"})
+        self.assertIn("THE GATE IS CLOSED", output)
+        self.assertTrue(self.gate_marker().exists())
+
+    def test_gate_opens_again_when_the_context_drops(self):
+        self.write_transcript((30000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": "20"})
+        self.write_transcript((10000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": "20"})
+        self.assertFalse(self.gate_marker().exists())
+
+    def test_a_prompt_names_the_current_hub_session_and_a_lane_does_not(self):
+        current = self.state / "hub-current-session"
+        self.write_transcript((30000, 0, 0))
+        self.call_hook(extra_env={"AFA_LANE": "1", "AFA_HANDOFF_GATE_K": "20"})
+        self.assertFalse(current.exists())
+        self.assertFalse(self.gate_marker().exists())
+        self.call_hook(event="PostToolUse")
+        self.assertFalse(current.exists())
+        self.call_hook()
+        self.assertEqual(current.read_text().strip(), self.session_id)
+
+    def test_the_first_prompt_of_a_fresh_session_already_names_it(self):
+        self.write_transcript(empty=True)
+        self.call_hook()
+        self.assertEqual((self.state / "hub-current-session").read_text().strip(), self.session_id)
+
+    def test_compaction_forgets_the_handed_off_mark_and_a_small_change_does_not(self):
+        mark = self.state / ("hub-handed-off." + self.session_id)
+        self.write_transcript((300000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": ""})
+        mark.write_text("")
+        self.write_transcript((290000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": ""})
+        self.assertTrue(mark.exists())
+        self.write_transcript((60000, 0, 0))
+        self.call_hook(extra_env={"AFA_HANDOFF_GATE_K": ""})
+        self.assertFalse(mark.exists())
+        self.assertFalse(self.gate_marker().exists())
 
 
 if __name__ == "__main__":

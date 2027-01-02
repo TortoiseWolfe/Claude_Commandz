@@ -17,6 +17,7 @@ Use when: installing, re-registering or checking the lane board page that opens 
 The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json every minute. The container is bound to 127.0.0.1 only and sees one
 folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
 """
+import fcntl
 import contextlib
 import hashlib
 import io
@@ -193,7 +194,8 @@ def _start():
 
 
 def refresh():
-    env = dict(os.environ)
+    # the tick waits for one already running, so it reads what changed just now, and leaves the publishing to us
+    env = dict(os.environ, LANE_BOARD_WAIT="1", LANE_BOARD_PUBLISH="0")
     r = subprocess.run([sys.executable, str(HERE / "lane_board.py"), "tick", "--full", "--keep-github"], capture_output=True, text=True,
                        errors="replace", timeout=TICK_TIMEOUT, env=env)
     if r.returncode != 0:
@@ -206,17 +208,26 @@ def refresh():
     web = web_dir()
     web.mkdir(parents=True, exist_ok=True)
     os.chmod(web, 0o755)
-    fd, tmp = tempfile.mkstemp(prefix=".model-", dir=str(web))
-    os.close(fd)
-    shutil.copyfile(source, tmp)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, web / "model.json")
-    add_next(web)
+    # under the tick's lock: an older copy can never be put back over a newer one
+    with (source.parent / "lock").open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        fd, tmp = tempfile.mkstemp(prefix=".model-", dir=str(web))
+        os.close(fd)
+        shutil.copyfile(source, tmp)
+        os.chmod(tmp, 0o644)
+        publish(web, Path(tmp))
     return 0
 
 
-def add_next(web):
-    """Write next.json (what moves each blocked lane forward), about.json and search.json (every open item, for the search box) beside model.json. The page works without it, so a failure here is only reported."""
+def publish(web, model):
+    """Put the model copy (a file inside web) where the page reads it. The side files repeat each lane's line, so they are rebuilt
+    from that same copy first: a board never reads a new line beside words built from the old one (Jonathan, 1 Jan 2027)."""
+    add_next(web, model)
+    os.replace(model, web / "model.json")
+
+
+def add_next(web, model):
+    """Write next.json (what moves each blocked lane forward), about.json and search.json (every open item, for the search box) beside model.json. The page works without them, so a failure here is only reported, and the file that could not be rebuilt is removed: old words are worse than none."""
     import importlib.util
 
     def load(name):
@@ -228,15 +239,17 @@ def add_next(web):
         spec.loader.exec_module(mod)
         return mod
 
-    for name, args in (("lane_board_next", lambda m: m.write(web / "model.json", web / "next.json", home())),
-                       ("lane_board_about", lambda m: m.write(web / "model.json", web, home())),
-                       ("lane_board_search", lambda m: m.write(web / "model.json", web))):   # after about: it links the lane reports about copied
+    for name, args in (("lane_board_next", lambda m: m.write(model, web / "next.json", home())),
+                       ("lane_board_about", lambda m: m.write(model, web, home())),
+                       ("lane_board_search", lambda m: m.write(model, web))):   # after about: it links the lane reports about copied
         try:
             mod = load(name)
             if mod:
                 args(mod)
         except Exception as err:  # noqa: BLE001 - reported, never fatal
-            print("lane_board_task: %s.json not written: %s" % (name.rsplit("_", 1)[1], err), file=sys.stderr)
+            side = name.rsplit("_", 1)[1] + ".json"
+            (web / side).unlink(missing_ok=True)
+            print("lane_board_task: %s not written: %s" % (side, err), file=sys.stderr)
 
 
 def run():
