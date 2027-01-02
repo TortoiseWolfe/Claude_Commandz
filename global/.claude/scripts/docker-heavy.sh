@@ -54,6 +54,16 @@
 #   exit whatever carries that label is killed. A label, not a name: nothing is parsed out of the
 #   command (a `--name` after the image belongs to the container's own program), and no other
 #   container can match it.
+# - Removes what the run made, however it ends (Jonathan, 27 Dec 2026: "make every test run, lane and work copy delete its own leftovers"):
+#     containers: every one carrying this run's own label (docker-heavy.run=<unique id>), stopped ones too, with their anonymous volumes
+#     named volumes: the ones `docker run` asks for with -v or --mount that did not exist before (created here first, with the run's label).
+#       A cache volume to keep between runs: `docker volume create` it yourself first, then it is not the run's.
+#     a compose project: containers, networks and volumes, only when `compose run` or `up` found nothing of that project before it started
+#       (`up -d` and `run -d` that succeed are left running: that is what was asked for)
+#     temp folder: the run gets its own as TMPDIR and DOCKER_HEAVY_TMP
+#   Nothing is matched by age or by a name pattern, so nothing that existed before the run and no other run's things are touched.
+#   A small watcher cleans up when this script is killed outright (kill -9); a record left in the jobs folder (a reboot, a dead engine) is
+#   finished by the next job that starts.
 set -euo pipefail
 DIR="$HOME/.cache/docker-heavy"   # own user-owned directory so lane.sh can --add-dir just this (Codex lanes cannot write ~/.cache)
 JOBS="$DIR/jobs"
@@ -69,6 +79,7 @@ while [ $# -gt 0 ]; do
     --tag) [ $# -ge 2 ] && tag_ok "$2" || usage; TAG="$2"; shift 2 ;;
     --list) ACTION=list; shift ;;
     --cancel) [ $# -ge 2 ] && tag_ok "$2" || usage; ACTION=cancel; CANCEL_TAG="$2"; shift 2 ;;
+    --after) [ $# -ge 2 ] || usage; ACTION=after; AFTER_REC="$2"; shift 2 ;;   # internal: the watcher
     --) shift; break ;;
     *) usage ;;
   esac
@@ -95,6 +106,85 @@ ticket_of() {
   [[ "$t" =~ ^[0-9]+$ ]] || { t=$(job_field "$1" 5); [[ "$t" =~ ^[0-9]+$ ]] || t=0; t="${t}000000000"; }
   echo "$t"
 }
+
+# What a run made. One record per run, $JOBS/<run id>.made, "key=value" lines: owner and start (this script), child and childstart (the docker
+# client it started), tmp (its temp folder), project (a compose project it created), uses (a compose project it runs in but did not create).
+rec_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1 || true; }
+rec_alive() {   # the script that wrote the record still runs (the start time tells a reused pid apart)
+  local pid start; pid=$(rec_get "$1" owner); start=$(rec_get "$1" start)
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ -n "$start" ] && [ "$(proc_start "$pid" 2>/dev/null)" = "$start" ]
+}
+# gone <list command> -- <remove command>: remove what the list shows until it shows nothing (a --rm container is removed by the engine at the same
+# time, and a volume stays "in use" until that ends). 1 = something is still there, or the engine did not answer.
+gone() {
+  local list=() ids i
+  while [ "$1" != -- ]; do list+=("$1"); shift; done; shift
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    ids=$(timeout -k 5 20 "${list[@]}" 2>/dev/null) || return 1
+    [ -n "$ids" ] || return 0
+    [ "$i" = 1 ] || sleep 0.5
+    # shellcheck disable=SC2086  # one id a word
+    timeout -k 5 60 "$@" $ids >/dev/null 2>&1 || true
+  done
+  ids=$(timeout -k 5 20 "${list[@]}" 2>/dev/null) && [ -z "$ids" ]
+}
+# unmake <record> [stale]: remove what that one run made, then the record. Anything that would not go keeps the record, so a later job tries again.
+# The record is a file any session of this user could write, so each value is checked for its own shape before it is used. "stale" is a record
+# whose script AND watcher are gone (a reboot, an engine outage): its compose project may have been started again since, so that is left alone.
+unmake() {
+  local rec="$1" stale="${2:-}" run tmp proj other left=0 f
+  run=$(rec_get "$rec" run)
+  [[ "$run" =~ ^[0-9]+-[0-9]+-[0-9]+$ ]] || { rm -f "$rec"; return 0; }
+  gone docker ps -aq --filter "label=docker-heavy.run=$run" -- docker rm -f -v || left=1
+  gone docker volume ls -q --filter "label=docker-heavy.run=$run" -- docker volume rm || left=1
+  proj=$(rec_get "$rec" project)
+  if [ -n "$proj" ] && [ -z "$stale" ]; then   # a stale record grants nobody the project
+    for other in "$JOBS"/*.made; do
+      # another run is working inside the project this one created: hand it over, the last one out removes it
+      [ -e "$other" ] && [ "$other" != "$rec" ] && [ "$(rec_get "$other" uses)" = "$proj" ] && rec_alive "$other" || continue
+      printf 'project=%s\n' "$proj" >>"$other"; proj=""; break
+    done
+  fi
+  [[ "$proj" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || proj=""
+  if [ -n "$proj" ] && [ -n "$stale" ]; then
+    echo "docker-heavy.sh: an earlier run made the compose project $proj and was never cleaned up. It may be in use again, so it is left alone (to remove it: docker compose -p $proj down -v)" >&2
+  elif [ -n "$proj" ]; then
+    f="label=com.docker.compose.project=$proj"
+    gone docker ps -aq --filter "$f" -- docker rm -f -v || left=1
+    gone docker network ls -q --filter "$f" -- docker network rm || left=1
+    gone docker volume ls -q --filter "$f" -- docker volume rm || left=1
+  fi
+  tmp=$(rec_get "$rec" tmp)
+  # only a folder named as this script names them, written as its own real path (no link and no .. on the way)
+  if [[ "$tmp" =~ ^/.*/dh-run\.[A-Za-z0-9]{6}$ ]] && [ -d "$tmp" ] && [ ! -L "$tmp" ] && [ "$(realpath -e -- "$tmp" 2>/dev/null)" = "$tmp" ]; then
+        rm -rf -- "$tmp" 2>/dev/null || true
+        if [ -e "$tmp" ]; then   # a container running as root wrote files here: a container removes them
+          timeout -k 5 60 docker run --rm --network none --label "docker-heavy.run=$run" -v "$tmp:/t" "${DOCKER_HEAVY_CLEAN_IMAGE:-alpine:3}" \
+            find /t -mindepth 1 -delete >/dev/null 2>&1 || true
+          rm -rf -- "$tmp" 2>/dev/null || true
+        fi
+        [ ! -e "$tmp" ] || left=1
+  fi
+  if [ "$left" = 0 ]; then rm -f "$rec"; else echo "docker-heavy.sh: could not remove everything run $run made; the next job tries again ($rec)" >&2; fi
+}
+
+if [ "$ACTION" = after ]; then
+  # The watcher: wait for the script that owns the record to end, then finish what it left.
+  # Only a record in the jobs folder, named for the run it holds: never a file from somewhere else.
+  name="${AFTER_REC##*/}"
+  if [ "$AFTER_REC" != "$JOBS/$name" ] || ! [[ "$name" =~ ^[0-9]+-[0-9]+-[0-9]+\.made$ ]] || [ "$(rec_get "$AFTER_REC" run).made" != "$name" ]; then
+    echo "docker-heavy.sh: --after takes a run record in $JOBS only" >&2; exit 2
+  fi
+  while rec_alive "$AFTER_REC"; do sleep 1; done
+  [ -e "$AFTER_REC" ] || exit 0
+  child=$(rec_get "$AFTER_REC" child)
+  if [[ "$child" =~ ^[0-9]+$ ]] && [ "$(proc_start "$child" 2>/dev/null)" = "$(rec_get "$AFTER_REC" childstart)" ] \
+    && [ "$(cat "/proc/$child/comm" 2>/dev/null)" = timeout ]; then
+    kill -TERM "$child" 2>/dev/null || true; sleep 2; kill -KILL -- "-$child" 2>/dev/null || true
+  fi
+  unmake "$AFTER_REC"
+  exit 0
+fi
 
 # outside_heavy: one line "NAME<TAB>MB" for each running container that holds DOCKER_HEAVY_OUTSIDE_MB (default 2048) or more and was not started through
 # this script (no docker-heavy label), except a container whose name matches DOCKER_HEAVY_OUTSIDE_IGNORE (default ollama: it has its own wait above).
@@ -158,9 +248,63 @@ fi
 
 cmd=("$@")
 [ -n "$TAG" ] || TAG="$$-$(date +%s%N)"
-if [ "${cmd[1]:-}" = run ]; then
-  cmd=(docker run --label "docker-heavy=$TAG" --memory "$MEM" --memory-swap "$MEM" --cpus "$CPUS" --cpu-shares 256 "${cmd[@]:2}")
+RUNID="$$-$(date +%s%N)-$RANDOM"   # this run alone: a tag can be used again, and older runs' containers must not be touched
+labels=(--label "docker-heavy=$TAG" --label "docker-heavy.run=$RUNID")
+KIND=other CSUB=0 PROJECT="" DETACHED=0
+if [ "${cmd[1]:-}" = run ] || { [ "${cmd[1]:-}" = container ] && [ "${cmd[2]:-}" = run ]; }; then
+  KIND=run at=2; [ "${cmd[1]}" = run ] || at=3
+  cmd=("${cmd[@]:0:$at}" "${labels[@]}" --memory "$MEM" --memory-swap "$MEM" --cpus "$CPUS" --cpu-shares 256 "${cmd[@]:$at}")
+elif [ "${cmd[1]:-}" = compose ]; then
+  i=2
+  while [ "$i" -lt "${#cmd[@]}" ]; do
+    case "${cmd[$i]}" in
+      -p|--project-name) PROJECT="${cmd[$((i + 1))]:-}"; i=$((i + 2)) ;;
+      --project-name=*) PROJECT="${cmd[$i]#*=}"; i=$((i + 1)) ;;
+      -p?*) PROJECT="${cmd[$i]#-p}"; i=$((i + 1)) ;;
+      -f|--file|--profile|--env-file|--project-directory|--ansi|--progress|--parallel) i=$((i + 2)) ;;
+      -*) i=$((i + 1)) ;;
+      run|up) KIND=compose CSUB=$i; break ;;
+      *) break ;;
+    esac
+  done
+  if [ "$KIND" = compose ]; then
+    # detached: a -d among the options (for `run` they end at the service name; what follows is the service's own command)
+    i=$((CSUB + 1))
+    while [ "$i" -lt "${#cmd[@]}" ]; do
+      case "${cmd[$i]}" in
+        --detach|--wait) DETACHED=1 ;;
+        -e|--env|-v|--volume|-w|--workdir|-u|--user|--name|--entrypoint|-l|--label|--publish|--pull|--cap-add|--cap-drop|--env-from-file) i=$((i + 1)) ;;
+        --*) ;;
+        -p) [ "${cmd[$CSUB]}" != run ] || i=$((i + 1)) ;;
+        -*) if [[ "${cmd[$i]}" =~ ^-[A-Za-z]*d[A-Za-z]*$ ]]; then DETACHED=1; fi ;;
+        *) [ "${cmd[$CSUB]}" != run ] || break ;;
+      esac
+      i=$((i + 1))
+    done
+  fi
 fi
+
+# volumes_asked: the named volumes a `docker run` asks for (-v name:/path, --mount type=volume,src=name), one a line.
+volumes_asked() {
+  local i a v m part type src
+  for ((i = 2; i < ${#cmd[@]}; i++)); do
+    a="${cmd[$i]}" v="" m=""
+    case "$a" in
+      -v|--volume) v="${cmd[$((i + 1))]:-}" ;;
+      --volume=*) v="${a#*=}" ;;
+      -v?*) v="${a#-v}" ;;
+      --mount) m="${cmd[$((i + 1))]:-}" ;;
+      --mount=*) m="${a#*=}" ;;
+    esac
+    if [[ "$v" =~ ^([A-Za-z0-9][A-Za-z0-9_.-]+):/ ]]; then echo "${BASH_REMATCH[1]}"; fi
+    [ -n "$m" ] || continue
+    type=volume src=""
+    while IFS= read -r part; do
+      case "$part" in type=*) type="${part#*=}" ;; source=*|src=*) src="${part#*=}" ;; esac
+    done < <(printf '%s\n' "$m" | tr ',' '\n')
+    if [ "$type" = volume ] && [[ "$src" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ ]]; then echo "$src"; fi
+  done
+}
 
 mkdir -p "$JOBS"
 JOB="$JOBS/$TAG.job"
@@ -174,13 +318,38 @@ TICKET=$(date +%s%N)
 MYSTART=$(proc_start "$$")
 printf '%s\twaiting\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$$" "$SLOT" "$now" "$now" "$MYSTART" "${*:1:6}" "$TICKET" "$ALIVE_FD" > "$JOB"
 exec 9>>"$LOCK"
-fpid=""
+fpid="" rpid="" RC=1 REC=""
+# A stack left running inside a project another run created: that run no longer removes the project from under it.
+keep_project() {
+  local proj other fd
+  proj=$(rec_get "$REC" uses)
+  [ -n "$proj" ] || return 0
+  exec {fd}>>"$DIR/claim.lock"
+  flock -w 60 "$fd" || true
+  for other in "$JOBS"/*.made; do
+    if [ "$other" != "$REC" ] && [ "$(rec_get "$other" project)" = "$proj" ]; then echo "project=" >>"$other"; fi
+  done
+  exec {fd}>&-
+}
 cleanup() {
+  local ids i
+  trap ':' HUP INT TERM   # a second signal must not stop the removal half way
   [ -z "$fpid" ] || kill "$fpid" 2>/dev/null || true
+  [ -z "$rpid" ] || kill -TERM "$rpid" 2>/dev/null || true   # the docker client first, or it may still create its container
   ids=$(timeout 10 docker ps -q --filter "label=docker-heavy=$TAG" 2>/dev/null || true)
   if [ -n "$ids" ]; then
     # shellcheck disable=SC2086  # one id a word
     timeout 20 docker kill $ids >/dev/null 2>&1 || true
+  fi
+  if [ -n "$rpid" ]; then
+    for i in $(seq 1 100); do kill -0 "$rpid" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL -- "-$rpid" 2>/dev/null || true   # timeout leads its own process group
+  fi
+  if [ -n "$REC" ]; then
+    if [ "$DETACHED" = 1 ] && [ "$RC" = 0 ]; then
+      keep_project
+      rm -f "$REC"; echo "docker-heavy.sh: started detached (-d): its containers are left running" >&2
+    else unmake "$REC"; fi
   fi
   # the holder file is ours only once we hold the slot (a waiting job must not remove the holder's)
   [ "$(job_field "$JOB" 2)" != running ] || rm -f "${RUN_LOCK:-$LOCK}.holder"
@@ -284,9 +453,61 @@ if [ "$OLLAMA_WAIT" -gt 0 ]; then
   done
 fi
 outside_notice >&2   # a notice only: the job starts either way
+# First finish what an earlier job left behind (killed outright, a reboot, an engine that stopped answering).
+for f in "$JOBS"/*.made; do
+  if [ -e "$f" ] && ! rec_alive "$f"; then unmake "$f" stale; fi
+done
+# Record what this run is about to make, before it makes it.
+REC="$JOBS/$RUNID.made"
+printf 'run=%s\nowner=%s\nstart=%s\n' "$RUNID" "$$" "$MYSTART" >"$REC"
+if [ "$DETACHED" = 0 ]; then
+  RUNTMP=$(mktemp -d "${TMPDIR:-/tmp}/dh-run.XXXXXX") && RUNTMP=$(cd "$RUNTMP" && pwd -P) || { echo "docker-heavy.sh: cannot make a temp folder" >&2; exit 75; }
+  echo "tmp=$RUNTMP" >>"$REC"
+fi
+if [ "$KIND" = run ]; then
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    # label only a volume that is not there yet: one that exists is never created again, and no listing means no create
+    have=$(timeout -k 5 20 docker volume ls -q 2>/dev/null) || continue
+    grep -qxF -e "$v" <<<"$have" || timeout -k 5 20 docker volume create "${labels[@]}" "$v" >/dev/null 2>&1 || true
+  done < <(volumes_asked)
+elif [ "$KIND" = compose ]; then
+  if [ -z "$PROJECT" ]; then
+    # the resolved file can hold settings values: it goes straight into the reader, which prints the project name and nothing else
+    PROJECT=$(timeout -k 5 30 docker "${cmd[@]:1:$((CSUB - 1))}" config --format json 2>/dev/null \
+      | python3 -I -c 'import json,sys
+try: print(json.load(sys.stdin)["name"])
+except Exception: pass' 2>/dev/null) || PROJECT=""
+  fi
+  [ "${cmd[$CSUB]}" != run ] || cmd=("${cmd[@]:0:$((CSUB + 1))}" "${labels[@]}" "${cmd[@]:$((CSUB + 1))}")
+  if [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    exec {CLAIM_FD}>>"$DIR/claim.lock"
+    flock -w 60 "$CLAIM_FD" || true
+    mine=1 f="label=com.docker.compose.project=$PROJECT"
+    # anything of the project already there, or an engine that will not say: it is not this run's
+    there=$(timeout 20 docker ps -aq --filter "$f" && timeout 20 docker volume ls -q --filter "$f" && timeout 20 docker network ls -q --filter "$f") || there=unknown
+    [ -z "$there" ] || mine=0
+    for other in "$JOBS"/*.made; do
+      if [ "$other" != "$REC" ] && { [ "$(rec_get "$other" project)" = "$PROJECT" ] || [ "$(rec_get "$other" uses)" = "$PROJECT" ]; } && rec_alive "$other"; then mine=0; fi
+    done
+    if [ "$mine" = 1 ]; then echo "project=$PROJECT" >>"$REC"; else echo "uses=$PROJECT" >>"$REC"; fi
+    exec {CLAIM_FD}>&-
+  else
+    echo "docker-heavy.sh: could not tell the compose project name: its containers, networks and volumes will not be removed" >&2
+  fi
+fi
+# The watcher finishes the job if this script is killed outright. It must not hold the slot or the caller's output open.
+if command -v setsid >/dev/null 2>&1; then
+  setsid bash "${BASH_SOURCE[0]}" --after "$REC" </dev/null >/dev/null 2>&1 9>&- 8>&- {ALIVE_FD}>&- &
+fi
 # in the background and waited on, so a signal to this script runs cleanup at once (bash holds a
 # trap until a foreground child ends); stdin passed on explicitly (a background job gets /dev/null).
 # The timeout starts here, after the slot is taken: it counts run time only.
 exec 3<&0
+if [ -n "${RUNTMP:-}" ]; then export TMPDIR="$RUNTMP" DOCKER_HEAVY_TMP="$RUNTMP"; fi
 nice -n 10 timeout --kill-after=30 "$TIMEOUT" "${cmd[@]}" <&3 &
-wait $!
+rpid=$!
+printf 'child=%s\nchildstart=%s\n' "$rpid" "$(proc_start "$rpid" 2>/dev/null || true)" >>"$REC"
+RC=0; wait "$rpid" || RC=$?
+rpid=""
+exit "$RC"
