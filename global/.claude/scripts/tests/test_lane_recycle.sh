@@ -159,7 +159,9 @@ PY
     fi ;;
 esac
 STUB
-chmod +x "$BIN/sleep" "$BIN/tmux"
+# The runner's own docker cannot be reached from here, and a silent engine keeps every temp file: this one answers with nothing.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/docker"
+chmod +x "$BIN/sleep" "$BIN/tmux" "$BIN/docker"
 
 checks=0
 fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
@@ -377,6 +379,14 @@ cp "$size_keep" "$INDEX"; rm -f "$PROJ"/new-sess-*.jsonl
 # Issue 326: a hand-off line that tells the next session to retry a refused action another way is marked at the top of handoff.md and in the
 # re-prime. The lane is not asked for a second hand-off.
 retry_check() { python3 -I "$(dirname "$SCRIPT")/handoff_retry_check.py" "$HAND/handoff.md" || true; }
+# 27 Dec 2026: the recycle removes what the cleared session left in the lane's temp folder, and keeps what handoff.md names.
+ltmp="$HOME_T/.claude/afa-lane-tmp-$(id -u)/rl-lane"
+mkdir -p "$ltmp"; echo x >"$ltmp/tmp.forgotten"; echo x >"$ltmp/next"
+reset_fake; cur_for rl-lane
+FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
+assert_exit 0 "$LAST_RC" 'a recycle with leftovers succeeds'
+[ ! -e "$ltmp/tmp.forgotten" ] || fail "the recycle removes a forgotten temp file (got: $LAST_OUT; $(cat "$HAND/leftovers.log" 2>/dev/null))"; ok
+[ -e "$ltmp/next" ] || fail 'a temp file named like a word in handoff.md stays'; ok
 reset_fake; cur_for rl-lane
 FAKE_WRITE_HANDOFF=1 lane --recycle rl-lane
 assert_exit 0 "$LAST_RC" 'retry (a) a clean hand-off: exits 0'

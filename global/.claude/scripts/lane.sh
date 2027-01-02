@@ -258,7 +258,7 @@ LANE_RULES="${LANE_RULES:-$HOME/repos/hub/lane-rules.md}"
 # The standing rule every lane is told at start and at every re-prime (6 Nov 2026, Jonathan: "we have to big of a backlog to idle on smoke
 # breaks"). lane_watch.sh's idle_remind_check names a lane that sits idle without QUEUE EMPTY or BLOCKED on report.md line 1,
 # and its done_proof_check names a lane whose finished line 1 has no "items N" and no proof lines under "## Proof".
-LANE_STANDING_RULE="Standing rule: when a step finishes, start the next item in your queue at once. End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1. Waiting on CI or a background job is not a reason to stop: start the next item while it runs. A line 1 that says the work is finished (DONE or QUEUE EMPTY) also says items N, and report.md then has a section headed ## Proof with one line per item, each holding an https:// link or the full path of a file that exists, read back from the live thing. Every report also has one line exactly in this form: Next: ACTION, by WHO. If a guard, hook or wall refuses a command, stop that action: write BLOCKED with its exact words on report.md line 1, and never retry the same action another way (another program, a wrapper, a different shell such as PowerShell or cmd), unless the refusal itself names a fix and says to run it again; then apply exactly that fix once. A scratch folder is a fresh mktemp -d every time (under the job tmp folder or the lane folder), never an old folder cleared with rm -rf and reused: that delete is held and the lane stalls."
+LANE_STANDING_RULE="Standing rule: when a step finishes, start the next item in your queue at once. End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1. Waiting on CI or a background job is not a reason to stop: start the next item while it runs. A line 1 that says the work is finished (DONE or QUEUE EMPTY) also says items N, and report.md then has a section headed ## Proof with one line per item, each holding an https:// link or the full path of a file that exists, read back from the live thing. Every report also has one line exactly in this form: Next: ACTION, by WHO. If a guard, hook or wall refuses a command, stop that action: write BLOCKED with its exact words on report.md line 1, and never retry the same action another way (another program, a wrapper, a different shell such as PowerShell or cmd), unless the refusal itself names a fix and says to run it again; then apply exactly that fix once. A scratch folder is a fresh mktemp -d every time (under the job tmp folder or the lane folder), never an old folder cleared with rm -rf and reused: that delete is held and the lane stalls. Your temp files, and a container you start with --label afa.lane=\$AFA_LANE_NAME, are removed when this lane closes, and at a recycle unless handoff.md names them."
 
 INDEX="$HOME/.claude/state/lanes/index.tsv"
 
@@ -317,7 +317,19 @@ lane_env_prefix() {
   fi
   printf 'AFA_BIG_OUT=1 AFA_LANE_FOLDER=%q ' "$2"
   printf 'AFA_LANE_NAME=%q ' "$1"   # lane_session_hook.sh records the lane's session against this name
+  lane_tmp_env "$1"
   lane_docker_env
+}
+
+# TMPDIR=<the lane's own temp folder>, so that what its commands make (mktemp) goes when the lane is recycled or closed (lane_leftovers.py,
+# 27 Dec 2026). Claude Code's own temp folder stays /tmp/claude-<uid>, which other tools name: CLAUDE_CODE_TMPDIR says so, since on Linux it
+# would otherwise follow TMPDIR. Prints nothing when the folder cannot be made: the lane then runs as before.
+lane_tmp_env() {  # <lane name>
+  local h="$SCRIPT_DIR/lane_leftovers.py" t verb=tmpdir
+  [ -f "$h" ] || return 0
+  [ "$dry" != 1 ] || verb=path
+  t="$(python3 -I "$h" "$verb" "$1" 2>/dev/null)" && [ -n "$t" ] || return 0
+  printf 'CLAUDE_CODE_TMPDIR=%q TMPDIR=%q ' "${CLAUDE_CODE_TMPDIR:-/tmp}" "$t"
 }
 
 # DOCKER_CONFIG=<empty folder> for a lane's shell (issue 46, 17 Oct 2026): Docker's own config names a Windows credential helper, and every pull,
@@ -394,6 +406,8 @@ USAGE
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# A lane that runs lane.sh has its own temp folder as TMPDIR (lane_tmp_env): nothing of this run, and no lane it starts, goes in there.
+case "${TMPDIR:-}" in */afa-lane-tmp-"$(id -u)"/* | "${AFA_LANE_TMP_ROOT:-/tmp/afa-lane-tmp-$(id -u)}"/*) unset TMPDIR ;; esac
 # The no-AI wall's bash helper (reads the same private lists as the hook, the poller and the digest). It lives in the wall's own folder,
 # ~/.claude/no-ai-wall, by absolute path (a run from a repo checkout, which has no home copy, uses the checkout's mirror of that folder).
 # A lane launcher that cannot load it must not start lanes: with no helper the wall would silently be off.
@@ -3111,6 +3125,12 @@ PY
   done
   pane_input_empty "$cpane" || rfail "/clear stayed in the input line"
   sleep 2
+  # What the cleared session made goes now (lane_leftovers.py): its containers, its temp files and its scratch folder, but never what handoff.md
+  # names. A helper or job still running may be using any of them, so then everything stays. A failure here never stops the recycle.
+  if [ "$h_agents" = 0 ] && [ "$h_jobs" = 0 ] && [ -f "$SCRIPT_DIR/lane_leftovers.py" ]; then
+    timeout -k 5 "${LANE_LEFTOVERS_SECS:-90}" python3 -I "$SCRIPT_DIR/lane_leftovers.py" recycle "$name" --handoff "$handoff" \
+      ${oldf:+--transcript "$oldf"} >>"$hand/leftovers.log" 2>&1 || true
+  fi
   # The lane's model goes back to its policy model before it reads anything (his rule, 22 Oct: lanes sat on opus and fable all day because the
   # tier was only checked at start). A failed switch is logged and the recycle goes on; lane_watch names the lane for the model instead.
   if [ "$target_model" != "$m" ]; then
@@ -3356,7 +3376,20 @@ unlock_gone_worktrees() {  # frees each worktree lock made by lane.sh whose lane
     if [ "$dry" = 1 ]; then echo "would unlock: $wt (lane $lane has no window)"; continue; fi
     git --git-dir="$(cd "$gd/../.." && pwd -P)" worktree unlock "$wt" 2>/dev/null && echo "unlocked: $wt (lane $lane has no window)"
   done
+  clean_gone_lanes
   return 0
+}
+# A closed lane's containers and temp folders go (lane_leftovers.py sweep: only after LANE_GONE_SECS without a window, so a restart is not a
+# close). Without the tmux session the fleet is down, not closed, and nothing is looked at. It uses unlock_gone_worktrees' wins and paths.
+clean_gone_lanes() {
+  local w pp
+  local -a args=()
+  [ -f "$SCRIPT_DIR/lane_leftovers.py" ] && [ ${#wins[@]} -gt 0 ] || return 0
+  for w in "${wins[@]}"; do args+=(--open "$w"); done
+  for pp in ${paths[@]+"${paths[@]}"}; do args+=(--pane "$pp"); done
+  [ "$dry" != 1 ] || args=(--dry-run sweep "${args[@]}")
+  [ "$dry" = 1 ] || args=(sweep "${args[@]}")
+  timeout -k 5 20 python3 -I "$SCRIPT_DIR/lane_leftovers.py" "${args[@]}" || true
 }
 
 if [ "$mode" = behind ]; then
@@ -3984,7 +4017,7 @@ if [ "$engine" != claude ]; then
     # A client repository (guard_external_engine): the engine runs in lane_container.sh, which shows it only the worktree and this lane's folder. The
     # lane's own sandbox is off inside it (the container is the sandbox); only the prompt's own --add-dir roots are not mounted. The prompt and the lane
     # folder are scanned for real secret values first, and out.log is scrubbed after, as lane_hide_secrets.sh does for the other runs.
-    lc="$(printf %q "$SCRIPT_DIR/lane_container.sh") --scan $(printf %q "$lprompt") --scan $(printf %q "$hand") --scrub $out_cmd"
+    lc="$(printf %q "$SCRIPT_DIR/lane_container.sh") --lane $(printf %q "$name") --scan $(printf %q "$lprompt") --scan $(printf %q "$hand") --scrub $out_cmd"
     if [ "$engine" = codex ]; then
       lc+=" --auth $(printf %q "$HOME/.codex/auth.json"):/home/lane/.codex/auth.json $(printf %q "$dir") $(printf %q "$hand") -- codex exec -C $(printf %q "$dir") -s danger-full-access --add-dir $(printf %q "$hand")"
       if ! is_claude_model "$model"; then lc+=" -m $(printf %q "$model")"; fi
@@ -4127,13 +4160,13 @@ if [ "$engine" != claude ]; then
     # outside lane_hide_secrets.sh, because it starts lane.sh again; it never changes the lane's own exit code.
     [ "$engine" != opencode ] || cmd="${cmd%; exit \"\$lane_wrc\"}; bash $(printf %q "$SCRIPT_DIR/lane_quota_fallback.sh") $(printf %q "$name") $(printf %q "$hand") \"\$lane_wrc\"; exit \"\$lane_wrc\""
   fi
-  denv="$(lane_docker_env)"; [ -n "$denv" ] && cmd="export $denv; $cmd"
+  denv="$(lane_docker_env)$(lane_tmp_env "$name")"; [ -n "$denv" ] && cmd="export $denv; $cmd"
 elif [ "$headless" = 1 ]; then
   out="$hand/out.log"
   [ "$dry" = 1 ] || : >"$out"  # exists from the start, so --status knows the lane is headless
   # Print mode stops background jobs 10 minutes after the last turn and exits 0 (#260: two backlog lanes waiting on a build and on a pull request's checks
   # ended that way, silently). A headless lane waits up to an hour instead; a value the caller already set is kept.
-  cmd="{ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-3600000}; $(lane_docker_env | sed 's/^/export /; s/ $/; /')$HOME/.claude/scripts/console_worker.sh --inner $(printf %q "$dir") -p --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg") >$(printf %q "$out") 2>&1; lane_rc=\$?; echo \"exit \$lane_rc\" >>$(printf %q "$out"); python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $(printf %q "$out") \"\$lane_rc\" claude $(printf %q "$HOME/.claude/state"); }"
+  cmd="{ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-3600000}; $({ lane_docker_env; lane_tmp_env "$name"; } | sed 's/^/export /; s/ $/; /')$HOME/.claude/scripts/console_worker.sh --inner $(printf %q "$dir") -p --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg") >$(printf %q "$out") 2>&1; lane_rc=\$?; echo \"exit \$lane_rc\" >>$(printf %q "$out"); python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $(printf %q "$out") \"\$lane_rc\" claude $(printf %q "$HOME/.claude/state"); }"
 elif [ "$console" = 1 ]; then
   cmd="$(lane_env_prefix "$name" "$hand")$HOME/.claude/scripts/console_worker.sh --inner $(printf %q "$dir") --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 else

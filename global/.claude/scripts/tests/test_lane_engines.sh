@@ -398,6 +398,9 @@ assert_contains "$plain_start" 'never retry the same action another way' 'the st
 assert_contains "$plain_start" 'unless the refusal itself names a fix and says to run it again; then apply exactly that fix once' 'the exception: a refusal that names its own fix is applied once, as the refusal says (issue 136 review)'
 assert_contains "$plain_start" 'A scratch folder is a fresh mktemp -d every time' 'the start message says a scratch folder is a fresh mktemp -d, never an old folder cleared with rm -rf and reused (job 310)'
 assert_contains "$plain_start" 'items N' 'the start message asks for items N on a finished line 1'
+# 27 Dec 2026: a lane's temp files go in its own folder, which lane_leftovers.py empties; Claude Code's own temp folder stays where it is.
+assert_contains "$plain_start" "CLAUDE_CODE_TMPDIR=/tmp TMPDIR=" 'a claude lane gets its own TMPDIR and keeps Claude Code temp where it was'
+assert_contains "$plain_start" "/afa-lane-tmp-$(id -u)/claude-rule-lane " 'the TMPDIR is named after the lane'
 assert_contains "$plain_start" '## Proof' 'the start message asks for a ## Proof section'
 assert_contains "$plain_start" 'End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1.' 'the start message names QUEUE EMPTY and BLOCKED'
 

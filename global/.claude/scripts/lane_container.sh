@@ -2,7 +2,7 @@
 # Run one engine command (codex, copilot or opencode) in a Docker container that can see only the lane's worktree and the lane's own folder.
 # Use when: a free cloud engine (codex, copilot, opencode) must work on a client repository, or any repository you want it kept off the rest of the disk; lane.sh calls it for those runs.
 #
-# usage: lane_container.sh [--image IMG] [--name NAME] [--auth SRC:DEST]... [--env NAME]... [--key NAME=FILE]... [--set NAME=VALUE]...
+# usage: lane_container.sh [--image IMG] [--name NAME] [--lane LANE] [--auth SRC:DEST]... [--env NAME]... [--key NAME=FILE]... [--set NAME=VALUE]...
 #                          [--scan PATH]... [--scrub FILE]... [--network NET] [--dry-run]
 #                          <checkout> <lane folder> -- <command> [args...]
 #        lane_container.sh --build              build the engine image (codex, copilot and opencode, versions pinned); goes through docker-heavy.sh
@@ -73,11 +73,12 @@ if [ "${1:-}" = --build ]; then
   exit "$rc"
 fi
 
-auths=(); envs=(); keys=(); sets=(); scans=(); scrubs=(); net="${LANE_CONTAINER_NETWORK:-bridge}"; name=""; dry=0
+auths=(); envs=(); keys=(); sets=(); scans=(); scrubs=(); net="${LANE_CONTAINER_NETWORK:-bridge}"; name=""; lane="${AFA_LANE_NAME:-}"; dry=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --image) [ $# -ge 2 ] || usage; IMAGE="$2"; shift 2 ;;
     --name) [ $# -ge 2 ] || usage; name="$2"; shift 2 ;;
+    --lane) [ $# -ge 2 ] || usage; lane="$2"; shift 2 ;;
     --auth) [ $# -ge 2 ] || usage; auths+=("$2"); shift 2 ;;
     --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
     --set) [ $# -ge 2 ] || usage; sets+=("$2"); shift 2 ;;
@@ -138,6 +139,7 @@ args=(run --rm --init --name "$name" --user "$uid:$gid" --network "$net"
       -w "$checkout"
       --mount "type=bind,src=$checkout,dst=$checkout"
       --mount "type=bind,src=$hand,dst=$hand")
+[ -z "$lane" ] || args=(run --label "afa.lane=$lane" "${args[@]:1}")   # lane_leftovers.py removes a lane's containers by this
 
 # The git folder of a linked worktree lives in the main checkout. Mount that .git folder only (never the main checkout's files).
 gitdirs=()

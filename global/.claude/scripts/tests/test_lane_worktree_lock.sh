@@ -25,7 +25,9 @@ esac
 exit 0
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/sleep"
-chmod +x "$BIN/tmux" "$BIN/sleep"
+# The runner's own docker cannot be reached from here, and a silent engine keeps every temp file: this one answers with nothing.
+printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/docker"
+chmod +x "$BIN/tmux" "$BIN/sleep" "$BIN/docker"
 KEYS="$TMP/keys.log"; : >"$KEYS"
 g() { git -c user.name=t -c user.email=t@x.invalid "$@"; }
 
@@ -103,5 +105,18 @@ locked || fail "the foreign lock stays"; ok
 # 8. Extra arguments are refused.
 lane --unlock-gone extra
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "usage: lane.sh [--dry-run] --unlock-gone" "--unlock-gone takes no argument"
+
+# 9. The same word removes what a closed lane left in its temp folder (27 Dec 2026), after it stayed without a window.
+ltmp="$HOME_T/.claude/afa-lane-tmp-$(id -u)/wtl"
+[ -d "$ltmp" ] || fail "the start made the lane's temp folder"; ok
+echo x >"$ltmp/left"
+FAKE_WINDOWS="other wtl"; FAKE_PANES="$TMP"
+LANE_GONE_SECS=0 lane --unlock-gone
+[ -e "$ltmp/left" ] || fail "an open lane keeps its temp files"; ok
+FAKE_WINDOWS="other"
+lane --unlock-gone
+[ -e "$ltmp/left" ] || fail "a lane just gone keeps its temp files: a restart is not a close"; ok
+LANE_GONE_SECS=0 lane --unlock-gone
+[ ! -e "$ltmp" ] || fail "a closed lane's temp folder goes ($LAST_OUT)"; ok
 
 echo "test_lane_worktree_lock: $checks checks passed"
