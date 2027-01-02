@@ -585,20 +585,20 @@ _OPS = "();<>|&\n"
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 _ASSIGN = re.compile(r"[A-Za-z_]\w*=")
 _ANSI_ESC = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|c.|[0-7]{1,3}|.)", re.S)
-_ANSI_ONE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "E": "\x1b"}
+_ANSI_ONE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "E": "\x1b", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 
 
 def ansi_c(text):
     """What the shell makes of $'...' text: the word reaches here as a $ and the quoted text (anywhere in the word), so the text is read with its escapes made."""
     def one(m):
         g = m.group(1)
-        if g[0] in "xuU":
+        if g[0] in "xuU" and len(g) > 1:
             return chr(min(int(g[1:], 16), 0x10FFFF))
         if g[0] == "c" and len(g) == 2:
             return chr(ord(g[1]) & 31)
         if g[0] in "01234567":
             return chr(int(g, 8) & 255)
-        return _ANSI_ONE.get(g, g)
+        return _ANSI_ONE.get(g, "\\" + g)  # an escape the shell does not know stays as written, backslash and all (`$'a\/b'` is a\/b), as in bash
     return _ANSI_ESC.sub(one, text)
 
 
