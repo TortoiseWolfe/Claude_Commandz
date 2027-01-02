@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -41,7 +42,12 @@ class GuardLogIntegration(unittest.TestCase):
         self.tmp.cleanup()
 
     def rows(self):
+        """The rows once the guard's detached writer has had its turn: wait for the first, then a moment for a second that should not be."""
         path = Path(os.environ["GUARD_REFUSALS_LOG"])
+        deadline = time.monotonic() + 30
+        while not (path.exists() and path.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_each_refusing_hook_calls_the_shared_logger_once(self):

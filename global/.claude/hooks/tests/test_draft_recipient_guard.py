@@ -214,6 +214,63 @@ class Wiring(unittest.TestCase):
         (self.home / ".claude" / "hooks" / "draft-recipient-guard.py").write_text("raise SystemExit(1)\n")
         self.assertEqual(self.run_hook(call("create_draft", to=[SELF])).returncode, 2)
 
+    def test_every_refusal_of_the_hook_says_why(self):
+        """Each way this hook refuses (27 Dec 2026: an update_draft was refused with no words at all)."""
+        client = "client@example.org"
+        refused = {
+            "create to a client": call("create_draft", to=[client]),
+            "update to a client": call("update_draft", draftId="r1", to=[client]),
+            "client in cc": call("create_draft", to=[SELF], cc=[client]),
+            "client in bcc": call("update_draft", draftId="r1", to=[SELF], bcc=[client]),
+            "update that names nobody": call("update_draft", draftId="r1", htmlBody="<p>x</p>"),
+            "reply that names nobody": call("create_draft", replyToMessageId="m1", body="x"),
+            "unreadable recipients": call("create_draft", to=[5]),
+            "send": call("send_message"),
+            "reply": call("reply"),
+            "forward": call("forward"),
+            "mail program": {"tool_name": "Bash", "tool_input": {"command": "sendmail -t < note"}},
+            "mail API": {"tool_name": "Bash", "tool_input": {"command": "curl https://api.resend.com/emails"}},
+        }
+        for what, payload in refused.items():
+            with self.subTest(what=what):
+                r = self.run_hook(payload)
+                self.assertEqual(r.returncode, 2)
+                self.assertTrue(r.stderr.startswith("BLOCKED: "), r.stderr)
+        (self.home / ".config" / "afa" / "identity-guard.json").unlink()
+        r = self.run_hook(call("create_draft", to=[SELF]))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("identity-guard.json", r.stderr)
+
+    def test_a_slow_log_write_does_not_swallow_the_reason(self):
+        """The replayed fault: masking the log row took longer than the hook's 4 seconds, so the guard was killed before it printed."""
+        import shutil, time
+        shutil.copy(SRC.parent / "guard_log.py", self.home / ".claude" / "hooks" / "guard_log.py")
+        scripts = self.home / ".claude" / "scripts"
+        scripts.mkdir()
+        (scripts / "redact_view.py").write_text(
+            "import time\ndef scrub(t):\n    time.sleep(3)\n    return t\ndef known_needles(*a):\n    return []\ndef mask_known(t, n):\n    return t\n")
+        log = self.home / "log.jsonl"
+        os.environ["GUARD_REFUSALS_LOG"] = str(log)
+        self.addCleanup(os.environ.pop, "GUARD_REFUSALS_LOG", None)
+        payload = dict(call("update_draft", draftId="r1", htmlBody="<p>x</p>"), cwd="/work", session_id="s")
+        payload["tool_input"]["command"] = "made-up"            # two masked fields: 6 seconds, past the hook's 4
+        r = self.run_hook(payload)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("BLOCKED: update_draft without to=", r.stderr)
+        deadline = time.monotonic() + 30
+        while not (log.exists() and log.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn('"rule":"outbound-draft"', log.read_text())      # the row is still written, after the refusal
+
+    def test_a_guard_stopped_for_time_says_so(self):
+        import signal, time
+        guard = subprocess.Popen([sys.executable, str(SRC)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.5)                                        # it is waiting for a payload that never ends
+        guard.send_signal(signal.SIGTERM)
+        _, err = guard.communicate(timeout=10)
+        self.assertEqual(guard.returncode, 2)
+        self.assertIn("BLOCKED: the draft guard was stopped", err)
+
 
 class LiveHook(unittest.TestCase):
     """Runs the hook installed at $HOME/.claude/hooks/block-outbound.sh. No skip: if the hook or the installed guard is missing, the wiring is

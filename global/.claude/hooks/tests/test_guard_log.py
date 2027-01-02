@@ -93,6 +93,29 @@ class GuardLog(unittest.TestCase):
             self.assertEqual(["one", "two"], [guard_log.redact("one"), guard_log.redact("two")])
         self.assertEqual(1, len(walks))
 
+    def test_a_hook_gets_its_answer_back_before_a_slow_write_ends(self):
+        """A guard logs before it exits. If the write outlasts the hook's time limit, the refusal is lost and the call goes through."""
+        import shutil
+        import subprocess
+        import time
+        root = Path(self.tmp.name)
+        (root / "hooks").mkdir()
+        (root / "scripts").mkdir()
+        shutil.copy(guard_log.__file__, root / "hooks" / "guard_log.py")
+        (root / "scripts" / "redact_view.py").write_text(
+            "import time\ndef scrub(t):\n    time.sleep(3)\n    return t\ndef known_needles(*a):\n    return []\ndef mask_known(t, n):\n    return t\n")
+        hook = ("import sys; sys.path.insert(0, %r); import guard_log; "
+                "guard_log.record_hook('secret-guard', 'G', {'tool_name': 'Bash', 'tool_input': {'command': 'made-up'}, 'session_id': 's'})"
+                % str(root / "hooks"))
+        started = time.monotonic()
+        # capture_output, as the hook runner does: a writer that kept these pipes open would hold the answer back just the same
+        subprocess.run([sys.executable, "-c", hook], check=True, capture_output=True, timeout=30)
+        self.assertLess(time.monotonic() - started, 2.5)
+        log = Path(os.environ["GUARD_REFUSALS_LOG"])
+        while not (log.exists() and log.read_text().endswith("\n")) and time.monotonic() - started < 30:
+            time.sleep(0.1)
+        self.assertEqual(self.rows()[0]["command"], "made-up")
+
     def test_record_never_raises_on_unwritable_log(self):
         os.environ["GUARD_REFUSALS_LOG"] = self.tmp.name
         self.assertIsNone(guard_log.record("x", "x", "Bash", "x", "/tmp", "s"))

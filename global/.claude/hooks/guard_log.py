@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import uuid
 
@@ -185,8 +186,20 @@ def mark_refusal(refusal_id, what="", cost="none", *, source_key=None, timestamp
         return None
 
 
+def _record_apart(values):
+    """Hand one row to `guard_log.py record` in a process of its own, and do not wait for it."""
+    child = subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "record"], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    child.stdin.write(json.dumps(values, default=str).encode("utf-8"))
+    child.stdin.close()
+
+
 def record_hook(guard, rule, payload, command=None, cwd=None):
-    """Extract hook metadata without copying non-shell tool input into the log."""
+    """Extract hook metadata without copying non-shell tool input into the log, and return before the row is written.
+
+    Masking secrets reads every env file under ~/repos and takes about 10 s (27 Dec 2026), as long as a hook may run or longer. A
+    guard still logging when its time is up is cancelled: it prints nothing, and a cancelled PreToolUse hook does not block the call.
+    """
     try:
         payload = payload if isinstance(payload, dict) else {}
         tool_input = payload.get("tool_input")
@@ -196,7 +209,8 @@ def record_hook(guard, rule, payload, command=None, cwd=None):
         if cwd is None:
             value = payload.get("cwd")
             cwd = value if isinstance(value, str) else None
-        return record(guard, rule, payload.get("tool_name"), command, cwd, payload.get("session_id"))
+        _record_apart({"guard": guard, "rule": rule, "tool": payload.get("tool_name"), "command": command, "cwd": cwd,
+                       "session_id": payload.get("session_id"), "timestamp": _timestamp()})
     except Exception:
         return None
 
@@ -208,7 +222,7 @@ def main(argv):
             if not isinstance(values, dict):
                 return 1
             return 0 if record(values.get("guard"), values.get("rule"), values.get("tool"), values.get("command"),
-                                values.get("cwd"), values.get("session_id")) else 1
+                                values.get("cwd"), values.get("session_id"), timestamp=values.get("timestamp")) else 1
         except Exception:
             return 1
     if len(argv) >= 4 and argv[:3] == ["mark", "last", "false-alarm"]:
