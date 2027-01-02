@@ -71,7 +71,9 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(self.get("/data/files/lane/table.csv").getheader("Content-Type").startswith("text/plain"))
 
     def test_the_board_page_keeps_the_strict_policy_and_nothing_escapes_the_web_folder(self):
-        self.assertIn("default-src 'self'", self.get("/").getheader("Content-Security-Policy"))
+        csp = self.get("/").getheader("Content-Security-Policy")
+        self.assertIn("default-src 'self'", csp)
+        self.assertIn("connect-src 'self' http://127.0.0.1:4327 http://localhost:4327;", csp)   # the 3D office, and nothing else
         self.assertEqual(self.get("/data/files/../../../etc/passwd").status, 404)
         self.assertEqual(self.get("/data/files/%2e%2e/%2e%2e/etc/passwd").status, 404)
 

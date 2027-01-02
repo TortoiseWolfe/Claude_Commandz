@@ -91,17 +91,33 @@ def read(path, limit=65536):
 WHY_HEAD = re.compile(r"^#{1,4}\s*(?:why|what this is for|purpose)\b", re.I)
 
 
+def _paragraph(lines, i):
+    """The paragraph that starts on line i. Prompts are written in short lines, so a sentence goes on over the next ones: a card that
+    showed only the first line stopped in the middle of it. It ends at a blank line, a heading, a list item, a comment or a code block."""
+    out = [lines[i].strip()]
+    for nxt in lines[i + 1:]:
+        s = nxt.strip()
+        if not s or s.startswith(("#", "<!--", "```", "- ", "* ", "|", ">")) or re.match(r"\d+[.)]\s", s):
+            break
+        out.append(s)
+    return " ".join(out)
+
+
 def _why(prompt_text):
-    """The first line of a prompt's Why section, '' when it has none."""
+    """The first paragraph of a prompt's Why section, '' when it has none."""
     lines = prompt_text.splitlines()
     for i, line in enumerate(lines):
         if WHY_HEAD.match(line.strip()):
-            for nxt in lines[i + 1:]:
+            for j, nxt in enumerate(lines[i + 1:], i + 1):
                 if nxt.lstrip().startswith("#"):
                     break
                 if nxt.strip() and not nxt.strip().startswith(("<!--", "```")):
-                    return cut(nxt.strip())
+                    return cut(_paragraph(lines, j))
     return ""
+
+
+# "Read /home/... first: it binds you." is how a lane is told its rules, not what it is for
+TOLD = re.compile(r"^read\s+(?:the\s+)?[`\"']?(?:~|/|L/)\S+", re.I)
 
 
 def purpose(prompt_text):
@@ -110,14 +126,30 @@ def purpose(prompt_text):
     why = _why(prompt_text)
     if why:
         return why
-    for line in prompt_text.splitlines():
+    lines = prompt_text.splitlines()
+    told, skip = "", -1
+    for i, line in enumerate(lines):
         line = line.strip()
-        if not line or line.startswith(("<!--", "```")):
+        if i < skip or not line or line.startswith(("<!--", "```")):
             continue
+        if told and re.match(r"^#+\s*\S+$", line):
+            continue   # "## Task" over the words that say it
+        if not line.startswith("#"):
+            if TOLD.match(line):   # the rest of its paragraph goes with it; kept for a prompt that says nothing else
+                whole = _paragraph(lines, i)
+                more = re.split(r"(?<=[.!])\s+", whole, maxsplit=1)[1:]
+                if more and not TOLD.match(more[0]):
+                    return cut(more[0])
+                told = told or cut(whole)
+                skip = i + 1
+                while skip < len(lines) and lines[skip].strip() and not lines[skip].lstrip().startswith(("#", "- ", "* ")):
+                    skip += 1
+                continue
+            line = _paragraph(lines, i)   # a heading is one line; plain words may go on
         line = re.sub(r"^#+\s*", "", line)
         line = re.sub(r"^Lane\s+[\w.-]+(?::\s+|\s+[—-]\s+)", "", line, flags=re.I)
         return cut(line)
-    return ""
+    return told
 
 
 def doing(status_text):
