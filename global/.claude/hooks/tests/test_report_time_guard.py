@@ -17,9 +17,6 @@ REPORT_LINE = HOOKS.parent / "scripts" / "report_line.py"
 spec = importlib.util.spec_from_file_location("report_time_guard", SRC)
 rtg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rtg)
-rl_spec = importlib.util.spec_from_file_location("report_line_for_guard", REPORT_LINE)
-rl = importlib.util.module_from_spec(rl_spec)
-rl_spec.loader.exec_module(rl)
 
 
 class Case(unittest.TestCase):
@@ -200,20 +197,15 @@ class Scope(Case):
 
 
 class ReportLineAgrees(Case):
-    def test_the_two_readings_of_a_time_have_not_drifted(self):
-        self.assertEqual(rtg.TIME_RE.pattern, rl.TIME_RE.pattern)
-        self.assertEqual(rtg.TARGET_RE.pattern, rl.TARGET_RE.pattern)
-        self.assertEqual(rtg.TARGET_RE.flags, rl.TARGET_RE.flags)
-
     def test_the_line_report_line_writes_is_left_alone_by_later_edits(self):
         # report_line.py is a Bash call, so the guard never sees it; what it wrote must not be refused when the lane
         # then edits further down the file.
         # report_line.py set writes only inside ~/.claude/state, so the throwaway folder is the home for this call.
-        env = dict(os.environ, REPORT_LINE_NOW="3:15 PM", HOME=self.tmp.name)
+        env = dict(os.environ, HOME=self.tmp.name)
         res = subprocess.run([sys.executable, "-I", str(REPORT_LINE), "set", str(self.report), "--state", "WORKING", "--text", "item 2"],
                              capture_output=True, text=True, env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertTrue(self.report.read_text().startswith("WORKING 3:15 PM | item 2"))
+        self.assertTrue(self.report.read_text().startswith("WORKING | item 2"))
         with open(self.report, "a", encoding="utf-8") as f:
             f.write("\n## Proof\nold\n")
         self.allowed(self.edit("old", "new"))

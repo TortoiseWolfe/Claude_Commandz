@@ -1,89 +1,9 @@
 #!/usr/bin/env bash
-# Tests for lane_watch.sh, part 3 of 3: stamp ahead, send-first, calibrate status, dead pane, FAILED rows, new inbox lines, unanswered, hub transcript, report lookup, recycle lock, --max-min. Parts 1 and 2: test_lane_watch.sh, test_lane_watch_reminders.sh; shared setup: lane_watch_common.sh.
+# Tests for lane_watch.sh, part 3 of 3: calibrate status, dead pane, FAILED rows, new inbox lines, unanswered, hub transcript, report lookup, recycle lock, --max-min. Parts 1 and 2: test_lane_watch.sh, test_lane_watch_reminders.sh; shared setup: lane_watch_common.sh.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/lane_watch_common.sh"
 
-# 6 Nov 2026: lanes wrote report times ahead of the clock ("WORKING 8:30 AM" at 8:13 AM) and the hub corrected each by hand. The watcher compares the
-# first time on line 1 with the report file's modification time: more than 2 minutes ahead is named ("stamp ahead: <lane> wrote <stamp> at <mtime>")
-# and the lane is sent its correction; a time that is 1 minute ahead, or behind the clock, is left alone. Reuses su_watch (the report is written
-# 1.5 s into the run, so the clock when it is written is the clock now).
-mkdir -p "$su_dir"
-# .reportseen-rl keeps the last stamp across watchers; with no report yet the stamp reads "none" and the watcher would exit on that, so clear it too
-sa_watch() { rm -f "$rl_dir"/.stampahead-* "$rl_dir"/.reportseen-*; su_watch "$1" "$2"; }
-sa_watch "WORKING $(date -d '+11 min' '+%-I:%M %p') | done: 1 | now on: x" "$TMP/sa-out1"
-if grep -q '^stamp ahead: rl wrote ' "$TMP/sa-out1" && [ "$(wc -l < "$SEND_LOG")" = 1 ] && grep -q "^rl	Hub: line 1 of your report.md says " "$SEND_LOG" && grep -q "date '+%-I:%M %p'" "$SEND_LOG" && grep -q "report_line.py set" "$SEND_LOG"; then
-  echo "ok   a report time 11 minutes ahead of the clock is named and the lane is sent its correction"
-else echo "FAIL stamp ahead 11 min: out=$(cat "$TMP/sa-out1") send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
-sa_watch "WORKING $(date -d '+1 min' '+%-I:%M %p') | done: 1 | now on: x" "$TMP/sa-out2"
-if ! grep -q '^stamp ahead' "$TMP/sa-out2" && [ ! -s "$SEND_LOG" ]; then echo "ok   a report time 1 minute ahead is within the slack and left alone"; else echo "FAIL stamp 1 min ahead flagged: out=$(cat "$TMP/sa-out2") send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
-sa_watch "WORKING $(date -d '30 min ago' '+%-I:%M %p') | done: 1 | now on: x" "$TMP/sa-out3"
-if ! grep -q '^stamp ahead' "$TMP/sa-out3" && [ ! -s "$SEND_LOG" ]; then echo "ok   a report time behind the clock is left alone"; else echo "FAIL stamp behind flagged: out=$(cat "$TMP/sa-out3") send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
-# 6 Nov 2026: bw-masters' line 1 said "deadline 7:00 PM" and the watcher read that time (and the PM of the last time on the line) as the report's
-# stamp. Only the status time counts; a time after by/until/deadline/due/before/till is a target, not a stamp.
-sa_tgt() { # sa_tgt <line 1 text> <out file> <label> <want: named|quiet>
-  sa_watch "$1" "$2"
-  if [ "$4" = named ]; then
-    if grep -q '^stamp ahead' "$2"; then echo "ok   $3"; else echo "FAIL $3: out=$(cat "$2")"; failures=$((failures + 1)); fi
-  else
-    if ! grep -q '^stamp ahead' "$2" && [ ! -s "$SEND_LOG" ]; then echo "ok   $3"; else echo "FAIL $3: out=$(cat "$2") send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
-  fi
-}
-tgt="$(date -d '+3 hours' '+%-I:%M %p')"; nowt="$(date '+%-I:%M %p')"
-sa_tgt "WORKING $nowt | deadline $tgt | done: 1" "$TMP/sa-t1" "a deadline time after the status time is not read as the stamp" quiet
-sa_tgt "WORKING $nowt | by $tgt | done: 1" "$TMP/sa-t2" "a 'by <time>' target is not read as the stamp" quiet
-sa_tgt "WORKING $(date '+%-H:%M') | deadline $tgt | done: 1" "$TMP/sa-t6" "a status time without AM/PM does not promote the deadline to the stamp" quiet
-sa_tgt "WORKING by $tgt" "$TMP/sa-t7" "a line whose only time is a 'by <time>' target has no stamp" quiet
-sa_tgt "BLOCKED | Deadline: $tgt, waiting on Jonathan" "$TMP/sa-t8" "a 'Deadline: <time>' target has no stamp" quiet
-sa_tgt "WORKING $nowt until $tgt, due $tgt, before $tgt" "$TMP/sa-t3" "until, due and before targets are not read as the stamp" quiet
-sa_tgt "deadline $tgt | WORKING $nowt | done: 1" "$TMP/sa-t4" "a deadline time ahead of the status time is skipped, the status time is used" quiet
-sa_tgt "WORKING $(date -d '+11 min' '+%-I:%M %p') | deadline $tgt | done: 1" "$TMP/sa-t5" "a status time that is itself ahead is still named when a deadline follows" named
-sa_watch "WORKING $(date -d '+11 min' '+%-I:%M %p') | done: 1 | now on: x" "$TMP/sa-out5"
-su_again "$TMP/sa-out6"
-if grep -q '^stamp ahead' "$TMP/sa-out5" && ! grep -q '^stamp ahead' "$TMP/sa-out6" && [ ! -s "$SEND_LOG" ]; then echo "ok   the same ahead-of-clock line is named once, across a re-armed watcher"; else echo "FAIL repeated stamp naming: first=$(cat "$TMP/sa-out5") second=$(cat "$TMP/sa-out6")"; failures=$((failures + 1)); fi
-rm -rf "$su_dir"; rm -f "$rl_dir"/.stepurl-* "$rl_dir"/.stampahead-*
-
-# 11 Nov 2026: the stamp counts only in one fixed place, the head of line 1 (capital status words, separators, at most one parenthesised group,
-# then the time). A schedule time ("nightly 3:17 AM") and a quoted mail time deep in the line were read as stamps and woke the hub for nothing.
-mkdir -p "$su_dir"
-# 40 minutes, not 11: the stamp is computed once and a slow run (1 Dec 2026, a loaded container, 9+ minutes into this part) let the clock
-# catch up to within the 2 minute slack, so the STANDBY case saw no stamp ahead and failed once.
-ah="$(date -d '+40 min' '+%-I:%M %p')"; ah2="$(date -d '+41 min' '+%-I:%M %p')"
-sa_tgt "WORKING $ah | done: 1" "$TMP/sf-1" "fixed place: 'WORKING <time>' ahead is a stamp" named
-sa_tgt "QUEUE EMPTY $ah" "$TMP/sf-2" "fixed place: 'QUEUE EMPTY <time>' ahead is a stamp" named
-sa_tgt "QUEUE EMPTY ($nowt Wed) $ah | x" "$TMP/sf-3" "fixed place: a parenthesised group before the time is allowed (time inside it is not the stamp)" named
-sa_tgt "QUEUE EMPTY (the hub: merge it, then one step), $ah Wed 11 Nov. Hub: go" "$TMP/sf-4" "fixed place: a group with words and a comma, then the time, is a stamp" named
-sa_tgt "DONE — $ah" "$TMP/sf-5" "fixed place: an em dash before the time is allowed" named
-sa_tgt "DONE | $ah" "$TMP/sf-6" "fixed place: a pipe before the time is allowed" named
-sa_tgt "DONE at $ah" "$TMP/sf-7" "fixed place: 'at' before the time is allowed" named
-sa_tgt "STEP-FOR-JONATHAN as of $ah open https://x.example" "$TMP/sf-8" "fixed place: hyphenated status word and 'as of' are allowed" named
-sa_tgt "READY 476 0 skipped | nightly $ah Eastern" "$TMP/sf-9" "a schedule time deep in the line is not a stamp" quiet
-sa_tgt "WORKING on the reply; their mail of 9 Nov $ah their CET says x" "$TMP/sf-10" "a quoted mail time deep in the line is not a stamp" quiet
-sa_tgt "QUEUE EMPTY until $ah | last check $ah2 | items 0" "$TMP/sf-11" "'until <time>' after the status words leaves no stamp" quiet
-sa_tgt "WORKING by $ah" "$TMP/sf-12" "'WORKING by <time>' has no stamp" quiet
-sa_tgt "BLOCKED | Deadline: $ah, waiting" "$TMP/sf-13" "'BLOCKED | Deadline: <time>' has no stamp" quiet
-sa_tgt "Waiting since $ah" "$TMP/sf-14" "lower-case status words give no stamp" quiet
-sa_tgt "WORKING (a) (b $ah) x" "$TMP/sf-15" "a time inside a second parenthesised group is not a stamp" quiet
-sa_tgt "WORKING $(date '+%-H:%M') | deadline $ah" "$TMP/sf-16" "a head time with no AM/PM leaves no stamp" quiet
-sa_tgt "WORKING $nowt | their mail of 9 Nov $ah CET says x" "$TMP/sf-17" "a correct head stamp plus a far-ahead quoted time stays quiet" quiet
-sa_tgt "WAITING UNTIL $ah for the checks" "$TMP/sf-20" "a target word in capitals ('WAITING UNTIL <time>') leaves no stamp" quiet
-sa_tgt "DONE BY $ah" "$TMP/sf-21" "'DONE BY <time>' in capitals leaves no stamp" quiet
-sa_tgt "WORKING ETA: $ah" "$TMP/sf-22" "'WORKING ETA: <time>' leaves no stamp" quiet
-sa_tgt "STANDBY $ah | x" "$TMP/sf-23" "a status word that only contains a target word (STANDBY) still carries a stamp" named
-sa_tgt "BLOCKED (DUE BY noon), $ah Wed" "$TMP/sf-24" "target words inside the parenthesised group do not hide the stamp after it" named
-sa_tgt "WORKING ($ah) x" "$TMP/sf-25" "a time inside the parenthesised group at the head is not a stamp" quiet
-sa_tgt "DUE$ah" "$TMP/sf-26" "a target word with no gap before the time leaves no stamp" quiet
-LC_ALL=en_US.UTF-8 sa_tgt "ÉTAT $ah | x" "$TMP/sf-27" "an accented capital is not a status word under any locale" quiet 2>/dev/null
-LC_ALL=en_US.UTF-8 sa_tgt "WORKING $ah | x" "$TMP/sf-28" "a plain stamp is still read under a UTF-8 locale" named 2>/dev/null
-# Send first, then say what happened: a failing lane.sh --send must not be reported as sent.
-sa_watch "WORKING $ah | x" "$TMP/sf-18"
-if grep -q '^stamp ahead: rl wrote .*; sent the lane its correction$' "$TMP/sf-18" && ! grep -q 'could NOT' "$TMP/sf-18"; then echo "ok   a send that works is reported as sent"; else echo "FAIL send success line: $(cat "$TMP/sf-18")"; failures=$((failures + 1)); fi
-export FAKE_SEND_EXIT=3
-sa_watch "WORKING $ah | x" "$TMP/sf-19"
-unset FAKE_SEND_EXIT
-if grep -q '^stamp ahead: rl wrote .*; could NOT send the lane its correction (lane.sh exit 3)$' "$TMP/sf-19" && ! grep -q 'sent the lane its correction' "$TMP/sf-19"; then echo "ok   a failed send says could NOT send and holds the exit code"; else echo "FAIL send failure line: $(cat "$TMP/sf-19")"; failures=$((failures + 1)); fi
-if grep -q "the watcher reads only that place" "$SEND_LOG"; then echo "ok   the correction tells the lane where to put its time"; else echo "FAIL correction text: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
-rm -rf "$su_dir"; rm -f "$rl_dir"/.stepurl-* "$rl_dir"/.stampahead-*
 
 # 6 Nov 2026: the budget reader's Windows task hid its exit code, so a Cloudflare check left the gauge stale with nothing to say so. usage_calibrate.js now
 # writes usage-calibrate-status.json; a failed outcome wakes the hub once per distinct failure, and a later success clears the mark.
@@ -734,11 +654,11 @@ wr_case() {
   if [ "$first" = "WAKE-REASON $3" ] && printf '%s\n' "$row" | awk -F'\t' -v c="$3" -v l="$4" '$1 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ && $2 == c && $3 == l { ok = 1 } END { exit !ok }'; then echo "ok   $1"
   else echo "FAIL $1: first='$first' row='$row'"; failures=$((failures + 1)); fi
 }
-rm -f "$LANE_WATCH_WAKE_LOG" "$rl_dir"/.reportseen-* "$rl_dir"/.stampahead-*; mkdir -p "$su_dir"
-su_watch "READY-FOR-HUB $(date '+%-I:%M %p') | done: 1" "$TMP/wr-report"   # not a WORKING line: a plain WORKING rewrite wakes nobody (test_lane_watch_quiet.sh)
+rm -f "$LANE_WATCH_WAKE_LOG" "$rl_dir"/.reportseen-*; mkdir -p "$su_dir"
+su_watch "READY-FOR-HUB | done: 1" "$TMP/wr-report"   # not a WORKING line: a plain WORKING rewrite wakes nobody (test_lane_watch_quiet.sh)
 wr_case "a new report wakes with WAKE-REASON report and logs the lane" "$(cat "$TMP/wr-report")" report rl
 if [ "$(sed -n 2p "$TMP/wr-report" | cut -c1-12)" = "report: rl (" ]; then echo "ok   the existing report line follows the reason line unchanged"; else echo "FAIL line after the reason: $(cat "$TMP/wr-report")"; failures=$((failures + 1)); fi
-rm -rf "$su_dir"; rm -f "$rl_dir"/.reportseen-* "$rl_dir"/.stepurl-* "$rl_dir"/.stampahead-*
+rm -rf "$su_dir"; rm -f "$rl_dir"/.reportseen-* "$rl_dir"/.stepurl-*
 echo claude > "$TMP/dd/dd-gone"; dd_run >/dev/null; echo 'dead bash' > "$TMP/dd/dd-gone"
 out=$(dd_run)
 wr_case "a dead pane wakes with WAKE-REASON pane-dead and logs the lane" "$out" pane-dead dd-gone
@@ -769,7 +689,7 @@ wc_check "capture ended: n has been idle 9 min with no Monitor armed and its log
 wc_check "unsent input: u has been idle 5 min with text still in its input box" "unsent-input u"
 wc_check "idle: e has been idle 20 min and its report line 1 is not QUEUE EMPTY or BLOCKED" "idle-remind e"
 wc_check "handoff: lane f wrote handoff.md at 1:00 PM" "handoff-orphan f"; wc_check "step without URL: g (line 1)" "step-no-link g"
-wc_check "done without proof: h (x)" "done-no-proof h"; wc_check "stamp ahead: i wrote 1:00 PM" "stamp-ahead i"
+wc_check "done without proof: h (x)" "done-no-proof h"
 wc_check "stale recycle lock: j (its lock)" "stale-lock j"; wc_check "context unknown: k (its)" "context-unknown k"
 wc_check "slow recycle lock: j (its lock)" "slow-lock j"
 wc_check "thrash: lane l was recycled 3 times" "recycle-thrash l"; wc_check "recycle failed: m: no handoff" "recycle-failed m"

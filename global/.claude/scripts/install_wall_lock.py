@@ -168,7 +168,7 @@ SCRIPT_ROWS = (
     # a session can edit, so each refuses a file outside the state folder (state_confine.py); muse_poll_record.sh writes fixed files in it (the board, the seen list, the
     # deadline list in ~/repos, which the sandbox can write anyway) and takes only ids, a text and a deadline's fields. Each subcommand is its own row; ledger, order, risk,
     # counts, stale, expire and archive hand an argument list on to another script, so they have no row (they are read-only or left for a later row).
-    ("report_line.py", "set *", "rewrites line 1 of a lane's report.md with the clock's time; refuses any file outside ~/.claude/state (state_confine.py)"),
+    ("report_line.py", "set *", "rewrites line 1 of a lane's report.md without a typed time; refuses any file outside ~/.claude/state (state_confine.py)"),
     ("lane_note.py", "*", "adds one stamped line to a lane's report.md; refuses a report path outside ~/.claude/state (state_confine.py)"),
     ("muse_poll_record.sh", "processed *", "records a handled note id (agent-notes-processed.txt in the state folder); the id is checked to be letters, digits, - and _"),
     ("muse_poll_record.sh", "inbox *", "queues one line on the hub's board in the state folder; the line must start with one of the ten owner words"),

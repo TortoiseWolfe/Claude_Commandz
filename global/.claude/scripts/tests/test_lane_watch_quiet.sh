@@ -88,11 +88,10 @@ out=$(watch 6 5); wait
 if printf '%s\n' "$out" | grep -q '^report: q '; then ok "a routine report followed by a BLOCKED one still wakes"; else bad "BLOCKED after HOURLY missed: $out"; fi
 
 # 2b. 4 Dec 2026 (efficiency plan step 3, lane lw-quiet): a lane rewriting WORKING with new words is progress, not news. The hub is woken for the
-# other status words, for a stale line 1 and for a time ahead of the clock, as before.
+# other status words and for a stale line 1.
 export SEND_LOG="$TMP/send-log" STALE_FLAG="$TMP/stale-flag"
 printf 'import sys\nsys.exit(0)\n' > "$TMP/music-ok.py"; export MUSIC_CARD_CHECK="$TMP/music-ok.py"   # the fake home has no music_card_check.py; a check that cannot run wakes the hub by itself
-# Report times come from the clock, never typed: a fixed "1:20 PM" is 693 minutes ahead of a CI runner (UTC) reading 1:47 AM, and the watcher's
-# stamp-ahead check rightly woke the hub (5 Dec 2026, PR 510's CI, twice). The old time is 30 minutes back, the new one a minute back: never ahead.
+# Old reports may still have a typed time; it does not affect whether a WORKING rewrite is quiet.
 t_old=$(date -d '30 minutes ago' '+%-I:%M %p'); t_new=$(date -d '1 minute ago' '+%-I:%M %p')
 wq_case() { # wq_case <label> <first line 1> <new line 1> <want yes|no> [watch env...]
   local label=$1 old=$2 new=$3 want=$4 got=no; shift 4
@@ -121,9 +120,8 @@ wq_case "DONE rewritten as DONE with new words still wakes (a finished lane's ne
 wq_case "a WORKING line whose report is stale still wakes the hub, with the stale note" "WORKING $t_old | a" "WORKING $t_new | b" yes STALE_FLAG="$STALE_FLAG"
 if printf '%s\n' "$out" | grep -q 'report stale:'; then ok "... and the stale note rides on the wake line"; else bad "stale note missing: $out"; fi
 rm -f "$STALE_FLAG"
-ahead=$(date -d '+6 hours' '+%-I:%M %p')
-wq_case "a WORKING line with a time 6 hours ahead of the clock is not wake-by-report" "WORKING $t_old | a" "WORKING $ahead | b" no
-if printf '%s\n' "$out" | grep -q '^stamp ahead: q ' && grep -q 'but the clock read' "$SEND_LOG"; then ok "... but the time-ahead check wakes the hub and sends the lane its correction"; else bad "stamp-ahead lost on a quiet WORKING line: out=$out send=$(cat "$SEND_LOG")"; fi
+wq_case "a WORKING rewrite with a time does not wake or send a time correction" "WORKING $t_old | a" "WORKING $(date -d '+6 hours' '+%-I:%M %p') | b" no
+if [ ! -s "$SEND_LOG" ]; then ok "... no message comes from the time"; else bad "a time triggered a lane message: $(cat "$SEND_LOG")"; fi
 
 # 3. A report that landed between the last wake and the next watcher's start is still news, through the seen stamp.
 reset; pane_done "1:05 PM"; echo "DONE a" > "$RDIR/report.md"

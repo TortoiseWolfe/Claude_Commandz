@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Write or check line 1 of a lane's report.md. No model.
 
-The hub reads only line 1 of report.md. A lane that types it by hand gets the time wrong or the state word wrong, and then
-lane_watch.sh complains ("stamp ahead") or misses the line. This stamps the time from the clock itself and refuses a state
-word the watchers do not know.
+The hub reads only line 1 of report.md. Its modification time records when it was written; line 1 does not need a typed time.
+A time in an older line is still accepted. This refuses a state word the watchers do not know.
 
-  report_line.py set FILE --state STATE --text "..."   rewrite ONLY line 1 as "STATE h:mm AM | text"; the rest of the file is kept byte for byte
+  report_line.py set FILE --state STATE --text "..."   rewrite ONLY line 1 as "STATE | text"; the rest of the file is kept byte for byte
   report_line.py check FILE                            check line 1 and the top section; print "ok" or one line per problem
-  report_line.py now                                   print the clock as the watchers read it (12-hour, no leading zero)
 
 States: WORKING, DONE, BLOCKED, EMPTY, QUEUE EMPTY, RECYCLE, DRAFTED, MORNING FILE READY, STEP-FOR-JONATHAN, TOWER-STEP, FAILED,
 ENDED WHILE WORKING, HOURLY, STATUS, READY, QUESTION, PARKED.
@@ -18,10 +16,9 @@ in a terminal and that has no page (issue 202, PR 332), a command to run startin
 PASS, FAIL or OK): the same form lane_watch.sh step_url_check lets through.
 The top section (line 1 up to the first heading) is meant to stay under 150 words; set warns on stderr, check fails.
 A missing FILE is created holding just line 1. "set" writes only inside ~/.claude/state (state_confine.py): it runs outside the wall's sandbox by a narrow row, so any
-other FILE is refused (exit 2). "check" and "now" only read.
+other FILE is refused (exit 2). "check" only reads.
 
 Exit codes: 0 = ok; 1 = check found a problem; 2 = refused (bad state, no link, multi-line text, unreadable file).
-Test hook: the environment variable REPORT_LINE_NOW ("9:05 AM") replaces the clock, so tests can pin the stamp.
 """
 import argparse
 import datetime
@@ -45,10 +42,6 @@ BY_LENGTH = sorted(STATES, key=len, reverse=True)
 # list, so a state added here counts everywhere at once. Each is also in STATES.
 FINISHED = ("DONE", "MERGED", "QUEUE EMPTY", "EMPTY")
 MAX_WORDS = 150
-TIME_RE = re.compile(r"(1[0-2]|0?[1-9]):[0-5][0-9] ?[AaPp][Mm]")
-# Same reading as lane_watch.sh stamp_ahead_check: a time after by/until/till/deadline/due/before is a target, not the stamp.
-TARGET_RE = re.compile(r"\b(?:by|until|till|deadline|due|before)[: ]+$", re.I)
-STAMP_SLACK_MIN = 2
 # Same reading as lane_watch.sh step_url_check (issue 202): a terminal step passes with no link when it names a command, a word starting with !
 # (also in backticks, quotes or after a space), and, after that command, a verdict: capitals, a colon, a capital word, or a bare PASS, FAIL or OK.
 # A command alone, a verdict alone, a verdict before the command and a trailing ! ("run it now!") do not pass.
@@ -76,13 +69,6 @@ def park_has_date(text):
         return bool(re.search(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3}|\b[A-Za-z]{3}[a-z]*\.?\s+\d{1,2}\b", m.group(1)))
 
 
-def clock():
-    forced = os.environ.get("REPORT_LINE_NOW")
-    if forced:
-        return forced
-    return datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
-
-
 def split_state(line):
     """(state, rest) when the line starts with a known state word followed by a space or the end; else (None, line)."""
     for s in BY_LENGTH:
@@ -104,22 +90,6 @@ def top_section(text):
 
 def words(text):
     return len(text.split())
-
-
-def status_time(line):
-    """The first time on the line that is not a target (deadline 7:00 PM), as minutes after midnight; None if there is none."""
-    for m in TIME_RE.finditer(line):
-        if TARGET_RE.search(line[:m.start()]):
-            continue
-        tok = m.group(0).replace(" ", "").upper()
-        h, rest = tok.split(":")
-        h, mi, ap = int(h), int(rest[:2]), rest[2:]
-        if ap == "PM" and h != 12:
-            h += 12
-        if ap == "AM" and h == 12:
-            h = 0
-        return h * 60 + mi
-    return None
 
 
 def read(path):
@@ -150,7 +120,7 @@ def cmd_set(args):
     if state == "PARKED" and not park_has_date(text):
         print("PARKED needs 'until <date>' in --text, a date the watcher reads (2026-12-16, 16 Dec or Dec 16); with no date nothing wakes the hub, so say BLOCKED with Takes it, Moves it and Re-check instead", file=sys.stderr)
         return 2
-    line = "%s %s" % (state, clock())
+    line = state
     if text:
         line += " | " + text
     old = read(args.file)
@@ -188,14 +158,6 @@ def cmd_check(args):
     state, _ = split_state(first)
     if state is None:
         out.append("line 1 does not start with a known state word")
-    if not TIME_RE.search(first):
-        out.append("line 1 has no h:mm AM/PM time")
-    else:
-        st = status_time(first)
-        if st is not None:
-            mtime = datetime.datetime.fromtimestamp(Path(args.file).stat().st_mtime)
-            if st - (mtime.hour * 60 + mtime.minute) > STAMP_SLACK_MIN:
-                out.append("line 1 time is more than %d minutes ahead of the file's last change" % STAMP_SLACK_MIN)
     if state == "PARKED" and not park_has_date(split_state(first)[1]):
         out.append("PARKED line 1 has no 'until <date>' the watcher can read")
     if state == "STEP-FOR-JONATHAN" and not step_has_target(first):
@@ -219,11 +181,7 @@ def main(argv=None):
     s.add_argument("--text", default="")
     c = sub.add_parser("check")
     c.add_argument("file")
-    sub.add_parser("now")
     args = ap.parse_args(argv)
-    if args.cmd == "now":
-        print(clock())
-        return 0
     return cmd_set(args) if args.cmd == "set" else cmd_check(args)
 
 
