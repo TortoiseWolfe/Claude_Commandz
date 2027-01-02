@@ -1,0 +1,1 @@
+{"id": "wall-52-xargs-echo-option", "source": "issue 52, 21 Dec 2026 (fourth round)", "tool": "Bash", "tool_input": {"command": "echo -f x | xargs sed -n p"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "xargs adds the words echo prints to the sed command, where -f makes the script come from a file that cannot be read here.", "issue": 52}

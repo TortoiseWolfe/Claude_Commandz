@@ -1,0 +1,1 @@
+{"id": "wall-52-eval-lost-variable", "source": "issue 52, 22 Dec 2026 (security review of PR 597)", "tool": "Bash", "tool_input": {"command": "c=$(cat /tmp/p); eval \"echo $c\""}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "eval of text with a variable whose value came from a command substitution: its words can be any command.", "issue": 52}
