@@ -7,6 +7,7 @@ declare module 'claude-code' {
       prepRan: boolean
       percent: number | null
       band: AfaModsBand
+      madeTemps: Record<string, string>
     }
   }
 }

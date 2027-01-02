@@ -45,6 +45,30 @@ area are allowed without a prompt and logged as `allowed (own scratch)`.
 That includes a path built from variables the command sets itself (`S=/tmp/x; P=$S/prof; rm -rf $P`) and a relative one after a literal
 `cd /full/path &&` that starts a list (`cd /tmp/x && rm -rf b481`); the log shows the full path. A `cd` followed by `;`, `||`, a pipe, `&` or a subshell
 proves nothing (if it fails the rm runs elsewhere), a variable nothing set or set empty still collapses to nothing, and a path that climbs out with `..` is judged where it lands.
+
+**A session's own folder under `/var/tmp` (issue 803).** The guard remembers each folder this session makes with `mktemp -d`
+there: the command printed the path, the path was not there before the command ran, and it is a folder afterwards (no more
+paths than there were `mktemp -d` calls). The command that makes the folder has to be only that: `mktemp -d ...`, or
+`D=$(mktemp -d ...); echo "$D"`. With anything else beside it, another command could show a folder someone else made. A later recursive delete runs with no prompt when the target is the full plain path
+of that folder, or of something inside it, and it is still the same folder (same device and inode). For a path inside that folder (not the folder itself),
+the other parts of the command have to be ones that cannot change a path. A command with a heredoc gets no such pass. These still ask:
+
+- a `/var/tmp` folder made with `mkdir`: the guard cannot prove who made it, so use `mktemp -d`;
+- a folder made by another session or before the mod loaded, or swapped since for another folder or a link;
+- a path built from a variable, a pattern, or a `mktemp` output the guard could not read;
+- `/var/tmp` itself, and a delete inside an `ssh` script (nothing on another machine can be proven).
+
+Paths under `/tmp` pass as before, whoever made them, except that one leading out through a link now asks. A link the same
+command creates under `/tmp` is not caught.
+
+**A delete named only as text** is not held in two cases (delete holds only). A `grep` for the words behind `xargs`, `env`,
+`nice` or `docker exec`, when the command is one pipeline on one line whose output is just shown, with no `#`, `$'` or
+escaped quote. A Python log scan: bare `python3` or
+`python3 -` with a quoted heredoc marker on the first line, a body that imports only
+what a scan needs (`re`, `sys`, `os`, `json`, `pathlib` and the like), names no way to start a program (nor a dunder, `vars`,
+the module table or a non-ASCII letter), deletes nothing itself (`unlink`, `rmdir`), has no source-encoding line, imports `os` plainly, uses `os` and `sys` only to look around (`os.path`, `os.walk`, `sys.argv`, `sys.stdin` and the like), and only
+show-or-filter commands after it. Anything else is read as written.
+
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete
 inside its own folder, a worktree or its scratchpad, by a full path, runs and is logged as
 `allowed (lane folder)`; anything else held is refused with a plain reason the lane can act on.
