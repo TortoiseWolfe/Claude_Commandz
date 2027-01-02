@@ -374,11 +374,14 @@ a.source:hover,a.source:focus{background:#1e2430}
 .tile code{font:.9em ui-monospace,Consolas,monospace;background:#22262e;color:#e8eaee;border-radius:.25rem;padding:0 .25rem;overflow-wrap:anywhere}
 .ask-q{display:block;margin:.2rem 0;font-weight:700;font-size:1.15rem;line-height:1.35;overflow-wrap:anywhere;position:relative}.ask-q.unclear{color:#ff9d8a}
 .ask-in{font:inherit;display:inline;padding:0;border:0;background:none;color:#9cc7ff;text-decoration:underline;text-underline-offset:3px;cursor:pointer;text-align:left;overflow-wrap:anywhere;position:relative}.ask-in:focus-visible{outline:3px solid #fff}
-.moves{font-weight:700;position:relative}
+.stuck{position:relative;margin-bottom:.35rem;padding-bottom:.35rem;border-bottom:1px solid #ffffff2e}
+.stuck .what{font-weight:700;font-size:1.05rem}
+.stuck .moves{font-weight:700}
+.stuck .moves>span{font-weight:400}
 .ask-own{display:block;margin:.5rem 0 0;position:relative}.ask-own span{font-weight:700;font-size:.95rem}.ask-own textarea{display:block;box-sizing:border-box;width:100%;margin-top:.2rem;padding:.45rem .6rem;border:1px solid #5a6b85;border-radius:.5rem;background:#0b0d11;color:#e8eaee;font:inherit;resize:vertical}
 .ask-ticks{list-style:none;margin:.5rem 0;padding:0;position:relative}.ask-ticks li{margin:0 0 .35rem;border-radius:.5rem;background:#22262e;color:#e8eaee}.ask-ticks label{display:flex;gap:.7rem;padding:.5rem .7rem;cursor:pointer}
 .ask-ticks input{flex:none;width:1.4rem;height:1.4rem;margin:.1rem 0 0}.ask-ticks label>span{flex:1;min-width:0;overflow-wrap:anywhere}.ask-ticks label>span>*{display:block}.ask-ticks label>span>span{color:#c3c8d2;font-size:.9rem}
-.ask-part h4{margin:.7rem 0 .2rem;font-size:.95rem}.ask-part p{margin:.2rem 0;overflow-wrap:anywhere}.ask-part p.li{padding-left:.9rem;text-indent:-.7rem}.ask-part p.li::before{content:"\2022\00a0\00a0"}
+.ask-part h4{margin:.7rem 0 .2rem;font-size:.95rem}.ask-part p{margin:.2rem 0;overflow-wrap:anywhere}.ask-part p.li{padding-left:.9rem;text-indent:-.7rem}.ask-part p.li::before{content:"\2022\00a0\00a0"}.ask-part p.li[data-n]{padding-left:1.4rem;text-indent:-1.2rem}.ask-part p.li[data-n]::before{content:attr(data-n) ".\00a0"}
 .ask-part{position:relative}.ask-part cite{display:block;font-style:normal;color:var(--muted);font-size:.85rem;margin:.15rem 0 .4rem}.ask-gap{color:#ff9d8a}.ask-typed{position:relative;margin:.5rem 0 0;color:#f5a524;font-size:.9rem;font-weight:700}
 .ask-turn{width:100%;border-collapse:collapse;font-size:.9rem}.ask-turn th,.ask-turn td{text-align:left;vertical-align:top;padding:.25rem .6rem .25rem 0;border-bottom:1px solid #343944;overflow-wrap:anywhere}
 .ask-kinds{display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0}.ask-kind{border-radius:1.2rem;font-weight:400}.ask-kind.on{background:#1e3558;border-color:#9cc7ff;color:#fff;font-weight:700}
@@ -401,3 +404,9 @@ a.source:hover,a.source:focus{background:#1e2430}
 .ask-text{position:relative;border:1px solid #343944;border-radius:.5rem;background:#0b0d11;color:#e8eaee}
 .ask-next h3{margin:.3rem 0;font-size:1rem}
 .desks{margin:.3rem 0 .6rem;padding-left:1.2rem}.desks li{margin:.2rem 0;overflow-wrap:anywhere}
+/* every open question on one page, and the one button that sends the answers */
+#needs.whole{display:block;max-width:60rem}.ask-one{margin:0 0 .7rem;outline-offset:2px;scroll-margin:1rem 0 8rem}.ask-one:focus{outline:3px solid #9cc7ff}.ask-one.held{border-left-color:#30a46c}
+.ask-one.held .ask-said{display:flex;flex-wrap:wrap;align-items:center;gap:.2rem .8rem;border:1px solid #30a46c;padding:.35rem .7rem}.ask-one.held .ask-said b{flex:1 1 auto}.ask-one.held .ask-said span{margin:0}
+.ask-no{color:var(--muted);font-weight:500}.ask-two{margin:.2rem 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;position:relative}
+.ask-inside{position:relative;margin:.5rem 0;padding:.1rem .8rem .5rem;border:1px solid #343944;border-radius:.5rem}
+#need-send{position:sticky;bottom:0;z-index:5;padding:.5rem 0}#need-send[hidden]{display:none}.ask-send{padding:.5rem .8rem;border:1px solid #5a6b85;border-radius:.5rem;background:#171a20;color:#e8eaee}.ask-send .ask-press{align-items:center;margin:.1rem 0}
