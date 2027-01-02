@@ -209,6 +209,18 @@ class LaneBoardTests(unittest.TestCase):
         self.assertEqual(row["draft_ids"], ["r1969659591086847741"])
         self.assertEqual(row["folder"], "2026-12-07-idle-fixture")
 
+    def test_the_lane_row_says_weekly_plan_or_console_key_and_why(self):
+        line = "billing: weekly plan, because the week has room (made up)."
+        folder = self.fx["lanes"] / "2026-12-07-idle-fixture"
+        (folder / "route.txt").write_text(line + "\n")
+        row = next(r for r in self.lanes() if r["name"] == "idle-fixture")
+        self.assertEqual(row["route"], line)
+        self.assertIn(line, lane_board._lane_row(row))
+        (folder / "route.txt").unlink()
+        row = next(r for r in self.lanes() if r["name"] == "idle-fixture")
+        self.assertEqual(row["route"], "")
+        self.assertNotIn('class="route"', lane_board._lane_row(row))
+
     def test_the_needs_in_the_model_name_their_lane(self):
         state = self.fx["home"] / ".claude" / "state"
         (state / "hub-handoff-new.md").write_text(

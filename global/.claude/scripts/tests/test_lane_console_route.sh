@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Console routing in lane.sh (17 Dec 2026). The Console worker key sat idle while the hub started every lane by hand on the subscription
+# Console routing in lane.sh (17 Dec 2026; by the weekly gauge since 21 Dec 2026). The Console worker key sat idle while the hub started every lane by hand on the subscription
 # ("0 of 5 lanes working, the Console key unused"). A Claude lane that needs no connector now goes to --console --headless by itself when the
 # Console probe answers, the same decision openclaw_dispatch.py makes for the lanes it starts. Proved here, on --dry-run, with a stand-in for the
 # Console API on the closed room's private loopback (console_probe.py's CONSOLE_PROBE_LOCAL_PORT hook; a fake key; no real key, no real call):
@@ -10,10 +10,13 @@
 #  - the probe answer is cached for 5 minutes in ~/.claude/state/console-probe-cache (a fresh "ok" is used with the server down, a fresh "no"
 #    with the server up, a stale one is asked again); a --dry-run never writes the cache;
 #  - --interactive with --headless is refused.
+# 21 Dec 2026 (Jonathan: "Use the weekly plan, not the paid Console key."): the automatic route reads the weekly gauge at lane start and uses the
+# Console only when the current pace passes 95% before the reset. His five cases are in section 10: room in the week, a tight week, a stale
+# gauge, just after a reset, and forcing a lane onto the Console. Sections 1 to 9 run with a tight week, so routing is possible there.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 export AFA_ENGINES_AVAILABLE="*"
-unset AFA_CONSOLE_ROUTE AFA_LANE AFA_LANE_NAME LANE_STATUS_INNER
+unset AFA_CONSOLE_ROUTE AFA_LANE AFA_LANE_NAME LANE_STATUS_INNER STATUSLINE_RATE_LIMITS_FILE AFA_ROUTE_TRAY
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-console-route.XXXXXX")"
@@ -22,7 +25,21 @@ trap '[ -z "$SRV_PID" ] || kill "$SRV_PID" 2>/dev/null || true; rm -rf "$TMP"' E
 BIN="$TMP/bin"; HOME_T="$TMP/home"; WORK="$HOME_T/repos/proj"; LANES="$HOME_T/.claude/state/lanes"; STATE="$HOME_T/.claude/state"
 CACHE="$STATE/console-probe-cache"; INDEX="$LANES/index.tsv"
 mkdir -p "$BIN" "$WORK" "$LANES"
-printf '#!/usr/bin/env bash\ncase "$1" in has-session) exit 0 ;; esac\nexit 0\n' >"$BIN/tmux"; chmod +x "$BIN/tmux"
+printf '#!/usr/bin/env bash\ncase "$1" in has-session) exit 0 ;; capture-pane) printf "ready\\n" ;; esac\nexit 0\n' >"$BIN/tmux"; chmod +x "$BIN/tmux"
+# A stand-in for the Windows notification: it writes down what it was told.
+TOLD="$TMP/told"
+printf 'import sys\nopen("%s", "a").write(" | ".join(sys.argv[1:]) + "\\n")\n' "$TOLD" >"$TMP/tray.py"
+export AFA_ROUTE_TRAY="$TMP/tray.py"
+# gauge <used percent> <seconds since the reset> <seconds since the reading was saved>: the status line's weekly gauge file.
+GAUGE="$HOME_T/.config/ledger/statusline-rate-limits.json"; HIGH="$STATE/console-route-gauge"
+mkdir -p "$(dirname "$GAUGE")"
+gauge() {
+  local t; t="$(date +%s)"
+  printf '{"version":1,"seven_day":{"used_percentage":%s,"resets_at":%s},"five_hour":{"used_percentage":null,"resets_at":null},"saved_at":%s}\n' \
+    "$1" "$((t - $2 + 604800))" "$((t - $3))" >"$GAUGE"
+  rm -f "$HIGH"
+}
+HOUR=3600; DAY=86400; HALF=302400
 
 # The stand-in Console API: answers every POST with the status in $TMP/mode (200 by default, or any code), and says nothing else.
 cat >"$TMP/fake_console.py" <<'PY'
@@ -60,6 +77,8 @@ kept() { hasnt "$LAST_OUT" "routed to the Console key" "$1"; hasnt "$LAST_OUT" "
 
 P="$TMP/task.md"; printf 'Count the lines in README.md and report.\n' >"$P"
 PM="$TMP/mail-task.md"; printf 'Read the Gmail thread about the invoice and summarize it.\n' >"$PM"
+
+gauge 70 "$HALF" 60   # a tight week: 70% used half way through is a pace of 140%
 
 # 1. A no-connector Claude lane goes to the Console, headless, with a line that says so.
 lane --dry-run auto-1 "$WORK" sonnet "$P"
@@ -123,5 +142,92 @@ has "$LAST_OUT" "--interactive and --headless contradict" "the refusal says why"
 # 9. Another engine is never routed to the Console (it has no Console form).
 lane --dry-run --engine opencode auto-19 "$WORK" sonnet "$P"
 hasnt "$LAST_OUT" "routed to the Console key" "an opencode lane is not routed"
+
+# 10. The weekly gauge decides (21 Dec 2026). The probe answers and nothing is cached.
+rm -f "$CACHE"; echo 200 >"$TMP/mode"
+says() { has "$LAST_OUT" "$1" "$2"; }
+quiet() { hasnt "$LAST_OUT" "TELL JONATHAN" "$1"; }
+
+# 10a. Room in the week: the weekly plan, with the reason on one line.
+gauge 30 "$HALF" 60
+lane --dry-run room-1 "$WORK" sonnet "$P"; kept "room in the week stays on the weekly plan"; quiet "room in the week is not an alarm"
+says "billing: weekly plan, because the week has room (30% used, on pace for 60%" "the start says weekly plan and why"
+says "route.txt" "a dry run names the lane's row file"
+[ ! -e "$HIGH" ] || fail "a --dry-run wrote the gauge memory"; ok
+
+# 10b. A tight week: the Console, with the reason. 95% on the nose still counts as room.
+gauge 70 "$HALF" 60
+lane --dry-run tight-1 "$WORK" sonnet "$P"; routed "a tight week is routed"
+says "billing: Console key, because the week is tight (70% used, on pace for 140%" "the start says Console key and why"
+gauge 47.5 "$HALF" 60
+lane --dry-run tight-2 "$WORK" sonnet "$P"; kept "a pace of exactly 95% is not passing 95%"
+gauge 48 "$HALF" 60
+lane --dry-run tight-3 "$WORK" sonnet "$P"; routed "a pace of 96% passes 95%"
+echo 402 >"$TMP/mode"; gauge 70 "$HALF" 60; rm -f "$CACHE"
+lane --dry-run tight-4 "$WORK" sonnet "$P"; kept "a tight week with no Console answer stays on the plan"
+says "billing: weekly plan, because the Console did not answer" "the reason names the Console"
+echo 200 >"$TMP/mode"; rm -f "$CACHE"
+
+# 10c. A stale or unreadable gauge: the weekly plan, even though the figure says tight, and he is told. Stale is over 30 minutes.
+gauge 70 "$HALF" 1860
+lane --dry-run stale-1 "$WORK" sonnet "$P"; kept "a 31-minute-old reading is stale"
+says "TELL JONATHAN" "a stale gauge is said out loud"; says "31 minutes old" "the age is named"
+[ ! -e "$TOLD" ] || fail "a --dry-run sent a notification"; ok
+gauge 70 "$HALF" 1500
+lane --dry-run stale-2 "$WORK" sonnet "$P"; routed "a 25-minute-old reading is used"; quiet "a fresh reading is not an alarm"
+rm -f "$GAUGE"
+lane --dry-run stale-3 "$WORK" sonnet "$P"; kept "a missing gauge"; says "TELL JONATHAN" "a missing gauge is said out loud"
+printf 'garbage\n' >"$GAUGE"
+lane --dry-run stale-4 "$WORK" sonnet "$P"; kept "a damaged gauge"; says "TELL JONATHAN" "a damaged gauge is said out loud"
+[ "$LAST_RC" = 0 ] || fail "a damaged gauge stopped the start: $LAST_OUT"; ok
+gauge 70 "$((8 * DAY + DAY))" 60   # the reading still names a reset more than a day past
+lane --dry-run stale-5 "$WORK" sonnet "$P"; kept "a reading from a week that is over"; says "TELL JONATHAN" "an old week is said out loud"
+
+# 10d. Just after a reset: the first 24 hours stay on the weekly plan, however wild the pace looks.
+gauge 5 "$((2 * HOUR))" 60
+lane --dry-run fresh-1 "$WORK" sonnet "$P"; kept "2 hours after a reset"; quiet "the first day is not an alarm"
+says "billing: weekly plan, because the reset was 2 hours ago" "the reason names the first day"
+gauge 40 "$((23 * HOUR))" 60
+lane --dry-run fresh-2 "$WORK" sonnet "$P"; kept "23 hours after a reset"
+gauge 20 "$((25 * HOUR))" 60
+lane --dry-run fresh-3 "$WORK" sonnet "$P"; routed "25 hours after a reset the pace counts"
+gauge 96 "$((2 * HOUR))" 60
+lane --dry-run fresh-4 "$WORK" sonnet "$P"; routed "a week already over 95% has no room, first day or not"
+gauge 70 "$((7 * DAY + HOUR))" 60   # the reset passed an hour ago and no session has reported the new week yet
+lane --dry-run fresh-5 "$WORK" sonnet "$P"; kept "last week's figure just after a reset"; quiet "that is not an alarm"
+
+# 10e. He forces it: --console wins over a roomy week, a stale gauge and the first day.
+gauge 5 "$((2 * HOUR))" 4000
+lane --dry-run --console --headless force-1 "$WORK" sonnet "$P"
+says "console_worker.sh" "--console goes to the Console"; says "billing: Console key, because --console was given" "and says so"; quiet "a forced lane does not read the gauge"
+lane --dry-run --interactive keep-1 "$WORK" sonnet "$P"; says "billing: weekly plan, because --interactive was given" "--interactive says why"
+AFA_CONSOLE_ROUTE=off lane --dry-run off-1 "$WORK" sonnet "$P"; says "billing: weekly plan, because AFA_CONSOLE_ROUTE turns the Console route off" "the off switch says why"
+lane --dry-run keep-2-mail "$WORK" sonnet "$P"; says "billing: weekly plan, because it needs Gmail, Calendar or Drive" "a mail lane says why"
+lane --dry-run --engine opencode other-1 "$WORK" sonnet "$P"; hasnt "$LAST_OUT" "billing:" "another engine uses neither, so no line"
+
+# 10f. A quiet session can rewrite an older, lower figure; the week's use only rises, so the highest seen since the reset counts.
+gauge 70 "$HALF" 60
+printf '%s 80\n' "$(($(date +%s) - HALF + 604800))" >"$HIGH"
+printf '{"seven_day":{"used_percentage":30,"resets_at":%s},"saved_at":%s}\n' "$(($(date +%s) - HALF + 604800))" "$(date +%s)" >"$GAUGE"
+lane --dry-run high-1 "$WORK" sonnet "$P"; routed "a lower figure does not undo a higher one"; says "80% used" "the higher figure is named"
+printf '{"seven_day":{"used_percentage":10,"resets_at":%s},"saved_at":%s}\n' "$(($(date +%s) - 2 * DAY + 604800))" "$(date +%s)" >"$GAUGE"
+lane --dry-run high-2 "$WORK" sonnet "$P"; kept "a new week forgets last week's high"
+
+# 11. A real start writes the line beside the lane's report, tells him about a stale gauge, and lane.sh --status shows the line.
+route_of() { cat "$LANES/"*"-$1/route.txt" 2>/dev/null || true; }
+rm -f "$INDEX" "$CACHE" "$TOLD"
+gauge 70 "$HALF" 4000
+lane real-stale "$WORK" sonnet "$P"
+[ "$LAST_RC" = 0 ] || fail "a real start exited $LAST_RC: $LAST_OUT"; ok
+has "$(route_of real-stale)" "billing: weekly plan, because the weekly gauge is stale" "the row file says weekly plan and why"
+[ "$(route_of real-stale | wc -l)" = 1 ] || fail "route.txt is not one line: $(route_of real-stale)"; ok
+has "$(cat "$TOLD" 2>/dev/null || true)" "notify" "a stale gauge sends the notification"
+has "$(cat "$TOLD" 2>/dev/null || true)" "real-stale" "the notification names the lane"
+[ "$(cut -f5 "$INDEX" | tail -n 1)" = subscription ] || fail "the index row is not subscription: $(cat "$INDEX")"; ok
+gauge 70 "$HALF" 60
+lane real-tight "$WORK" sonnet "$P"
+[ "$LAST_RC" = 0 ] || fail "a real start exited $LAST_RC: $LAST_OUT"; ok
+has "$(route_of real-tight)" "billing: Console key, because the week is tight" "the row file says Console key and why"
+[ -s "$HIGH" ] || fail "a real start did not remember the gauge figure"; ok
 
 echo "ok: $checks checks"
