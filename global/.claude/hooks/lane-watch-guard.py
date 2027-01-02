@@ -17,6 +17,12 @@ process listing, so a watcher started before a /clear (a different session id) s
 The marker must carry the id of the session that is stopping (a marker for another session does not count). When a fresh hand-off
 file exists but this session's marker does not, the block message names the exact marker path to touch.
 
+The gate (1 Jan 2027): when ~/.claude/state/hub-gate.<session id> exists (context-warn.py writes it at 35% free), the stop is
+blocked once until a hub-handoff-*.md newer than the marker exists, and every stop that is then allowed prints "/clear" and
+"/prep" on their own lines (a systemMessage, so no turn and no model memory is needed). However many wakes or finished jobs
+make the hub reply again, the two lines come last again. A gated hub still needs its watcher while lanes are open, marker or
+not: the watcher holds every wake but an emergency.
+
 A watcher only wakes the hub when it is a child of the hub's own Claude Code process: that process is told when the background job
 ends. A watcher started detached (nohup, setsid, a trailing &, another terminal or tmux window) keeps running and keeps its pid file
 fresh, but its exit reaches nobody. That happened on 16 Oct (a report unseen for 7 hours), 18 Oct and 11 Nov 2026. So a live watcher
@@ -198,25 +204,68 @@ def watcher_state():
     return False, sorted(detached)
 
 
+CLEAR_LINES = "\n/clear\n/prep"
+
+
+def gate_marker(session_id):
+    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", session_id):
+        return None
+    marker = state_root() / f"hub-gate.{session_id}"
+    return marker if marker.exists() else None
+
+
+def handoff_written_since(marker):
+    try:
+        since = marker.stat().st_mtime
+        return any(os.path.getmtime(f) >= since for f in glob.glob(str(state_root() / "hub-handoff-*.md")))
+    except OSError:
+        return False
+
+
+def say_clear_lines(written):
+    text = CLEAR_LINES if written else "The hand-off file is NOT written yet: do not clear. Ask the hub to write it."
+    print(json.dumps({"systemMessage": text}))
+
+
 def main():
     try:
         if os.environ.get("AFA_LANE") == "1":
             return 0
         payload = json.load(sys.stdin)
-        if not isinstance(payload, dict) or payload.get("stop_hook_active"):
+        if not isinstance(payload, dict):
             return 0
         hub = os.environ.get("LANE_WATCH_GUARD_HUB") or "~/repos"
         cwd = payload.get("cwd")
         if not isinstance(cwd, str):
             return 0
-        if os.path.realpath(cwd) != os.path.realpath(os.path.expanduser(hub)):
+        project = os.environ.get("CLAUDE_PROJECT_DIR")
+        hub_real = os.path.realpath(os.path.expanduser(hub))
+        if os.path.realpath(cwd) != hub_real and not (project and os.path.realpath(project) == hub_real):
+            return 0
+        again = payload.get("stop_hook_active")
+        gate = gate_marker(payload.get("session_id"))
+        written = gate is not None and handoff_written_since(gate)
+        if gate is not None and not written and not again:
+            record_guard_refusal(payload, "gate-no-handoff")
+            print(json.dumps({"decision": "block", "reason": (
+                "the gate is closed (this session is at its hand-off line) and no hub-handoff-*.md has been written since. Write "
+                f"{state_root()}/hub-handoff-<date>-<HHMM>.md now (Done, Waiting and Lanes headings, under 6 KB), take on nothing "
+                "new, then end your reply with /clear and /prep, each on its own line.")}))
+            return 0
+        if again:
+            if gate is not None:
+                say_clear_lines(written)
             return 0
         lanes = open_lanes()
         notes_only = not lanes and fed_by_notes()
         if not lanes and not notes_only:
+            if gate is not None:
+                say_clear_lines(written)
             return 0
         running, detached = watcher_state()
         if running:
+            if gate is not None:
+                say_clear_lines(written)
             return 0
 
         # Hand-off exemption: let it stop if a hand-off file was recently modified
@@ -227,7 +276,7 @@ def main():
         if isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9._-]+", session_id):
             marker = state_path / f"hub-handed-off.{session_id}"
 
-        if marker is not None and marker.exists():
+        if gate is None and marker is not None and marker.exists():
             handoff_files = glob.glob(str(state_path / "hub-handoff-*.md"))
             now = time.time()
             if any(now - os.path.getmtime(f) < 30 * 60 for f in handoff_files):
@@ -290,7 +339,9 @@ def record_guard_refusal(payload, rule):
         spec = importlib.util.spec_from_file_location("guard_log", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.record_hook("lane-watch-guard", rule, payload)
+        # No folder: guard_log masks it by reading every env file (10 to 35 seconds), past this hook's 10-second limit, and a Stop hook
+        # that times out blocks nothing (seen 1 Jan 2027).
+        module.record_hook("lane-watch-guard", rule, {key: payload.get(key) for key in ("tool_name", "session_id")})
     except Exception:
         pass
 
