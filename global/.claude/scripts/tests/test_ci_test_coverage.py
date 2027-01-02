@@ -207,6 +207,22 @@ def test_the_workflow_runs_every_part_it_cuts():
     assert "fail-fast: false" in wf
 
 
+def test_the_required_shell_job_reads_the_result_of_every_job_it_needs():
+    """Issue 553: shell listed a11y in needs but compared only the shell parts, so a red accessibility job left the required check green.
+    Every job in shell's needs must reach it as a <NAME>_RESULT variable, and the job must fail unless that variable is "success"."""
+    wf = open(os.path.join(REPO, ".github", "workflows", "scripts-tests.yml"), encoding="utf-8").read()
+    shell_job = _job(wf, "shell")
+    listed = re.search(r"^    needs: \[([^\]]+)\]\s*$", shell_job, re.M)
+    assert listed, "the shell job has no needs list"
+    needs = [n.strip() for n in listed.group(1).split(",")]
+    assert "a11y" in needs and "shell-part" in needs, needs
+    read = dict((job, var) for var, job in re.findall(r"^\s+([A-Z0-9_]+_RESULT): \$\{\{ needs\.([A-Za-z0-9_-]+)\.result \}\}\s*$", shell_job, re.M))
+    for job in needs:
+        assert job in read, "shell needs %s but never reads needs.%s.result" % (job, job)
+        assert '"$%s" != "success"' % read[job] in shell_job, "shell reads %s but does not fail unless it is success" % read[job]
+    assert read["a11y"] == "A11Y_RESULT"
+
+
 # Issue 412: the hook tests are their own job, so the scripts suite keeps its 20 minutes and a slow runner cannot cancel it inside the hook tests.
 
 def _job(wf, key):
