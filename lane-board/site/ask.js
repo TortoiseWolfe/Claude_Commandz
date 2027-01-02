@@ -427,22 +427,25 @@
 
   /** The buttons an item gets. Every question has its yes and no or its choices; only what asks nothing has none of them. */
   function buttons(a, hub) {
-    if (a.kind === 'window') return [];
+    if (a.kind === 'window' || a.kind === 'prompt') return [];
+    // a session's own question: what sends, deletes, pays, changes access or goes live is no button here
+    if (a.card) return answers(a).filter((b) => b.effect === 'none');
     return [...answers(a), { key: 'back', label: `Send it back to ${hub || 'the hub'}` + (a.asked ? '' : ': say what you need from me'), answer: 'Send it back: say what you need from me.', covers: 'This is no yes and no no. The item does not say what it needs from me, or it is not mine to settle.', effect: 'none' }];
   }
   function answers(a) {
     if (!a.asked) return [];
     if (a.kind === 'yesno') return [{ key: 'yes', label: 'Yes', answer: 'Yes', covers: a.yes || 'The item does not say what a yes does.', effect: a.effect }, { key: 'no', label: 'No', answer: 'No', covers: a.no || 'The item does not say what a no does.', effect: a.no ? effectOf(a.no) : 'none' }];
-    if (a.kind === 'choice') return a.choices.map((c, i) => ({ key: `choice-${i + 1}`, label: c.label, answer: c.label, covers: c.does || 'The item does not say more than the choice itself.', effect: c.does ? c.effect : a.effect }));
+    if (a.kind === 'choice') return a.choices.map((c, i) => ({ key: `choice-${i + 1}`, label: c.label, answer: c.label, covers: c.does || 'The item does not say more than the choice itself.', effect: c.does || a.card ? c.effect : a.effect }));
     return [];
   }
   const WORDS_ACT = 'words, not your typed yes';
   const TOLD_ACT = 'you said you answered in the terminal';
   /** His own words as the answer, letter for letter. They are saved like a press and are never the typed yes. */
-  const inWords = (a, words) => (String(words || '').trim() ? { key: 'words', label: 'Save my words', answer: words, covers: 'My own words, written on the board.', effect: a.effect, act: a.effect === 'none' ? 'pick' : WORDS_ACT } : null);
+  const inWords = (a, words) => (String(words || '').trim() && a.kind !== 'window' ? { key: 'words', label: 'Save my words', answer: words, covers: 'My own words, written on the board.', effect: a.effect, act: a.effect === 'none' ? 'pick' : WORDS_ACT } : null);
   /** He typed his answer to the hub itself. That is for the hub to find; this approves nothing. */
   const toldIt = (a) => {
-    if (!a.asked || a.kind === 'window') return null;
+    if (!a.asked || a.kind === 'window' || a.card) return null;
+    if (a.kind === 'prompt') return { key: 'told', label: 'I already pasted it', answer: 'I already pasted this prompt in the terminal.', covers: 'You said you pasted this prompt. This approves nothing: the hub looks for it in its own window.', effect: 'none', act: TOLD_ACT };
     const did = a.kind === 'yours' || (a.kind === 'open' && !a.question.includes('?'));
     return { key: 'told', label: did ? 'I did this' : 'I already answered this', answer: did ? 'I did this.' : 'I answered this in the terminal.', covers: did ? 'You said you did this step. This approves nothing.' : 'You said you answered in the terminal. This approves nothing: the hub looks for the typed words.', effect: 'none', act: TOLD_ACT };
   };
@@ -450,19 +453,27 @@
   /** Where his answer is now, in plain words. `clock`: how a time is written. `late`: nothing has happened for too long, or something is still his to do. */
   function whereIs(saved, hub, clock, now) {
     const nx = hub || 'The hub';
+    if (saved.to && !(saved.held && saved.state === 'saved')) {
+      const then = saved.markAt ? `, ${clock(saved.markAt)}` : '';
+      if (saved.state === 'done') return { words: `${saved.to} has your answer${then}, and goes on.`, late: false };
+      if (saved.state === "couldn't") return { words: `It didn't reach ${saved.to}${then}${saved.why ? `: ${str(saved.why, 600).replace(/[.]$/, '')}` : ''}.`, late: true };
+      const stuck = (now || Date.now()) - Date.parse(saved.sent || saved.at) > 30_000;
+      return { words: `Sent ${clock(saved.sent || saved.at)}. ${stuck ? `${saved.to} hasn't taken it yet. When it asks more than one question, it gets all your answers together.` : `${saved.to} gets it within seconds.`}`, late: stuck };
+    }
     const typed = saved.act === TYPED;
     const told = saved.key === 'told';
     const at = clock(saved.at);
     const mark = saved.markAt ? `, ${clock(saved.markAt)}` : '';
     const why = str(saved.why, 600).replace(/[.]$/, '');
-    const slow = (now || Date.now()) - Date.parse(saved.at) > LATE;
+    const slow = (now || Date.now()) - Date.parse(saved.sent || saved.at) > LATE;
+    if (saved.held && saved.state === 'saved') return { words: `Not sent yet. It waits here, kept since ${at}, until you send your answers.`, late: true };
     if (saved.state === 'done') return { words: `Done${mark}${why ? `: ${why}` : ''}.`, late: false };
     if (saved.state === "couldn't") return { words: `${told ? `${nx} couldn't confirm it` : `${nx} couldn't do it`}${mark}${why ? `: ${why}` : ''}. So it asks you again.`, late: true };
     if (saved.state === 'picked up') return { words: told ? `${nx} is looking at it${mark}.` : typed ? `${nx} has your typed yes${mark}.` : `${nx} has it${mark}.`, late: false };
-    if (typed) return { words: `Saved ${at}, still needs your typed yes. ${nx} asks for it in its own window: type something short there, like "yes to 1".${slow ? ' Nothing has happened yet.' : ''}`, late: true };
+    if (typed) return { words: `${saved.sent ? 'Sent' : 'Saved'} ${clock(saved.sent || saved.at)}, still needs your typed yes. ${nx} asks for it in its own window: type something short there, like "yes to 1".${slow ? ' Nothing has happened yet.' : ''}`, late: true };
     const not = slow ? ` ${nx} hasn't picked this up yet.` : '';
     if (told) return { words: `Saved ${at}: you said you ${saved.answer === 'I did this.' ? 'did it' : 'answered in the terminal'}; ${nx} hasn't confirmed it.${not}`, late: slow };
-    return { words: `Saved ${at}.${not}`, late: slow };
+    return { words: `${saved.sent ? 'Sent' : 'Saved'} ${clock(saved.sent || saved.at)}.${not}`, late: slow };
   }
   /** "The hub didn't say what changes or what it recommends." Empty when nothing is missing. */
   function gap(a, hub) {
@@ -475,6 +486,11 @@
     if (a.kind !== 'several' || !a.asked || !a.groups.length || !Array.isArray(ticked)) return null;
     const on = [...new Set(ticked)].sort((x, y) => x - y);
     if (on.length !== ticked.length || on.some((i) => !Number.isInteger(i) || !a.groups[i])) return null;
+    if (a.card) {
+      if (!on.length || on.some((i) => a.groups[i].effect !== 'none')) return null;
+      const mine = on.map((i) => a.groups[i].name);
+      return { key: ['ticks', ...on.map((i) => i + 1)].join(' '), label: `Save: ${mine.join(', ')}`, answer: mine.join('; '), covers: `Ticked, ${on.length} of ${a.groups.length}.`, effect: 'none', ticked: mine };
+    }
     const off = a.groups.filter((_, i) => !on.includes(i));
     const names = on.map((i) => a.groups[i].name);
     const part = (g) => `${g.name}${g.fact ? ` (${g.fact})` : ''}. What you'd lose: ${(g.lose || 'the item does not say').replace(/[.]$/, '')}.`;
@@ -593,11 +609,11 @@
         continue;
       }
       head = null;
-      const point = /^(?:[-*\u2022]|\d{1,2}[.)])\s+(.*)$/.exec(s);
-      const line = point ? point[1] : s;
+      const point = /^(?:[-*\u2022]|(\d{1,2})[.)])\s+(.*)$/.exec(s);
+      const line = point ? point[2] : s;
       const turn = /^(.{2,90}?):\s+(.{1,160}?)\s*(?:->|\u2192|=>)\s*(.+)$/.exec(line);
       if (turn) out.push({ t: 'change', name: turn[1], before: turn[2], after: turn[3], more: '' });
-      else if (point) out.push({ t: 'li', text: line });
+      else if (point) out.push({ t: 'li', text: line, ...(point[1] ? { n: point[1] } : {}) });
       else {
         const last = out[out.length - 1];
         if (last && (last.t === 'p' || (last.t === 'li' && /^\s/.test(raw)))) last.text += ' ' + line;
@@ -696,7 +712,9 @@
 
   /* ---------------- the kinds a list of waiting items can be cut down to, the same on both boards ---------------- */
   const KINDS = [
+    { key: 'session', name: 'A session waits for your answer' },
     { key: 'window', name: 'Waiting for your OK in its window' },
+    { key: 'prompt', name: 'Prompts for NX-01' },
     { key: 'yesno', name: 'Yes or no' },
     { key: 'pick', name: 'Pick one' },
     { key: 'several', name: 'Pick which ones' },
@@ -710,7 +728,8 @@
   ];
   function kindOf(a) {
     if (!a.asked) return 'noask';
-    if (a.kind === 'window') return 'window';
+    if (a.card) return 'session';
+    if (a.kind === 'window' || a.kind === 'prompt') return a.kind;
     if (a.kind === 'yesno') return 'yesno';
     if (a.kind === 'choice') return 'pick';
     if (a.kind === 'several') return 'several';
@@ -734,11 +753,33 @@
   /* ---------------- a session that waits for his OK in its own window ---------------- */
   /** It counts from here on: what is settled by itself in a moment never asked him. */
   const OK_AFTER = 10_000;
-  /** That wait as one more thing that needs him. It has no buttons: he answers it in the window. */
-  function atWindow(name) {
-    const words = `${name} is waiting for your OK in its window`;
+  /** One command that opens a session's window in the terminal, from outside it or from another of its windows. `at`: "lanes:kite-lane", with "-L name " in front for a server of its own. Empty when it has none. */
+  function windowCommand(at) {
+    const m = /^(-L [\w.-]{1,40} )?([\w.-]{1,40}:[\w.@-]{1,64})$/.exec(String(at || ''));
+    return m ? `tmux ${m[1] || ''}attach -t '${m[2]}' || tmux ${m[1] || ''}switch-client -t '${m[2]}'` : '';
+  }
+  /** Where its window is, in words. */
+  function windowWords(name, at, project) {
+    const m = /([\w.-]+):([\w.@-]+)$/.exec(windowCommand(at) ? at : '');
+    if (m) return `Its window is the tab "${m[2]}" in your "${m[1]}" terminal. The command below opens it.`;
+    return `Which window it is in isn't known here, so there is no command for it. Look for the terminal or the editor where ${name} runs${project ? `, in ${project}` : ''}.`;
+  }
+  const WHY_NOT = {
+    permission: "It's about running something, so it can't be answered from here. Say yes or no in its window.",
+    held: 'A command of its was stopped before it ran, because it could do harm. Its window shows the command and what it would touch, and only your answer there counts.',
+    unread: "It asks you a question of its own, and that question didn't reach this board, so it can't be shown or answered here. Its window has it.",
+  };
+  /**
+   * That wait as one more thing that needs him. It has no buttons: he answers it in the window. `w`: its name, or {name, wants, type, at, project}:
+   * what it wants in words, never a command; whether that is a permission, a command that was held, or a question that could not be read; and its window.
+   */
+  function atWindow(w) {
+    const { name, wants, type, at, project } = typeof w === 'string' ? { name: w } : w;
+    const words = type === 'unread' ? `${name} asks you something in its window` : `${name} is waiting for your OK in its window`;
     const a = judge(read({ text: words }));
-    return { ...a, kind: 'window', asked: true, clear: true, asksOpen: false, missing: [], steps: [], choices: [], groups: [], copies: [], links: [], files: [], question: words, short: words, rest: '', restParts: [], effect: 'none', effectWords: '', verb: 'Answer it in its window', note: `Answer it in ${name}'s own window, where it says what it wants to do. It can't be answered from here.` };
+    const open = windowCommand(at);
+    const what = type === 'unread' ? '' : type === 'held' ? `Run a command that was stopped${str(wants) ? `: ${str(wants).replace(/[.]$/, '')}` : ''}.` : str(wants) ? `${cap(str(wants)).replace(/[.]$/, '')}.` : "It didn't say. Its window shows it.";
+    return { ...a, wants: what, where: windowWords(name, at, project), open, kind: 'window', asked: true, clear: true, asksOpen: false, missing: [], steps: [], choices: [], groups: [], copies: [], links: [], files: [], question: words, short: words, rest: '', restParts: [], effect: 'none', effectWords: '', verb: 'Answer it in its window', note: WHY_NOT[type] || WHY_NOT.permission };
   }
   /** Who waits for it now, longest first. `list`: [{name, since}] in milliseconds. */
   const windowsNow = (list, now) => list.filter((w) => now - w.since >= OK_AFTER).sort((a, b) => a.since - b.since);
@@ -805,12 +846,53 @@
     return [...by.values()].sort((a, b) => placeIn(a.key) - placeIn(b.key) || a.name.localeCompare(b.name));
   }
   /** "14 lanes blocked: 3 with an open window, 11 without": one number, and what it is made of. */
+  const TOLD_IT = /^read\s+(?:the\s+)?[`"']?(?:~|\/|L\/|[A-Z]:\\)\S+/i;
+  /** What a lane is, in plain words, or '' when nobody said it. `text`: what the board gives as its purpose. Its own name said again tells nothing. */
+  function whatIs(name, text) {
+    const s = str(text).trim();
+    if (!s || NOT_SAID.test(s) || TOLD_IT.test(s)) return '';
+    const plain = plainJob(s);
+    const own = new Set([...meat(str(name).replace(/[-_.]+/g, ' ')), 'lane', 'lanes', 'hub', 'session']);
+    return meat(plain.toLowerCase().replace(/[-_.]+/g, ' ').replace(/\([^)]*\)/g, ' ')).some((w) => !own.has(w) && /[a-z]{3}/.test(w)) ? plain : '';
+  }
+  const ended = (s) => s.replace(/[\s.]+$/, '') + (/[?!]$/.test(s.trim()) ? '' : '.');
+  /**
+   * One stuck lane in plain words: what it is, why it is stuck, and what it needs and from whom. Nothing is guessed: what nobody said is named so.
+   * `lane`: {name, for, line, blocker}, `on`: its place from waitsOn, `whats`: a Map from a lane's name to what it is, `hub`: what the hub is called.
+   */
+  function stuck(lane, on, whats, hub) {
+    const nx = hub || 'The hub';
+    const what = whatIs(lane.name, lane.for);
+    const line = plainJob(str(lane.line).replace(/^[A-Z][A-Z -]*\s*[|:]\s*/, ''));
+    const blocker = NOT_SAID.test(str(lane.blocker)) ? '' : str(lane.blocker);
+    const same = (a, b) => a.toLowerCase().replace(/\W+/g, '') === b.toLowerCase().replace(/\W+/g, '');
+    const why = line && !same(line, what) ? line : blocker;
+    // another lane is never only its name
+    let moves = str(on.moves);
+    for (const [name, is] of whats || []) {
+      if (!is || name === lane.name || name.length < 3) continue;
+      moves = moves.replace(new RegExp('(?:\\b(?:the )?lane )?(?<![\\w-])' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w-])', 'i'), `"${is.replace(/[.]$/, '')}" (${name})`);
+    }
+    const key = on.key.split(' ')[0];
+    const not = ' Nothing is needed from you.';
+    const needs = key === 'him' ? (/\?\W*$/.test(moves) ? `You: ${moves}` : ended(moves))
+      : key === 'person' ? `${moves.toLowerCase().startsWith(on.group.toLowerCase()) ? '' : `${on.group}: `}${ended(moves)}${not}`
+      : key === 'date' ? `Its time has to come: ${ended(moves)}${not}`
+      : key === 'lane' ? `Other work first: ${ended(moves)}${not}`
+      : key === 'hub' ? `${nx} has the next step: ${ended(moves)}${not}`
+      : `${nx} hasn't said what it needs, or from whom.`;
+    return { what: what || `${nx} hasn't said what this is`, said: !!what, why: why ? ended(why) : `${nx} hasn't said why.`, needs };
+  }
+  const OWN_NO = /^(\s*|[\s\S]*?\bAsk:\s*)(?:\*\*)?(?:(?:No\.?|Number|Question|Q)\s*#?|#)(\d{1,4})(?:\*\*)?\s*:\s*(?:\*\*)?\s*/i;
+  /** The number that an item brings with it, "No 7: Should ..." or "Ask: No 7: Should ...", and its words without it. */
+  function numbered(text) {
+    const all = String(text || ''), m = OWN_NO.exec(all);
+    return m && Number(m[2]) > 0 && m[0].length < all.length ? { no: Number(m[2]), text: m[1].replace(/^\s+$/, '') + all.slice(m[0].length) } : { text: all };
+  }
   const blockedWords = (n, lit) => (!n ? 'nothing blocked' : `${n === 1 ? 'lane' : 'lanes'} blocked${lit === n ? '' : lit ? `: ${lit} with an open window, ${n - lit} without` : ', none with an open window'}`);
-  /** The exact words for a step that needs his typed yes, the same before the press and after it. */
-  const typedLine = (from, a, answer) => `${answer}${/^(?:yes|no)$/i.test(answer) ? ' to' : ', for'} ${from}: ${a.short}`;
   /** The buttons whose answer needs his typed yes too. */
   const needsTyped = (list) => list.filter((b) => b.effect !== 'none' && b.key !== 'back');
   const TYPED_STATE = 'Saved, still needs your typed yes';
 
-  globalThis.LaneAsk = { atWindow, windowsNow, OK_AFTER, plainJob, whereIs, inWords, toldIt, gap, askFiles, askIn, WORDS_ACT, TOLD_ACT, standOf, waitsOn, grouped, blockedWords, typedLine, needsTyped, TYPED_STATE, headline, unsaid, needsHim, ticks, stepIn, told, read, split, judge, blocks, flat, gist, meat, toDo, ofLane, KINDS, kindOf, kindsOf, desks, labelled, cut, buttons, prompt, labelOf, effectOf, TYPED, EFFECT_WORDS, version: 1 };
+  globalThis.LaneAsk = { numbered, whatIs, stuck, atWindow, windowCommand, windowWords, windowsNow, OK_AFTER, plainJob, whereIs, inWords, toldIt, gap, askFiles, askIn, WORDS_ACT, TOLD_ACT, standOf, waitsOn, grouped, blockedWords, needsTyped, TYPED_STATE, headline, unsaid, needsHim, ticks, stepIn, told, read, split, judge, blocks, flat, gist, meat, toDo, ofLane, KINDS, kindOf, kindsOf, desks, labelled, cut, buttons, prompt, labelOf, effectOf, TYPED, EFFECT_WORDS, version: 1 };
 })();
