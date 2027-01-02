@@ -49,6 +49,8 @@
 #     the hub was already told about is skipped by every later poll and re-armed watcher until the pane shows no dialog (then the next is named).
 #   - a watched lane's screen has shown a dialog for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10; 0 = off), the Blast Radius "Run it?" dialog
 #     included (dialog_stuck_check): named once per dialog with the screen's last lines, the clock restarts with the next dialog.
+#   - a watched lane sits at a live Blast Radius "Run it?" prompt (blast_prompt_check, issue 789): named at once, with the lane and the reasons
+#     the command is held, once per prompt. The watcher never answers it. The prompt counts only while its footer is the last line on the pane. The same prompt raised again before a pass saw it gone is not named again.
 #   - a watched lane's tmux window disappears
 #   - a watched lane's window is still there but its pane is a bare shell (lane.sh --pane says "dead <cmd>"): the claude process is gone.
 #     Named once per death ("dead: <lane> (pane shows <cmd>); restart it fresh from its handoff.md"); the mark is cleared when the pane runs
@@ -119,9 +121,16 @@
 # board line's cksum in hub-inbox-self.sums beside the board (LANE_WATCH_SELF_SUMS overrides); nothing else on the board says who wrote a line, so
 # a line without the marker still wakes.
 # Every new or changed report is also recorded by the dispatcher's post-reports (nothing goes to his chat; the hub reads the report when this wakes it).
+# A report saved again with nothing new wakes nobody (1 Jan 2027): news is a changed line 1, or a line the hub has not been shown that
+# says BLOCKED, STEP-FOR-JONATHAN, QUESTION or NEEDS HUB, ends in a question mark, or sits under "## Hub merges" or "## Needs Jonathan".
+# The hand-off hold (1 Jan 2027): once this hub session is gated (hub-gate.<id>, written by context-warn.py at 35% free) or has handed
+# off (hub-handed-off.<id>), the watcher keeps running but prints nothing and runs none of its checks, so nothing pushes /clear and
+# /prep up the hub's screen and nothing is marked as seen: the next session's watcher names it all. Only an emergency wakes: a report
+# line 1 with EMERGENCY, OUTAGE, SECURITY or RELEASE AT RISK in capitals, a new client alert line, or the Docker, memory and WSL-bridge
+# alarms. The held watcher ends quietly once another hub session has had a prompt (hub-current-session).
 # Every wake prints WAKE-REASON <code> as its first line (the existing lines follow unchanged) and appends one tab-separated row (ISO time from
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
-# never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
+# never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog, run-it,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, slow-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
 # client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
@@ -146,6 +155,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then cd "${HOME:-/}" 2>/dev/null || cd / |
 wake_code() {
   case "$1" in
     report) echo report ;;           gone) echo window-gone ;;        dialog) echo dialog ;;
+    run-it) echo run-it ;;
     turn) echo turn-ended ;;         idle-remind) echo idle-remind ;; job-idle) echo job-idle ;;
     capture-end) echo capture-ended ;;
     handoff) echo handoff-orphan ;;  step-url) echo step-no-link ;;   done-proof) echo done-no-proof ;;
@@ -158,6 +168,7 @@ wake_code() {
     bridge) echo bridge ;;           outbox) echo outbox ;;           undelivered) echo undelivered ;;
     ask-open) echo ask-open ;;       ask-openclaw) echo ask-openclaw ;; budget) echo budget-reading ;;
     talk) echo client-talk ;;        note) echo note ;;               check) echo check-passed ;;
+    emergency) echo emergency ;;
     heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       docker) echo docker ;;
     memory) echo memory ;;
     unsent) echo unsent-input ;;
@@ -175,6 +186,7 @@ wake_classify() {
     "report: "*) kind=report; re='^report: ([^ ]+) ' ;;
     "gone: "*) kind=gone; re='^gone: ([^ ]+)' ;;
     "waiting on a dialog: "*) kind=dialog; re='^waiting on a dialog: ([^ ]+)' ;;
+    "run-it prompt: "*) kind=run-it; re='^run-it prompt: ([^ ]+) ' ;;
     "idle: "*"ended a turn"*) kind=turn; re='^idle: ([^ ]+) ' ;;
     "idle: "*"background job"*) kind=job-idle; re='^idle: ([^ ]+) ' ;;
     "unsent input: "*) kind=unsent; re='^unsent input: ([^ ]+) ' ;;
@@ -207,6 +219,7 @@ wake_classify() {
     "client talk: "*) kind=talk ;;
     "note: "*) kind=note ;;
     "check passed: "*) kind=check ;;
+    "emergency: "*) kind=emergency ;;
     "heartbeat: "*) kind=heartbeat ;;
     "deadline: "*) kind=deadline; re='^deadline: ([^ ]+) ' ;;
     "docker: "*) kind=docker ;;
@@ -285,11 +298,54 @@ wake_screen() {
 # Claude Code menus say "Enter to select"; its permission prompts say "Do you want to proceed"
 # and end with "Esc to cancel". The last 15 lines are checked, so a prompt with options below it still matches.
 dialog_waiting() {
-  tail -15 | grep -qE 'Enter to select|Do you want to proceed|Esc to cancel'
+  local text
+  text=$(cat)
+  tail -15 <<<"$text" | grep -qE 'Enter to select|Do you want to proceed|Esc to cancel' && return 0
+  blast_prompt_box <<<"$text" >/dev/null   # its footer is lower case, so the words above never matched it (issue 789)
+}
+
+# blast_prompt_box: reads a pane on stdin. When the Blast Radius "Run it?" prompt is LIVE on it, prints the prompt's boxed lines and returns 0.
+# Live means its footer is the last non-blank line, because the prompt takes the input box's place. Dim suggestion text sits inside the input box
+# (capture-pane drops the dim styling, so its words look real) and a report that quotes the prompt scrolls above it: both have the box and
+# status lines below them. The option words are HOLD and RUN_IT in mods/afa-mods/src/index.tsx.
+blast_prompt_box() {
+  awk '
+    NF { line[++n] = $0 }
+    END {
+      if (n < 4 || tolower(line[n]) !~ /enter to select.*esc to cancel/) exit 1
+      for (i = n - 1; i >= 1 && i >= n - 8; i--) {
+        if (line[i] ~ /[0-9]+\. Hold, ask me again[ \t]*$/) hold = i
+        if (line[i] ~ /[0-9]+\. 2 - Run it[ \t]*$/) run = i
+      }
+      if (!hold || !run) exit 1
+      first = hold < run ? hold : run
+      if (line[first - 1] !~ /^[ \t]*│[ \t]*Run it\?[ \t]*$/) exit 1
+      top = first - 1
+      while (top > 1 && line[top - 1] ~ /^[ \t]*│/) top--
+      for (i = top; i < first; i++) print line[i]
+    }'
+}
+
+# blast_prompt_check <lane> <pane>: returns 0 while the pane shows the live prompt, and wakes the hub once for each one. .runit-<lane> holds the
+# checksum of the prompt already named; it is removed when a pane that was read shows no prompt. It reads and names only: never a key sent.
+blast_prompt_check() {
+  local l=$1 pane=$2 mark="$recycle_dir/.runit-$1" box key
+  [ -n "$pane" ] || return 1
+  if ! box=$(printf '%s\n' "$pane" | blast_prompt_box); then rm -f "$mark"; return 1; fi
+  key=$(printf '%s\n' "$box" | cksum | cut -d' ' -f1)
+  [ "$(cat "$mark" 2>/dev/null)" != "$key" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  printf '%s\n' "$key" > "$mark" 2>/dev/null || true
+  echo "run-it prompt: $l (a command is held at the Blast Radius \"Run it?\" question and does not run until it is answered; look at its window)"
+  # only the plain reasons, never the command lines under them
+  printf '%s\n' "$box" | sed -nE 's/^[[:space:]]*│[[:space:]]*- /  held: /p' | head -n 3 | cut -c1-200
+  hit=1; other=1
+  board_tick --lane "$l"
+  return 0
 }
 
 # The dialog text lane.sh reads for `--status`, --send, --recycle and lane_screen_state (its LANE_DIALOG_RE): Claude Code's own dialogs plus the
-# Blast Radius "Run it?" dialog, which dialog_waiting does not match. tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
+# Blast Radius "Run it?" dialog, which dialog_waiting matches only while the prompt is live (blast_prompt_box). tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
 GUARD_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|· esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 
 # dialog_stuck_check <lane> <pane>: a lane whose last 15 screen lines show one of those dialogs for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10;
@@ -1607,7 +1663,8 @@ seen_max_secs=${LANE_WATCH_SEEN_MAX_SECS:-1800}
 seen_stamp_read() {
   local f="$recycle_dir/.reportseen-$1" m
   m=$(stat -c %Y "$f" 2>/dev/null) || return 0
-  [ $(( $(date +%s) - m )) -le "$seen_max_secs" ] || return 0
+  # Under a hand-off hold no age limit: what was shown before the hold is the baseline, however long the hub was away.
+  [ -e "$recycle_dir/.hub-hold" ] || [ $(( $(date +%s) - m )) -le "$seen_max_secs" ] || return 0
   cat "$f" 2>/dev/null
 }
 seen_stamp_write() { mkdir -p "$recycle_dir" 2>/dev/null; printf '%s' "$2" > "$recycle_dir/.reportseen-$1" 2>/dev/null || true; }
@@ -1619,6 +1676,63 @@ report_quiet() {
   local first=$1 LC_ALL=C
   [[ $first =~ ^WORKING([^A-Za-z0-9_-]|$) ]] || return 1
   [[ ! $first =~ (^|[^A-Za-z0-9_-])(STEP-FOR-JONATHAN|BLOCKED|QUESTION|NEEDS?-HUB)([^A-Za-z0-9_-]|$) ]]
+}
+# report_key <report.md>: line 1, then every line the hub would act on (see the header).
+report_key() {
+  awk 'NR == 1 {print; next}
+       /^## / {act = ($0 ~ /^## (Hub merges|Needs Jonathan|Proof)/); next}
+       (act && NF) || /BLOCKED|STEP-FOR-JONATHAN|QUESTION|NEEDS?-HUB|NEEDS HUB|\?[])*"`]*([[:space:]]|$)/ {print}' "$1" 2>/dev/null |
+    sed -E 's/[[:space:]]+/ /g; s/ $//'
+}
+# report_news <report.md> <lane>: 0 when the report says something the hub has not been shown.
+report_news() {
+  local k="$recycle_dir/.reportkey-$2" new
+  [ -f "$k" ] || return 0
+  new=$(printf '%s\n' "$1"; report_key "$1")
+  [ "$(head -n 2 <<<"$new")" = "$(head -n 2 "$k")" ] || return 0
+  printf '%s\n' "$new" | command grep -vxFf "$k" | command grep -q . && return 0
+  return 1
+}
+report_key_save() { # report_key_save <report.md> <lane>
+  [ -f "$1" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  { printf '%s\n' "$1"; report_key "$1"; } > "$recycle_dir/.reportkey-$2" 2>/dev/null || true
+}
+# The hand-off hold. hub_session_id: the hub session this watcher belongs to, or nothing.
+hub_state="${AFA_STATE_DIR:-$HOME/.claude/state}"
+hub_session_id() {
+  local id
+  for id in "${AFA_HUB_SESSION_ID:-}" "${CLAUDE_CODE_SESSION_ID:-}"; do
+    if [[ "$id" =~ ^[A-Za-z0-9-]+$ ]]; then printf '%s\n' "$id"; return 0; fi
+  done
+  return 0
+}
+hub_gated() {
+  local id; id=$(hub_session_id)
+  [ -n "$id" ] || return 1
+  [ -e "$hub_state/hub-gate.$id" ] || [ -e "$hub_state/hub-handed-off.$id" ]
+}
+# emergency_check <hold start>: prints one "emergency: ..." line for each emergency not yet named. Returns 0 when it printed.
+emergency_check() {
+  local since=$1 f m line key found=1 seen_file="$recycle_dir/.emergency-seen" inbox="${HUB_INBOX:-$HOME/.claude/state/hub-inbox.md}"
+  for f in "$HOME"/.claude/state/lanes/[0-9]*/report.md; do
+    m=$(stat -c %Y "$f" 2>/dev/null) || continue
+    (( m >= since )) || continue
+    line=$(head -n 1 "$f" 2>/dev/null | tr -d '\000-\037\177')
+    [[ "$line" =~ (^|[^A-Za-z])(EMERGENCY|OUTAGE|SECURITY|RELEASE\ AT\ RISK)([^A-Za-z.]|\.([^A-Za-z]|$)|$) ]] || continue
+    key=$(printf '%s %s' "$f" "$line" | cksum)
+    command grep -qxF "$key" "$seen_file" 2>/dev/null && continue
+    printf '%s\n' "$key" >> "$seen_file"
+    printf 'emergency: %s\n  line 1: %s\n' "$f" "${line:0:300}"; found=0
+  done
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    key=$(printf '%s' "$line" | cksum)
+    command grep -qxF "$key" "$seen_file" 2>/dev/null && continue
+    printf '%s\n' "$key" >> "$seen_file"
+    echo "emergency: a new client alert line is in hub-inbox.md; read it in hub-digest.md"; found=0
+  done < <(command grep -E '^- \[ \] [^|]*\| Client alert:' "$inbox" 2>/dev/null)
+  return $found
 }
 # routine_report <report.md>: 0 when line 1 starts HOURLY or STATUS (status for the record, not a request for the hub).
 routine_report() {
@@ -1749,10 +1863,31 @@ watch_lane() { # watch_lane <name> [fresh]: remember its report stamp and last f
   seen[$l]=$(stamp "$l")
   shown=$(seen_stamp_read "$l")   # what the hub was last shown, when that was minutes ago: a report since then is still news
   [ -z "$shown" ] || seen[$l]=$shown
+  # No report on disk now: whatever is written next is news, even the words a report that is gone once said.
+  [ "$(stamp "$l")" != none ] || rm -f "$recycle_dir/.reportkey-$l"
+  # No stamp and a report written since a hand-off hold began: the hub was never shown it, so it is still news (a lane that began in the hold).
+  if [ -z "$shown" ] && f=$(hold_since) && [ -n "$f" ] && [[ "${seen[$l]}" =~ ^[0-9]+$ ]] && [ "${seen[$l]}" -ge "$f" ]; then seen[$l]=none; fi
   if [ "${2:-}" = fresh ] && f=$(report_of "$l") && [ -n "$f" ] && [ "$(stat -c %Y "$f")" -ge "$start_ts" ]; then
     seen[$l]=none   # its report was written before the first poll saw the lane: still news
   fi
   seen_turn[$l]=$(tmux capture-pane -p -t "lanes:$l" 2>/dev/null | turn_done_line)
+  # The baseline for "saved again with nothing new": what is there now, unless a report is already waiting to be named.
+  if [ ! -f "$recycle_dir/.reportkey-$l" ] && [ "${seen[$l]}" = "$(stamp "$l")" ]; then report_key_save "$(report_of "$l")" "$l"; fi
+}
+# hold_since: when the running hand-off hold began (the hold file, else this session's gate or hand-off marker), or nothing.
+hold_since() {
+  local t id f m
+  t=$(sed -n 's/^since=//p' "$recycle_dir/.hub-hold" 2>/dev/null | head -n 1)
+  if ! [[ "$t" =~ ^[0-9]+$ ]]; then
+    t=; id=$(hub_session_id)
+    if [ -n "$id" ]; then
+      for f in "$hub_state/hub-gate.$id" "$hub_state/hub-handed-off.$id"; do
+        m=$(stat -c %Y "$f" 2>/dev/null) || continue
+        if [ -z "$t" ] || (( m < t )); then t=$m; fi
+      done
+    fi
+  fi
+  printf '%s' "$t"
 }
 # The live lanes now: rows of lane.sh --status that start in column one and are not "dead", and that have a tmux window.
 live_lanes() {
@@ -1855,6 +1990,9 @@ if [ "$auto" = 1 ]; then
 else
   for l in "${lanes[@]}"; do watch_lane "$l"; done
 fi
+hold_file="$recycle_dir/.hub-hold"
+hold_start=0
+pickup=0
 # Jonathan asking the hub from OpenClaw: openclaw_pickup.py --act touches this file when it files a "Jonathan via OpenClaw:" line
 # in hub-inbox.md. It holds only a time and an id, never the message.
 ask_wake="$HOME/.claude/state/openclaw-ask.wake"
@@ -1863,6 +2001,11 @@ ask_seen=$(ask_stamp)
 talk_wake="$HOME/.claude/state/client-tag.wake"
 talk_stamp() { stat -c %Y "$talk_wake" 2>/dev/null || echo none; }
 talk_seen=$(talk_stamp)
+# A session that picks up after a hold starts from what the held one had seen, so an ask or a client tag that landed meanwhile is named.
+if [ -e "$hold_file" ] && ! hub_gated; then
+  while IFS='=' read -r k v; do case "$k" in ask) ask_seen=$v ;; talk) talk_seen=$v ;; esac; done < "$hold_file"
+  pickup=1   # the file stays until a whole pass has named what waited: another check may end this watcher first, and the next one needs it
+fi
 # A note landing in this machine's own inbox file: peer-inbox.md on any machine but NX-01 (the tower's poller queues the other machine's and
 # Hatch's notes there), hub-inbox.md on NX-01. 1 Nov: twelve tower notes sat unseen from 7:45 AM to 3 PM because nothing woke the hub.
 # The lines already reported live in a state file, so one line wakes the hub once, even across watcher restarts; the file is rewritten to
@@ -2092,16 +2235,19 @@ check_green_sweep() {
   printf '%s' "$out"
   wake_exit
 }
-check_bridge
-check_calibrate
-check_deadlines
-check_docker
-check_memory
-check_blocked_recheck
-check_outbox
-check_undelivered
-check_open_questions
-hub_handoff_check
+# A gated or handed-off hub gets none of the start-up wakes: they wait, unused, for the next session. The hold loop runs its own few checks.
+if ! hub_gated; then
+  check_bridge
+  check_calibrate
+  check_deadlines
+  check_docker
+  check_memory
+  check_blocked_recheck
+  check_outbox
+  check_undelivered
+  check_open_questions
+  hub_handoff_check
+fi
 printf '%s' "$recycle_log_seen" > "$recycle_log_seen_file" 2>/dev/null || true   # first run: the offset starts here
 end=$(( $(date +%s) + max * 60 ))
 stretched=0
@@ -2116,8 +2262,44 @@ all_idle() {
   done
   return 0
 }
+# hold_enter: the first poll of a hold. Every watched lane gets a seen stamp (one already on disk is older news and stays), so a report that
+# lands during the hold differs from it for the next watcher.
+hold_enter() {
+  local l f m id
+  # The hold began when the gate closed or the hand-off was marked, not when this watcher started: a hub re-arms the watcher, and an emergency
+  # written between two watchers must still be named. The first watcher of a hold keeps that time in the hold file for the ones after it.
+  hold_start=$(hold_since)
+  [ -n "$hold_start" ] || hold_start=$(date +%s)
+  mkdir -p "$recycle_dir" 2>/dev/null
+  for l in "${lanes[@]}"; do [ -f "$recycle_dir/.reportseen-$l" ] || seen_stamp_write "$l" "${seen[$l]}"; done
+  [ -f "$hold_file" ] || printf 'since=%s\nask=%s\ntalk=%s\n' "$hold_start" "$ask_seen" "$talk_seen" > "$hold_file"
+  watcher_log held "the hub is at its hand-off line; only an emergency wakes it"
+}
+# hub_moved_on: another hub session has had a prompt since the hold began (the terminal was cleared or a new one opened).
+hub_moved_on() {
+  local f="$hub_state/hub-current-session" cur m
+  m=$(stat -c %Y "$f" 2>/dev/null) || return 1
+  (( m >= hold_start )) || return 1
+  cur=$(head -n 1 "$f" 2>/dev/null)
+  [ -n "$cur" ] && [ "$cur" != "$(hub_session_id)" ]
+}
 while :; do
-  if hub_handed_off_since_start; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
+  # With no session id any new marker ends the watcher, as before. With one, only this session's own gate or marker holds it: another
+  # session's hand-off must not silence a hub that is still working.
+  if [ -z "$(hub_session_id)" ] && hub_handed_off_since_start; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
+  if hub_gated; then
+    [ "$hold_start" != 0 ] || hold_enter
+    if hub_moved_on; then watcher_log released "a new hub session is up; ended without a wake"; exit 0; fi
+    hit=0; other=0
+    emergency_check "$hold_start" && hit=1
+    check_bridge
+    check_docker
+    check_memory
+    if [ $hit = 1 ]; then
+      if [ "$follow" = 1 ]; then wake_follow; else wake_exit; fi
+    fi
+    sleep "${LANE_WATCH_POLL:-30}"; continue
+  fi
   check_bridge
   check_calibrate
   check_deadlines
@@ -2141,6 +2323,10 @@ while :; do
     s=$(stamp "$l")
     if [ "$s" != "${seen[$l]}" ] && [ "$s" != none ] && routine_report "$(report_of "$l")"; then
       seen[$l]=$s; seen_stamp_write "$l" "$s"   # HOURLY / STATUS on line 1: routine, wakes nobody
+      report_key_save "$(report_of "$l")" "$l"
+    elif [ "$s" != "${seen[$l]}" ] && [ "$s" != none ] && ! report_news "$(report_of "$l")" "$l"; then
+      seen[$l]=$s; seen_stamp_write "$l" "$s"   # saved again with nothing new in it: wakes nobody (1 Jan 2027)
+      report_key_save "$(report_of "$l")" "$l"
     elif [ "$s" != "${seen[$l]}" ]; then
       seen_stamp_write "$l" "$s"
       note=$(stale_note "$l")
@@ -2152,6 +2338,7 @@ while :; do
         echo "  line 1: $(wake_line1 "$(report_of "$l")")"   # issue 101: the hub no longer reads the file to learn what changed
         board_tick --lane "$l"
       fi
+      report_key_save "$(report_of "$l")" "$l"
       step_url_check "$l"
       step_command_check "$l"
       step_secret_check "$l"
@@ -2172,7 +2359,9 @@ while :; do
       echo "gone: $l"; hit=1; other=1
     else
       pane=$(tmux capture-pane -p -t "lanes:$l" 2>/dev/null)
-      if printf '%s\n' "$pane" | dialog_waiting; then
+      if blast_prompt_check "$l" "$pane"; then
+        rm -f "$recycle_dir/.dialog-$l"   # named by its own wake, not a second time as a plain dialog
+      elif printf '%s\n' "$pane" | dialog_waiting; then
         # Once per dialog (5 Nov 2026: a stale "Teach auto mode" nag sat in night-watch all night and every re-armed watcher exited on it at once).
         # The mark .dialog-<lane> lives in $recycle_dir, so a re-armed watcher skips a dialog the hub has already been told about and keeps
         # watching; it is cleared when the pane shows no dialog, so the next dialog is named again.
@@ -2274,6 +2463,7 @@ while :; do
     hit=1; other=1
   fi
   if [ -n "$check" ] && bash -c "$check" >/dev/null 2>&1; then echo "check passed: $check"; hit=1; other=1; fi
+  if [ "$pickup" = 1 ]; then rm -f "$hold_file"; pickup=0; fi
   if [ $hit = 1 ]; then
     if [ $other = 0 ]; then  # only a new question: let the rest of its burst arrive, then print the whole list
       hold_burst

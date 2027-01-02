@@ -26,7 +26,7 @@ class LaneWatchGuardTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def run_hook(self, stdin=None, *, cwd=None, lanes="a,b", running="0", lane_env=False, hub_pid="", machine=None, **payload):
-        env = {key: value for key, value in os.environ.items() if key != "AFA_LANE"}
+        env = {key: value for key, value in os.environ.items() if key not in ("AFA_LANE", "CLAUDE_PROJECT_DIR")}
         # The machine file is always pointed into the temp folder, so the real ~/.config/afa/machine never decides a test.
         # machine=None means no file at all; a string is the file's text.
         machine_file = self.root / "machine"
@@ -351,6 +351,61 @@ class LaneWatchGuardTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
+
+
+class GateTests(unittest.TestCase):
+    """The hand-off gate: a gated hub writes the hand-off file, then every stop prints /clear and /prep last."""
+
+    setUp = LaneWatchGuardTests.setUp
+    tearDown = LaneWatchGuardTests.tearDown
+    run_hook = LaneWatchGuardTests.run_hook
+
+    def gate(self, age=60):
+        marker = self.state / "hub-gate.s1"
+        marker.write_text("1\n")
+        os.utime(marker, (time.time() - age, time.time() - age))
+
+    def handoff(self, age=0):
+        path = self.state / "hub-handoff-2027-01-01-1254.md"
+        path.write_text("x\n")
+        os.utime(path, (time.time() - age, time.time() - age))
+
+    def assert_two_lines_last(self, out):
+        self.assertEqual(json.loads(out)["systemMessage"].split("\n")[-2:], ["/clear", "/prep"])
+
+    def test_no_handoff_file_since_the_gate_closed_blocks_the_stop(self):
+        self.gate()
+        self.handoff(age=600)   # written before the gate closed
+        data = json.loads(self.run_hook(session_id="s1", running="1"))
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("hub-handoff", data["reason"])
+
+    def test_second_try_without_the_file_does_not_loop_and_does_not_say_clear(self):
+        self.gate()
+        out = json.loads(self.run_hook(session_id="s1", stop_hook_active=True))
+        self.assertNotIn("/clear\n/prep", out["systemMessage"])
+
+    def test_the_two_lines_come_last_after_each_of_three_more_wakes(self):
+        self.gate()
+        self.handoff()
+        for _ in range(3):
+            self.assert_two_lines_last(self.run_hook(session_id="s1", running="1"))
+
+    def test_with_no_lane_open_the_two_lines_still_print(self):
+        self.gate()
+        self.handoff()
+        self.assert_two_lines_last(self.run_hook(session_id="s1", lanes=""))
+
+    def test_a_gated_hub_with_lanes_keeps_a_watcher_even_with_the_handed_off_marker(self):
+        self.gate()
+        self.handoff()
+        (self.state / "hub-handed-off.s1").write_text("")
+        self.assertEqual(json.loads(self.run_hook(session_id="s1"))["decision"], "block")
+        self.assert_two_lines_last(self.run_hook(session_id="s1", stop_hook_active=True))
+
+    def test_another_sessions_gate_says_nothing(self):
+        self.gate()
+        self.assertEqual(self.run_hook(session_id="s2", running="1"), "")
 
 
 if __name__ == "__main__":

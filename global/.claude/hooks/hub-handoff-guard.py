@@ -11,6 +11,12 @@ limit counts shrinks (cutting an old over-long hand-off down in steps must stay 
 unless it removes the last numbered question line (issue 792). Any other file passes. Reads the check from
 ~/.claude/scripts/handoff_check.py; if that or anything else is wrong the hook allows the call and says so on stderr.
 
+The gate (1 Jan 2027): once context-warn.py has written ~/.claude/state/hub-gate.<this session's id>, the hub takes on nothing
+new, so Agent and Workflow calls are refused too (lanes and orders are refused by lane.sh itself). An emergency (the release at
+risk, an outage, a security problem) goes through when the call's description or prompt starts with "EMERGENCY:". The settings
+entry must match "Write|Edit|MultiEdit|Agent|Task|Workflow" (install_hub_handoff_guard.py); a lane has its own session id and is
+never gated.
+
 block: reason on stderr, exit 2.  allow: exit 0.  Off switch: HUB_HANDOFF_GUARD=off.
 Tests: global/.claude/hooks/tests/test_hub_handoff_guard.py (temporary HOME).
 """
@@ -37,6 +43,26 @@ def is_hub_handoff(file_path):
     except (OSError, RuntimeError):
         return False
     return p.parent == state and fnmatch.fnmatch(p.name, "hub-handoff-*.md")
+
+
+NEW_WORK_TOOLS = ("Agent", "Task", "Workflow")
+
+
+def gate_refusal(payload):
+    """The reason a gated hub may not start this, or None."""
+    tool = payload.get("tool_name")
+    sid = payload.get("session_id")
+    if tool not in NEW_WORK_TOOLS or os.environ.get("AFA_LANE") or not isinstance(sid, str) or "/" in sid:
+        return None
+    state = Path(os.environ.get("AFA_STATE_DIR") or Path.home() / ".claude/state")   # the folder context-warn.py writes to
+    if not (state / ("hub-gate." + sid)).exists():
+        return None
+    tin = payload.get("tool_input") or {}
+    if any(str(tin.get(key, "")).startswith("EMERGENCY:") for key in ("description", "prompt")):
+        return None
+    return ("hub-handoff-guard: the gate is closed (this session is at its hand-off line), so the hub starts no new "
+            + str(tool) + ". Write the hand-off file, end with /clear and /prep, each on its own line. A real emergency (release, "
+            "outage, security) starts its description with EMERGENCY:")
 
 
 def result_text(tool, tin, current):
@@ -96,6 +122,11 @@ def main():
     payload = None
     try:
         payload = json.loads(sys.stdin.read())
+        gated = gate_refusal(payload)
+        if gated:
+            record_guard_refusal(payload, "gate-closed")
+            print(gated, file=sys.stderr)
+            return 2
         reason = decide(payload)
     except Exception as e:  # a fault here must never stop the hub's work
         print(f"hub-handoff-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
@@ -114,7 +145,9 @@ def record_guard_refusal(payload, rule):
         spec = importlib.util.spec_from_file_location("guard_log", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        module.record_hook("hub-handoff-guard", rule, payload)
+        # No folder and no tool input: guard_log masks those by reading every env file (10 to 35 seconds), past this hook's 10-second limit,
+        # and a hook that times out lets the call through.
+        module.record_hook("hub-handoff-guard", rule, {key: payload.get(key) for key in ("tool_name", "session_id")})
     except Exception:
         pass
 
