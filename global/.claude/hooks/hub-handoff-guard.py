@@ -6,8 +6,9 @@ session, and the hub's own check only warned. This hook turns the warning into a
 ~/.claude/state/hub-handoff-*.md whose text is over 6 KB, lacks the Done, Waiting and Lanes headings, or carries a
 Lessons heading is stopped, and the reason is the check's own one line.
 
-An Edit or MultiEdit is judged on the text it would leave behind, and is let through when the file does not grow
-(cutting an old over-long hand-off down in steps must stay possible). Any other file passes. Reads the check from
+An Edit or MultiEdit is judged on the text it would leave behind, and is let through when the part the
+limit counts shrinks (cutting an old over-long hand-off down in steps must stay possible) or only question lines change,
+unless it removes the last numbered question line (issue 792). Any other file passes. Reads the check from
 ~/.claude/scripts/handoff_check.py; if that or anything else is wrong the hook allows the call and says so on stderr.
 
 The gate (1 Jan 2027): once context-warn.py has written ~/.claude/state/hub-gate.<this session's id>, the hub takes on nothing
@@ -96,13 +97,22 @@ def decide(payload):
     if text is None:
         return None
     check = load_check()
-    code, found = check.problems(text, check.HUB_MAX_BYTES, hub=True)
+    # a live handoff_check.py from before issue 792 takes no path; calling it the old way keeps the other checks on
+    extra = {"path": path.resolve(), "before": current} if hasattr(check, "count_questions") else {}
+    code, found = check.problems(text, check.HUB_MAX_BYTES, hub=True, **extra)
     if not code:
         return None
-    if tool != "Write" and current is not None and len(text.encode("utf-8")) < len(current.encode("utf-8")):
-        return None
+    if tool != "Write" and current is not None:
+        # cutting a bad file down in steps passes, as does a change to question lines alone, measured the way the limit is
+        # (marking a question done moves its text into the counted part); never an edit that takes the last question out
+        counted = getattr(check, "without_questions", lambda t: t)
+        new, old = counted(text), counted(current)
+        if len(new.encode("utf-8")) < len(old.encode("utf-8")) or (new == old and text != current):
+            if not (code & 32 and check.count_questions(current)):
+                return None
     return ("hub-handoff-guard: this hub hand-off fails the check (workspace ticket 96): " + "; ".join(found)
             + ". Cut it to under 6 KB with Done, Waiting and Lanes headings and no Lessons section, then write it again."
+            " Open question lines do not count towards the size (ones marked Done do); never cut open ones to make room."
             " Check a file first with: python3 ~/.claude/scripts/handoff_check.py FILE --hub")
 
 
