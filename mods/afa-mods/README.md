@@ -49,8 +49,8 @@ proves nothing (if it fails the rm runs elsewhere), a variable nothing set or se
 **A session's own folder under `/var/tmp` (issue 803).** The guard remembers each folder this session makes with `mktemp -d`
 there: the command printed the path, the path was not there before the command ran, and it is a folder afterwards (no more
 paths than there were `mktemp -d` calls). A later recursive delete runs with no prompt when the target is the full plain path
-of that folder, or of something inside it, and it is still the same folder (same device and inode). The other parts of that
-command have to be ones that cannot change a path, and the command has no heredoc. These still ask:
+of that folder, or of something inside it, and it is still the same folder (same device and inode). For a path inside that folder (not the folder itself),
+the other parts of the command have to be ones that cannot change a path. A command with a heredoc gets no such pass. These still ask:
 
 - a `/var/tmp` folder made with `mkdir`: the guard cannot prove who made it, so use `mktemp -d`;
 - a folder made by another session or before the mod loaded, or swapped since for another folder or a link;
@@ -60,8 +60,12 @@ command have to be ones that cannot change a path, and the command has no heredo
 Paths under `/tmp` pass as before, whoever made them, except that one leading out through a link now asks. A link the same
 command creates under `/tmp` is not caught.
 
-**A delete named only as text** is not held: a `grep` for the words behind `xargs`, `env`, `nice` or `docker exec` (the
-delete holds only; a pipe into a shell still asks), and a Python heredoc with a quoted marker followed by `;` or `&&`.
+**A delete named only as text** is not held in two cases (delete holds only). A `grep` for the words behind `xargs`, `env`,
+`nice` or `docker exec`, when the command is one pipeline whose output is just shown. A Python log scan: bare `python3` or
+`python3 -` with a quoted heredoc marker on the first line, a body that imports only
+what a scan needs (`re`, `sys`, `os`, `json`, `pathlib` and the like) and names no way to start a program, and only show-or-filter
+commands after it. Anything else is read as written.
+
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete
 inside its own folder, a worktree or its scratchpad, by a full path, runs and is logged as
 `allowed (lane folder)`; anything else held is refused with a plain reason the lane can act on.

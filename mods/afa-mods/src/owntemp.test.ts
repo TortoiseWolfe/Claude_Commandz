@@ -101,6 +101,37 @@ describe('issue 803: still asks', () => {
     ['a Python heredoc piped to a shell', [`python3 - <<'EOF' | bash\nrm -rf ${HOME}/x\nEOF`]],
     ['a real delete after a Python heredoc', [`python3 - <<'EOF'; rm -rf ${HOME}/x\nprint(1)\nEOF`]],
     ['a real delete under a Python heredoc', [`python3 - <<'EOF' && echo ok\nprint(1)\nEOF\nrm -rf ${HOME}/x`]],
+    // found by the second reader and the security review: each of these was held before the change
+    ['a delete split over two lines', [`rm \\\n  -rf ${HOME}/repos/ScriptHammer`]],
+    ['flags split over two lines', [`rm -f \\\n-r ${HOME}/repos/ScriptHammer`]],
+    ['a flag with a backslash in it', [`rm -\\rf ${HOME}/x`]],
+    ['a flag with a quote in it', [`rm -"r"f ${HOME}/x`]],
+    ['a split delete sent to another machine', [`ssh box 'rm \\\n-rf /data'`]],
+    ['a heredoc marker in a comment', [`# note; python3 - <<'EOF'; then clean up\nrm -rf ${HOME}/x\nEOF`]],
+    ['a heredoc marker after a trailing comment', [`true # ; python3 - <<'EOF'; x\nrm -rf ${HOME}/x\nEOF`]],
+    ['a heredoc marker in quoted words', [`echo "a; python3 - <<'EOF'; b"\nrm -rf ${HOME}/x\nEOF`]],
+    ['an open quote in a Python body', [`python3 - <<'EOF'; true\nrm -rf "x\nEOF\nrm -rf ${HOME}/y`]],
+    ['a Windows line ending on the marker', [`python3 - <<'EOF'; true\r\nEOF\r\nrm -rf ${HOME}/x\nEOF`]],
+    ['text glued to the marker', [`python3 - <<'EOF'x; true\nEOFx\nrm -rf ${HOME}/x\nEOF`]],
+    ['a dot glued to the marker', [`python3 - <<'EOF'.a; true\nEOF.a\nrm -rf ${HOME}/x\nEOF`]],
+    ['Python output saved and run on the same line', [`python3 - <<'EOF' > /tmp/s.sh; sh /tmp/s.sh\n# don't stop\nprint('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['Python output teed and run', [`python3 - <<'EOF' | tee /tmp/s.sh; . /tmp/s.sh\n# don't stop\nprint('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['Python output saved and run on a later line', [`python3 - <<'EOF' > /tmp/s.sh; true\n# don't stop\nprint('''\nrm -rf ${HOME}/x\n''')\nEOF\nsh /tmp/s.sh`]],
+    ['a show-only command after a changed PATH', [`python3 - <<'EOF' > /tmp/b/cat; PATH=/tmp/b cat\n# don't stop\nprint('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a delete sent over ssh by the Python body', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport paramiko\nc.load_system_host_keys()\nc.exec_command('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a delete started through asyncio', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport asyncio\np = asyncio.create_subprocess_shell('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a delete started through a renamed import', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os as o\no.execlp('sh', 'sh', '-c', '''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a module a log scan has no use for', [`python3 - <<'EOF'; echo ok\n# don't stop\nfrom fabric import Connection\nConnection('box').run('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a program written under a harmless name and run', [`python3 - <<'EOF'; /tmp/b/cat\n# don't stop\nopen('/tmp/b/cat', 'w').write('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['Python arguments read as a harmless command', [`python3 <<'EOF' tools/date; echo done\nrm -rf /data\nEOF`]],
+    ['a bare file name after the marker', [`python3 <<'EOF' date; echo done\nrm -rf /data\nEOF`]],
+    ['a body handed to a script', [`python3 scripts/run_remote.py box <<'EOF'; echo done\nrm -rf /data\nEOF`]],
+    ['a body handed to a module', [`python3 -m runner <<'EOF'; echo done\nrm -rf /data\nEOF`]],
+    ['a Python body that starts the delete', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os\nos.system('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a grouped search piped to a shell', ['(env grep -h "rm -rf /home/t/x" cmds.txt; ) | sh']],
+    ['a grouped search with && piped to a shell', ['(env grep -h "rm -rf /home/t/x" cmds.txt && true) | sh']],
+    ['a search written to a file that is then run', ['env grep -h "rm -rf /home/t/x" cmds.txt > /tmp/s.sh; sh /tmp/s.sh']],
+    ['a search inside a shell whose output is run', [`bash -c 'env grep -h "rm -rf /home/t/x" cmds.txt' | sh`]],
   ]
   for (const [what, commands] of ALWAYS) {
     test(what, async ($, on) => {
@@ -122,6 +153,10 @@ describe('issue 803: still asks', () => {
     const other = '/var/tmp/job-803.zzzzzz'
     const { held } = box(on, { prints: [MADE, other] })
     expect(await held($, MAKE, `rm -rf ${other}`)).toBe(true)
+  })
+  test('a mktemp whose output was sent elsewhere: a path printed by something else is not trusted', async ($, on) => {
+    const { held } = box(on)
+    expect(await held($, `${MAKE} >/dev/null; ls -d /var/tmp/job-803.*`, `rm -rf ${MADE}`)).toBe(true)
   })
   test('a printed path that does not fit the template', async ($, on) => {
     const { held } = box(on, { prints: ['/var/tmp/other-lane'] })
@@ -196,6 +231,10 @@ describe('issue 803: a delete that is only text', () => {
     'env LC_ALL=C grep "rm -rf /" x.log',
     'nice -n 10 grep -c "rm -rf" x.log',
     'docker exec box grep "rm -rf /x" /var/log/a.log',
+    'xargs -I{} grep "rm -rf" {} < files',
+    "python3 - <<'EOF' 2>&1 | head -40\nimport re, sys, collections\nfrom pathlib import Path\n# can't miss\np = r'x|rm -rf'\nEOF",
+    "python3 - <<'EOF' 2> /tmp/e.txt; tail -3 /tmp/e.txt\nimport json as j\n# can't miss\np = r'x|rm -rf'\nEOF",
+    "cd /var/log && python3 -u - a.log <<'EOF'; echo done\n# can't miss\np = r'x|rm -rf'\nEOF",
     "python3 - <<'EOF' ; echo ok\n# don't match\np = re.compile(r'(rm -rf)')\nEOF",
     "python3 - <<'EOF' > /tmp/o.txt; head /tmp/o.txt\n# it's a scan\np = r'x|rm -rf'\nEOF",
   ]) {

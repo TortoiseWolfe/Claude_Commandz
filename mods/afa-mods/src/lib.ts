@@ -211,10 +211,7 @@ const PIPE_SINK_STAGE = /^\s*[a-z]+(?:\s+(?:-[A-Za-z0-9]+|[\w.,:+@%/~][\w.,:+@%/
 const PIPE_TEXT_SINKS = new Set(['head', 'tail', 'cut', 'grep', 'egrep', 'fgrep', 'wc', 'sort', 'uniq', 'tee', 'cat', 'less', 'more', 'column', 'nl'])
 
 // Heredoc bodies that only write a file (cat, tee, python ... <<EOF) are not commands: drop them. A body fed to a shell is kept.
-// `python3 - <<'EOF'; next` : the body still goes to python alone. Only for a quoted marker (an unquoted body is expanded by the shell).
-const PYTHON_LEAD = /^\s*(?:timeout\s+\d+[smhd]?\s+)?python(?:3(?:\.\d+)?)?(?:\s+(?:-[A-Za-z]*|[\w./][\w./-]*|"\$\w+"))*\s*$/
-
-function withoutTextHeredocs(command: string, pythonText = false): string {
+function withoutTextHeredocs(command: string): string {
   const lines = command.split('\n')
   const out: string[] = []
   for (let i = 0; i < lines.length; i += 1) {
@@ -241,9 +238,7 @@ function withoutTextHeredocs(command: string, pythonText = false): string {
       // each stage is the bare sink name, then only short flags (-n), plain words (20, a filename) or a simple quoted pattern: a long option (`sort --compress-program sh`), a redirect or anything else is not understood, so the body is kept
       return parts.slice(1).every((p) => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0]) && !shellIn(p))
     }
-    const pythonOnly = pythonText && m[1] !== '' && PYTHON_LEAD.test(lead) && !/`|[$<>]\(/.test(after) &&
-      after.replace(/\|\|/g, ';').split(/;|&&|&/).every(list => list.split('|').slice(1).every(p => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0])))
-    if (shellIn(lead) || shellIn(after) || (!pythonOnly && /[|;&`]|[$<>]\(/.test(after) && !pipedText(after)) || /[`]|[$<>]\(/.test(leadRest)) continue
+    if (shellIn(lead) || shellIn(after) || (/[|;&`]|[$<>]\(/.test(after) && !pipedText(after)) || /[`]|[$<>]\(/.test(leadRest)) continue
     i = end // skip the body and its delimiter line
   }
   return out.join('\n')
@@ -251,8 +246,8 @@ function withoutTextHeredocs(command: string, pythonText = false): string {
 
 // The command split at shell separators (& | ; newline ( ) ` $( ), but not inside quotes: "a; b" is one word. Inside double
 // quotes, $( ) and backticks still run, so they still split. Heredoc bodies that only write a file are left out.
-export function segmentsWithSeps(command: string, pythonText = false): Array<{ text: string; sep: string }> {
-  const text = withoutTextHeredocs(command, pythonText)
+export function segmentsWithSeps(command: string): Array<{ text: string; sep: string }> {
+  const text = withoutTextHeredocs(command)
   const out: Array<{ text: string; sep: string }> = []
   let cur = ''
   let q: '' | "'" | '"' = ''
@@ -395,21 +390,12 @@ function searchUnderWrapper(seg: string): boolean {
   }
   return i > 0 && SEARCHERS.has(word())
 }
-// Is what this segment prints fed to anything but a program that only shows text? (`xargs grep -h "rm -rf x" f | sh` runs the lines.)
-function pipedToMore(parts: Array<{ text: string; sep: string }>, index: number): boolean {
-  for (let j = index; j < parts.length - 1; j += 1) {
-    const { sep, text } = parts[j]
-    const next = parts[j + 1]
-    if (sep === ';' || sep === '\n') return false
-    if (sep === '&') {
-      if (/>\s*$/.test(text) || next.text.startsWith('>')) continue // 2>&1, &>file
-      return false
-    }
-    if (sep !== '|') return true
-    if (next.text.trim() === '') return next.sep !== '|' // `||` is not a pipe; `|&` is
-    if (!PIPE_TEXT_SINKS.has(firstWord(next.text))) return true
-  }
-  return false
+// The search exception holds only when what grep prints is just shown: the command is one pipeline, with no second command, group,
+// substitution or output file, and every stage after the search is a text filter. (`(env grep ... ; ) | sh` runs the lines.)
+function onlyShown(command: string, later: Array<{ text: string }>): boolean {
+  if (/`|\$\(/.test(command)) return false
+  if (/[;&\n(){}>]|\|\|/.test(withoutQuoted(command).replace(/\d?>&\d|\d?>\s*\/dev\/null|\{\}/g, ' '))) return false
+  return later.every(({ text }) => PIPE_SINK_STAGE.test(text) && PIPE_TEXT_SINKS.has(firstWord(text)))
 }
 const quotedPieces = (seg: string): string[] => Array.from(seg.matchAll(QUOTED), m => m[1] ?? m[2] ?? '').filter(s => s.trim() !== '')
 
@@ -1348,7 +1334,9 @@ export function windowsDeleteHold(seg: string): string[] | undefined {
 // parser: it splits on shell separators and looks inside sh -c. `hard` ones (force push,
 // production deploy) are refused outright where nobody can be asked.
 export function classify(command: string, depth = 0, env: ScratchEnv = {}): Hold[] {
-  const holds = classifyWithEnv(command, depth, env, newScope(command, env))
+  const asWritten = classifyWithEnv(command, depth, env, newScope(command, env))
+  // a Python log scan only names a delete: its delete holds are dropped, every other hold is kept
+  const holds = depth === 0 && isPythonTextOnly(command) ? asWritten.filter(h => h.kind !== 'rm -rf') : asWritten
   // `docker run -v "$(pwd):/w" img sh -c 'rm ...'`: the splitter cuts the docker run in two at the substitution, so a second
   // look at a copy with each substitution named as one unknown word finds what the cut hid. Only ever adds holds.
   const folded = depth === 0 ? foldSubstitutionsInDockerRuns(command) : command
@@ -1448,7 +1436,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
     if (wrapped && depth < 3) {
       holds.push(...classifyWithEnv(wrapped[1].replace(/^["']|["']$/g, ''), depth + 1, env, inner))
     } else if (depth < 3 && runsQuoted(seg)) {
-      const searching = searchUnderWrapper(seg) && !pipedToMore(parts, index)
+      const searching = depth === 0 && searchUnderWrapper(seg) && onlyShown(command, parts.slice(index + 1))
       for (const piece of quotedPieces(seg)) holds.push(...classifyWithEnv(piece, depth + 1, env, inner).filter(h => !(searching && h.kind === 'rm -rf')))
     }
     const t = seg.split(/\s+/)
@@ -1478,7 +1466,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
         const risky = mapped.filter(m => !containerPathIsHarmless(m, env, scope.incomplete, scope.exec))
         // in an existing container the card and a lane's refusal name only the paths that reach this machine, not the container's own files beside them
         if (risky.length > 0) holds.push({ kind: 'rm -rf', hard: false, segment: seg, container: scope.exec ? risky : mapped })
-      } else if (r && f && !ownScratchTargets(command, env, depth).some(group => group.segment === seg) && !onlyPythonText(command)) {
+      } else if (r && f && !ownScratchTargets(command, env, depth).some(group => group.segment === seg)) {
         add('rm -rf', false)
       }
     }
@@ -1588,7 +1576,7 @@ export function mktempShapes(command: string): RegExp[] {
       else if (w.startsWith('-') || template !== undefined) unclear = true
       else template = w
     }
-    if (!makesFolder || unclear) continue
+    if (!makesFolder || unclear || words.some(w => /^(?:1|&)?>/.test(w)) || command.includes('&>')) continue
     const name = template ?? 'tmp.XXXXXXXXXX'
     const full = name.startsWith('/') ? name : dir ? `${dir.replace(/\/+$/, '')}/${name}` : ''
     const m = /^(\/var\/tmp\/(?:[\w.+@,=-]*[\w.+@,=-])?)(?<!X)(X{3,})([\w+@,=-]*(?:\.[\w+@,=-]*)*)$/.exec(full)
@@ -1624,9 +1612,39 @@ export function linkChecks(command: string, env: ScratchEnv): Array<{ target: st
   return checks
 }
 
-// A recursive delete that appears only inside a Python program's heredoc (a log search) is text, whatever follows the marker line.
-function onlyPythonText(command: string): boolean {
-  return !segmentsWithSeps(command, true).some(({ text }) => /^(?:\S*\/)?rm\s+.*(?:-[A-Za-z]*[rR]|--recursive)/.test(strip(text).replace(/^\\/, '')))
+// A delete written inside a Python program read from stdin (a log scan) is text. Only when ALL of this holds, else the command is
+// read as written: the marker is on the FIRST line (no earlier quote or comment can change what it means) after bare `python3` or
+// `python3 -` (a script, -m or -c would take the body as data and may run it); the quoted marker ends cleanly; the body has no way
+// to start a program; and everything after it, on that line and below, only shows or filters text (nothing runs what Python wrote).
+const PYTHON_MARK = /^[ \t]*(?:cd[ \t]+[\w./-]+[ \t]*&&[ \t]*)?(?:timeout[ \t]+\d+[smhd]?[ \t]+)?python(?:3(?:\.\d+)?)?(?:[ \t]+-[uIBqsSE]+)*(?:[ \t]+-(?:[ \t]+(?:[\w./][\w./-]*|"\$\w+"))*)?[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\1(?=$|[ \t;&|>])([\w \t./;&|>=-]*)$/
+// Words that can start a program, matched anywhere (`exec_command`, `create_subprocess_shell`), and the only modules a log scan needs.
+const PYTHON_RUNS = /system|popen|subprocess|spawn|exec|eval|fork|startfile|__import__|__builtins__|getattr|sys\.modules/i
+const SCAN_MODULES = new Set(['re', 'sys', 'os', 'json', 'glob', 'pathlib', 'collections', 'datetime', 'gzip', 'csv', 'itertools', 'time', 'math', 'io', 'argparse', 'string', 'fnmatch', 'textwrap'])
+// every line that says `import` is a plain import of those modules
+const onlyScanImports = (body: string) => body.split(/\n|;/).filter(line => /\bimport\b/.test(line)).every(line => {
+  const from = /^\s*from\s+(\w+)(?:\.\w+)*\s+import\s+[\w*, ()]+(?:#.*)?$/.exec(line)
+  const plain = /^\s*import\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)\s*(?:#.*)?$/.exec(line)
+  const names = from ? [from[1]] : plain ? plain[1].split(',').map(name => name.trim().split(/[.\s]/)[0]) : undefined
+  return names !== undefined && names.every(name => SCAN_MODULES.has(name))
+})
+function isPythonTextOnly(command: string): boolean {
+  const lines = command.split('\n')
+  const m = PYTHON_MARK.exec(lines[0])
+  if (!m) return false
+  const end = lines.findIndex((line, i) => i > 0 && line === m[2])
+  const body = lines.slice(1, end).join('\n')
+  if (end < 0 || PYTHON_RUNS.test(body) || !onlyScanImports(body)) return false
+  const after = [m[3], ...lines.slice(end + 1)].join('\n')
+  if (!/^[\w \t./;&|>=\n-]*$/.test(after)) return false
+  const plain = after.replace(/\d*>&\d*/g, ' ').replace(/\d?>>?[ \t]*[\w./-]+/g, ' ').replace(/\|\|/g, ';')
+  // words straight after the marker are arguments to Python, not a new command
+  if (plain.split(/[;&|\n]/)[0].trim() !== '') return false
+  // the whole first word, so `/tmp/b/cat` is not `cat`
+  return plain.split(/;|&&|&|\n/).every(list => {
+    const [first, ...filters] = list.split('|')
+    return (first.trim() === '' || INERT_FIRST.has(first.trim().split(/\s+/)[0])) && !/--pre\b|--hostname-bin/.test(list) &&
+      filters.every(p => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0]))
+  })
 }
 
 // The folder each segment runs in, when a literal `cd <full path>` sets it. A cd counts only on a chain of && that starts a list
