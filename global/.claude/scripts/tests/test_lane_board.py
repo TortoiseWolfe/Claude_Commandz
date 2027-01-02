@@ -315,13 +315,13 @@ class LaneBoardTests(unittest.TestCase):
                 {"group": "working", "state": "working"}, {"group": "failed", "state": "stopped"},
                 {"group": "idle", "state": "done"}]
         self.assertEqual(lane_board.lane_summary(rows),
-                         "Lane board · 2 waiting (1 busy) · 1 failed · 1 working · 1 idle")
+                         "Lane board · 2 waiting (1 busy) · 0 blocked · 1 failed · 1 working · 1 idle")
         self.assertEqual(lane_board.lane_summary([{"group": "idle", "state": "done"}]),
-                         "Lane board · 0 waiting · 0 failed · 0 working · 1 idle")
-        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as failed
+                         "Lane board · 0 waiting · 0 blocked · 0 failed · 0 working · 1 idle")
+        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as blocked
         group = lane_board._group("working", "BLOCKED", "", "written")
-        self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working"}]),
-                         "Lane board · 0 waiting · 1 failed · 0 working · 0 idle")
+        self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working", "report_line1": "BLOCKED (someone)"}]),
+                         "Lane board · 0 waiting · 1 blocked · 0 failed · 0 working · 0 idle")
 
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.

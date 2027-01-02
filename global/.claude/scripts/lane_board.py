@@ -865,11 +865,13 @@ def _last_active(row, report_time, out_log):
 def _aged_group(record, now_ts):
     """A run that died long ago is history, not a failure to act on. Jonathan's board counted 52 old headless runs
     (exit1, exit3, exit75, the oldest from October) as failed for ever, 13 Dec 2026. Only a dead run ages out: a BLOCKED line,
-    a stopped lane or a lane with no window keep their own rules. The state word stays, so the tile still says what happened."""
+    a stopped window lane or a lane with no window keep their own rules. A stopped headless run is a dead run too (the page files it
+    under past runs). The state word stays, so the tile still says what happened."""
     if record.get("group") != "failed":
         return record.get("group")
     state, word = record.get("state") or "", _line1_word(record.get("report_line1"))
     dead_run = state == "error" or (re.fullmatch(r"exit\d+", state) and state != "exit0") or word == "FAILED"
+    dead_run = dead_run or (state == "stopped" and record.get("engine") in lb.HEADLESS_ENGINES)
     last = record.get("last_active")
     if dead_run and word != "BLOCKED" and last and now_ts - last > DEAD_RUN_DAYS * 86400:
         return "idle"
@@ -948,13 +950,13 @@ def _next_data(path):
 def headline_counts(lanes, now_ts, nxt=None):
     """{blocked, older, waiting, failed, parked}: the board's headline numbers, read from the lane rows the way board.js places them. blocked is a BLOCKED
     report (or a failed lane with a window) within BLOCKED_DAYS; older is a BLOCKED report past it; waiting is a lane waiting on Jonathan within READY_DAYS;
-    parked is a PARKED line 1, which is a pause and never part of blocked; failed is every lane in the failed group, as the headline says."""
+    parked is a PARKED line 1, which is a pause and never part of blocked; failed is the lanes bucket() calls failed, as the headline says."""
     counts = dict.fromkeys(HISTORY_FIELDS, 0)
     nxt = nxt or {}
     for row in lanes:
         word = lbn.first_word(row.get("report_line1"))  # the first capital word, the way board.js firstWord reads it; it knows PARKED, which lane_brief's state list does not
         age = _age_days(row, now_ts)
-        if row.get("group") == "failed":
+        if lbn.bucket(row, (nxt.get(row.get("name")) or {}).get("ended")) == "failed":
             counts["failed"] += 1
         if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or (row.get("group") == "working" and word != "BLOCKED") or (word == "WORKING" and row.get("live")):
             continue
@@ -1028,13 +1030,16 @@ def trend_block(rows, counts, now_ts):
     return out
 
 
-def lane_summary(lanes):
-    """The headline, counted from the same rows the page draws. A lane that needs Jonathan stays under waiting even while its window
-    is busy; the headline says how many of those are busy, so working is never read as 0 while a lane is working."""
-    counts = {g: sum(r.get("group") == g for r in lanes) for g in GROUP_ORDER}
-    busy = sum(r.get("group") == "waiting" and r.get("state") == "working" for r in lanes)
+def lane_summary(lanes, nxt=None):
+    """The headline, counted with bucket(), so each lane is in exactly one number. A lane that needs Jonathan stays under waiting even
+    while its window is busy; the headline says how many of those are busy, so working is never read as 0 while a lane is working."""
+    nxt = nxt or {}
+    buckets = [(lbn.bucket(r, (nxt.get(r.get("name")) or {}).get("ended")), r) for r in lanes]
+    counts = {b: sum(x == b for x, _ in buckets) for b in ("waiting", "blocked", "failed", "working", "idle")}
+    busy = sum(b == "waiting" and r.get("state") == "working" for b, r in buckets)
     waiting = f"{counts['waiting']} waiting" + (f" ({busy} busy)" if busy else "")
-    return f"Lane board · {waiting} · {counts['failed']} failed · {counts['working']} working · {counts['idle']} idle"
+    return (f"Lane board · {waiting} · {counts['blocked']} blocked · {counts['failed']} failed · "
+            f"{counts['working']} working · {counts['idle']} idle")
 
 
 def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None):
@@ -1174,8 +1179,13 @@ def _number(value):
                             and math.isfinite(value)) else None
 
 
+# now_ts is taken when a build starts and a reading can be written while it runs, so a stamp a few seconds "ahead" is the freshest
+# there is. Only a stamp further ahead than this is a wrong clock.
+CLOCK_SLACK_S = 300
+
+
 def _reading(source, percent, as_of, age_limit, now_ts):
-    stale = bool(as_of is not None and (now_ts < as_of or now_ts - as_of > age_limit))
+    stale = bool(as_of is not None and (as_of - now_ts > CLOCK_SLACK_S or now_ts - as_of > age_limit))
     return {"source": source, "percent": percent, "as_of": as_of, "age_limit_s": age_limit,
             "stale": stale}
 
@@ -1361,7 +1371,7 @@ def _console(path, now_ts):
         return None
     word = cells[3].rstrip(":").lower()
     return {"ok": word in ("ok", "pass", "passed", "200"), "status_word": word, "as_of": as_of,
-            "stale": now_ts < as_of or now_ts - as_of > 36 * 3600}
+            "stale": as_of - now_ts > CLOCK_SLACK_S or now_ts - as_of > 36 * 3600}
 
 
 SHARE_DAYS = 7
@@ -1411,7 +1421,7 @@ def engine_share(lanes, now_ts, blocks_path=None):
         key = _family(engine, row.get("model"))
         entry = tally.setdefault(key, {"lanes": 0, "working": 0, "engine": engine})
         entry["lanes"] += 1
-        entry["working"] += 1 if row.get("group") == "working" else 0
+        entry["working"] += 1 if lbn.bucket(row) == "working" else 0
         total += 1
     for engine in SHARE_ENGINES:
         if engine != "claude" and engine not in tally:
@@ -1884,13 +1894,14 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
                     lane.pop("blocker_missing", None)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes, gh_full=gh_full, gh_runner=gh_runner)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
-        summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
                                            waits_path=target / intake.CARD_WAITS_FILE, gh_full=gh_full, gh_runner=gh_runner)
         old_model = _load_json(model_path, {})
-        counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
+        nxt = _next_data(target / "web" / "next.json")
+        summary = lane_summary(lanes, nxt)
+        counts = headline_counts(lanes, now_ts, nxt)
         history = record_history(target / "history.tsv", counts, now_ts)
         pressed = pressed_answers()
         needs, needs_writing = sift_needs(collect_needs(lanes), lanes, pressed)
@@ -1898,7 +1909,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
                        for lane in lanes if lane.get("blocker_missing")]
         _atomic_write(target / "needs-writing.md", writing_report(needs_writing, unexplained, pressed))
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": needs, "needs_writing": needs_writing, "blocked_unexplained": unexplained, "pressed": pressed,
+                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote, nxt), "summary": summary, "lanes": lanes, "needs": needs, "needs_writing": needs_writing, "blocked_unexplained": unexplained, "pressed": pressed,
                  "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
