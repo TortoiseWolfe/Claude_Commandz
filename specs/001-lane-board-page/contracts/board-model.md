@@ -47,7 +47,7 @@ makes `tick` exit 0 doing nothing (the off switch). Every path under the home fo
 
 ## Page contract
 
-- `model.needs` is an ordered list of `{n, text, url?}` from the newest `hub-handoff-*.md` file's "Waiting on Jonathan, in order" section; it is empty when no hand-off exists.
+- `model.needs` is an ordered list of `{n, text, url?}` from the newest `hub-handoff-*.md` file's "Waiting on Jonathan, in order" section; it is empty when no hand-off exists. A line `List: L/<lane folder>/<file>.md` in that section names the file in the lanes folder that the items are read from instead. An item that is not one plain question with its parts is left out and listed in `model.needs_writing` as `{n?, lane?, headline, missing}`; a lane with `no_item` has no item on the list about it. An item may carry `typed_yes` (the line to type) and `answered` (the press on it). A blocked lane carries `blocker` `{waits_on, stuck, frees}`, with `blocker_missing` and `model.blocked_unexplained` naming what line 1 does not say. `model.pressed` is each press not yet done, as `{id, question, answer, at, state, doing}`.
 - `model.intake.next_jobs` names up to `slots - working` ready tickets in priority order, with each line formatted `P2 harmonic-egg #NNN title`.
 - One file, under 150 KB, UTF-8, no external resource, `<meta http-equiv="refresh" content="60">`, a Content-Security-Policy
   of `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`.

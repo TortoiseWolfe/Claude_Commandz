@@ -1,5 +1,7 @@
 """The lane board is built only from made-up files and a fake tmux."""
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -220,19 +222,106 @@ class LaneBoardTests(unittest.TestCase):
     def test_needs_are_empty_when_there_is_no_hub_handoff(self):
         self.assertEqual(lane_board.collect_needs(), [])
 
+    def hand_off(self, *section):
+        state = self.fx["home"] / ".claude" / "state"
+        (state / "hub-handoff-new.md").write_text(
+            "\n".join(["# Hub hand-off", "## Waiting on Jonathan, in order", *section, "## Done", "9. A done item", ""]))
+
+    def list_file(self, name="made-up-lane/list.md", text=None):
+        path = self.fx["home"] / ".claude" / "state" / "lanes" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else
+                        "## Waiting on Jonathan, in order\n3. Listed fixture item\n1. Another listed fixture item\n"
+                        "2. (Done: a finished fixture) old text\n")
+        return path
+
+    def assert_list_refused(self, name):
+        self.hand_off(f"List: {name}", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 1, "text": "Fixture item kept in the hand-off"},
+            {"n": 2, "text": lane_board.LIST_UNREAD},
+        ])
+
+    def test_a_list_line_takes_the_items_from_that_file_in_its_order(self):
+        self.list_file()
+        self.hand_off("List: L/made-up-lane/list.md", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 3, "text": "Listed fixture item"}, {"n": 1, "text": "Another listed fixture item"}])
+
+    def test_a_list_line_under_a_numbered_item_is_not_part_of_its_text(self):
+        self.hand_off("1. Fixture item kept in the hand-off", "List: `L/made-up-lane/absent.md`")
+        self.assertEqual(lane_board.collect_needs()[0], {"n": 1, "text": "Fixture item kept in the hand-off"})
+
+    def test_a_missing_list_file_falls_back_and_says_so(self):
+        self.assert_list_refused("L/made-up-lane/absent.md")
+
+    def test_a_list_path_that_climbs_out_or_is_not_markdown_is_refused(self):
+        state = self.fx["home"] / ".claude" / "state"
+        outside = state / "outside.md"
+        outside.write_text("## Waiting on Jonathan, in order\n1. Must never be shown\n")
+        inside = self.list_file()
+        (inside.parent / "list.txt").write_text(inside.read_text())
+        (inside.parent / "link.md").symlink_to(outside)
+        for name in ("L/../outside.md", "L/made-up-lane/../../outside.md", str(outside), f"L/{outside}",
+                     "L/made-up-lane/list.txt", "L/made-up-lane/link.md", "made-up-lane/list.md"):
+            with self.subTest(name=name):
+                self.assert_list_refused(name)
+
+    def test_an_oversized_list_file_or_one_without_the_heading_is_refused(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n1. Big\n" + "x" * lane_board.LIST_LIMIT)
+        self.assert_list_refused("L/made-up-lane/list.md")
+        self.list_file(text="1. An item with no heading\n")
+        self.assert_list_refused("L/made-up-lane/list.md")
+
+    def test_an_address_after_list_stays_the_items_own_text(self):
+        self.list_file()
+        self.hand_off("1. Pick from the made-up list", "   List: https://example.test/vendors")
+        self.assertEqual(lane_board.collect_needs(), [{
+            "n": 1, "text": "Pick from the made-up list List: https://example.test/vendors",
+            "url": "https://example.test/vendors"}])
+        self.hand_off("List: https://example.test/notes.md", "List: red/blue", "List: L/made-up-lane/list.md")
+        self.assertEqual([i["n"] for i in lane_board.collect_needs()], [3, 1])
+
+    def test_a_list_line_may_be_a_bullet_or_bold(self):
+        self.list_file()
+        for line in ("- List: L/made-up-lane/list.md", "**List:** L/made-up-lane/list.md",
+                     "**List**: `L/made-up-lane/list.md`"):
+            with self.subTest(line=line):
+                self.hand_off(line)
+                self.assertEqual([i["n"] for i in lane_board.collect_needs()], [3, 1])
+
+    def test_a_list_file_with_nothing_numbered_is_refused_and_one_all_done_is_empty(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n- A bulleted fixture item\n")
+        self.assert_list_refused("L/made-up-lane/list.md")
+        self.list_file(text="## Waiting on Jonathan, in order\n1. (Done: fixture) old text\n")
+        self.hand_off("List: L/made-up-lane/list.md", "1. Fixture item kept in the hand-off")
+        self.assertEqual(lane_board.collect_needs(), [])
+
+    def test_without_a_list_line_the_hand_off_reads_as_before(self):
+        self.list_file()
+        self.hand_off("1. List: the made-up groceries", "List: nothing to name", "2. Read L/made-up-lane/list.md")
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 1, "text": "List: the made-up groceries List: nothing to name"},
+            {"n": 2, "text": "Read L/made-up-lane/list.md"}])
+
+    def test_listed_items_name_their_lane(self):
+        self.list_file(text="## Waiting on Jonathan, in order\n1. Open the form from step-fixture\n")
+        self.hand_off("List: L/made-up-lane/list.md")
+        self.assertEqual([n.get("lane") for n in lane_board.collect_needs(self.lanes())], ["step-fixture"])
+
     def test_the_headline_counts_working_from_the_lanes_it_summarizes(self):
         # 10 Dec 2026: the headline said "0 working" while two busy lanes sat under waiting and failed
         rows = [{"group": "waiting", "state": "working"}, {"group": "waiting", "state": "dialog"},
                 {"group": "working", "state": "working"}, {"group": "failed", "state": "stopped"},
                 {"group": "idle", "state": "done"}]
         self.assertEqual(lane_board.lane_summary(rows),
-                         "Lane board · 2 waiting (1 busy) · 1 failed · 1 working · 1 idle")
+                         "Lane board · 2 waiting (1 busy) · 0 blocked · 1 failed · 1 working · 1 idle")
         self.assertEqual(lane_board.lane_summary([{"group": "idle", "state": "done"}]),
-                         "Lane board · 0 waiting · 0 failed · 0 working · 1 idle")
-        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as failed
+                         "Lane board · 0 waiting · 0 blocked · 0 failed · 0 working · 1 idle")
+        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as blocked
         group = lane_board._group("working", "BLOCKED", "", "written")
-        self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working"}]),
-                         "Lane board · 0 waiting · 1 failed · 0 working · 0 idle")
+        self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working", "report_line1": "BLOCKED (someone)"}]),
+                         "Lane board · 0 waiting · 1 blocked · 0 failed · 0 working · 0 idle")
 
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.
@@ -592,7 +681,9 @@ class LaneBoardTests(unittest.TestCase):
         lane_board.tick(out, full=True, now=self.fx["now"])
         self.assertEqual((web / "model.json").read_text(), (out / "model.json").read_text())
         self.assertEqual(oct((web / "model.json").stat().st_mode & 0o777), "0o644")
-        self.assertEqual([p.name for p in web.iterdir()], ["model.json"], "no temp file is left behind")
+        names = sorted(p.name for p in web.iterdir())
+        self.assertIn("next.json", names, "a tick rebuilds the side files with the model, so no old words sit beside a new line")
+        self.assertEqual([n for n in names if n.startswith(".")], [], "no temp file is left behind")
         # no web/ folder: nothing is created for the page
         other = self.fx["root"] / "elsewhere"
         lane_board.tick(other, full=True, now=self.fx["now"])
@@ -606,6 +697,226 @@ class LaneBoardTests(unittest.TestCase):
         self.assertNotRegex(source, r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b")
         self.assertNotIn("/" + "repos" + "/", source)
         self.assertNotRegex(source, r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|sk-[a-z0-9]{20,}|bearer\s+\S+)")
+
+
+GOOD_ASK = {
+    "title": "May I delete the old fixture images from this machine?",
+    "What it's about": "Old copies of a made-up program take room on this machine.",
+    "What changes": "| What | Before | After |\n| --- | --- | --- |\n| Old images | 12 GB | 0 GB |",
+    "Recommendation": "Yes, because nothing has used them for a month.",
+    "What yes does": "They are deleted. You'd lose: nothing that cannot be built again.",
+    "How to undo": "It can't be undone.",
+}
+
+
+class RealQuestionTests(unittest.TestCase):
+    """An item reaches the list only when its headline is the question and the parts needed to answer it are there."""
+
+    def setUp(self):
+        self.fx = fixture_home(self)
+        self.env = mock.patch.dict(os.environ, board_env(self.fx))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def item(self, drop=(), name="made-up-lane/ask-images.md", text=None, extra="Copy: Your typed yes | Yes: delete the old fixture images.", **changed):
+        parts = {key: value for key, value in {**GOOD_ASK, **changed}.items() if key not in drop}
+        body = [f"# {parts.pop('title', '')}", ""]
+        for heading, words in parts.items():
+            body += [f"## {heading}", words, ""]
+        body.append(extra)
+        path = self.fx["home"] / ".claude" / "state" / "lanes" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(body))
+        return {"n": 1, "text": text if text is not None else f"Item: L/{name}"}
+
+    def missing(self, item):
+        return lane_board.check_item(item)[1]
+
+    def test_a_good_item_passes_from_its_file_and_from_labelled_lines(self):
+        self.assertEqual(lane_board.check_item(self.item()), (GOOD_ASK["title"], [], "Yes: delete the old fixture images."))
+        line = ("Ask: Should the made-up sign move above the door? About: A caller could not find the sign. "
+                "Changes: sign: beside the door -> above it Pick: yes Why: two callers asked "
+                "Yes does: the sign moves, and you'd lose nothing Undo: move it back")
+        self.assertEqual(self.missing({"n": 2, "text": line}), [])
+
+    def test_a_line_that_only_says_to_look_or_remove_is_refused(self):
+        for line in ("look at the leftovers list", "Look at it", "A person removes the folder", "Review the new page?",
+                     "Will you look over the fixture page?", "Is the next step clear?", "Did you see the fixture page?",
+                     "Please review the new page?", "Should you review the page?", "Ready to review the page?", "What are the next steps?"):
+            with self.subTest(line=line):
+                self.assertIn("a headline that is one plain question", self.missing({"n": 1, "text": line}))
+                self.assertIn("a headline that is one plain question",
+                              self.missing(self.item(title=line, text="Item: L/made-up-lane/ask-images.md")))
+
+    def test_a_headline_is_one_question_without_file_names(self):
+        for title in ("The list is ready. May I delete it?", "May I delete L/made-up-lane/leftovers.md?",
+                      "May I delete everything in /home/someone?"):
+            with self.subTest(title=title):
+                self.assertIn("a headline that is one plain question", self.missing(self.item(title=title)))
+        self.assertEqual(self.missing(self.item(title="May I send Dr. Example the 1.5 GB fixture file?")), [])
+
+    def test_an_item_missing_any_one_part_is_refused_and_the_part_is_named(self):
+        cases = (("title", "a headline that is one plain question"), ("What it's about", "what it is, in words for him"),
+                 ("What changes", "what changes"), ("Recommendation", "a pick"), ("How to undo", "whether it can be undone"))
+        for heading, named in cases:
+            with self.subTest(heading=heading):
+                self.assertEqual(self.missing(self.item(drop=(heading,))), [named])
+        self.assertEqual(self.missing(self.item(**{"What yes does": "They are deleted."})), ["what he would lose"])
+        self.assertEqual(self.missing(self.item(Recommendation="Yes.")), ["the reason for the pick"])
+        self.assertEqual(self.missing(self.item(**{"What changes": "TBD"})), ["what changes"])
+        for about in ("You are a lane. Read report.md first.", "The list is in L/made-up-lane/leftovers.md.", "Job for made-up-lane: fix it."):
+            self.assertEqual(self.missing(self.item(**{"What it's about": about})), ["what it is, in words for him"])
+        for about in ("You are paying for two copies of one made-up tool.", "The made-up job board import fails."):
+            self.assertEqual(self.missing(self.item(**{"What it's about": about})), [])
+        for loss in ("You'd lose:", "You'd lose: TBD", "You'd lose:\n## How else"):
+            with self.subTest(loss=loss):
+                self.assertEqual(self.missing(self.item(**{"What yes does": loss})), ["what he would lose"])
+        self.assertEqual(self.missing(self.item(**{"What yes does": "Delete them.\n\nYou'd lose:\nThe two old images."})), [])
+
+    def test_an_item_file_that_cannot_be_read_is_named(self):
+        missing = self.missing({"n": 1, "text": "Ask: May I delete the fixture? Item: L/made-up-lane/ask-gone.md"})
+        self.assertEqual(missing[0], "its ask file (it cannot be read)")
+
+    def test_what_fails_goes_to_the_hub_and_a_lane_line_alone_makes_nothing(self):
+        lanes = [{"name": "good-lane", "group": "waiting"},
+                 {"name": "thin-lane", "group": "waiting"},
+                 {"name": "line-only", "group": "waiting", "report_line1": "STEP-FOR-JONATHAN: look at the leftovers list"},
+                 {"name": "busy-lane", "group": "working"},
+                 {"name": "stalled-lane", "group": "waiting", "state": "dialog"}]
+        good = {**self.item(), "lane": "good-lane"}
+        thin = {"n": 2, "text": "look at the leftovers list", "lane": "thin-lane"}
+        notice = {"n": 3, "text": lane_board.LIST_UNREAD}
+        ready, writing = lane_board.sift_needs([good, thin, notice], lanes)
+        self.assertEqual(ready, [good, notice])
+        self.assertEqual([(w.get("n"), w.get("lane")) for w in writing], [(2, "thin-lane"), (None, "line-only")])
+        self.assertEqual(writing[1]["missing"], ["an ask file on the list"])
+        self.assertEqual([lane["no_item"] for lane in lanes], [False, True, True, True, False])
+        report = lane_board.writing_report(writing)
+        self.assertTrue(report.startswith("# Needs writing: 2\n"))
+        self.assertIn("- item 2 thin-lane: missing ", report)
+
+    def test_a_yes_that_acts_needs_the_line_to_type(self):
+        named = ["the exact line for him to type (Copy: Your typed yes | ...)"]
+        self.assertEqual(self.missing(self.item(extra="")), named)
+        self.assertEqual(self.missing(self.item(extra="Copy: The command | ls")), named)
+        # only he can do it: there is no yes to type
+        self.assertEqual(self.missing(self.item(extra="Yours: yes")), [])
+        sign = {"title": "Should the made-up sign move above the door?", "What yes does": "It moves. You'd lose nothing."}
+        self.assertEqual(self.missing(self.item(extra="", **sign)), [])
+        self.assertEqual(self.missing(self.item(extra="Risk: live", **sign)), named)
+        ready, _ = lane_board.sift_needs([self.item()], [])
+        self.assertEqual(ready[0]["typed_yes"], "Yes: delete the old fixture images.")
+
+    def test_a_blocked_line_says_who_what_and_how_or_the_hub_is_told(self):
+        line = ("BLOCKED: the made-up check is refusing this change. Takes it: the hub. Moves it: run it once more. "
+                "Link: https://example.com/pull/1. Re-check: 2 Jan.")
+        self.assertEqual(lane_board.lane_blocker(line), ({"waits_on": "the hub", "stuck": "the made-up check is refusing this change",
+                                                          "frees": "run it once more"}, []))
+        self.assertEqual(lane_board.lane_blocker("BLOCKED")[1], ["who it waits on", "what is stuck, in plain words", "what frees it"])
+        blocker, missing = lane_board.lane_blocker("BLOCKED | the sign is not painted yet, parked until 5 Jan | Moves it: paint it")
+        self.assertEqual((blocker["waits_on"], missing), ("until 5 Jan", []))
+        report = lane_board.writing_report([], [{"lane": "thin-lane", "missing": ["what frees it"], "headline": "BLOCKED"}])
+        self.assertIn("## Blocked lanes that do not say why: 1", report)
+        row = {"group": "waiting", "blocker": {}, "blocker_missing": []}
+        lane_board.mark_blocked(row, "DONE: the sign is painted")
+        self.assertEqual(row, {"group": "waiting"})
+        lane_board.mark_blocked(row, "BLOCKED")
+        self.assertEqual(len(row["blocker_missing"]), 3)
+
+    def test_a_press_is_marked_answered_with_what_we_are_doing(self):
+        root = self.fx["home"] / "office"
+        (root / "answers").mkdir(parents=True)
+        (root / "marks").mkdir()
+        press = {"question": GOOD_ASK["title"], "answer": "Yes", "at": "2027-01-01T12:00:00Z", "act": "pick"}
+        (root / "answers" / "answers.json").write_text(json.dumps({"answers": [
+            {**press, "id": "a-typed", "act": "needs your typed yes"}, {**press, "id": "a-silent", "question": "Another?"},
+            {**press, "id": "a-doing", "question": "A third?"}, {**press, "id": "a-done", "question": "A fourth?"}]}))
+        (root / "marks" / "marks.json").write_text(json.dumps({"marks": {
+            "a-doing": {"state": "picked up", "why": "moving the sign today"}, "a-done": {"state": "done", "why": "moved"}}}))
+        with mock.patch.dict(os.environ, {"HEX_OFFICE_HOME": str(root)}):
+            pressed = lane_board.pressed_answers()
+        self.assertEqual([p["id"] for p in pressed], ["a-typed", "a-silent", "a-doing"])
+        self.assertEqual([p["unsaid"] for p in pressed], [False, True, False])
+        self.assertEqual(pressed[1]["doing"], "Saved. Nobody has picked it up yet.")
+        self.assertEqual(pressed[2]["doing"], "moving the sign today")
+        ready, _ = lane_board.sift_needs([self.item()], [], pressed)
+        self.assertEqual(ready[0]["answered"]["id"], "a-typed")
+        report = lane_board.writing_report([], pressed=pressed)
+        self.assertIn("- a-silent (Yes): Another?", report)
+        self.assertNotIn("a-doing", report)
+
+    def test_a_recorded_answer_takes_the_item_off_and_changes_the_lane_line(self):
+        item = {**self.item(), "lane": "made-up-lane"}
+        folder = self.fx["home"] / ".claude" / "state" / "lanes" / "made-up-lane"
+        (folder / "report.md").write_text("STEP-FOR-JONATHAN: choose what to delete\n\nThe rest of it.\n")
+        name = "L/made-up-lane/ask-images.md"
+        ran = mock.Mock(return_value=mock.Mock(returncode=0))
+        with mock.patch.object(lane_board.subprocess, "run", ran), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(lane_board.main(["answered", name, "--words", "yes | all of it", "--doing", "deleting them"]), 0)
+        self.assertEqual(ran.call_args[0][0][-1], "refresh")   # the board files are rebuilt in the same command
+        report = (folder / "report.md").read_text().splitlines()
+        self.assertTrue(report[0].startswith("WORKING | Jonathan answered on "))
+        self.assertTrue(report[0].endswith("yes / all of it. Now: deleting them"))
+        self.assertIn("Before his answer: STEP-FOR-JONATHAN: choose what to delete", report)
+        lanes = [{"name": "made-up-lane", "group": "working", "report_line1": report[0]}]
+        self.assertEqual(lane_board.sift_needs([item], lanes), ([], []))
+        self.assertTrue(lanes[0]["no_item"])
+        # a new question in the same file is asked again
+        ask = folder / "ask-images.md"
+        ask.write_text(ask.read_text().replace(GOOD_ASK["title"], "Should the made-up sign move again?", 1))   # the title only
+        self.assertEqual(lane_board.was_answered(item), False)
+
+    def test_answering_one_of_two_questions_in_a_file_leaves_the_other(self):
+        self.item()
+        one = {"n": 1, "text": "Ask: Should the made-up sign move? Item: L/made-up-lane/ask-images.md"}
+        two = {"n": 2, "text": "Ask: Should the made-up sign be painted? Item: L/made-up-lane/ask-images.md"}
+        with mock.patch.object(lane_board, "collect_needs", lambda lanes=None: [one, two]):
+            with self.assertRaises(ValueError):
+                lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it")
+            lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it", ask="Should the made-up sign move?")
+        self.assertEqual((lane_board.was_answered(one), lane_board.was_answered(two)), (True, False))
+
+    def test_a_line_that_did_not_wait_on_him_is_left_as_it_was(self):
+        self.item()
+        report = self.fx["home"] / ".claude" / "state" / "lanes" / "made-up-lane" / "report.md"
+        for line in ("TYPED LIST READY, 20 waiting", "BLOCKED: the disk is full. Takes it: the hub. Moves it: empty it."):
+            report.write_text(line + "\n")
+            self.assertIsNone(lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it"))
+            self.assertEqual(report.read_text().splitlines()[0], line)
+
+    def test_an_answer_goes_into_the_answered_section_wherever_it_stands(self):
+        item = self.item()
+        ask = self.fx["home"] / ".claude" / "state" / "lanes" / "made-up-lane" / "ask-images.md"
+        ask.write_text(ask.read_text() + "\n## Answered\n\n## Later notes\nA note.\n")
+        lane_board.record_answer("L/made-up-lane/ask-images.md", "yes", "moving it")
+        self.assertTrue(lane_board.was_answered(item))
+
+    def test_an_answer_needs_a_real_file_and_what_we_are_doing(self):
+        self.item()
+        for name, doing in (("L/made-up-lane/ask-gone.md", "x"), ("L/../outside.md", "x"), ("L/made-up-lane/ask-images.md", " ")):
+            with self.subTest(name=name, doing=doing), self.assertRaises(ValueError):
+                lane_board.record_answer(name, "yes", doing)
+
+    def test_a_press_that_could_not_be_done_is_not_an_answer_and_the_newest_one_counts(self):
+        press = {"question": GOOD_ASK["title"], "answer": "Yes", "act": "pick"}
+        pressed = [{**press, "id": "a-old", "at": "2027-01-01T10:00:00Z", "state": "saved"},
+                   {**press, "id": "a-new", "at": "2027-01-01T11:00:00Z", "state": "picked up"},
+                   {**press, "id": "a-failed", "at": "2027-01-01T12:00:00Z", "state": "couldn't"}]
+        ready, _ = lane_board.sift_needs([self.item()], [], pressed)
+        self.assertEqual(ready[0]["answered"]["id"], "a-new")
+        ready, _ = lane_board.sift_needs([self.item()], [], pressed[2:])
+        self.assertNotIn("answered", ready[0])
+
+    def test_a_broken_marks_file_does_not_stop_the_board(self):
+        root = self.fx["home"] / "office"
+        (root / "answers").mkdir(parents=True)
+        (root / "marks").mkdir()
+        (root / "answers" / "answers.json").write_text(json.dumps({"answers": [
+            {"id": "a-1", "answer": "Yes", "question": 7, "act": "pick"}, {"id": ["a-2"]}, "a-3"]}))
+        (root / "marks" / "marks.json").write_text(json.dumps({"marks": {"a-1": "done"}}))
+        with mock.patch.dict(os.environ, {"HEX_OFFICE_HOME": str(root)}):
+            pressed = lane_board.pressed_answers()
+        self.assertEqual([(p["id"], p["state"], p["question"]) for p in pressed], [("a-1", "saved", "7")])
 
 
 if __name__ == "__main__":

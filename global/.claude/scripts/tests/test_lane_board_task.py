@@ -1,6 +1,7 @@
 """Tests for lane_board_task.py: made-up home, fake docker, fake lane_board.py tick. No real container or Windows task is touched."""
 import contextlib
 import io
+import json
 import os
 import stat
 import sys
@@ -241,6 +242,40 @@ class TaskTest(unittest.TestCase):
             t.HERE = old
         web = board / "web"
         self.assertEqual(sorted(p.name for p in web.iterdir()), ["model.json", "next.json"])
+
+    def refresh_over_an_old_line(self, reader):
+        """A refresh where the published files hold an old line and lane_board_next is the given module text."""
+        board = self.home / ".claude/state/lane-board"
+        web = board / "web"
+        web.mkdir(parents=True)
+        (board / "model.json").write_text('{"lanes": [{"name": "x", "report_line1": "WORKING | answered"}]}')
+        (web / "model.json").write_text('{"lanes": [{"name": "x", "report_line1": "STEP-FOR-JONATHAN: old"}]}')
+        (web / "next.json").write_text('{"lanes": {"x": {"next": "old words"}}}')
+        stub_dir = self.home / "scripts"
+        stub_dir.mkdir()
+        (stub_dir / "lane_board.py").write_text("import sys; sys.exit(0)\n")
+        (stub_dir / "lane_board_next.py").write_text(reader)
+        old = t.HERE
+        t.HERE = stub_dir
+        try:
+            self.assertEqual(t.refresh(), 0)
+        finally:
+            t.HERE = old
+        return web
+
+    def test_the_new_line_is_published_only_after_the_files_that_repeat_it(self):
+        web = self.refresh_over_an_old_line(
+            "def write(model, out, root):\n"
+            "    out.write_text(__import__('json').dumps({'from': model.read_text(), 'published': (out.parent / 'model.json').read_text()}))\n")
+        side = json.loads((web / "next.json").read_text())
+        self.assertIn("answered", side["from"])
+        self.assertIn("old", side["published"])
+        self.assertIn("answered", (web / "model.json").read_text())
+
+    def test_a_side_file_that_cannot_be_rebuilt_is_removed_rather_than_left_old(self):
+        web = self.refresh_over_an_old_line("def write(model, out, root):\n    raise ValueError('boom')\n")
+        self.assertFalse((web / "next.json").exists())
+        self.assertIn("answered", (web / "model.json").read_text())
 
     def test_refresh_reports_a_failed_tick_and_copies_nothing(self):
         stub_dir = self.home / "scripts"

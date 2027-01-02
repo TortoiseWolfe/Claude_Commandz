@@ -85,6 +85,23 @@ class Guard(unittest.TestCase):
                            env={"HOME": str(self.home)}, timeout=30)
         self.assertEqual(r.returncode, 0)
 
+    def run_tool(self, tool, tin, session="s1", env_extra=None):
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "")}
+        env.update(env_extra or {})
+        payload = {"tool_name": tool, "tool_input": tin, "session_id": session}
+        return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
+
+    def test_a_gated_hub_starts_no_agent_or_workflow_but_an_emergency_and_the_handoff_still_go(self):
+        (self.home / ".claude/state/hub-gate.s1").write_text("1\n")
+        for tool in ("Agent", "Task", "Workflow"):
+            r = self.run_tool(tool, {"description": "more work"})
+            self.assertEqual(r.returncode, 2, tool)
+            self.assertIn("the gate is closed", r.stderr)
+        self.assertEqual(self.run_tool("Agent", {"description": "EMERGENCY: release at risk"}).returncode, 0)
+        self.assertEqual(self.run_tool("Agent", {"description": "more work"}, session="s2").returncode, 0)
+        self.assertEqual(self.run_tool("Agent", {"description": "x"}, env_extra={"AFA_LANE": "1"}).returncode, 0)
+        self.assertEqual(self.run_tool("Write", {"file_path": str(self.target), "content": GOOD}).returncode, 0)
+
 
     # issue 792: a hand-off may not lose the whole question list
     def test_a_write_that_drops_the_question_list_is_refused(self):

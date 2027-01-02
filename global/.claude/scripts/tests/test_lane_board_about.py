@@ -339,8 +339,9 @@ class BuildTest(unittest.TestCase):
         shot = self.folder / "shot.png"
         shot.write_bytes(b"\x89PNG\r\n\x1a\n fake")
         (self.folder / "prompt.md").write_text("# Lane demo: tidy the demo repo\n\n## Proof\nA merged PR link. More.\n")
-        (self.folder / "status.md").write_text("- Doing: running the tests\n")
         (self.folder / "report.md").write_text("WORKING | PR 85 open, see %s\n" % shot)
+        # after the report: a status written even a moment before it counts as stale
+        (self.folder / "status.md").write_text("- Doing: running the tests\n")
         repo = self.root / "repos" / "demo"
         repo.mkdir(parents=True)
         listed_nothing(self, self.root)
@@ -364,6 +365,11 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(d["hands"], "A merged PR link.")
         self.assertEqual(d["repo_full"], "Own/Repo")
         self.assertEqual(links(d["line1"])["PR 85"], "https://github.com/Own/Repo/pull/85")
+
+    def test_a_doing_line_older_than_the_report_gives_way_to_line_1(self):
+        os.utime(self.folder / "status.md", (self.now - 3600, self.now - 3600))
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertTrue(d["now"].startswith("WORKING | PR 85 open"))
 
     def test_without_a_doing_line_report_line_1_stands_in_then_the_title_then_it_says_so(self):
         (self.folder / "status.md").unlink()
