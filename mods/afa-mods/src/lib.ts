@@ -165,7 +165,7 @@ export function leasePushesOf(command: string): LeasePush[] {
 // What the caller proved: this exact push, in this exact folder. The folder is the session's own when the command did not cd.
 export const leaseKeyOf = (p: LeasePush, fallbackCwd?: string): string => JSON.stringify([p.cwd ?? fallbackCwd ?? '', p.remote ?? null, p.ref, p.sha, p.spec])
 
-export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; execMounts?: Record<string, Mount[] | null> /* keyed `tool:container` */; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
+export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; execMounts?: Record<string, Mount[] | null> /* keyed `tool:container` */; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string>; made?: string[] /* /var/tmp folders this session made with mktemp -d, still the same folder */; linkedOut?: string[] /* temp targets that a link leads out of */ }
 
 const strip = (s: string) =>
   s
@@ -211,7 +211,10 @@ const PIPE_SINK_STAGE = /^\s*[a-z]+(?:\s+(?:-[A-Za-z0-9]+|[\w.,:+@%/~][\w.,:+@%/
 const PIPE_TEXT_SINKS = new Set(['head', 'tail', 'cut', 'grep', 'egrep', 'fgrep', 'wc', 'sort', 'uniq', 'tee', 'cat', 'less', 'more', 'column', 'nl'])
 
 // Heredoc bodies that only write a file (cat, tee, python ... <<EOF) are not commands: drop them. A body fed to a shell is kept.
-function withoutTextHeredocs(command: string): string {
+// `python3 - <<'EOF'; next` : the body still goes to python alone. Only for a quoted marker (an unquoted body is expanded by the shell).
+const PYTHON_LEAD = /^\s*(?:timeout\s+\d+[smhd]?\s+)?python(?:3(?:\.\d+)?)?(?:\s+(?:-[A-Za-z]*|[\w./][\w./-]*|"\$\w+"))*\s*$/
+
+function withoutTextHeredocs(command: string, pythonText = false): string {
   const lines = command.split('\n')
   const out: string[] = []
   for (let i = 0; i < lines.length; i += 1) {
@@ -238,7 +241,9 @@ function withoutTextHeredocs(command: string): string {
       // each stage is the bare sink name, then only short flags (-n), plain words (20, a filename) or a simple quoted pattern: a long option (`sort --compress-program sh`), a redirect or anything else is not understood, so the body is kept
       return parts.slice(1).every((p) => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0]) && !shellIn(p))
     }
-    if (shellIn(lead) || shellIn(after) || (/[|;&`]|[$<>]\(/.test(after) && !pipedText(after)) || /[`]|[$<>]\(/.test(leadRest)) continue
+    const pythonOnly = pythonText && m[1] !== '' && PYTHON_LEAD.test(lead) && !/`|[$<>]\(/.test(after) &&
+      after.replace(/\|\|/g, ';').split(/;|&&|&/).every(list => list.split('|').slice(1).every(p => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0])))
+    if (shellIn(lead) || shellIn(after) || (!pythonOnly && /[|;&`]|[$<>]\(/.test(after) && !pipedText(after)) || /[`]|[$<>]\(/.test(leadRest)) continue
     i = end // skip the body and its delimiter line
   }
   return out.join('\n')
@@ -246,8 +251,8 @@ function withoutTextHeredocs(command: string): string {
 
 // The command split at shell separators (& | ; newline ( ) ` $( ), but not inside quotes: "a; b" is one word. Inside double
 // quotes, $( ) and backticks still run, so they still split. Heredoc bodies that only write a file are left out.
-export function segmentsWithSeps(command: string): Array<{ text: string; sep: string }> {
-  const text = withoutTextHeredocs(command)
+export function segmentsWithSeps(command: string, pythonText = false): Array<{ text: string; sep: string }> {
+  const text = withoutTextHeredocs(command, pythonText)
   const out: Array<{ text: string; sep: string }> = []
   let cur = ''
   let q: '' | "'" | '"' = ''
@@ -344,6 +349,68 @@ function textUnderWrapper(seg: string): boolean {
 const runsQuoted = (seg: string) =>
   !textUnderWrapper(seg) &&
   (RUNS_ITS_ARGS.has(firstWord(seg)) || WRAPPERS.has(firstWord(seg)) || /^(?:docker(?:\s+compose)?|docker-compose|podman|kubectl)\s+(?:exec|run)\b/.test(strip(seg)))
+// Issue 803: `xargs grep -l "rm -rf"` searches for the words. Behind xargs, env, nice, timeout or `docker exec NAME`, a grep takes its quoted
+// words as a pattern, so no delete is read out of them. Each wrapper's options are read exactly; anything else keeps the fail-closed reading.
+const SEARCHERS = new Set(['grep', 'egrep', 'fgrep'])
+function searchUnderWrapper(seg: string): boolean {
+  const words = strip(seg).replace(/^\\/, '').split(/\s+/)
+  let i = 0
+  const word = () => words[i] ?? ''
+  for (let step = 0; step < 4; step += 1) {
+    const w = word()
+    if (w === 'nohup') i += 1
+    else if (w === 'nice') {
+      i += 1
+      if (word() === '-n' && /^-?\d+$/.test(words[i + 1] ?? '')) i += 2
+      else if (/^-n?\d+$/.test(word())) i += 1
+    } else if (w === 'env') {
+      i += 1
+      while (/^(?:LC_\w+|LANG|TZ)=[\w.@-]*$/.test(word())) i += 1
+    } else if (w === 'timeout') {
+      i += 1
+      while (word().startsWith('-')) {
+        if (/["'$`\\]/.test(word())) return false
+        i += TIMEOUT_VALUE_OPTION.test(word()) ? 2 : 1
+      }
+      if (!/^\d+(?:\.\d+)?[smhd]?$/.test(word())) return false
+      i += 1
+    } else if (w === 'xargs') {
+      i += 1
+      while (word().startsWith('-')) {
+        if (/^-[nPLs]$/.test(word()) && /^\d+$/.test(words[i + 1] ?? '')) i += 2
+        else if (word() === '-I' && words[i + 1] === '{}') i += 2
+        else if (/^(?:-(?:0|r|t|[nPLs]\d+|I\{\})|--null|--no-run-if-empty|--max-args=\d+|--max-procs=\d+)$/.test(word())) i += 1
+        else return false
+      }
+    } else if ((w === 'docker' || w === 'podman') && words[i + 1] === 'exec') {
+      i += 2
+      while (word().startsWith('-')) {
+        if (/^-[itd]+$/.test(word())) i += 1
+        else if (/^(?:-u|--user|-w|--workdir)$/.test(word()) && /^[\w./:-]+$/.test(words[i + 1] ?? '')) i += 2
+        else return false
+      }
+      if (!/^[A-Za-z0-9][\w.-]*$/.test(word())) return false
+      i += 1
+    } else break
+  }
+  return i > 0 && SEARCHERS.has(word())
+}
+// Is what this segment prints fed to anything but a program that only shows text? (`xargs grep -h "rm -rf x" f | sh` runs the lines.)
+function pipedToMore(parts: Array<{ text: string; sep: string }>, index: number): boolean {
+  for (let j = index; j < parts.length - 1; j += 1) {
+    const { sep, text } = parts[j]
+    const next = parts[j + 1]
+    if (sep === ';' || sep === '\n') return false
+    if (sep === '&') {
+      if (/>\s*$/.test(text) || next.text.startsWith('>')) continue // 2>&1, &>file
+      return false
+    }
+    if (sep !== '|') return true
+    if (next.text.trim() === '') return next.sep !== '|' // `||` is not a pipe; `|&` is
+    if (!PIPE_TEXT_SINKS.has(firstWord(next.text))) return true
+  }
+  return false
+}
 const quotedPieces = (seg: string): string[] => Array.from(seg.matchAll(QUOTED), m => m[1] ?? m[2] ?? '').filter(s => s.trim() !== '')
 
 // 16 Dec 2026 (twice): `find`, `git log --grep` and `gh search` that only LOOK for the words "redeploy" and "prod" were held as a production deploy.
@@ -1381,7 +1448,8 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
     if (wrapped && depth < 3) {
       holds.push(...classifyWithEnv(wrapped[1].replace(/^["']|["']$/g, ''), depth + 1, env, inner))
     } else if (depth < 3 && runsQuoted(seg)) {
-      for (const piece of quotedPieces(seg)) holds.push(...classifyWithEnv(piece, depth + 1, env, inner))
+      const searching = searchUnderWrapper(seg) && !pipedToMore(parts, index)
+      for (const piece of quotedPieces(seg)) holds.push(...classifyWithEnv(piece, depth + 1, env, inner).filter(h => !(searching && h.kind === 'rm -rf')))
     }
     const t = seg.split(/\s+/)
     const flags = t.filter(x => x.startsWith('-'))
@@ -1410,7 +1478,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
         const risky = mapped.filter(m => !containerPathIsHarmless(m, env, scope.incomplete, scope.exec))
         // in an existing container the card and a lane's refusal name only the paths that reach this machine, not the container's own files beside them
         if (risky.length > 0) holds.push({ kind: 'rm -rf', hard: false, segment: seg, container: scope.exec ? risky : mapped })
-      } else if (r && f && !ownScratchTargets(command, env, depth).some(group => group.segment === seg)) {
+      } else if (r && f && !ownScratchTargets(command, env, depth).some(group => group.segment === seg) && !onlyPythonText(command)) {
         add('rm -rf', false)
       }
     }
@@ -1476,13 +1544,89 @@ export function ownScratchTargets(command: string, env: ScratchEnv = {}, depth =
       !flags.some(f => /^-[^-]*f/.test(f) || f === '--force')
     ) continue
     const targets = t.slice(1).filter(x => !x.startsWith('-')).map(unquote)
+    // a folder this session made counts only at the top level of a command with no heredoc: a nested or piped-in text may run on another machine
+    const madeHere = (word: string) => {
+      const folder = depth === 0 && !command.includes('<<') ? madeFolderOf(word, env) : undefined
+      // below the folder (or through a trailing slash) a link could be swapped in by another part of the same command
+      return folder !== undefined && (word === folder || otherPartsInert(command, seg))
+    }
     // a relative word is joined to the folder a guarded cd led to; with none, it stays relative and is held
     const full = targets.map(x => (cwd && x !== '' && !/^[/~$]/.test(x) ? `${cwd}/${x}` : x))
-    if (full.length > 0 && full.every(target => isOwnScratch(target, assignments, env))) {
+    if (full.length > 0 && full.every((target, i) => !env.linkedOut?.includes(target) && (isOwnScratch(target, assignments, env) || madeHere(targets[i])))) {
       groups.push({ segment: seg, targets: full })
     } else failed.add(seg)
   }
   return groups.filter(g => !failed.has(g.segment))
+}
+
+// ---- issue 803: temp folders this session made, and links that lead out of a temp folder ----
+
+// The made folder a full, plain path is (or is inside): no variable, pattern, quote or `..`.
+function madeFolderOf(word: string, env: ScratchEnv): string | undefined {
+  if (!/^\/var\/tmp\/[\w.+@,=\/-]+$/.test(word) || word.split('/').includes('..')) return undefined
+  const path = normalizePath(word)
+  return env.made?.find(folder => path === folder || path.startsWith(`${folder}/`))
+}
+
+// The shape of the path each `mktemp -d` in the command prints, for folders directly in /var/tmp (/tmp and TMPDIR pass already).
+export function mktempShapes(command: string): RegExp[] {
+  const shapes: RegExp[] = []
+  for (const text of segmentsOf(command)) {
+    const words = strip(text).split(/\s+/).map(unquote)
+    if (!/^(?:\/usr\/bin\/|\/bin\/)?mktemp$/.test(words[0])) continue
+    let dir: string | undefined
+    let template: string | undefined
+    let makesFolder = false
+    let unclear = false
+    for (let i = 1; i < words.length; i += 1) {
+      const w = words[i]
+      if (w === '--directory' || /^-q*d[dq]*$/.test(w)) makesFolder = true
+      else if (w === '-p') dir = words[(i += 1)]
+      else if (w.startsWith('--tmpdir=')) dir = w.slice('--tmpdir='.length)
+      else if (w === '-q' || w === '--quiet') continue
+      else if (/^\d?>/.test(w)) break
+      else if (w.startsWith('-') || template !== undefined) unclear = true
+      else template = w
+    }
+    if (!makesFolder || unclear) continue
+    const name = template ?? 'tmp.XXXXXXXXXX'
+    const full = name.startsWith('/') ? name : dir ? `${dir.replace(/\/+$/, '')}/${name}` : ''
+    const m = /^(\/var\/tmp\/(?:[\w.+@,=-]*[\w.+@,=-])?)(?<!X)(X{3,})([\w+@,=-]*(?:\.[\w+@,=-]*)*)$/.exec(full)
+    if (!m || m[3].includes('XXX')) continue
+    const literal = (x: string) => x.replace(/[.+]/g, '\\$&')
+    shapes.push(new RegExp(`^${literal(m[1])}[A-Za-z0-9]{${m[2].length}}${literal(m[3])}$`))
+  }
+  return shapes
+}
+
+// The temp paths an allowed delete would reach through folders that could be links: what index.tsx hands to realpath.
+// `resolve` is the folder the delete happens in (the whole path when it ends in a slash); it must stay inside `within`.
+export function linkChecks(command: string, env: ScratchEnv): Array<{ target: string; resolve: string; within: string[]; whole: boolean }> {
+  const roots = ['/tmp', '/var/tmp', env.tmpdir ? normalizePath(env.tmpdir) : undefined].filter((r): r is string => Boolean(r))
+  const assignments = assignmentsOf(command, env)
+  const checks: Array<{ target: string; resolve: string; within: string[]; whole: boolean }> = []
+  for (const { targets } of ownScratchTargets(command, env)) {
+    for (const target of targets) {
+      let path = target === '~' || target.startsWith('~/') ? `${env.home ?? '~'}${target.slice(1)}` : target
+      path = path.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a?: string, b?: string) => {
+        const value = assignments.get((a ?? b) as string)
+        return typeof value === 'string' ? value : m
+      })
+      // a path from mktemp or an unreadable word cannot be resolved; isOwnScratch already judged those
+      if (!path.startsWith('/') || /[$*?[\]{}]/.test(path) || !roots.some(root => normalizePath(path).startsWith(`${root}/`))) continue
+      const whole = /\/\.?$/.test(path)
+      const resolve = whole ? path : path.slice(0, path.lastIndexOf('/'))
+      if (!whole && !resolve.split('/').includes('..') && roots.includes(normalizePath(resolve))) continue // directly in a temp root: rm removes a link itself
+      const made = env.made?.find(folder => normalizePath(path).startsWith(`${folder}/`))
+      checks.push({ target, resolve, within: made ? [made] : roots, whole })
+    }
+  }
+  return checks
+}
+
+// A recursive delete that appears only inside a Python program's heredoc (a log search) is text, whatever follows the marker line.
+function onlyPythonText(command: string): boolean {
+  return !segmentsWithSeps(command, true).some(({ text }) => /^(?:\S*\/)?rm\s+.*(?:-[A-Za-z]*[rR]|--recursive)/.test(strip(text).replace(/^\\/, '')))
 }
 
 // The folder each segment runs in, when a literal `cd <full path>` sets it. A cd counts only on a chain of && that starts a list

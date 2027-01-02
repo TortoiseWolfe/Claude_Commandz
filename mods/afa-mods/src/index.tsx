@@ -17,6 +17,8 @@ import {
   mountsOfInspect,
   namedVolumesOf,
   ownScratchTargets,
+  linkChecks,
+  mktempShapes,
   recentLanes,
   realPathVerdict,
   unattendedRmPaths,
@@ -37,6 +39,8 @@ const isHub = atom({ plugin: 'afa-mods', key: 'isHub' } as const, false)
 const prepRan = atom({ plugin: 'afa-mods', key: 'prepRan' } as const, false)
 const percent = atom({ plugin: 'afa-mods', key: 'percent' } as const, null)
 const band = atom({ plugin: 'afa-mods', key: 'band' } as const, { lanes: 0, inbox: 0, client: 0 })
+// Issue 803: folders this session made with mktemp -d, by path, each with its device and inode.
+const madeTemps = atom({ plugin: 'afa-mods', key: 'madeTemps' } as const, {} as Record<string, string>)
 
 const readText = async ($: Engine, path: string) =>
   (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
@@ -92,6 +96,41 @@ const run = async ($: Engine, argv: string[]) => {
     return r.exitCode === 0 ? r.stdout : ''
   } catch {
     return ''
+  }
+}
+
+// "directory:dev:inode" when the path is a folder itself (not a link to one), else ''.
+const folderId = async ($: Engine, path: string) => {
+  const id = (await run($, ['stat', '-c', '%F:%d:%i', '--', path])).trim()
+  return id.startsWith('directory:') ? id : ''
+}
+
+// The names in /var/tmp, or undefined when it cannot be listed (then nothing is recorded).
+const varTmpNames = async ($: Engine) => {
+  try {
+    const r = await $.process.run(['ls', '-1A', '--', '/var/tmp'], { timeoutMs: 10_000 })
+    return r.exitCode === 0 ? new Set(r.stdout.split('\n').filter(Boolean)) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// A `mktemp -d` path the command printed, that was not there before and is a folder now, was made by this session: remember it.
+// No more paths are trusted than there were mktemp calls. Any doubt records nothing, and a later delete of it asks.
+async function recordMade($: Engine, result: unknown, shapes: RegExp[], before: Set<string>) {
+  try {
+    const r = result as { text?: unknown; result?: { stdout?: unknown } } | undefined
+    const output = typeof r?.result?.stdout === 'string' ? r.result.stdout : typeof r?.text === 'string' ? r.text : ''
+    const made = [...new Set(output.split('\n').map(line => line.trim()))].filter(
+      path => shapes.some(shape => shape.test(path)) && !before.has(path.slice('/var/tmp/'.length)),
+    )
+    if (made.length === 0 || made.length > shapes.length) return
+    for (const path of made) {
+      const id = await folderId($, path)
+      if (id) await update($, madeTemps, old => ({ ...old, [path]: id }))
+    }
+  } catch {
+    // not recorded: the delete will ask
   }
 }
 
@@ -289,7 +328,28 @@ export const register: Register = on => {
         prodScripts[path] = t !== undefined && t.length < 400000 ? envKeyLines(t) : '\u0000'
       }
     }
-    const scratchEnv = { ...baseEnv, prodScripts }
+    // Issue 803: which of the folders this session made does the command name, and is each still that folder?
+    const made: string[] = []
+    const linkedOut: string[] = []
+    if (/\brm\b/.test(e.command)) {
+      for (const [path, id] of Object.entries(await read($, madeTemps))) {
+        if (e.command.includes(path) && (await folderId($, path)) === id) made.push(path)
+      }
+      // A temp path reached through a link that leads out of the temp folders is not scratch. A path that cannot be resolved counts as leading out.
+      for (const c of linkChecks(e.command, { ...baseEnv, made })) {
+        const real = (await run($, ['realpath', '-m', '--', c.resolve])).trim()
+        if (!c.within.some(root => real.startsWith(`${root}/`) || (!c.whole && real === root))) linkedOut.push(c.target)
+      }
+    }
+    const scratchEnv = { ...baseEnv, prodScripts, made, linkedOut }
+    // Every path that lets the command run goes through here, so a folder it makes with mktemp -d is remembered.
+    const shapes = /\bmktemp\b/.test(e.command) ? mktempShapes(e.command) : []
+    const proceed = async () => {
+      const before = shapes.length > 0 ? await varTmpNames($) : undefined
+      const result = await next(e)
+      if (before) await recordMade($, result, shapes, before)
+      return result
+    }
     const ownScratch = ownScratchTargets(e.command, scratchEnv)
     const holds = classify(e.command, 0, scratchEnv)
     const noteScratch = async () => {
@@ -303,7 +363,7 @@ export const register: Register = on => {
     }
     if (holds.length === 0) {
       await noteScratch()
-      return next(e)
+      return proceed()
     }
     // A lane the dispatcher started has nobody at its window (lane.sh sets AFA_LANE_UNATTENDED=1): it never waits.
     // A delete inside its own folder, a worktree or the scratchpad, by a full path, runs; everything else is refused with a reason.
@@ -346,7 +406,7 @@ export const register: Register = on => {
         }
       }
       await noteScratch()
-      return next(e)
+      return proceed()
     }
 
     // A lane someone may be watching (lane.sh sets AFA_LANE=1; the hub does not) is not left on a dialog for a hold whose fix is known:
@@ -379,7 +439,7 @@ export const register: Register = on => {
       }
       for (const h of holds) await note($, home, 'allowed', h)
       await noteScratch()
-      return next(e)
+      return proceed()
     }
 
     const lines: string[] = []
@@ -403,7 +463,7 @@ export const register: Register = on => {
     }
     if (choice !== RUN_IT) return { deny: refusal(choice as string) }
     await noteScratch()
-    return next(e)
+    return proceed()
   }).catch(async ($, e, next, err?: unknown) => {
     if (next.called) return next(e)
     // Whatever goes wrong while saying why, this handler returns a deny: it must never throw itself (that could fail open).

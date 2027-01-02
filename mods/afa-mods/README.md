@@ -45,6 +45,23 @@ area are allowed without a prompt and logged as `allowed (own scratch)`.
 That includes a path built from variables the command sets itself (`S=/tmp/x; P=$S/prof; rm -rf $P`) and a relative one after a literal
 `cd /full/path &&` that starts a list (`cd /tmp/x && rm -rf b481`); the log shows the full path. A `cd` followed by `;`, `||`, a pipe, `&` or a subshell
 proves nothing (if it fails the rm runs elsewhere), a variable nothing set or set empty still collapses to nothing, and a path that climbs out with `..` is judged where it lands.
+
+**A session's own folder under `/var/tmp` (issue 803).** The guard remembers each folder this session makes with `mktemp -d`
+there: the command printed the path, the path was not there before the command ran, and it is a folder afterwards (no more
+paths than there were `mktemp -d` calls). A later recursive delete runs with no prompt when the target is the full plain path
+of that folder, or of something inside it, and it is still the same folder (same device and inode). The other parts of that
+command have to be ones that cannot change a path, and the command has no heredoc. These still ask:
+
+- a `/var/tmp` folder made with `mkdir`: the guard cannot prove who made it, so use `mktemp -d`;
+- a folder made by another session or before the mod loaded, or swapped since for another folder or a link;
+- a path built from a variable, a pattern, or a `mktemp` output the guard could not read;
+- `/var/tmp` itself, and a delete inside an `ssh` script (nothing on another machine can be proven).
+
+Paths under `/tmp` pass as before, whoever made them, except that one leading out through a link now asks. A link the same
+command creates under `/tmp` is not caught.
+
+**A delete named only as text** is not held: a `grep` for the words behind `xargs`, `env`, `nice` or `docker exec` (the
+delete holds only; a pipe into a shell still asks), and a Python heredoc with a quoted marker followed by `;` or `&&`.
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete
 inside its own folder, a worktree or its scratchpad, by a full path, runs and is logged as
 `allowed (lane folder)`; anything else held is refused with a plain reason the lane can act on.
