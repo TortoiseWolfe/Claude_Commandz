@@ -46,7 +46,7 @@ DIALOG_TAIL = 15
 RULE_LINE = re.compile(r"^\s*[─━═]+\s*$")  # lane.sh --status skips the same horizontal rules
 CHROME_LINE = re.compile(r"⏵|🐢")  # the footer mode line and the mods band, skipped by lane.sh --status for the same reason
 LAUNCH_LINE = re.compile(r"AFA_LANE(_NAME)?=|console_worker\.sh --inner|^\s*\$ (cd |claude )")  # the command lane.sh typed to start the lane
-SPINNER = re.compile(r"…\s*\(\d+(m \d+)?s")
+SPINNER = re.compile(r"…\s*\((?:\d+h )?\d+(m \d+)?s")   # also after an hour: "(1h 2m 46s", which read as idle before
 ESC_TO_INTERRUPT = re.compile(r"esc to interrupt")   # the footer of a pane whose turn is running; with SPINNER it means working, whatever error text is higher up
 ERROR_LINE = re.compile(r"Credit balance too low|API Error")
 ALIVE_COMMANDS = ("claude", "node")
