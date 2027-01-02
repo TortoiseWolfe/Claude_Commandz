@@ -108,4 +108,39 @@ set +e; CLIP_POWERSHELL="$TMP/fakebin/powershell.exe" PATH="$TMP/fakebin:$PATH" 
 [ ! -e "$TMP/hijacked" ] || fail "the caller's environment swapped the PowerShell program"; ok
 grep -q 'CLIP_POWERSHELL' "$SCRIPT" && case "$(grep -v '^#' "$SCRIPT")" in *CLIP_POWERSHELL*) fail "an override variable is still read" ;; esac; ok
 
+# lane refusal: AFA_LANE=1
+set +e; AFA_LANE=1 CLIP_FILE="$TMP/clip" bash "$SCRIPT" "lane text" 2>"$TMP/err"; LAST_RC=$?; set -e
+[ "$LAST_RC" = 4 ] || fail "AFA_LANE=1 exits 4, got $LAST_RC"; ok
+grep -q "only the hub puts things on the clipboard" "$TMP/err" || fail "AFA_LANE=1 prints lane refusal message"; ok
+
+# lane refusal: CWD under ~/.claude/state/lanes/
+mkdir -p "$TMP/fake-home/.claude/state/lanes/some-lane"
+set +e; (cd "$TMP/fake-home/.claude/state/lanes/some-lane" && CLIP_FILE="$TMP/clip" bash "$SCRIPT" "lane text" 2>"$TMP/err"); LAST_RC=$?; set -e
+[ "$LAST_RC" = 4 ] || fail "CWD under ~/.claude/state/lanes/ exits 4, got $LAST_RC"; ok
+grep -q "only the hub puts things on the clipboard" "$TMP/err" || fail "lane CWD prints lane refusal message"; ok
+
+# lane refusal: CWD is a lane worktree (contains -lane-)
+mkdir -p "$TMP/fake-repos/.worktrees/project-lane-test"
+set +e; (cd "$TMP/fake-repos/.worktrees/project-lane-test" && CLIP_FILE="$TMP/clip" bash "$SCRIPT" "lane text" 2>"$TMP/err"); LAST_RC=$?; set -e
+[ "$LAST_RC" = 4 ] || fail "CWD with -lane- exits 4, got $LAST_RC"; ok
+grep -q "only the hub puts things on the clipboard" "$TMP/err" || fail "lane worktree (-lane-) prints lane refusal message"; ok
+
+# lane refusal: CWD is a lane worktree (ends with -lane)
+mkdir -p "$TMP/fake-repos/.worktrees/another-lane"
+set +e; (cd "$TMP/fake-repos/.worktrees/another-lane" && CLIP_FILE="$TMP/clip" bash "$SCRIPT" "lane text" 2>"$TMP/err"); LAST_RC=$?; set -e
+[ "$LAST_RC" = 4 ] || fail "CWD ending with -lane exits 4, got $LAST_RC"; ok
+grep -q "only the hub puts things on the clipboard" "$TMP/err" || fail "lane worktree (-lane suffix) prints lane refusal message"; ok
+
+# hub context: CWD is ~/repos (works normally)
+mkdir -p "$TMP/fake-repos"
+set +e; LAST_OUT="$(cd "$TMP/fake-repos" && CLIP_FILE="$TMP/clip" bash "$SCRIPT" "hub text" 2>"$TMP/err")"; LAST_RC=$?; set -e
+[ "$LAST_RC" = 0 ] || fail "CWD ~/repos exits 0, got $LAST_RC"; ok
+[ "$LAST_OUT" = "CLIPBOARD OK hub text" ] || fail "hub context OK line: $LAST_OUT"; ok
+
+# non-lane worktree: CWD is ~/repos/.worktrees/some-project (works normally)
+mkdir -p "$TMP/fake-repos/.worktrees/some-project"
+set +e; LAST_OUT="$(cd "$TMP/fake-repos/.worktrees/some-project" && CLIP_FILE="$TMP/clip" bash "$SCRIPT" "worktree text" 2>"$TMP/err")"; LAST_RC=$?; set -e
+[ "$LAST_RC" = 0 ] || fail "non-lane worktree exits 0, got $LAST_RC"; ok
+[ "$LAST_OUT" = "CLIPBOARD OK worktree text" ] || fail "non-lane worktree OK line: $LAST_OUT"; ok
+
 printf 'ok: %d checks\n' "$checks"

@@ -29,6 +29,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 GMAIL_RUN=(python3 "$SCRIPT_DIR/gmail_api.py")
 CLIP_PUT="$SCRIPT_DIR/clip_put.sh"
 
+# Refuse to run from a lane: only the hub puts things on the clipboard.
+# A lane is any run with AFA_LANE=1, from a lane state dir, or from a lane worktree (name contains -lane- / ends -lane).
+if [ "${AFA_LANE:-}" = "1" ]; then
+    echo "draft_link.sh: only the hub puts things on the clipboard; run this from the hub, not a lane" >&2
+    exit 4
+fi
+case "$PWD" in
+    "$HOME/.claude/state/lanes"|"$HOME/.claude/state/lanes/"*)
+        echo "draft_link.sh: only the hub puts things on the clipboard; run this from the hub, not a lane" >&2
+        exit 4
+        ;;
+    */.worktrees/*-lane-*|*/.worktrees/*-lane)
+        echo "draft_link.sh: only the hub puts things on the clipboard; run this from the hub, not a lane" >&2
+        exit 4
+        ;;
+esac
+
 if [ "$#" -ne 1 ]; then
     echo "usage: draft_link.sh <draftId>" >&2
     exit 1
