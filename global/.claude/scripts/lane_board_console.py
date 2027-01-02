@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 EASTERN = ZoneInfo("America/New_York")
 INTERVAL = 3600
 SPEND_KEYS = ("today", "week", "as_of", "error", "checked_at", "key_source", "key_admin", "key_check")
-LINE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+\S+\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)\s*$")
+LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2})\s+\S+\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)\s*$")
 SCRIPT = Path.home() / ".claude" / "scripts" / "console_cost_all.py"
 
 
@@ -34,7 +34,8 @@ def week_start(now_ts):
 
 
 def parse_costs(text, today, since):
-    """-> (today dollars, week dollars) from the per-day lines 'YYYY-MM-DD  <workspace>  $x.xx'. The report's day buckets are UTC days."""
+    """-> (today dollars, week dollars) from the per-hour lines 'YYYY-MM-DDTHH  <workspace>  $x.xx'.
+    The report's hour buckets are UTC hours; we sum those whose Eastern date matches today/since."""
     day_total, week_total, seen = 0.0, 0.0, 0
     for raw in (text or "").splitlines():
         m = LINE.match(raw.strip())
@@ -42,9 +43,13 @@ def parse_costs(text, today, since):
             continue
         seen += 1
         amount = float(m.group(2).replace(",", ""))
-        if m.group(1) >= since:
+        bucket_hour_utc = m.group(1)  # "YYYY-MM-DDTHH"
+        # Convert UTC hour to Eastern date
+        utc_dt = datetime.strptime(bucket_hour_utc, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+        eastern_date = utc_dt.astimezone(EASTERN).date().isoformat()
+        if eastern_date >= since:
             week_total += amount
-        if m.group(1) == today:
+        if eastern_date == today:
             day_total += amount
     return (round(day_total, 2), round(week_total, 2)) if seen else (0.0, 0.0)
 
@@ -113,7 +118,7 @@ def spend(now_ts, cache, full=False, script=None, runner=None):
     checked = store.get("checked_at")
     if not full and isinstance(checked, (int, float)) and 0 <= now_ts - checked < INTERVAL and (good or store.get("error")):
         return {k: store.get(k) for k in SPEND_KEYS}
-    today = datetime.fromtimestamp(now_ts, timezone.utc).date().isoformat()
+    today = datetime.fromtimestamp(now_ts, EASTERN).date().isoformat()
     out, why, facts = run_costs(since, script, runner)
     keyed = {"key_source": facts.get("source", ""), "key_admin": facts.get("admin", ""), "key_check": facts.get("check", "")}
     if out is not None:
@@ -157,7 +162,7 @@ def load(now_ts, cache, lanes, console, full=False, script=None, runner=None):
     tip = ["Console worker key (the daily check): " + ("the last check passed" if console.get("ok") else "the last check said " + str(console.get("status_word"))),
            "Last probe: %s%s" % (when(console.get("as_of")), " (old)" if console.get("stale") else "")]
     if isinstance(sp.get("today"), (int, float)):
-        tip.append("Spent today %s, this week %s (cost report, UTC days, as of %s)" % (money(sp["today"]), money(sp["week"]), when(sp.get("as_of"))))
+        tip.append("Spent today %s, this week %s (cost report, hourly UTC buckets summed by Eastern date, as of %s)" % (money(sp["today"]), money(sp["week"]), when(sp.get("as_of"))))
     else:
         tip.append("Spend (Admin key): " + (sp.get("error") or "not read yet"))
     if sp.get("key_source"):

@@ -105,9 +105,11 @@ class CostAll(unittest.TestCase):
         self.put_key(FILE_KEY)
         r = self.run_tool("2026-12-14")
         self.assertEqual(r.stdout.splitlines(), [
-            "2026-12-14  abcd1234  $3.50", "2026-12-15  abcd1234  $1.25",
+            "2026-12-14T00  abcd1234  $3.50", "2026-12-15T00  abcd1234  $1.25",
             "workspace ...abcd1234: $4.75", "all workspaces since 2026-12-14: $4.75"])
-        self.assertEqual(lane_board_console.parse_costs(r.stdout, "2026-12-15", "2026-12-14"), (1.25, 4.75))
+        # UTC 2026-12-14T00 = Eastern 2026-12-13; UTC 2026-12-15T00 = Eastern 2026-12-14
+        # today = Eastern 2026-12-14, since = Eastern 2026-12-13 (Monday)
+        self.assertEqual(lane_board_console.parse_costs(r.stdout, "2026-12-14", "2026-12-13"), (1.25, 1.25))
 
     def test_no_key_value_is_ever_printed(self):
         self.fake_backlog_api()
