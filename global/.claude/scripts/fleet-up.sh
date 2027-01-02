@@ -343,8 +343,99 @@ if [ -s "$pending_file" ]; then
   while IFS=$'\t' read -r l t; do [ -n "$l" ] && [[ "$t" =~ ^[0-9]+$ ]] && pstop[$l]=$t; done <"$pending_file"
 fi
 
+# A service that runs in a Docker container may name it (column 6). "Up" is then not enough: Docker's restart policy can start a container at
+# boot before Docker Desktop has mounted the host folders, and the container crash-loops on an empty bind mount while `docker inspect` still says
+# Running (stream-push-run, 29 Nov 2026: 144 restarts, called "already running"). A container counts as up only when it has been Running for over a
+# minute, its RestartCount has not climbed since the last run (state/fleet-up.restartcounts), and no bind mount is empty inside it while the host
+# folder has files. container_health prints "ok", "absent" (no such container), "down" (not Running), "noanswer" (docker did not answer within its
+# limit: nothing is removed or started on a guess) or "bad: <why>".
+CONTAINER_MIN_UP=${FLEET_CONTAINER_MIN_UP:-60}
+restartcounts="$STATE/fleet-up.restartcounts"
+saved_restarts() { awk -F'\t' -v n="$1" '$1==n{print $2}' "$restartcounts" 2>/dev/null | tail -1; }
+save_restarts() {  # <name> <count>: keep one line a container
+  [ "$dry" = 1 ] && return 0
+  { grep -v "^$1"$'\t' "$restartcounts" 2>/dev/null; printf '%s\t%s\n' "$1" "$2"; } | atomic_write "$restartcounts"
+}
+container_health() {  # <container>
+  local c=$1 info running started count was se up mounts src dst first
+  info=$(timeout -k 5 20 docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}' "$c" 2>/dev/null 8>&- 9>&-)
+  case $? in 0) ;; 124|137) echo "noanswer"; return ;; *) echo absent; return ;; esac
+  IFS='|' read -r running started count <<<"$info"
+  count=${count:-0}; was=$(saved_restarts "$c"); save_restarts "$c" "$count"
+  [ "$running" = true ] || { echo down; return; }
+  se=$(iso_epoch "$started"); [ -n "$se" ] || se=$now
+  up=$((now - se))
+  if [ "$up" -le "$CONTAINER_MIN_UP" ]; then echo "bad: up only ${up}s (needs over ${CONTAINER_MIN_UP}s), restart count $count"; return; fi
+  if [ -n "$was" ] && [ "$count" -gt "$was" ] 2>/dev/null; then echo "bad: restart count climbed from $was to $count since the last run"; return; fi
+  mounts=$(timeout -k 5 20 docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null 8>&- 9>&-)
+  case $? in 124|137) echo "noanswer"; return ;; esac
+  while IFS='|' read -r src dst; do
+    [ -n "$src" ] && [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null | head -1)" ] || continue
+    first=$(timeout -k 5 20 docker exec "$c" ls -A "$dst" 2>/dev/null 8>&- 9>&-)
+    case $? in 124|137) echo "noanswer"; return ;; esac
+    if [ -z "$first" ]; then echo "bad: bind mount $src is empty inside the container at $dst (the host folder has files)"; return; fi
+  done <<<"$mounts"
+  echo ok
+}
+
+SERVICE_CHECK_LIMIT=${FLEET_SERVICE_CHECK_LIMIT:-60}
+SERVICE_LIMIT=${FLEET_SERVICE_LIMIT:-300}
+# The commands are passed in AFA_CMD, not on the command line: a check that looks for a process with pgrep -f must not find the limit around it.
+check_services() {  # plain_only=1: only jobs that name no container (column 6)
+  if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder, check command, start command, [container name or -], [recreate command]
+    while IFS=$'\t' read -r sname senabled sdir scheck sstart scont srecreate; do
+      case "$sname" in ''|'#'*) continue ;; esac
+      if [ "${plain_only:-0}" = 1 ] && [ -n "${scont:-}" ] && [ "$scont" != - ]; then continue; fi
+      sdir=${sdir/#\~/$HOME}
+      chealth=""
+      if [ -n "${scont:-}" ] && [ "$scont" != - ]; then chealth=$(container_health "$scont"); fi
+      if [ "$chealth" = noanswer ]; then note_back "service $sname: docker did not answer about container $scont; left alone this run"; continue; fi
+      if [ -n "$scheck" ] && (cd "$sdir" 2>/dev/null && AFA_CMD="$scheck" timeout -k 5 "$SERVICE_CHECK_LIMIT" bash -c 'eval "$AFA_CMD"' >/dev/null 2>&1 8>&- 9>&-); then
+        case "$chealth" in
+          bad:*) ;;   # the check passed but the container is crash-looping or has an empty mount: treat it as down
+          *) note_back "service $sname: already running"; continue ;;
+        esac
+      fi
+      if [ "$senabled" != 1 ]; then note_back "service $sname: down, left alone (disabled in services.tsv; it waits for Jonathan's word)"; continue; fi
+      case "$chealth" in bad:*) note_back "service $sname: container $scont is not really up (${chealth#bad: })" ;; esac
+      if [ -n "$chealth" ] && [ "$chealth" != ok ]; then
+        # A container never comes back with `docker start`: that reuses the bind mounts it was created with, empty ones included. Recreate it.
+        if [ -z "${srecreate:-}" ] || [ "$srecreate" = - ]; then
+          note_back "service $sname: container $scont is ${chealth%%:*} and services.tsv has no recreate command (column 7); left alone, because docker start would reuse its mounts"; continue
+        fi
+        if [ "$dry" = 1 ]; then echo "would remove container $scont and recreate service $sname in $sdir: $srecreate"; continue; fi
+        [ "$chealth" = absent ] || timeout -k 5 60 docker rm -f "$scont" >>"$LOGF" 2>&1 8>&- 9>&-
+        save_restarts "$scont" 0
+        if (cd "$sdir" 2>&1 && AFA_CMD="$srecreate" timeout -k 10 "$SERVICE_LIMIT" bash -c 'eval "$AFA_CMD"') >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname: container $scont recreated"; else note_back "service $sname: recreate command failed (see fleet-up.log)"; fi
+        continue
+      fi
+      if [ "$dry" = 1 ]; then echo "would start service $sname in $sdir: $sstart"; continue; fi
+      if (cd "$sdir" 2>&1 && AFA_CMD="$sstart" timeout -k 10 "$SERVICE_LIMIT" bash -c 'eval "$AFA_CMD"') >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname started"; else note_back "service $sname: start command failed (see fleet-up.log)"; fi
+    done <"$CONF/services.tsv"
+  fi
+}
+
+# A long job can die with the machine still up, or in a restart this script does not call an outage (27 Dec 2026: Linux was restarted on
+# purpose, the lanes were brought back by hand-run code, and the co-op's test runner loop stayed dead). So every full run with nothing else
+# to do checks the plain jobs too. Jobs that name a container are left to the recovery run: it may remove a container, which is not for a
+# quiet machine. It speaks only when it did something or could not, and repeats no inbox line.
+quiet_jobs() {
+  local said="" was=""
+  note_back() {
+    case "$1" in *': already running'|*'disabled in services.tsv'*) return 0 ;; esac
+    said+="$1; "
+    printf '%s fleet-up: %s\n' "$(date -d "@$now" '+%F %T')" "$1" >>"$LOGF"
+  }
+  plain_only=1 check_services
+  [ "$dry" = 1 ] && return 0
+  [ -r "$STATE/fleet-up.jobs" ] && was=$(cat "$STATE/fleet-up.jobs")
+  if [ -n "$said" ] && [ "$said" != "$was" ]; then inbox_add "Fleet: long jobs on $machine: ${said%; }"; fi
+  printf '%s' "$said" >"$STATE/fleet-up.jobs"
+}
+
 if [ "$incident" = 0 ]; then
   remember
+  quiet_jobs
   if [ -n "${peer_changed:-}" ]; then inbox_add "Fleet: $peer_changed (read over the home network by fleet-up.sh)"; fi
   exit 0
 fi
@@ -567,74 +658,7 @@ else
     || note_back "tmux session $SESSION could not be created"
 fi
 
-# A service that runs in a Docker container may name it (column 6). "Up" is then not enough: Docker's restart policy can start a container at
-# boot before Docker Desktop has mounted the host folders, and the container crash-loops on an empty bind mount while `docker inspect` still says
-# Running (stream-push-run, 29 Nov 2026: 144 restarts, called "already running"). A container counts as up only when it has been Running for over a
-# minute, its RestartCount has not climbed since the last run (state/fleet-up.restartcounts), and no bind mount is empty inside it while the host
-# folder has files. container_health prints "ok", "absent" (no such container), "down" (not Running), "noanswer" (docker did not answer within its
-# limit: nothing is removed or started on a guess) or "bad: <why>".
-CONTAINER_MIN_UP=${FLEET_CONTAINER_MIN_UP:-60}
-restartcounts="$STATE/fleet-up.restartcounts"
-saved_restarts() { awk -F'\t' -v n="$1" '$1==n{print $2}' "$restartcounts" 2>/dev/null | tail -1; }
-save_restarts() {  # <name> <count>: keep one line a container
-  [ "$dry" = 1 ] && return 0
-  { grep -v "^$1"$'\t' "$restartcounts" 2>/dev/null; printf '%s\t%s\n' "$1" "$2"; } | atomic_write "$restartcounts"
-}
-container_health() {  # <container>
-  local c=$1 info running started count was se up mounts src dst first
-  info=$(timeout -k 5 20 docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}' "$c" 2>/dev/null 8>&- 9>&-)
-  case $? in 0) ;; 124|137) echo "noanswer"; return ;; *) echo absent; return ;; esac
-  IFS='|' read -r running started count <<<"$info"
-  count=${count:-0}; was=$(saved_restarts "$c"); save_restarts "$c" "$count"
-  [ "$running" = true ] || { echo down; return; }
-  se=$(iso_epoch "$started"); [ -n "$se" ] || se=$now
-  up=$((now - se))
-  if [ "$up" -le "$CONTAINER_MIN_UP" ]; then echo "bad: up only ${up}s (needs over ${CONTAINER_MIN_UP}s), restart count $count"; return; fi
-  if [ -n "$was" ] && [ "$count" -gt "$was" ] 2>/dev/null; then echo "bad: restart count climbed from $was to $count since the last run"; return; fi
-  mounts=$(timeout -k 5 20 docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null 8>&- 9>&-)
-  case $? in 124|137) echo "noanswer"; return ;; esac
-  while IFS='|' read -r src dst; do
-    [ -n "$src" ] && [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null | head -1)" ] || continue
-    first=$(timeout -k 5 20 docker exec "$c" ls -A "$dst" 2>/dev/null 8>&- 9>&-)
-    case $? in 124|137) echo "noanswer"; return ;; esac
-    if [ -z "$first" ]; then echo "bad: bind mount $src is empty inside the container at $dst (the host folder has files)"; return; fi
-  done <<<"$mounts"
-  echo ok
-}
-
-SERVICE_CHECK_LIMIT=${FLEET_SERVICE_CHECK_LIMIT:-60}
-SERVICE_LIMIT=${FLEET_SERVICE_LIMIT:-300}
-# The commands are passed in AFA_CMD, not on the command line: a check that looks for a process with pgrep -f must not find the limit around it.
-if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder, check command, start command, [container name or -], [recreate command]
-  while IFS=$'\t' read -r sname senabled sdir scheck sstart scont srecreate; do
-    case "$sname" in ''|'#'*) continue ;; esac
-    sdir=${sdir/#\~/$HOME}
-    chealth=""
-    if [ -n "${scont:-}" ] && [ "$scont" != - ]; then chealth=$(container_health "$scont"); fi
-    if [ "$chealth" = noanswer ]; then note_back "service $sname: docker did not answer about container $scont; left alone this run"; continue; fi
-    if [ -n "$scheck" ] && (cd "$sdir" 2>/dev/null && AFA_CMD="$scheck" timeout -k 5 "$SERVICE_CHECK_LIMIT" bash -c 'eval "$AFA_CMD"' >/dev/null 2>&1 8>&- 9>&-); then
-      case "$chealth" in
-        bad:*) ;;   # the check passed but the container is crash-looping or has an empty mount: treat it as down
-        *) note_back "service $sname: already running"; continue ;;
-      esac
-    fi
-    if [ "$senabled" != 1 ]; then note_back "service $sname: down, left alone (disabled in services.tsv; it waits for Jonathan's word)"; continue; fi
-    case "$chealth" in bad:*) note_back "service $sname: container $scont is not really up (${chealth#bad: })" ;; esac
-    if [ -n "$chealth" ] && [ "$chealth" != ok ]; then
-      # A container never comes back with `docker start`: that reuses the bind mounts it was created with, empty ones included. Recreate it.
-      if [ -z "${srecreate:-}" ] || [ "$srecreate" = - ]; then
-        note_back "service $sname: container $scont is ${chealth%%:*} and services.tsv has no recreate command (column 7); left alone, because docker start would reuse its mounts"; continue
-      fi
-      if [ "$dry" = 1 ]; then echo "would remove container $scont and recreate service $sname in $sdir: $srecreate"; continue; fi
-      [ "$chealth" = absent ] || timeout -k 5 60 docker rm -f "$scont" >>"$LOGF" 2>&1 8>&- 9>&-
-      save_restarts "$scont" 0
-      if (cd "$sdir" 2>&1 && AFA_CMD="$srecreate" timeout -k 10 "$SERVICE_LIMIT" bash -c 'eval "$AFA_CMD"') >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname: container $scont recreated"; else note_back "service $sname: recreate command failed (see fleet-up.log)"; fi
-      continue
-    fi
-    if [ "$dry" = 1 ]; then echo "would start service $sname in $sdir: $sstart"; continue; fi
-    if (cd "$sdir" 2>&1 && AFA_CMD="$sstart" timeout -k 10 "$SERVICE_LIMIT" bash -c 'eval "$AFA_CMD"') >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname started"; else note_back "service $sname: start command failed (see fleet-up.log)"; fi
-  done <"$CONF/services.tsv"
-fi
+check_services
 
 # ---- the record ----
 # The record was written before the first restart and again after every step (write_record); this is its last rewrite.
