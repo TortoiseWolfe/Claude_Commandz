@@ -6,7 +6,7 @@ export AFA_ENGINES_AVAILABLE="*"
 export LANE_WATCH_IDLE_MAX_MIN=0
 export LANE_WATCH_IDLE_REMIND_MIN=0   # off for the older cases; the idle-reminder cases in test_lane_watch_reminders.sh turn it on
 # hub_transcript reads these two: left set, the hub-transcript checks would read the real session's transcript, not the test's.
-unset CLAUDE_CODE_SESSION_ID AFA_HUB_SESSION_ID
+unset CLAUDE_CODE_SESSION_ID AFA_HUB_SESSION_ID AFA_STATE_DIR HUB_EMERGENCY
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane_watch.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-watch.XXXXXX")"
@@ -125,7 +125,7 @@ ro_case() { # ro_case <label> <want calls> ; checks exit 0, no output, calls
 export SEND_LOG="$TMP/send-log"
 su_dir="$rl_dir/2026-10-26-rl"; su_rep="$su_dir/report.md"; mkdir -p "$su_dir"
 su_watch() { # su_watch <report line 1> <out>: the report appears 1.5 s after the watcher starts
-  rl_reset; rm -f "$rl_dir"/.stepurl-*; : > "$SEND_LOG"; echo 50 > "$CTX_FILE"
+  rl_reset; rm -f "$rl_dir"/.stepurl-* "$rl_dir/.reportseen-rl" "$su_rep"; : > "$SEND_LOG"; echo 50 > "$CTX_FILE"   # no report and no seen-stamp yet: a case that repeats the last case's words is still news
   ( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" LANE_WATCH_POLL=1 LANE_RECYCLE_RETRY_SECS=600 \
       timeout 8 bash "$SCRIPT" --max-min 5 rl > "$2" 2>&1 ) &
   suw=$!

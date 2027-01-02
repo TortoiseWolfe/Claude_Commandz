@@ -119,8 +119,9 @@ class AlertIssuesTest(unittest.TestCase):
         code, out, _ = self.run_it()
         self.assertEqual(code, 0)
         lines = out.strip().splitlines()
-        self.assertEqual(len(lines), 4)
-        self.assertTrue(all("created https://github.com/o/r/issues/" in l for l in lines))
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(all("created https://github.com/o/r/issues/" in l for l in lines[:4]))
+        self.assertEqual(lines[4], "serious: 1 finding(s) rated Critical or High")
         issues = self.gh_state()["issues"]
         self.assertEqual([i["title"] for i in issues], [
             "Wordfence: LiteSpeed Cache 7.9.1 -> 7.9.3 (High)",
@@ -129,6 +130,13 @@ class AlertIssuesTest(unittest.TestCase):
             "Wordfence: FS Poster 8.2.1 -> 8.3.0 (Medium)"])
         self.assertEqual(issues[0]["labels"], ["wordfence", "security", "severity-high"])
         self.assertEqual(issues[1]["labels"], ["wordfence", "security", "severity-medium"])
+
+    def test_an_all_medium_alert_prints_no_serious_line(self):
+        self.body.write_text(FIXTURE.read_text().replace("(High)", "(Medium)"))
+        code, out, _ = self.run_it()
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("created"), 4)
+        self.assertNotIn("serious:", out)
 
     def test_issue_body_shape(self):
         self.run_it()
