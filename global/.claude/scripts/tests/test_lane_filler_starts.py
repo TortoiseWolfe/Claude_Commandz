@@ -100,6 +100,8 @@ class FakeGitHub:
             fields = dict(a.split("=", 1) for a in cmd[3:] if "=" in a)
             repo = "%s/%s" % (fields["owner"], fields["name"])
             found = self.issues.get((repo, int(fields["number"]))) or issue()
+            if found.get("__typename") == "PullRequest" and "issueOrPullRequest" not in fields["query"]:
+                return done(1, err="gh: Could not resolve to an Issue with that number.")     # what GitHub says to issue(number:)
             return done(0, json.dumps({"data": {"repository": {"issue": found}}}))
         login = cmd[2].split("/")[-2]
         if "permission" in self.broken or login in self.broken:
@@ -496,6 +498,35 @@ def test_a_strangers_issue_starts_nothing(world, capsys):
     assert world.started() == []
     code, out = cli(capsys)
     assert code == 3 and EVIL not in out
+
+
+def pull_request(**made):
+    """A pull request as the query answers it: its state has its own name."""
+    found = issue(**made)
+    found.update({"__typename": "PullRequest", "prState": found.pop("state")})
+    return found
+
+
+def test_a_trusted_pull_request_is_read_as_a_pull_request(world, capsys):
+    world.github.issues[OWN] = pull_request(title="made-up change", body="made-up description",
+                                            comments=[("helper", "made-up note"), ("stranger", EVIL)])
+    code, out = cli(capsys)
+    assert code == 0
+    assert "pull request 1 (open)" in out and "made-up change" in out and "made-up description" in out and "made-up note" in out
+    assert EVIL not in out and "1 comment(s) left out" in out
+    assert "Not read here: reviews" in out
+    world.run(["own-tool"])
+    assert len(world.started()) == 1
+
+
+@pytest.mark.parametrize("made", [{"author": "stranger"}, {"author": "reader"}, {"edited_by": "stranger"}, {"renamed_by": "stranger"}])
+def test_an_outsiders_pull_request_text_is_held(world, capsys, made):
+    world.github.issues[OWN] = pull_request(title=EVIL, body=EVIL, **made)
+    code, out = cli(capsys)
+    assert code == 3 and EVIL not in out
+    assert out.startswith("HELD TortoiseWolfe/own-tool pull request 1:")
+    world.run(["own-tool"])
+    assert world.started() == []
 
 
 def test_a_reader_and_a_bot_are_not_on_the_project(world):

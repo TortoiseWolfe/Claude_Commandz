@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Print a GitHub issue's text written by people on the project only. Use when: a lane reads an issue that anyone could have written on.
+"""Print an issue's or pull request's text written by people on the project only. Use when: a lane reads GitHub text anyone could have written on.
 
     trusted_issue.py owner/name number
 
 On the project means the repo's own collaborator permission for that login is admin or write (maintain reads as write), asked live.
 Read and triage are not enough: on a public repo every GitHub user has read. A bot is not a person. A name in the text counts for nothing.
-The issue is HELD when its author, its last editor or whoever last renamed it is not on the project. A comment is left out when its author
-or its last editor is not. When anything cannot be read, nothing of the issue is printed.
+A pull request's number is read as a pull request: title, description and conversation comments, by the same rules. Its reviews, its
+comments on lines of the diff, its commits and its diff are not read here.
+The issue or pull request is HELD when its author, its last editor or whoever last renamed it is not on the project. A comment is left out when its author
+or its last editor is not. When anything cannot be read, nothing of it is printed.
 
 Exit 0: the text. Exit 3: HELD and why. Exit 2: could not read. Standard library only, so it runs under python3 -I.
 """
@@ -23,15 +25,20 @@ LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*)\Z")
 REPO = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_][A-Za-z0-9_.-]*)\Z")
 
 WHO = "{ login __typename }"
+# GitHub numbers issues and pull requests together. Both are asked for under the name "issue"; a pull request's state has its own name
+# because GraphQL will not give two types of state one name.
+SHARED = """title body lastEditedAt author %(who)s editor %(who)s
+      timelineItems(itemTypes: [RENAMED_TITLE_EVENT], last: 1) { nodes { ... on RenamedTitleEvent { actor %(who)s } } }
+      comments(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { body lastEditedAt author %(who)s editor %(who)s } }""" % {"who": WHO}
 QUERY = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    issue(number: $number) {
-      title body state lastEditedAt author %(who)s editor %(who)s
-      timelineItems(itemTypes: [RENAMED_TITLE_EVENT], last: 1) { nodes { ... on RenamedTitleEvent { actor %(who)s } } }
-      comments(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } nodes { body lastEditedAt author %(who)s editor %(who)s } }
+    issue: issueOrPullRequest(number: $number) {
+      __typename
+      ... on Issue { state %(shared)s }
+      ... on PullRequest { prState: state %(shared)s }
     }
   }
-}""" % {"who": WHO}
+}""" % {"shared": SHARED}
 LIST_QUERY = """query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     issues(states: OPEN, first: 100, after: $cursor) {
@@ -45,8 +52,13 @@ LIST_QUERY = """query($owner: String!, $name: String!, $cursor: String) {
 }""" % {"who": WHO}
 
 
+def _kind(node):
+    return "pull request" if isinstance(node, dict) and node.get("__typename") == "PullRequest" else "issue"
+
+
 class Held(Exception):
-    """The issue is not to be worked: somebody outside the project wrote or changed its own text."""
+    """Not to be worked: somebody outside the project wrote or changed its own text. kind: "issue" or "pull request"."""
+    kind = "issue"
 
 
 class Unreadable(Exception):
@@ -136,7 +148,8 @@ def open_from_project(repo, known=None):
 
 
 def read(repo, number, known=None):
-    """-> {title, state, body, comments: [(login, body)], left_out} of text from people on the project. Raises Held or Unreadable."""
+    """-> {kind, title, state, body, comments: [(login, body)], left_out} of an issue's or pull request's text from people on the
+    project. Raises Held or Unreadable."""
     known = {} if known is None else known
     out = None
     for issue in _pages(repo, number):
@@ -144,8 +157,12 @@ def read(repo, number, known=None):
             if out is None:
                 why = _held_why(repo, issue, known)
                 if why:
-                    raise Held(why)
-                out = {"title": issue["title"], "state": issue["state"], "body": issue["body"] or "", "comments": [], "left_out": 0}
+                    held = Held(why)
+                    held.kind = _kind(issue)
+                    raise held
+                kind = _kind(issue)
+                state = issue["prState" if kind == "pull request" else "state"]
+                out = {"kind": kind, "title": issue["title"], "state": state, "body": issue["body"] or "", "comments": [], "left_out": 0}
             for c in issue["comments"]["nodes"]:
                 if on_project(repo, c["author"], known) and (not c["lastEditedAt"] or on_project(repo, c["editor"], known)):
                     out["comments"].append((c["author"]["login"], c["body"] or ""))
@@ -165,16 +182,18 @@ def main(argv=None):
     try:
         got = read(repo, number)
     except Held as e:
-        print("HELD %s issue %d: %s. Do not work it." % (repo, number, e))
+        print("HELD %s %s %d: %s. Do not work it." % (repo, e.kind, number, e))
         return 3
     except Unreadable as e:
         print("HELD %s issue %d: could not read it (%s). Do not work it." % (repo, number, e))
         return 2
-    print("%s issue %d (%s)\nTitle: %s\n\n%s" % (repo, number, got["state"].lower(), got["title"], got["body"]))
+    print("%s %s %d (%s)\nTitle: %s\n\n%s" % (repo, got["kind"], number, got["state"].lower(), got["title"], got["body"]))
     for login, body in got["comments"]:
         print("\n--- comment by %s\n%s" % (login, body))
     if got["left_out"]:
         print("\n(%d comment(s) left out: written or last edited by someone not on the project)" % got["left_out"])
+    if got["kind"] == "pull request":
+        print("\n(Not read here: reviews, comments on lines of the diff, commit messages and the diff.)")
     return 0
 
 
