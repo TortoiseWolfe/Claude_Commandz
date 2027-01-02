@@ -295,3 +295,208 @@ def test_k_clean_refuses_a_non_local_url(tmp_path):
     (tmp_path / "transcript.srt").write_text(make_srt(CLEAN_RAW))
     with pytest.raises(SystemExit):
         cca.main(["--dir", str(tmp_path), "--clean", "--url", "http://192.0.2.1:11434"])
+
+
+# ---------------------------------------------------------------- --ask: one question, each transcript whole (stub Ollama, invented text)
+
+import contextlib  # noqa: E402
+import http.server  # noqa: E402
+import json  # noqa: E402
+import threading  # noqa: E402
+
+ASK_LINES = [
+    "so we should talk about where the Wimbrel engine runs",
+    "Dara says put the Wimbrel engine on the Orrery box",
+    "and give it a quarter of the Orrery cores for now",
+    "the Fennick invoice can wait until the thaw",
+]
+GOOD_ANSWER = {
+    "answer": "yes",
+    "summary": "Dara puts the Wimbrel engine on the Orrery box.",
+    "quotes": [
+        {"speaker": "Dara", "quote": "put the Wimbrel engine on the Orrery box"},
+        {"speaker": "Dara", "quote": "the Wimbrel engine must live on the Sextant server"},  # invented
+        {"speaker": "Dara", "quote": "on the Orrery box"},                                   # under six words
+        {"speaker": "unknown", "quote": "Orrery box\n[00:01:10] and give it a quarter"},       # runs over two cues, with a stamp
+    ],
+}
+
+
+@contextlib.contextmanager
+def stub_ollama(replies=None, count=900, status=200):
+    """A stub Ollama on 127.0.0.1. replies: the message contents handed out in order (the last repeats). count None: no prompt_eval_count."""
+    replies = list(replies or [json.dumps(GOOD_ANSWER)])
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def send(self, obj, code=200):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.send({"models": [{"name": cca.DEFAULT_MODEL}]})
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if status != 200:
+                return self.send({"error": "the prompt is longer than the context length"}, status)
+            reply = {"message": {"content": replies[min(len(seen), len(replies)) - 1]}}
+            if count is not None:
+                reply["prompt_eval_count"] = count
+            self.send(reply)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield "http://127.0.0.1:%d" % srv.server_address[1], seen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def make_call(root, name, lines=ASK_LINES):
+    call = root / name
+    call.mkdir()
+    (call / "transcript-clean.md").write_text("".join("[00:%02d:%02d] %s\n" % (i * 35 // 60, i * 35 % 60, t) for i, t in enumerate(lines)))
+    return call
+
+
+def ask_argv(root, url, *calls, extra=()):
+    q = root / "question.md"
+    q.write_text("Where should the Wimbrel engine run?\n")
+    argv = ["--ask", str(q), "--url", url, "--out-dir", str(root / "out"), *extra]
+    for c in calls:
+        argv += ["--dir", str(c)]
+    return argv
+
+
+def snapshot(folder):
+    return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()}
+
+
+def report_of(root):
+    return (root / "out" / "report.md").read_text()
+
+
+def test_ask_sends_each_whole_transcript_once_oldest_first_without_tools(tmp_path):
+    late, early = make_call(tmp_path, "2031-02-09-fake", ASK_LINES[::-1]), make_call(tmp_path, "2031-01-05-fake")
+    with stub_ollama() as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, late, early)) == 0
+    assert len(seen) == 2
+    for body, call in zip(seen, (early, late)):
+        assert body["options"]["num_ctx"] == 65536 and body["options"]["temperature"] == 0
+        assert body["stream"] is False and body["format"] == "json" and body["think"] is False
+        assert body["truncate"] is False and body["shift"] is False
+        assert "tools" not in body
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        assert "Where should the Wimbrel engine run?" in body["messages"][0]["content"]
+        assert (call / "transcript-clean.md").read_text() in body["messages"][1]["content"]
+    assert report_of(tmp_path).splitlines()[0] == "DONE calls read 2, skipped 0, blocked 0, failed 0"
+
+
+def test_ask_keeps_real_quotes_with_their_time_and_drops_invented_and_short(tmp_path):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    with stub_ollama() as (url, _seen):
+        assert cca.main(ask_argv(tmp_path, url, call)) == 0
+    answer = (tmp_path / "out" / "answer-for-jonathan.md").read_text()
+    assert '- [00:00:35] Dara: "put the Wimbrel engine on the Orrery box"' in answer
+    assert '- [00:00:35] unknown: "Orrery box and give it a quarter"' in answer
+    assert "Sextant" not in answer and '"on the Orrery box"' not in answer
+    assert "Quotes dropped by the check: 2" in answer and "**Answer: yes**" in answer and GOOD_ANSWER["summary"] in answer
+    assert "2031-01-05-fake: yes, quotes passed 2, quotes dropped 2, prompt tokens 900," in report_of(tmp_path)
+
+
+def test_ask_writes_only_in_out_dir_mode_600_and_no_call_text_elsewhere(tmp_path, capsys):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    before = snapshot(call)
+    with stub_ollama() as (url, _seen):
+        assert cca.main(ask_argv(tmp_path, url, call)) == 0
+    assert snapshot(call) == before
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["answer-for-jonathan.md", "report.md"]
+    for p in (tmp_path / "out").iterdir():
+        assert (p.stat().st_mode & 0o777) == 0o600
+    cap = capsys.readouterr()
+    for word in ("Wimbrel", "Orrery", "Dara", "quarter", "Fennick", "Sextant", "thaw"):
+        assert word not in report_of(tmp_path) + cap.out + cap.err
+
+
+def test_ask_refuses_a_call_that_cannot_fit_before_sending(tmp_path):
+    big = make_call(tmp_path, "2031-01-05-fake", ["the Fennick invoice can wait until the thaw"] * 400)
+    with stub_ollama() as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, big, extra=("--num-ctx", "2048"))) == 3
+    assert seen == []  # not sent, so never trimmed
+    assert report_of(tmp_path).splitlines()[0] == "BLOCKED calls read 0, skipped 0, blocked 1, failed 0"
+    assert "not sent" in report_of(tmp_path)
+
+
+@pytest.mark.parametrize("stub", [{"count": 65536}, {"count": 64300}, {"count": None}, {"status": 400}])
+def test_ask_marks_a_cut_or_unprovable_prompt_blocked(tmp_path, stub):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    with stub_ollama(**stub) as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, call)) == 3
+    assert len(seen) == 1
+    assert report_of(tmp_path).splitlines()[0] == "BLOCKED calls read 0, skipped 0, blocked 1, failed 0"
+    assert "Orrery" not in (tmp_path / "out" / "answer-for-jonathan.md").read_text()
+
+
+def test_ask_retries_invalid_json_once(tmp_path):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    with stub_ollama(["not json {", json.dumps(GOOD_ANSWER)]) as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, call)) == 0
+    assert len(seen) == 2
+    with stub_ollama(["not json {", json.dumps({"answer": "maybe", "summary": "x", "quotes": []}), json.dumps(GOOD_ANSWER)]) as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, call)) == 3
+    assert len(seen) == 2
+    assert report_of(tmp_path).splitlines()[0] == "BLOCKED calls read 0, skipped 0, blocked 0, failed 1"
+
+
+def test_ask_skips_and_counts_a_call_without_a_clean_file(tmp_path):
+    good = make_call(tmp_path, "2031-01-05-fake")
+    bare = tmp_path / "2031-01-12-fake"
+    bare.mkdir()
+    (bare / "transcript.srt").write_text(make_srt(ASK_LINES))
+    before = snapshot(bare)
+    with stub_ollama() as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, good, bare)) == 0
+    assert len(seen) == 1 and snapshot(bare) == before
+    assert report_of(tmp_path).splitlines()[0] == "DONE calls read 1, skipped 1, blocked 0, failed 0"
+    assert "This call is not covered" in (tmp_path / "out" / "answer-for-jonathan.md").read_text()
+
+
+def test_ask_dry_run_counts_only_and_writes_nothing(tmp_path, capsys):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    with stub_ollama() as (url, seen):
+        assert cca.main(ask_argv(tmp_path, url, call, extra=("--dry-run",))) == 0
+    out = capsys.readouterr().out
+    size = (call / "transcript-clean.md").stat().st_size
+    assert seen == [] and not (tmp_path / "out").exists()
+    assert "2031-01-05-fake: %d bytes, about " % size in out and "fits num_ctx 65536" in out
+    assert "Wimbrel" not in out
+
+
+def test_ask_with_no_server_replaces_an_old_done(tmp_path):
+    call = make_call(tmp_path, "2031-01-05-fake")
+    with stub_ollama() as (url, _seen):
+        assert cca.main(ask_argv(tmp_path, url, call)) == 0
+    assert cca.main(ask_argv(tmp_path, url, call)) == 3  # the stub is shut down now
+    assert report_of(tmp_path).startswith("BLOCKED no Ollama answers")
+
+
+def test_ask_refuses_a_non_local_url_and_an_out_dir_in_a_call_folder(tmp_path):
+    call, other = make_call(tmp_path, "2031-01-05-fake"), make_call(tmp_path, "2031-01-12-fake")
+    with pytest.raises(SystemExit, match="refusing --url"):
+        cca.main(ask_argv(tmp_path, "http://192.0.2.1:11434", call))
+    assert not (tmp_path / "out").exists()
+    q = str(tmp_path / "question.md")
+    for out in (call, call / "answers", other):
+        with pytest.raises(SystemExit, match="refusing --out-dir"):
+            cca.main(["--ask", q, "--dir", str(call), "--out-dir", str(out)])
+    assert sorted(p.name for p in call.iterdir()) == ["transcript-clean.md"]
+    with pytest.raises(SystemExit):
+        cca.main(["--dir", str(call), "--dir", str(other), "--dry-run"])  # only --ask takes several
