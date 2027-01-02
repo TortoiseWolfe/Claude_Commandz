@@ -405,7 +405,7 @@ def find_newest_hub_transcript():
 
 def hub_context_warning():
     """Return a warning line if the newest hub session is at or over the hand-off threshold,
-    else None. Reads AFA_HANDOFF_K env (default 150, in thousands: Jonathan raised it from 330K on 11 Nov; auto-compact is at 367K)."""
+    else None. Reads AFA_HANDOFF_K env (default 257, in thousands: 30% free of the 367K where it auto-compacts; Jonathan, 27 Dec 2026)."""
     transcript, session_id = find_newest_hub_transcript()
     if transcript is None:
         return None
@@ -413,14 +413,14 @@ def hub_context_warning():
     if size is None:
         return None
     try:
-        handoff_k = int(os.environ.get("AFA_HANDOFF_K", "150"))
+        handoff_k = int(os.environ.get("AFA_HANDOFF_K", "257"))
     except ValueError:
-        handoff_k = 150  # a bad setting must not stop the page from building
+        handoff_k = 257  # a bad setting must not stop the page from building
     if handoff_k <= 0:
-        handoff_k = 150
+        handoff_k = 257
     if size >= handoff_k * 1000:
         tokens_k = (size + 500) // 1000
-        return f"WARNING: the hub session is at {tokens_k}K context, past the {handoff_k}K hand-off line. Write the hand-off and ask for a fresh terminal and /prep."
+        return f"WARNING: the hub session is at {tokens_k}K context, past the {handoff_k}K hand-off line. Write the hand-off, say it is ready and wait for /clear and /prep in this window."
     return None
 
 
@@ -2404,7 +2404,7 @@ def render(sections, now, machine, cap):
         # header, which the cut loop below never touches (it only cuts section lines), and the page cap is counted with it.
         if watch:
             out.append(watch)
-        # Hub context warning (Change 4): if the newest hub session is at/over the hand-off line (150K by default), add a line under the title.
+        # Hub context warning (Change 4): if the newest hub session is at/over the hand-off line (30% free by default), add a line under the title.
         warn = hub_context_warning()
         if warn:
             out.append(warn)

@@ -3,10 +3,11 @@ description: Hand the hub session off in one go (hand-off file, open question to
 ---
 # /handoff
 
-Ends a hub session (~/repos) cleanly at about 150K of context, at the first natural break and never mid-task, as one motion with no stops for permission
+Hands a hub session (~/repos) off cleanly at 30% context free, at the first natural break and never mid-task, as one motion with no stops for permission
 (Jonathan approved the routine on 5 Nov: "we need a shortened command for that whole process like /handoff").
 Outside the hub, write the repo's own hand-off note and stop. Lanes never run this; they write handoff.md and
-get recycled (hub/rules/lanes.md).
+get recycled (hub/rules/lanes.md). One hub window: Jonathan, 27 Dec 2026 8:18 PM, NX-01 hub terminal: "Hand-offs: yes, go back to me doing /clear
+and /prep in one window".
 
 Every fact comes from a live check, never from memory or a summary (feedback_verify_loose_ends_live.md).
 Never trim his words; never put a password, token or member data in any file or note this writes.
@@ -44,9 +45,9 @@ finishes it rather than starting from nothing.
 
 ## 3. The first waiting question goes to Hatch (ONLY when he has gone)
 **Skip when Jonathan has typed in this session in the last two hours** (he is at the screen; the next hub asks him there).
-Only if he has been silent that long and a question is still unanswered, send the first one to Hatch as ONE board note (a `[NX-01>HATCH]` issue on TortoiseWolfe/workspace, through the agent-notes
-skill: self-contained, two layers), and say his quoted
-answer back counts as his word (feedback_unanswered_questions_go_to_hatch.md). Read the open board notes to Hatch on
+Only if he has been silent that long and a question is still unanswered, send the first one to Hatch as ONE board issue (`to:hatch`) through the agent-notes
+skill: self-contained, two layers, bold links (GitHub keeps them intact), and say his quoted
+answer back counts as his word (feedback_unanswered_questions_go_to_hatch.md). Read the open `to:hatch` board issues on
 the topic first. The rest stay in the file's order for the next hub.
 
 ## 4. Roadmap
@@ -61,11 +62,31 @@ in Docker with `timeout`, then known_secrets_scan.py), fast-forward main, push. 
 commit that touches other files: `git pull --rebase --autostash`, then push. A conflict: stop and say so.
 
 ## 6. End
+**Is he away?** Only a line he typed can say so (never a guess from silence, a card, or another session's words).
+
+**He has not said it (the usual case): open no new hub.** Keep the watch armed and the lanes running, touch no
+marker, and make the last message say the hand-off is ready and that you are waiting for him to type /clear and
+/prep in this window. Lane wakes are still answered until he does.
+
+**A line he typed says he is away (NX-01 only):**
+- Open the next hub, with a 6 minute command timeout (360000 ms), naming his words exactly as typed:
+  `~/.claude/scripts/hub-next.sh <full path of the hand-off file> --away "<his words>"`
+  It refuses when he has typed anything since. It opens one new tab and waits up to 4 minutes for the new hub and its watch.
+  - Exit 0 (`NEW HUB <id> UP | WATCH RUNNING yes`): go on to the marker below.
+  - `REFUSED: he typed again`: he is back. Follow the usual case above.
+  - Another `REFUSED`: fix what it names and run it again (a file over 15 minutes old: check the live state again and
+    save it). "Already opened": look for that hub; do not remove the lock to get a second one.
+  - Any other end: the new hub is not proven. Stay: no marker, keep your watch, and say what is missing.
 - `touch ~/.claude/state/hub-handed-off.<session id>` (the stop hook lets the session end once a fresh hand-off file
   and this marker both exist); then answer no more lane wakes.
   Never take the id from the newest transcript in the project folder: another session may have written one more
   recently (6 Nov 2026: the marker went to the wrong id and the guard kept blocking). Take it from the
   lane-watch-guard block message, which says "this session's id is <id>, so run touch <path>": run that exact
   `touch`. If the guard has not blocked yet, end the turn once; its block message then names the path.
-- Last message, outcome first, two layers: what was handed off, the hand-off file path on its own line, the question
-  that went to Hatch, and: "Open a fresh terminal in ~/repos and run /prep."
+
+**When he comes back** after a new hub was opened, run `python3 ~/.claude/scripts/hub_windows.py` and tell him in one
+line which window to use; close the other hubs, so only one is running.
+
+Last message, outcome first, two layers: what was handed off, the hand-off file path on its own line, the question
+that went to Hatch, and either "Type /clear and then /prep in this window when you are ready." or the new hub's id.
+On a machine other than NX-01 there is only the usual case.
