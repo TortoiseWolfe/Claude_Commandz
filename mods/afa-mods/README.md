@@ -48,7 +48,8 @@ proves nothing (if it fails the rm runs elsewhere), a variable nothing set or se
 
 **A session's own folder under `/var/tmp` (issue 803).** The guard remembers each folder this session makes with `mktemp -d`
 there: the command printed the path, the path was not there before the command ran, and it is a folder afterwards (no more
-paths than there were `mktemp -d` calls). A later recursive delete runs with no prompt when the target is the full plain path
+paths than there were `mktemp -d` calls). The command that makes the folder has to be only that: `mktemp -d ...`, or
+`D=$(mktemp -d ...); echo "$D"`. With anything else beside it, another command could show a folder someone else made. A later recursive delete runs with no prompt when the target is the full plain path
 of that folder, or of something inside it, and it is still the same folder (same device and inode). For a path inside that folder (not the folder itself),
 the other parts of the command have to be ones that cannot change a path. A command with a heredoc gets no such pass. These still ask:
 
@@ -61,10 +62,12 @@ Paths under `/tmp` pass as before, whoever made them, except that one leading ou
 command creates under `/tmp` is not caught.
 
 **A delete named only as text** is not held in two cases (delete holds only). A `grep` for the words behind `xargs`, `env`,
-`nice` or `docker exec`, when the command is one pipeline whose output is just shown. A Python log scan: bare `python3` or
+`nice` or `docker exec`, when the command is one pipeline on one line whose output is just shown, with no `#`, `$'` or
+escaped quote. A Python log scan: bare `python3` or
 `python3 -` with a quoted heredoc marker on the first line, a body that imports only
-what a scan needs (`re`, `sys`, `os`, `json`, `pathlib` and the like) and names no way to start a program, and only show-or-filter
-commands after it. Anything else is read as written.
+what a scan needs (`re`, `sys`, `os`, `json`, `pathlib` and the like), names no way to start a program (nor a dunder, `vars`,
+the module table or a non-ASCII letter), uses `os` only to look around (`os.path`, `os.walk`, `os.listdir` and the like), and only
+show-or-filter commands after it. Anything else is read as written.
 
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete
 inside its own folder, a worktree or its scratchpad, by a full path, runs and is logged as

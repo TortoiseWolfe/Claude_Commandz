@@ -132,6 +132,15 @@ describe('issue 803: still asks', () => {
     ['a grouped search with && piped to a shell', ['(env grep -h "rm -rf /home/t/x" cmds.txt && true) | sh']],
     ['a search written to a file that is then run', ['env grep -h "rm -rf /home/t/x" cmds.txt > /tmp/s.sh; sh /tmp/s.sh']],
     ['a search inside a shell whose output is run', [`bash -c 'env grep -h "rm -rf /home/t/x" cmds.txt' | sh`]],
+    // automated security review of d3d449c0
+    ['a Python delete through vars()', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os\nvars(os)['sys' + 'tem']('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a Python delete through __dict__', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os\nos.__dict__['sys' + 'tem']('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a Python delete through a look-alike letter', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os\nos.ｓystem('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a Python delete through the loaded-module table', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys as s\ns.modules['o' + 's'].popen\ns.modules['o' + 's']\nrm = '''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a Python delete through a frame', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport sys\nsys._getframe().f_builtins['ex' + 'ec']('''\nrm -rf ${HOME}/x\n''')\nEOF`]],
+    ['a Python delete through an os alias', [`python3 - <<'EOF'; echo ok\n# don't stop\nimport os as o\nf = o\nrun = f\n'''\nrm -rf ${HOME}/x\n'''\nEOF`]],
+    ['a search with an escaped quote hiding a second command', [`env grep -h "rm -rf /home/t/x" cmds.txt \\" ; sh /tmp/s.sh \\"`]],
+    ['a search with a comment quote hiding a second line', [`env grep -h "rm -rf /home/t/x" cmds.txt # it's\nsh /tmp/s.sh # '`]],
   ]
   for (const [what, commands] of ALWAYS) {
     test(what, async ($, on) => {
@@ -158,6 +167,18 @@ describe('issue 803: still asks', () => {
     const { held } = box(on)
     expect(await held($, `${MAKE} >/dev/null; ls -d /var/tmp/job-803.*`, `rm -rf ${MADE}`)).toBe(true)
   })
+  for (const command of [
+    `D=$(${MAKE}); ls -d /var/tmp/job-803.*`,
+    `${MAKE} | grep -q x; ls -d /var/tmp/job-803.*`,
+    `(${MAKE}) 1>/tmp/o; ls -d /var/tmp/job-803.*`,
+    `${MAKE} -q 2>/dev/null >/tmp/o; ls -d /var/tmp/job-803.*`,
+    `D=$(${MAKE}); echo "$E"; ls -d /var/tmp/job-803.*`,
+  ]) {
+    test(`a path shown by something other than mktemp: ${command}`, async ($, on) => {
+      const { held } = box(on)
+      expect(await held($, command, `rm -rf ${MADE}`)).toBe(true)
+    })
+  }
   test('a printed path that does not fit the template', async ($, on) => {
     const { held } = box(on, { prints: ['/var/tmp/other-lane'] })
     expect(await held($, MAKE, 'rm -rf /var/tmp/other-lane')).toBe(true)

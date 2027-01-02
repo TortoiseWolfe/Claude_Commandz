@@ -392,8 +392,9 @@ function searchUnderWrapper(seg: string): boolean {
 }
 // The search exception holds only when what grep prints is just shown: the command is one pipeline, with no second command, group,
 // substitution or output file, and every stage after the search is a text filter. (`(env grep ... ; ) | sh` runs the lines.)
+// An escaped quote, `$'`, a `#` or a second line can make the quote reading differ from the shell's, so any of them asks.
 function onlyShown(command: string, later: Array<{ text: string }>): boolean {
-  if (/`|\$\(/.test(command)) return false
+  if (/`|\$\(|#|\\["'\\]|\$['"]/.test(command) || command.trim().includes('\n')) return false
   if (/[;&\n(){}>]|\|\|/.test(withoutQuoted(command).replace(/\d?>&\d|\d?>\s*\/dev\/null|\{\}/g, ' '))) return false
   return later.every(({ text }) => PIPE_SINK_STAGE.test(text) && PIPE_TEXT_SINKS.has(firstWord(text)))
 }
@@ -1556,12 +1557,29 @@ function madeFolderOf(word: string, env: ScratchEnv): string | undefined {
   return env.made?.find(folder => path === folder || path.startsWith(`${folder}/`))
 }
 
+// The mktemp calls of a command in which nothing but mktemp can print a path: every part is `mktemp ...`, `D=$(mktemp ...)`, or an
+// echo of such a D. With anything else beside them, another command could show a folder someone else made, so none is trusted.
+function soleMktempCalls(command: string): string[] {
+  const calls: string[] = []
+  const held = new Set<string>()
+  for (const part of command.trim().split(/\s*(?:&&|;|\n)\s*/)) {
+    if (part === '') continue
+    const echo = /^echo[ \t]+("?)\$\{?([A-Za-z_]\w*)\}?\1$/.exec(part)
+    if (echo && held.has(echo[2])) continue
+    const set = /^([A-Za-z_]\w*)=\$\(([^()]*)\)$/.exec(part)
+    const call = (set ? set[2] : part).replace(/[ \t]+2>(?:&1|[ \t]*\/dev\/null)(?=[ \t]|$)/g, '').trim()
+    if (!/^(?:\/usr\/bin\/|\/bin\/)?mktemp(?:[ \t]+(?:[\w.+@,=\/-]+|"[\w.+@,=\/-]+"|'[\w.+@,=\/-]+'))*$/.test(call)) return []
+    if (set) held.add(set[1])
+    calls.push(call)
+  }
+  return calls
+}
+
 // The shape of the path each `mktemp -d` in the command prints, for folders directly in /var/tmp (/tmp and TMPDIR pass already).
 export function mktempShapes(command: string): RegExp[] {
   const shapes: RegExp[] = []
-  for (const text of segmentsOf(command)) {
-    const words = strip(text).split(/\s+/).map(unquote)
-    if (!/^(?:\/usr\/bin\/|\/bin\/)?mktemp$/.test(words[0])) continue
+  for (const call of soleMktempCalls(command)) {
+    const words = call.split(/\s+/).map(unquote)
     let dir: string | undefined
     let template: string | undefined
     let makesFolder = false
@@ -1572,11 +1590,10 @@ export function mktempShapes(command: string): RegExp[] {
       else if (w === '-p') dir = words[(i += 1)]
       else if (w.startsWith('--tmpdir=')) dir = w.slice('--tmpdir='.length)
       else if (w === '-q' || w === '--quiet') continue
-      else if (/^\d?>/.test(w)) break
       else if (w.startsWith('-') || template !== undefined) unclear = true
       else template = w
     }
-    if (!makesFolder || unclear || words.some(w => /^(?:1|&)?>/.test(w)) || command.includes('&>')) continue
+    if (!makesFolder || unclear) continue
     const name = template ?? 'tmp.XXXXXXXXXX'
     const full = name.startsWith('/') ? name : dir ? `${dir.replace(/\/+$/, '')}/${name}` : ''
     const m = /^(\/var\/tmp\/(?:[\w.+@,=-]*[\w.+@,=-])?)(?<!X)(X{3,})([\w+@,=-]*(?:\.[\w+@,=-]*)*)$/.exec(full)
@@ -1618,7 +1635,14 @@ export function linkChecks(command: string, env: ScratchEnv): Array<{ target: st
 // to start a program; and everything after it, on that line and below, only shows or filters text (nothing runs what Python wrote).
 const PYTHON_MARK = /^[ \t]*(?:cd[ \t]+[\w./-]+[ \t]*&&[ \t]*)?(?:timeout[ \t]+\d+[smhd]?[ \t]+)?python(?:3(?:\.\d+)?)?(?:[ \t]+-[uIBqsSE]+)*(?:[ \t]+-(?:[ \t]+(?:[\w./][\w./-]*|"\$\w+"))*)?[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\1(?=$|[ \t;&|>])([\w \t./;&|>=-]*)$/
 // Words that can start a program, matched anywhere (`exec_command`, `create_subprocess_shell`), and the only modules a log scan needs.
-const PYTHON_RUNS = /system|popen|subprocess|spawn|exec|eval|fork|startfile|__import__|__builtins__|getattr|sys\.modules/i
+// Also the ways to reach one without writing its name (a dunder, vars(), the loaded-module table, a frame), and any letter outside
+// ASCII, which Python may read as a plain one.
+const PYTHON_RUNS = /system|popen|subprocess|spawn|exec|eval|fork|startfile|getattr|__(?!(?:name|main)__)\w|\b(?:vars|locals|globals|attrgetter|methodcaller|breakpoint|modules|_os)\b|_getframe|f_builtins|f_globals|f_locals|[^\x00-\x7f]/i
+// `os` only where it is imported under its own name or used to look around: an alias or a passed-on `os` is not followed.
+const onlyLooksWithOs = (body: string) => !/\bos\b/.test(body.split(/\n|;/)
+  .filter(line => !/^\s*import\s+[\w.]+(?:\s*,\s*[\w.]+)*\s*$/.test(line))
+  .join('\n')
+  .replace(/\bos\.(?:path|walk|listdir|environ|scandir|stat|getcwd|sep)\b/g, ''))
 const SCAN_MODULES = new Set(['re', 'sys', 'os', 'json', 'glob', 'pathlib', 'collections', 'datetime', 'gzip', 'csv', 'itertools', 'time', 'math', 'io', 'argparse', 'string', 'fnmatch', 'textwrap'])
 // every line that says `import` is a plain import of those modules
 const onlyScanImports = (body: string) => body.split(/\n|;/).filter(line => /\bimport\b/.test(line)).every(line => {
@@ -1633,7 +1657,7 @@ function isPythonTextOnly(command: string): boolean {
   if (!m) return false
   const end = lines.findIndex((line, i) => i > 0 && line === m[2])
   const body = lines.slice(1, end).join('\n')
-  if (end < 0 || PYTHON_RUNS.test(body) || !onlyScanImports(body)) return false
+  if (end < 0 || PYTHON_RUNS.test(body) || !onlyScanImports(body) || !onlyLooksWithOs(body)) return false
   const after = [m[3], ...lines.slice(end + 1)].join('\n')
   if (!/^[\w \t./;&|>=\n-]*$/.test(after)) return false
   const plain = after.replace(/\d*>&\d*/g, ' ').replace(/\d?>>?[ \t]*[\w./-]+/g, ' ').replace(/\|\|/g, ';')
